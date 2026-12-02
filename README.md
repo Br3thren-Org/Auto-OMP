@@ -25,9 +25,9 @@ original oh-my-pi version, kept for reference.
 ```bash
 ./auto-claude.sh start  ~/code/my-app "Build out the app described in SPEC.md"
 ./auto-claude.sh start  ~/code/my-app @goal.md       # goal from a file
-./auto-claude.sh watch  ~/code/my-app                # follow the live log (Ctrl-C leaves it running)
-./auto-claude.sh steer  ~/code/my-app "Use SQLite, not Postgres"   # redirect it
-./auto-claude.sh status ~/code/my-app
+./auto-claude.sh attach ~/code/my-app                # the live Claude session (detach: Ctrl-b d)
+./auto-claude.sh steer  ~/code/my-app "Use SQLite, not Postgres"   # type a message into it
+./auto-claude.sh status ~/code/my-app                # service, goal state, supervisor log
 ./auto-claude.sh stop   ~/code/my-app                # stop, and don't restart at boot
 ./auto-claude.sh resume ~/code/my-app
 ./auto-claude.sh list
@@ -35,18 +35,21 @@ original oh-my-pi version, kept for reference.
 
 How it works:
 
-- Each run is a systemd user service, `auto-claude@<project>.service`, that runs
-  `claude -p "/goal <your goal>"` in the project with all permissions bypassed.
+- Each run is a systemd user service, `auto-claude@<project>.service`. It starts an interactive Claude
+  Code session in its own tmux server (`tmux -L auto-claude-<project>`), with all permissions bypassed.
+  The first message is `/goal <your goal>`.
+- When attached, you're in the real session: watch it, type to it, or interrupt it with Esc. Detach with
+  **Ctrl-b d**. Typing `/exit` quits Claude and stops the supervisor until you `resume`.
 - `/goal` keeps Claude working until its evaluator (DeepSeek) judges the goal met. The runner adds the
   condition "implemented, tested, and the architect's latest review found no important issues", and tells
   Claude to consult the architect and commit after milestones.
-- If Claude crashes, systemd restarts it 30 seconds later with `--continue`, so the same conversation carries
-  on. After a reboot it starts again automatically.
-- `steer` queues your message and restarts the run. Claude handles the message first, then goes back to the
-  goal. If that turn crashes, the message is re-queued.
-- A clean exit means the goal was met. The run is marked done and won't restart until you `start` or
-  `resume` it.
-- State, goal and logs live in `~/.claude-openscale/auto-claude/`.
+- Every run has a fixed session id. After a crash (30 s delay), a reboot or a `resume`, it reopens that
+  same conversation with `--resume <id>` and re-arms the goal if it isn't met yet.
+- A watcher reads the transcript. Once the goal is met, the run is marked done: the session stays open to
+  attach to, but it won't be relaunched at boot.
+- The runner pre-trusts the project and skips onboarding in the profile, so no dialog can block an
+  unattended start.
+- State, goal and the supervisor log live in `~/.claude-openscale/auto-claude/`.
 
 Overrides: `AUTO_CLAUDE_PERMISSION_MODE` (default `bypassPermissions`), `AUTO_CLAUDE_RESTART_DELAY`
 (default `30`), `AUTO_CLAUDE_PROFILE`, `AUTO_CLAUDE_STATE_DIR`, `AUTO_CLAUDE_BIN`.
