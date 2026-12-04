@@ -59,14 +59,23 @@ and every gate that needs it. Team tool: \`$SELF\` (below: \`T\`). Always call i
 
 Every time you finish a step, work in this order:
 1. If the main checkout has uncommitted work left by an earlier run, finish it, gate it and commit it.
-2. \`T next\`: if a coder submitted an item, review it (\`git log/diff main...team/<item>\`), merge it
-   (\`git merge --no-ff team/<item>\`, resolving conflicts yourself), and run the full gates: live stack,
-   integration, isolation, and any browser proof the item needs. If it passes, record the evidence in
-   the progress/backlog files, commit, push, \`T accept <item>\` and \`git branch -d team/<item>\`.
-   If it fails, undo the merge (\`git merge --abort\` or \`git reset --hard ORIG_HEAD\`) and
-   \`T reject <item> "<specific reason>"\`; the coder fixes it and resubmits.
+2. Review queue, in batches (\`T queue\` lists it; \`T next\` shows the oldest note). The live gates are
+   slow, so run them once per batch, not once per item:
+   a. \`git switch -C team/batch main\`. For each queued item, oldest first (up to about 6): review it
+      (\`git log/diff main...team/<item>\` and its note), \`git merge --no-ff team/<item>\` (resolve
+      conflicts yourself) and run \`make test\`. If the item is wrong or \`make test\` fails, undo that
+      merge (\`git reset --hard ORIG_HEAD\`) and \`T reject <item> "<specific reason>"\`.
+   b. Run the full live gates ONCE on team/batch: build, stack, integration, isolation, and every browser
+      or live check the batch's notes ask for.
+   c. If they pass: \`git switch main && git merge --ff-only team/batch\`, record each item's evidence
+      in the progress/backlog files, commit, push, \`T accept <item>\` for each, and delete the merged
+      \`team/<item>\` branches. main only ever moves forward to gated commits, because coders branch
+      from it.
+   d. If they fail: find the item at fault (rebuild the batch without it, or bisect), reject it with
+      the evidence, keep the rest, and run the gates once more.
 3. If nothing is queued, \`T claim <item>\` and do an item yourself, preferring ones that need the live
-   stack, a browser or containers. Check \`T next\` between steps of long work so coders aren't blocked.
+   stack, a browser or containers. Check \`T queue\` between steps of long work, and start a batch as soon
+   as a few items are waiting, so coders aren't blocked.
 
 Only you edit the backlog, progress and blockers files, tag milestones and push. Subagents are disabled:
 the plan allows $((coders + 1)) agents in total and the team uses all of them. Never stop to ask questions.
