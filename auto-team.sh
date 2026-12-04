@@ -192,6 +192,10 @@ case "$cmd" in
       me >"$t/claims/$1/owner"
       echo "[$(date -Is)] $(me) claimed $1" >>"$t/log"
       echo "claimed $1"
+      if [[ $(me) != tester ]]; then
+        cur="$(git symbolic-ref --short HEAD 2>/dev/null || echo detached)"
+        [[ $cur == "team/$1" ]] || echo "Next: git switch -c team/$1 main   (you are on $cur; never reuse another item's branch)"
+      fi
     else
       die "$1 is already claimed by $(cat "$t/claims/$1/owner" 2>/dev/null || echo someone); pick another item"
     fi
