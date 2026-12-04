@@ -18,12 +18,18 @@
 # continuation tick is dropped while an agent-end advisor is still running,
 # and nothing reschedules it). If the session has sat idle with an active goal
 # for AUTO_OMP_IDLE_MINUTES (default 10), the runner types a nudge into it.
+#
+# Agent budget: a run counts as AUTO_OMP_AGENTS agents (default 4: main agent +
+# 3 subagents) and won't start if live runs would exceed AUTO_AGENT_BUDGET (4).
+# AUTO_OMP_CONFIG=<file> passes an extra omp config overlay (--config) to the run.
 set -euo pipefail
 
 STATE_DIR="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_NAME="auto-omp@.service"
 SELF="$(realpath "$0")"
+# shellcheck source=agent-budget.sh
+source "$(dirname "$SELF")/agent-budget.sh"
 
 die() { echo "auto-omp: $*" >&2; exit 1; }
 
@@ -112,15 +118,17 @@ run_loop() {
   local watcher=$!
   trap 'kill $watcher 2>/dev/null' EXIT
 
+  local extra=()
+  [[ -n ${OMP_CONFIG:-} ]] && extra+=(--config "$OMP_CONFIG")
   while true; do
     set +e
     if [[ -e $s.started ]]; then
       echo "[$(date -Is)] resuming omp (--continue)" >>"$log"
-      "$OMP_BIN" --continue --approval-mode "$APPROVAL_MODE"
+      "$OMP_BIN" --continue --approval-mode "$APPROVAL_MODE" "${extra[@]}"
     else
       echo "[$(date -Is)] starting omp with goal" >>"$log"
       touch "$s.started"
-      "$OMP_BIN" --goal "$(cat "$s.goal.md")" --approval-mode "$APPROVAL_MODE"
+      "$OMP_BIN" --goal "$(cat "$s.goal.md")" --approval-mode "$APPROVAL_MODE" "${extra[@]}"
     fi
     local code=$?
     set -e
@@ -146,6 +154,11 @@ case "$cmd" in
     name="$(session_name "$dir")"
     systemctl --user is-active -q "$(unit "$name")" && tm "$name" has-session -t "$name" 2>/dev/null \
       && die "already running — attach with: $0 attach $dir (or stop it first)"
+    agents="${AUTO_OMP_AGENTS:-4}"
+    check_budget "$agents" "omp:$name" || die "not starting '$name' (stop a run, or lower AUTO_OMP_AGENTS)"
+    if [[ -n ${AUTO_OMP_CONFIG:-} ]]; then
+      omp_config="$(realpath "$AUTO_OMP_CONFIG")" || die "no such config overlay: $AUTO_OMP_CONFIG"
+    fi
     mkdir -p "$STATE_DIR"
     s="$STATE_DIR/$name"
     if [[ $goal == @* ]]; then
@@ -159,6 +172,8 @@ case "$cmd" in
       printf 'APPROVAL_MODE=%q\n' "${AUTO_OMP_APPROVAL_MODE:-yolo}"
       printf 'RESTART_DELAY=%q\n' "${AUTO_OMP_RESTART_DELAY:-30}"
       printf 'IDLE_MINUTES=%q\n' "${AUTO_OMP_IDLE_MINUTES:-10}"
+      printf 'AGENTS=%q\n' "$agents"
+      printf 'OMP_CONFIG=%q\n' "${omp_config:-}"
     } >"$s.env"
     rm -f "$s.started" "$s.done"
     install_unit
@@ -173,6 +188,8 @@ case "$cmd" in
     [[ $# -ge 1 ]] || die "usage: $0 resume <project-dir>"
     name="$(session_name "$1")"
     [[ -e $STATE_DIR/$name.dir ]] || die "no run recorded for $1 — use start"
+    a="$(sed -n 's/^AGENTS=//p' "$STATE_DIR/$name.env")"
+    check_budget "${a:-4}" "omp:$name" || die "not resuming '$name'"
     rm -f "$STATE_DIR/$name.done"
     install_unit
     systemctl --user restart "$(unit "$name")"
@@ -224,7 +241,7 @@ case "$cmd" in
     run_loop "$@"
     ;;
   *)
-    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
     ;;
 esac

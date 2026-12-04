@@ -29,6 +29,8 @@ PROFILE="${AUTO_CLAUDE_PROFILE:-$HOME/.claude-openscale}"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_NAME="auto-claude@.service"
 SELF="$(realpath "$0")"
+# shellcheck source=agent-budget.sh
+source "$(dirname "$SELF")/agent-budget.sh"
 
 SYSTEM_APPEND='You are running unattended in a 24/7 loop; the user may attach and type at any time, but usually nobody is watching. Never stop to ask questions: make a reasonable assumption, note it, and continue. Before starting any non-trivial feature, ask the architect subagent for a plan; after finishing a chunk of work, ask it to review, and fix what it finds. Commit to git after each working milestone with a clear message.'
 GOAL_SUFFIX='Only treat this goal as met when everything is implemented, tested and working, and the architect subagent'"'"'s most recent review found no important issues.'
@@ -240,6 +242,8 @@ case "$cmd" in
     [[ -f $PROFILE/settings.json ]] || die "profile $PROFILE has no settings.json"
     name="$(run_name "$dir")"
     tm "$name" has-session -t "$name" 2>/dev/null && die "already running — '$0 attach $dir', or '$0 stop $dir' first"
+    # Main agent + CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS (3 in the profile).
+    check_budget 4 "claude:$name" || die "not starting '$name'"
     mkdir -p "$STATE_DIR"
     s="$STATE_DIR/$name"
     goal_text="$(read_goal "$goal")" || exit 1
@@ -266,6 +270,7 @@ case "$cmd" in
     [[ $# -ge 1 ]] || die "usage: $0 resume <project-dir>"
     name="$(run_name "$1")"
     [[ -e $STATE_DIR/$name.session ]] || die "no run recorded for $1 — use start"
+    check_budget 4 "claude:$name" || die "not resuming '$name'"
     rm -f "$STATE_DIR/$name.done"
     prepare_profile "$(cat "$STATE_DIR/$name.dir")"
     install_unit

@@ -63,7 +63,40 @@ Overrides: `AUTO_CLAUDE_PERMISSION_MODE` (default `bypassPermissions`), `AUTO_CL
 (default `30`), `AUTO_CLAUDE_IDLE_MINUTES` (default `15`), `AUTO_CLAUDE_PROFILE`, `AUTO_CLAUDE_STATE_DIR`,
 `AUTO_CLAUDE_BIN`.
 
-### auto-omp.sh (legacy)
+## Agent budget and teams
+
+The OpenScale plan runs at most 4 requests at once (extra calls queue on their side). `agent-budget.sh`
+makes every runner check that live runs fit in `AUTO_AGENT_BUDGET` (default 4) before starting:
+
+- an `auto-claude.sh` run counts as 4 (main agent + 3 subagents)
+- an `auto-omp.sh` run counts as `AUTO_OMP_AGENTS` (default 4)
+- a team counts as 1 per worker
+
+`auto-team.sh` puts all 4 slots on one repo at once, with omp:
+
+```bash
+./auto-team.sh start  ~/Documents/Projects/BrowserScope @GOAL.md   # tester + 3 coders
+./auto-team.sh status ~/Documents/Projects/BrowserScope            # agents, claims, review queue
+./auto-team.sh attach ~/Documents/Projects/BrowserScope coder2     # or: tester
+./auto-team.sh stop   ~/Documents/Projects/BrowserScope
+./auto-team.sh resume ~/Documents/Projects/BrowserScope
+```
+
+- **Tester/integrator:** works in the main checkout and owns the container stack. It reviews and merges
+  the coders' branches, runs every gate, updates the progress files, pushes, and does stack-heavy items
+  itself when nothing is waiting for review.
+- **Coders (default 3):** work in worktrees next to the repo (`BrowserScope-coder1`, and so on). Each
+  claims an item, implements it on `team/<item>` with unit tests only (no containers, so nothing clashes
+  with the tester's stack), and submits it for review. A rejected item comes back through their inbox.
+- Each worker is an `auto-omp.sh` run with subagents disabled (`--config ~/.omp/auto-team/no-subagents.yml`
+  sets `task.maxRecursionDepth: 0`, which removes omp's `task` tool), so the team is exactly 4 agents.
+  Starting a team stops a solo run on the same repo; the tester picks up any uncommitted work.
+- Coordination (claims, review queue, inboxes, log) lives in `.git/auto-team/` and works through
+  `auto-team.sh claim|claims|release|submit|queue|next|accept|reject|inbox`, which the agents call.
+- The WATCHDOG steerer (DeepSeek) runs only after a worker's turn ends, so it doesn't add a request on top.
+  The architect advisor runs on Mistral, which isn't on the OpenScale plan.
+
+### auto-omp.sh idle watchdog
 
 omp's goal mode can stall with the goal still active: its auto-continue tick is dropped while an
 agent-end advisor (the WATCHDOG steerer) is still running, and nothing reschedules it. `auto-omp.sh`
