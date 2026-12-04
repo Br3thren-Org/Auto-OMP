@@ -13,6 +13,11 @@
 # runs `omp --continue` in the project so the same session carries on.
 # omp exiting 0 (goal complete, or you quit) marks the run done: it will not
 # be restarted at boot until you `start` or `resume` it again.
+#
+# Idle watchdog: omp's goal mode can stall with the goal still active (its
+# continuation tick is dropped while an agent-end advisor is still running,
+# and nothing reschedules it). If the session has sat idle with an active goal
+# for AUTO_OMP_IDLE_MINUTES (default 10), the runner types a nudge into it.
 set -euo pipefail
 
 STATE_DIR="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}"
@@ -29,6 +34,36 @@ session_name() {
 # One tmux server per project, so stopping one unit can't take others down.
 tm() { local name="$1"; shift; tmux -L "auto-$name" "$@"; }
 unit() { echo "auto-omp@$1.service"; }
+
+NUDGE='Continue the active goal: pick the next open item and keep working. Do not stop to report unless the goal is complete.'
+
+# Print "idle" if the newest omp session for <dir> has an active goal, its last
+# message is a finished assistant turn, and nothing was written for <minutes>.
+session_idle() {
+  python3 - "$1" "$2" "$HOME" <<'EOF'
+import glob, json, os, sys, time
+proj, minutes, home = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+rel = proj[len(home):] if proj.startswith(home + "/") else proj
+files = glob.glob(os.path.join(home, ".omp/agent/sessions", rel.replace("/", "-"), "*.jsonl"))
+if not files:
+    sys.exit()
+f = max(files, key=os.path.getmtime)
+if time.time() - os.path.getmtime(f) < minutes * 60:
+    sys.exit()
+goal = last = None
+for line in open(f, errors="replace"):
+    try:
+        d = json.loads(line)
+    except Exception:
+        continue
+    if d.get("type") == "mode_change":
+        goal = ((d.get("data") or {}).get("goal") or {}).get("status") if d.get("mode") == "goal" else None
+    elif d.get("type") == "message":
+        last = d.get("message") or {}
+if goal == "active" and last and last.get("role") == "assistant" and last.get("stopReason") != "toolUse":
+    print("idle")
+EOF
+}
 
 install_unit() {
   mkdir -p "$UNIT_DIR"
@@ -60,8 +95,23 @@ run_loop() {
   local name="$1" s="$STATE_DIR/$1"
   # shellcheck disable=SC1090
   source "$s.env"
+  IDLE_MINUTES="${IDLE_MINUTES:-10}"
   cd "$(cat "$s.dir")"
-  local log="$s.log"
+  local log="$s.log" dir
+  dir="$(pwd)"
+
+  # Idle watchdog: nudge a stalled goal (see header).
+  ( while sleep 60; do
+      if [[ $(session_idle "$dir" "$IDLE_MINUTES") == idle ]]; then
+        echo "[$(date -Is)] session idle with an active goal; nudging" >>"$log"
+        tm "$name" send-keys -t "$name" -l "$NUDGE"
+        sleep 0.3
+        tm "$name" send-keys -t "$name" Enter
+      fi
+    done ) >/dev/null 2>&1 &
+  local watcher=$!
+  trap 'kill $watcher 2>/dev/null' EXIT
+
   while true; do
     set +e
     if [[ -e $s.started ]]; then
@@ -108,6 +158,7 @@ case "$cmd" in
       printf 'OMP_BIN=%q\n' "$omp_bin"
       printf 'APPROVAL_MODE=%q\n' "${AUTO_OMP_APPROVAL_MODE:-yolo}"
       printf 'RESTART_DELAY=%q\n' "${AUTO_OMP_RESTART_DELAY:-30}"
+      printf 'IDLE_MINUTES=%q\n' "${AUTO_OMP_IDLE_MINUTES:-10}"
     } >"$s.env"
     rm -f "$s.started" "$s.done"
     install_unit
@@ -173,7 +224,7 @@ case "$cmd" in
     run_loop "$@"
     ;;
   *)
-    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
     ;;
 esac

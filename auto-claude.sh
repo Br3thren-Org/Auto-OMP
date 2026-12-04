@@ -6,6 +6,7 @@
 #   auto-claude.sh start  <project-dir> <goal-text | @goal-file>   # new goal
 #   auto-claude.sh attach <project-dir>    # watch / type to it (detach: Ctrl-b d)
 #   auto-claude.sh steer  <project-dir> "<message>"   # type a message into it
+#   auto-claude.sh queue  <project-dir> <goal-text | @goal-file>   # run after the current goal
 #   auto-claude.sh status <project-dir>
 #   auto-claude.sh stop   <project-dir>    # stop and don't restart at boot
 #   auto-claude.sh resume <project-dir>    # restart a stopped run
@@ -16,6 +17,11 @@
 # and re-arms the goal. A watcher reads the transcript and marks the run done
 # once the goal evaluator reports it met; done runs stay open in tmux but are
 # not relaunched at boot. Quitting Claude yourself (/exit) also ends the loop.
+#
+# Queued goals: when a goal is met and goals are queued, the next one is sent
+# as a new /goal in the same session, so the run keeps going.
+# Idle watchdog: if the goal is unmet but the session has sat idle for
+# AUTO_CLAUDE_IDLE_MINUTES (default 15), the runner types a nudge into it.
 set -euo pipefail
 
 STATE_DIR="${AUTO_CLAUDE_STATE_DIR:-$HOME/.claude-openscale/auto-claude}"
@@ -27,7 +33,28 @@ SELF="$(realpath "$0")"
 SYSTEM_APPEND='You are running unattended in a 24/7 loop; the user may attach and type at any time, but usually nobody is watching. Never stop to ask questions: make a reasonable assumption, note it, and continue. Before starting any non-trivial feature, ask the architect subagent for a plan; after finishing a chunk of work, ask it to review, and fix what it finds. Commit to git after each working milestone with a clear message.'
 GOAL_SUFFIX='Only treat this goal as met when everything is implemented, tested and working, and the architect subagent'"'"'s most recent review found no important issues.'
 
+NUDGE='Continue working toward the active goal. Do not stop to report unless the goal is met.'
+GOAL_LIMIT=4000  # Claude Code rejects longer /goal conditions
+
 die() { echo "auto-claude: $*" >&2; exit 1; }
+
+# Read a goal argument (text or @file) and check it fits with the suffix.
+read_goal() {
+  local g
+  if [[ $1 == @* ]]; then g="$(cat "${1#@}")" || die "cannot read goal file ${1#@}"; else g="$1"; fi
+  local n=$(( ${#g} + ${#GOAL_SUFFIX} + 2 ))
+  (( n <= GOAL_LIMIT )) || die "goal is too long for /goal: $n characters with the runner's suffix (limit $GOAL_LIMIT). Move details into a file in the project (e.g. SPEC.md) and point the goal at it."
+  printf '%s\n' "$g"
+}
+
+# Type text into the run's Claude prompt and submit it (bracketed paste keeps newlines).
+type_into() {
+  local name="$1" buf="auto-claude-$$"
+  printf '%s' "$2" | tm "$name" load-buffer -b "$buf" -
+  tm "$name" paste-buffer -p -d -b "$buf" -t "$name"
+  sleep 0.5
+  tm "$name" send-keys -t "$name" Enter
+}
 
 run_name() {
   local dir; dir="$(cd "$1" 2>/dev/null && pwd)" || die "no such directory: $1"
@@ -83,12 +110,16 @@ EOF
 }
 
 # Print "met", "unmet" or "none" from the latest goal_status in the transcript.
+# With a goal file, a status for a different goal (e.g. the previous one, before
+# a queued goal is armed) counts as unmet.
 goal_state() {
   local sid="$1" f
   f="$(find "$PROFILE/projects" -maxdepth 2 -name "$sid.jsonl" 2>/dev/null | head -1)"
   [[ -n $f ]] || { echo none; return; }
-  python3 - "$f" <<'EOF'
+  python3 - "$f" "${2:-}" <<'EOF'
 import json, sys
+norm = lambda t: " ".join(t.split())
+want = norm(open(sys.argv[2]).read())[:200] if sys.argv[2] else None
 state = "none"
 for line in open(sys.argv[1], errors="replace"):
     if '"goal_status"' not in line:
@@ -100,7 +131,35 @@ for line in open(sys.argv[1], errors="replace"):
     if a.get("type") == "goal_status":
         # A sentinel entry marks a goal being (re-)armed: unmet until evaluated.
         state = "met" if a.get("met") and not a.get("sentinel") else "unmet"
+        if want and not norm(a.get("condition") or "").startswith(want):
+            state = "unmet"
 print(state)
+EOF
+}
+
+# Print "idle" if the transcript's last message is a finished assistant turn
+# (no tool call pending) and nothing was written for <minutes>.
+session_idle() {
+  local f
+  f="$(find "$PROFILE/projects" -maxdepth 2 -name "$1.jsonl" 2>/dev/null | head -1)"
+  [[ -n $f ]] || return 0
+  python3 - "$f" "$2" <<'EOF'
+import json, os, sys, time
+f, minutes = sys.argv[1], float(sys.argv[2])
+if time.time() - os.path.getmtime(f) < minutes * 60:
+    sys.exit()
+last = None
+for line in open(f, errors="replace"):
+    try:
+        d = json.loads(line)
+    except Exception:
+        continue
+    if d.get("type") in ("user", "assistant") and not d.get("isSidechain"):
+        last = d
+if last and last["type"] == "assistant":
+    content = (last.get("message") or {}).get("content") or []
+    if not any(isinstance(c, dict) and c.get("type") == "tool_use" for c in content):
+        print("idle")
 EOF
 }
 
@@ -109,22 +168,42 @@ run_loop() {
   local name="$1" s="$STATE_DIR/$1"
   # shellcheck disable=SC1090
   source "$s.env"
+  IDLE_MINUTES="${IDLE_MINUTES:-15}"
   cd "$(cat "$s.dir")"
   local log="$s.log" sid goal
   sid="$(cat "$s.session")"
-  goal="$(cat "$s.goal.md")"$'\n\n'"$GOAL_SUFFIX"
 
-  # Watcher: mark the run done/undone from the transcript's goal status.
-  ( while sleep 15; do
-      case "$(goal_state "$sid")" in
-        met)   [[ -e $s.done ]] || { touch "$s.done"; echo "[$(date -Is)] goal met; run marked done" >>"$log"; } ;;
-        unmet) rm -f "$s.done" ;;
+  # Watcher: mark the run done/undone from the transcript's goal status, start
+  # the next queued goal when one is met, and nudge a stalled session.
+  ( idle_since=0
+    while sleep 15; do
+      case "$(goal_state "$sid" "$s.goal.md")" in
+        met)
+          next="$(find "$s.queue.d" -maxdepth 1 -name '*.md' 2>/dev/null | sort | head -1)"
+          if [[ -n $next ]]; then
+            mv "$next" "$s.goal.md"
+            rm -f "$s.done"
+            echo "[$(date -Is)] goal met; starting queued goal $(basename "$next")" >>"$log"
+            type_into "$name" "/goal $(cat "$s.goal.md")"$'\n\n'"$GOAL_SUFFIX"
+          elif [[ ! -e $s.done ]]; then
+            touch "$s.done"; echo "[$(date -Is)] goal met; run marked done (queue empty)" >>"$log"
+          fi ;;
+        unmet)
+          rm -f "$s.done"
+          if (( ++idle_since >= 4 )); then  # check idleness once a minute
+            idle_since=0
+            if [[ $(session_idle "$sid" "$IDLE_MINUTES") == idle ]]; then
+              echo "[$(date -Is)] session idle with an unmet goal; nudging" >>"$log"
+              type_into "$name" "$NUDGE"
+            fi
+          fi ;;
       esac
-    done ) &
+    done ) >/dev/null 2>&1 &
   local watcher=$!
   trap 'kill $watcher 2>/dev/null' EXIT
 
   while true; do
+    goal="$(cat "$s.goal.md")"$'\n\n'"$GOAL_SUFFIX"  # re-read: a queued goal may have replaced it
     local args=(--permission-mode "$PERMISSION_MODE" --append-system-prompt "$SYSTEM_APPEND")
     if [[ -e $s.started ]]; then
       echo "[$(date -Is)] resuming session $sid" >>"$log"
@@ -163,17 +242,16 @@ case "$cmd" in
     tm "$name" has-session -t "$name" 2>/dev/null && die "already running — '$0 attach $dir', or '$0 stop $dir' first"
     mkdir -p "$STATE_DIR"
     s="$STATE_DIR/$name"
-    if [[ $goal == @* ]]; then
-      cp "${goal#@}" "$s.goal.md" || die "cannot read goal file ${goal#@}"
-    else
-      printf '%s\n' "$goal" >"$s.goal.md"
-    fi
+    goal_text="$(read_goal "$goal")" || exit 1
+    printf '%s\n' "$goal_text" >"$s.goal.md"
+    rm -rf "$s.queue.d"
     printf '%s\n' "$dir" >"$s.dir"
     python3 -c 'import uuid; print(uuid.uuid4())' >"$s.session"
     {
       printf 'CLAUDE_BIN=%q\n' "$claude_bin"
       printf 'PERMISSION_MODE=%q\n' "${AUTO_CLAUDE_PERMISSION_MODE:-bypassPermissions}"
       printf 'RESTART_DELAY=%q\n' "${AUTO_CLAUDE_RESTART_DELAY:-30}"
+      printf 'IDLE_MINUTES=%q\n' "${AUTO_CLAUDE_IDLE_MINUTES:-15}"
     } >"$s.env"
     rm -f "$s.started" "$s.done"
     prepare_profile "$dir"
@@ -201,6 +279,21 @@ case "$cmd" in
     tm "$name" has-session -t "$name" 2>/dev/null || die "'$name' is not running (try: $0 resume $1)"
     exec tmux -L "auto-claude-$name" attach -t "$name"
     ;;
+  queue)
+    [[ $# -ge 2 ]] || die "usage: $0 queue <project-dir> <goal-text | @goal-file>"
+    name="$(run_name "$1")"; s="$STATE_DIR/$name"
+    [[ -e $s.session ]] || die "no run recorded for $1 — use start"
+    goal_text="$(read_goal "$2")" || exit 1
+    mkdir -p "$s.queue.d"
+    f="$s.queue.d/$(date +%Y%m%d-%H%M%S)-$$.md"
+    printf '%s\n' "$goal_text" >"$f"
+    echo "Queued goal $(basename "$f") for '$name' ($(find "$s.queue.d" -name '*.md' | wc -l) waiting)."
+    if [[ -e $s.done ]]; then
+      mv "$f" "$s.goal.md"
+      echo "The previous goal is already met; resuming with this one now."
+      exec "$SELF" resume "$1"
+    fi
+    ;;
   steer)
     [[ $# -ge 2 ]] || die "usage: $0 steer <project-dir> \"<message>\""
     name="$(run_name "$1")"
@@ -219,7 +312,7 @@ case "$cmd" in
     [[ $# -ge 1 ]] || die "usage: $0 status <project-dir>"
     name="$(run_name "$1")"; s="$STATE_DIR/$name"
     systemctl --user status --no-pager "$(unit "$name")" || true
-    [[ -e $s.session ]] && echo "session: $(cat "$s.session")   goal: $(goal_state "$(cat "$s.session")")"
+    [[ -e $s.session ]] && echo "session: $(cat "$s.session")   goal: $(goal_state "$(cat "$s.session")" "$s.goal.md")   queued: $(find "$s.queue.d" -name '*.md' 2>/dev/null | wc -l)"
     echo "--- supervisor log ---"; tail -n 10 "$s.log" 2>/dev/null || echo "(no log yet)"
     ;;
   list)
@@ -252,7 +345,7 @@ case "$cmd" in
     run_loop "$@"
     ;;
   *)
-    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
     ;;
 esac
