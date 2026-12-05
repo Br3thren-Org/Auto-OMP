@@ -95,7 +95,7 @@ Every time you finish a step, work in this order:
 1. If the main checkout has uncommitted work left by an earlier run, finish it, gate it and commit it.
 2. Review queue, in batches (\`T queue\` lists it; \`T next\` shows the oldest note). The live gates are
    slow, so run them once per batch, not once per item:
-   a. \`git switch -C team/batch main\`. For each queued item, oldest first (up to about 6): review it
+   a. \`git switch -C team/batch main\`. For each queued item, oldest first (up to about 12): review it
       (\`git log/diff main...team/<item>\` and its note), \`git merge --no-ff team/<item>\` (resolve
       conflicts yourself) and run \`make test\`. If the item is wrong or \`make test\` fails, undo that
       merge (\`git reset --hard ORIG_HEAD\`) and \`T reject <item> "<specific reason>"\`.
