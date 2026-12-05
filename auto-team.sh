@@ -12,6 +12,12 @@
 #   auto-team.sh stop   <repo>
 #   auto-team.sh resume <repo>
 #
+# Autopilot (on unless AUTO_TEAM_AUTOPLAN=0): a pilot service watches the team.
+# When the tester and every coder have completed their goals, it stops the
+# team, has auto-plan.sh write and commit the next cycle's goal and backlog
+# (docs/goals/cycle-N/), and restarts the team on it. AUTO_TEAM_MAX_CYCLES
+# (default 0 = unlimited) caps the number of planned cycles.
+#
 # Commands the agents use (run inside the repo or a worktree):
 #   claim <item> | release <item> | claims
 #   submit <item> "<note>"        coder: hand the current branch to the tester
@@ -27,6 +33,33 @@ source "$HERE/agent-budget.sh"
 TEAM_HOME="${AUTO_TEAM_HOME:-$HOME/.omp/auto-team}"
 
 die() { echo "auto-team: $*" >&2; exit 1; }
+
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+pilot_unit() { echo "auto-team-pilot@$1.service"; }
+install_pilot_unit() {
+  mkdir -p "$UNIT_DIR"
+  local tmp; tmp="$(mktemp)"
+  cat >"$tmp" <<EOF
+[Unit]
+Description=Auto-Team autopilot (%i)
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=60
+Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=$(printf '%q' "$SELF") __pilot %i
+
+[Install]
+WantedBy=default.target
+EOF
+  if ! cmp -s "$tmp" "$UNIT_DIR/auto-team-pilot@.service"; then
+    mv "$tmp" "$UNIT_DIR/auto-team-pilot@.service"
+    systemctl --user daemon-reload
+  else
+    rm -f "$tmp"
+  fi
+}
 
 repo_root() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || die "not a git repository: $1"; }
 run_name() { echo "omp-$(basename "$1" | tr -c 'A-Za-z0-9_-' '_' | sed 's/_*$//')"; }
@@ -153,7 +186,15 @@ case "$cmd" in
       fi
       [[ -f $repo/.env && ! -e $d/.env ]] && cp "$repo/.env" "$d/.env"
     done
-    printf 'REPO=%q\nCODERS=%q\n' "$repo" "$coders" >"$(team_file "$repo")"
+    # Keep the autopilot settings and cycle count across restarts.
+    AUTOPLAN="${AUTO_TEAM_AUTOPLAN:-1}"; MAX_CYCLES="${AUTO_TEAM_MAX_CYCLES:-0}"; CYCLE=0
+    if [[ -f $(team_file "$repo") ]]; then
+      # shellcheck disable=SC1090
+      source "$(team_file "$repo")"
+      AUTOPLAN="${AUTO_TEAM_AUTOPLAN:-${AUTOPLAN:-1}}"; MAX_CYCLES="${AUTO_TEAM_MAX_CYCLES:-${MAX_CYCLES:-0}}"
+    fi
+    printf 'REPO=%q\nCODERS=%q\nAUTOPLAN=%q\nMAX_CYCLES=%q\nCYCLE=%q\n' \
+      "$repo" "$coders" "$AUTOPLAN" "$MAX_CYCLES" "${CYCLE:-0}" >"$(team_file "$repo")"
 
     write_goal "$(tester_goal "$repo" "$coders")" "$TEAM_HOME/$name/goal.md" "$TEAM_HOME/$name/tester.md"
     start_worker "$repo" "$TEAM_HOME/$name/tester.md"
@@ -161,13 +202,77 @@ case "$cmd" in
       write_goal "$(coder_goal "$repo" "$i")" "$TEAM_HOME/$name/goal.md" "$TEAM_HOME/$name/coder$i.md"
       start_worker "$(coder_dir "$repo" "$i")" "$TEAM_HOME/$name/coder$i.md"
     done
+    date +%s >"$TEAM_HOME/$name/started"
+    if [[ $AUTOPLAN == 1 ]]; then
+      install_pilot_unit
+      systemctl --user enable -q --now "$(pilot_unit "$name")"
+    fi
     echo "Team running on $repo: tester + $coders coder(s). '$0 status $repo' to check on it."
+    if [[ $AUTOPLAN == 1 ]]; then echo "Autopilot on: when the team finishes, it plans the next cycle and restarts the team."; fi
+    ;;
+  __pilot)  # called by systemd: watch the team, plan the next cycle when it's finished
+    name="$1"; log="$TEAM_HOME/$name/pilot.log"
+    note() { echo "[$(date -Is)] $*" >>"$log"; }
+    while sleep 120; do
+      # shellcheck disable=SC1090
+      source "$TEAM_HOME/$name.team" || exit 1
+      [[ ${AUTOPLAN:-1} == 1 ]] || exit 0
+      # Give a fresh team time to open its new sessions before reading their state.
+      (( $(date +%s) - $(cat "$TEAM_HOME/$name/started" 2>/dev/null || echo 0) > 600 )) || continue
+      [[ $("$AUTO_OMP" goal-state "$REPO") == complete ]] || continue
+      busy=0
+      for ((i = 1; i <= CODERS; i++)); do
+        [[ $("$AUTO_OMP" goal-state "$(coder_dir "$REPO" "$i")") == active ]] && busy=1
+      done
+      (( busy == 0 )) || continue
+      if (( MAX_CYCLES > 0 && CYCLE >= MAX_CYCLES )); then
+        note "team finished; reached AUTO_TEAM_MAX_CYCLES=$MAX_CYCLES, not planning more"
+        exit 0
+      fi
+      note "team finished its goal; stopping it and planning cycle $((CYCLE + 1))"
+      "$AUTO_OMP" stop "$REPO" >>"$log" 2>&1 || true
+      for ((i = 1; i <= CODERS; i++)); do "$AUTO_OMP" stop "$(coder_dir "$REPO" "$i")" >>"$log" 2>&1 || true; done
+      # Archive the old cycle's coordination state and put every checkout back on main.
+      t="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team"
+      a="$t/archive/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$a" "$t/claims" "$t/ready"
+      mv "$t/claims" "$t/ready" "$a"/ 2>/dev/null || true
+      mv "$t"/inbox-*.md "$a"/ 2>/dev/null || true
+      mkdir -p "$t/claims" "$t/ready"
+      if [[ -z $(git -C "$REPO" status --porcelain --untracked-files=no) ]]; then
+        git -C "$REPO" switch -q main 2>>"$log" || true
+      else
+        note "main checkout has uncommitted changes; the next tester will pick them up"
+      fi
+      for ((i = 1; i <= CODERS; i++)); do
+        d="$(coder_dir "$REPO" "$i")"
+        if [[ -z $(git -C "$d" status --porcelain --untracked-files=no) ]]; then
+          git -C "$d" switch -q --detach main 2>>"$log" || true
+        else
+          note "$d has uncommitted changes; left as is"
+        fi
+      done
+      if ! goal="$("$HERE/auto-plan.sh" "$REPO" omp "$TEAM_HOME/$name/goal.md" 2>>"$log")"; then
+        note "planning failed (see above); retrying in 30 minutes"
+        date +%s >"$TEAM_HOME/$name/started"; sleep 1200
+        continue
+      fi
+      sed -i "s/^CYCLE=.*/CYCLE=$((CYCLE + 1))/" "$TEAM_HOME/$name.team"
+      note "planned cycle $((CYCLE + 1)): $goal; restarting the team"
+      "$SELF" start "$REPO" "@$goal" "$CODERS" >>"$log" 2>&1 || note "team restart failed"
+    done
     ;;
   stop|resume)
     [[ $# -ge 1 ]] || die "usage: $0 $cmd <repo>"
     repo="$(repo_root "$1")"
     # shellcheck disable=SC1090
     source "$(team_file "$repo")" 2>/dev/null || die "no team recorded for $repo"
+    if [[ $cmd == stop ]]; then
+      systemctl --user disable -q --now "$(pilot_unit "$(basename "$REPO")")" 2>/dev/null || true
+    elif [[ ${AUTOPLAN:-1} == 1 ]]; then
+      install_pilot_unit
+      date +%s >"$TEAM_HOME/$(basename "$REPO")/started"
+      systemctl --user enable -q --now "$(pilot_unit "$(basename "$REPO")")"
+    fi
     "$AUTO_OMP" "$cmd" "$REPO"
     for ((i = 1; i <= CODERS; i++)); do "$AUTO_OMP" "$cmd" "$(coder_dir "$REPO" "$i")"; done
     [[ $cmd == stop ]] && tmux -L "auto-team-view-$(basename "$REPO" | tr -c 'A-Za-z0-9_-' '_' | sed 's/_*$//')" kill-server 2>/dev/null || true
@@ -179,6 +284,11 @@ case "$cmd" in
     source "$(team_file "$repo")" 2>/dev/null || die "no team recorded for $repo"
     "$AUTO_OMP" list | grep -F "$(run_name "$REPO")" || true
     echo "agents in use: $(live_runs | awk '{s+=$1} END {print s+0}') of $AGENT_BUDGET"
+    echo "autopilot: $( [[ ${AUTOPLAN:-1} == 1 ]] && systemctl --user is-active "$(pilot_unit "$(basename "$REPO")")" || echo off)   cycle: ${CYCLE:-0}$( (( ${MAX_CYCLES:-0} > 0 )) && echo " of $MAX_CYCLES")"
+    for w in "$REPO" $(for ((i = 1; i <= CODERS; i++)); do coder_dir "$REPO" "$i"; done); do
+      printf '  %-28s goal: %s\n' "$(basename "$w")" "$("$AUTO_OMP" goal-state "$w")"
+    done
+    tail -n 3 "$TEAM_HOME/$(basename "$REPO")/pilot.log" 2>/dev/null | sed 's/^/  pilot: /' || true
     cd "$REPO"
     echo "--- claims ---"; "$SELF" claims
     echo "--- waiting for the tester ---"; "$SELF" queue
@@ -300,7 +410,7 @@ case "$cmd" in
     if [[ -s $f ]]; then locked sh -c 'cat "$1"; rm -f "$1"' _ "$f"; else echo "(no messages)"; fi
     ;;
   help|*)
-    sed -n '2,20p' "$SELF" | sed 's/^# \{0,1\}//'
+    sed -n '2,27p' "$SELF" | sed 's/^# \{0,1\}//'
     [[ $cmd == help ]] || exit 1
     ;;
 esac

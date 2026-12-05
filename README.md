@@ -79,6 +79,7 @@ makes every runner check that live runs fit in `AUTO_AGENT_BUDGET` (default 4) b
 ./auto-team.sh status ~/Documents/Projects/BrowserScope            # agents, claims, review queue
 ./auto-team.sh attach ~/Documents/Projects/BrowserScope coder2     # or: tester
 ./auto-team.sh view   ~/Documents/Projects/BrowserScope            # all four: coders left, tester right
+./auto-plan.sh  ~/Documents/Projects/BrowserScope omp              # plan a next cycle by hand
 ./auto-team.sh stop   ~/Documents/Projects/BrowserScope
 ./auto-team.sh resume ~/Documents/Projects/BrowserScope
 ```
@@ -100,6 +101,27 @@ makes every runner check that live runs fit in `AUTO_AGENT_BUDGET` (default 4) b
   `auto-team.sh claim|claims|release|submit|queue|next|accept|reject|inbox`, which the agents call.
 - The WATCHDOG steerer (DeepSeek) runs only after a worker's turn ends, so it doesn't add a request on top.
   The architect advisor runs on Mistral, which isn't on the OpenScale plan.
+
+## Autopilot: plan the next cycle when a goal is finished
+
+`auto-plan.sh <repo> <omp|claude> [previous-goal]` runs a one-shot planner agent. It studies the repo
+(docs, progress and backlog files, blockers, git log, the previous goal) and writes and commits
+`docs/goals/cycle-N/GOAL.md` (mission, loop, gates, milestone tags, Definition of Done) and
+`docs/goals/cycle-N/BACKLOG.md` (30 to 60 prioritised items, `[stack]` marking ones that need containers).
+
+- **Teams (on by default):** `start` enables `auto-team-pilot@<repo>.service`. Every 2 minutes it checks
+  the goal state of each agent, read from omp's session file (`auto-omp.sh goal-state <dir>`). Once the
+  tester and every coder have completed their goals, it stops the team, archives the old claims and
+  queue, puts the checkouts back on main, plans the next cycle with GLM (`AUTO_PLAN_OMP_MODEL`) and
+  restarts the team on the new goal. Log: `~/.omp/auto-team/<repo>/pilot.log`. Turn it off with
+  `AUTO_TEAM_AUTOPLAN=0`; cap the cycles with `AUTO_TEAM_MAX_CYCLES=N`.
+- **auto-claude (opt in):** start with `AUTO_CLAUDE_AUTOPLAN=1`. When a goal is met and nothing is
+  queued, it plans with DeepSeek (`AUTO_PLAN_CLAUDE_MODEL`, default `sonnet`) and queues a short goal
+  pointing at the new plan, which keeps it under the `/goal` length limit. Cap with
+  `AUTO_CLAUDE_MAX_CYCLES=N`.
+
+Each cycle builds on the last, so check in now and then: the planner picks the work, and nobody reviews
+its choices.
 
 ### auto-omp.sh idle watchdog
 

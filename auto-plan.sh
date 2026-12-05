@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Plan the next cycle of work for a repo whose current goal is finished.
+#
+#   auto-plan.sh <repo> <omp|claude> [previous-goal-file]
+#
+# Runs a one-shot planning agent that studies the repo and the previous goal,
+# then writes and commits docs/goals/cycle-N/GOAL.md and BACKLOG.md. Prints the
+# GOAL.md path on success.
+#
+#   omp:    omp -p with AUTO_PLAN_OMP_MODEL (default the GLM planner via Mistral)
+#   claude: claude -p in the OpenScale profile with AUTO_PLAN_CLAUDE_MODEL
+#           (default "sonnet", which the profile maps to DeepSeek: on the plan)
+set -euo pipefail
+
+die() { echo "auto-plan: $*" >&2; exit 1; }
+
+[[ $# -ge 2 ]] || die "usage: $0 <repo> <omp|claude> [previous-goal-file]"
+repo="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || die "not a git repository: $1"
+harness="$2"; prev="${3:-}"
+
+n=1
+for d in "$repo"/docs/goals/cycle-*/; do
+  [[ -d $d ]] || continue
+  k="${d%/}"; k="${k##*cycle-}"
+  [[ $k =~ ^[0-9]+$ ]] && (( k >= n )) && n=$((k + 1))
+done
+rel="docs/goals/cycle-$n"; dir="$repo/$rel"
+
+prev_text="(none recorded)"
+[[ -n $prev && -f $prev ]] && prev_text="$(cat "$prev")"
+
+prompt="You are the planner for an autonomous coding team that works on this repository 24/7. Its previous goal is finished. Plan the next cycle. You are running unattended: never ask questions, decide.
+
+1. Study the repository: README, docs (ADRs, architecture, capabilities), progress, backlog and blockers files, the git log, the code layout, and the previous goal below. Check what was actually finished and what is still open, blocked or WONTFIX.
+2. Choose the most valuable next goal for this project's users: open blockers, real gaps, hardening, reliability, performance, test depth, UX, docs, and WONTFIX items that have become feasible. Don't repeat finished work.
+3. Write two files:
+   - $rel/BACKLOG.md: 30 to 60 concrete items, each small enough for one agent to implement and test in about two hours, ordered by priority and grouped by area, one per line in this format:
+     - [ ] c$n-NNN (<area>, S|M|L): <title> — <acceptance criterion>
+     Add [stack] to items that need the live container stack or a browser to verify.
+   - $rel/GOAL.md, under 3500 characters: the mission (2 to 4 sentences); the loop (pick the highest-priority OPEN item in $rel/BACKLOG.md, implement it, test it, mark it [x] with DONE(<sha>) or WONTFIX(<reason>), commit); the quality bar and gates, reusing the project's existing gates and conventions; a milestone tag cycle-$n.N every 10 finished items; and the Definition of Done: every item DONE or WONTFIX with a reason, the full gates green, and a summary of the cycle added to the progress file.
+4. Change no code. Commit only those two files, with explicit paths, even if other files are modified: git add $rel/GOAL.md $rel/BACKLOG.md && git commit -m \"plan: cycle $n goal and backlog\". Push if the repository has a remote.
+5. Reply with the path $rel/GOAL.md and nothing else.
+
+Previous goal:
+---
+$prev_text"
+
+cd "$repo"
+case "$harness" in
+  omp)
+    timeout 3600 omp -p --approval-mode yolo --model "${AUTO_PLAN_OMP_MODEL:-mistral/zai-glm-5-3-flash}" "$prompt" >&2 \
+      || die "planner (omp) failed"
+    ;;
+  claude)
+    CLAUDE_CONFIG_DIR="${AUTO_CLAUDE_PROFILE:-$HOME/.claude-openscale}" timeout 3600 claude -p \
+      --permission-mode bypassPermissions --model "${AUTO_PLAN_CLAUDE_MODEL:-sonnet}" "$prompt" >&2 \
+      || die "planner (claude) failed"
+    ;;
+  *) die "harness must be omp or claude" ;;
+esac
+
+[[ -f $dir/GOAL.md && -f $dir/BACKLOG.md ]] || die "planner did not write $rel/GOAL.md and BACKLOG.md"
+items="$(grep -c '^- \[ \]' "$dir/BACKLOG.md" || true)"
+(( items >= 10 )) || die "$rel/BACKLOG.md has only $items open items"
+# Commit the plan ourselves if the planner forgot (only these two paths).
+if ! git ls-files --error-unmatch "$rel/GOAL.md" "$rel/BACKLOG.md" >/dev/null 2>&1; then
+  git add "$rel/GOAL.md" "$rel/BACKLOG.md"
+  git commit -q -m "plan: cycle $n goal and backlog" -- "$rel/GOAL.md" "$rel/BACKLOG.md"
+fi
+echo "$dir/GOAL.md"

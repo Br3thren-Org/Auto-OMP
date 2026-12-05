@@ -20,6 +20,10 @@
 #
 # Queued goals: when a goal is met and goals are queued, the next one is sent
 # as a new /goal in the same session, so the run keeps going.
+# Autoplan (AUTO_CLAUDE_AUTOPLAN=1 at start): when a goal is met and nothing
+# is queued, auto-plan.sh writes the next cycle's goal and backlog into the
+# repo and queues it, so the run never runs out of work. AUTO_CLAUDE_MAX_CYCLES
+# (default 0 = unlimited) caps it.
 # Idle watchdog: if the goal is unmet but the session has sat idle for
 # AUTO_CLAUDE_IDLE_MINUTES (default 15), the runner types a nudge into it.
 set -euo pipefail
@@ -187,6 +191,18 @@ run_loop() {
             rm -f "$s.done"
             echo "[$(date -Is)] goal met; starting queued goal $(basename "$next")" >>"$log"
             type_into "$name" "/goal $(cat "$s.goal.md")"$'\n\n'"$GOAL_SUFFIX"
+          elif [[ ${AUTOPLAN:-0} == 1 ]] && (( ${MAX_CYCLES:-0} == 0 || $(cat "$s.cycle" 2>/dev/null || echo 0) < ${MAX_CYCLES:-0} )); then
+            echo "[$(date -Is)] goal met and queue empty; planning the next cycle" >>"$log"
+            if plan="$("$(dirname "$SELF")/auto-plan.sh" "$(cat "$s.dir")" claude "$s.goal.md" 2>>"$log")"; then
+              echo $(( $(cat "$s.cycle" 2>/dev/null || echo 0) + 1 )) >"$s.cycle"
+              rel="${plan#"$(cat "$s.dir")"/}"
+              mkdir -p "$s.queue.d"
+              printf 'Follow the plan in %s and finish every item in %s/BACKLOG.md, as its Definition of Done describes.\n' \
+                "$rel" "$(dirname "$rel")" >"$s.queue.d/$(date +%Y%m%d-%H%M%S)-plan.md"
+              echo "[$(date -Is)] planned $rel; queued it" >>"$log"
+            else
+              echo "[$(date -Is)] planning failed; retrying in 30 minutes" >>"$log"; sleep 1800
+            fi
           elif [[ ! -e $s.done ]]; then
             touch "$s.done"; echo "[$(date -Is)] goal met; run marked done (queue empty)" >>"$log"
           fi ;;
@@ -256,8 +272,10 @@ case "$cmd" in
       printf 'PERMISSION_MODE=%q\n' "${AUTO_CLAUDE_PERMISSION_MODE:-bypassPermissions}"
       printf 'RESTART_DELAY=%q\n' "${AUTO_CLAUDE_RESTART_DELAY:-30}"
       printf 'IDLE_MINUTES=%q\n' "${AUTO_CLAUDE_IDLE_MINUTES:-15}"
+      printf 'AUTOPLAN=%q\n' "${AUTO_CLAUDE_AUTOPLAN:-0}"
+      printf 'MAX_CYCLES=%q\n' "${AUTO_CLAUDE_MAX_CYCLES:-0}"
     } >"$s.env"
-    rm -f "$s.started" "$s.done"
+    rm -f "$s.started" "$s.done" "$s.cycle"
     prepare_profile "$dir"
     install_unit
     systemctl --user stop "$(unit "$name")" 2>/dev/null || true
@@ -350,7 +368,7 @@ case "$cmd" in
     run_loop "$@"
     ;;
   *)
-    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
     ;;
 esac

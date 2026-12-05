@@ -8,6 +8,7 @@
 #   auto-omp.sh stop    <project-dir>    # stop and don't restart at boot
 #   auto-omp.sh resume  <project-dir>    # restart a stopped run (--continue)
 #   auto-omp.sh list
+#   auto-omp.sh goal-state <project-dir>   # active | complete | none (newest session)
 #
 # The first launch sends the goal; every later launch (crash, reboot, resume)
 # runs `omp --continue` in the project so the same session carries on.
@@ -94,6 +95,34 @@ EOF
   else
     rm -f "$tmp"
   fi
+}
+
+# Print the newest omp session's goal state for <dir>: active, complete or none.
+# A goal the agent completed, dropped or left goal mode for counts as complete.
+goal_state() {
+  python3 - "$1" "$HOME" <<'EOF'
+import glob, json, os, sys
+proj, home = sys.argv[1], sys.argv[2]
+rel = proj[len(home):] if proj.startswith(home + "/") else proj
+files = glob.glob(os.path.join(home, ".omp/agent/sessions", rel.replace("/", "-"), "*.jsonl"))
+state = "none"
+if files:
+    for line in open(max(files, key=os.path.getmtime), errors="replace"):
+        if '"mode_change"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if d.get("type") != "mode_change":
+            continue
+        goal = (d.get("data") or {}).get("goal") or {}
+        if d.get("mode") == "goal" and goal.get("status") == "active":
+            state = "active"
+        elif state != "none" or goal:
+            state = "complete"
+print(state)
+EOF
 }
 
 # Internal: the supervised loop that runs inside tmux.
@@ -225,6 +254,10 @@ case "$cmd" in
       printf '%-28s %-8s boot:%-9s %s\n' "$n" "$st" "$(systemctl --user is-enabled "$(unit "$n")" 2>/dev/null || true)" "$(cat "$f")"
     done
     [[ $found == 1 ]] || echo "no runs recorded"
+    ;;
+  goal-state)
+    [[ $# -ge 1 ]] || die "usage: $0 goal-state <project-dir>"
+    goal_state "$(cd "$1" 2>/dev/null && pwd)" || die "no such directory: $1"
     ;;
   __launch)  # called by systemd
     name="$1"; s="$STATE_DIR/$name"
