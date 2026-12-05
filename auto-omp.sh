@@ -8,7 +8,7 @@
 #   auto-omp.sh stop    <project-dir>    # stop and don't restart at boot
 #   auto-omp.sh resume  <project-dir>    # restart a stopped run (--continue)
 #   auto-omp.sh list
-#   auto-omp.sh goal-state <project-dir>   # active | complete | none (newest session)
+#   auto-omp.sh goal-state <project-dir>   # active | paused | complete | none
 #
 # The first launch sends the goal; every later launch (crash, reboot, resume)
 # runs `omp --continue` in the project so the same session carries on.
@@ -97,7 +97,7 @@ EOF
   fi
 }
 
-# Print the newest omp session's goal state for <dir>: active, complete or none.
+# Print the newest omp session's goal state for <dir>: active, paused, complete or none.
 # A goal the agent completed, dropped or left goal mode for counts as complete.
 goal_state() {
   python3 - "$1" "$HOME" <<'EOF'
@@ -105,9 +105,10 @@ import glob, json, os, sys
 proj, home = sys.argv[1], sys.argv[2]
 rel = proj[len(home):] if proj.startswith(home + "/") else proj
 files = glob.glob(os.path.join(home, ".omp/agent/sessions", rel.replace("/", "-"), "*.jsonl"))
+# Use the newest session that ever had a goal; one-shot runs (e.g. the planner) have none.
 state = "none"
-if files:
-    for line in open(max(files, key=os.path.getmtime), errors="replace"):
+for f in sorted(files, key=os.path.getmtime, reverse=True):
+    for line in open(f, errors="replace"):
         if '"mode_change"' not in line:
             continue
         try:
@@ -119,8 +120,12 @@ if files:
         goal = (d.get("data") or {}).get("goal") or {}
         if d.get("mode") == "goal" and goal.get("status") == "active":
             state = "active"
+        elif d.get("mode") == "goal_paused" or goal.get("status") == "paused":
+            state = "paused"
         elif state != "none" or goal:
             state = "complete"
+    if state != "none":
+        break
 print(state)
 EOF
 }
@@ -135,9 +140,16 @@ run_loop() {
   local log="$s.log" dir
   dir="$(pwd)"
 
-  # Idle watchdog: nudge a stalled goal (see header).
+  # Watchdog: omp records the goal as paused whenever it is stopped (restart,
+  # reboot, crash) and --continue keeps it paused, so resume it; and nudge a
+  # stalled goal (see header).
   ( while sleep 60; do
-      if [[ $(session_idle "$dir" "$IDLE_MINUTES") == idle ]]; then
+      if [[ $(goal_state "$dir") == paused ]]; then
+        echo "[$(date -Is)] goal paused (omp was restarted); resuming it" >>"$log"
+        tm "$name" send-keys -t "$name" -l "/goal resume"
+        sleep 0.3
+        tm "$name" send-keys -t "$name" Enter
+      elif [[ $(session_idle "$dir" "$IDLE_MINUTES") == idle ]]; then
         echo "[$(date -Is)] session idle with an active goal; nudging" >>"$log"
         tm "$name" send-keys -t "$name" -l "$NUDGE"
         sleep 0.3

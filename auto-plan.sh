@@ -7,7 +7,8 @@
 # then writes and commits docs/goals/cycle-N/GOAL.md and BACKLOG.md. Prints the
 # GOAL.md path on success.
 #
-#   omp:    omp -p with AUTO_PLAN_OMP_MODEL (default the GLM planner via Mistral)
+#   omp:    omp -p with AUTO_PLAN_OMP_MODEL (default the GLM planner via Mistral),
+#           falling back to AUTO_PLAN_OMP_FALLBACK (default DeepSeek on OpenScale)
 #   claude: claude -p in the OpenScale profile with AUTO_PLAN_CLAUDE_MODEL
 #           (default "sonnet", which the profile maps to DeepSeek: on the plan)
 set -euo pipefail
@@ -48,8 +49,14 @@ $prev_text"
 cd "$repo"
 case "$harness" in
   omp)
-    timeout 3600 omp -p --approval-mode yolo --model "${AUTO_PLAN_OMP_MODEL:-mistral/zai-glm-5-3-flash}" "$prompt" >&2 \
-      || die "planner (omp) failed"
+    # GLM gives a second perspective; fall back to DeepSeek (on the plan) if it's unavailable.
+    ok=0
+    for m in "${AUTO_PLAN_OMP_MODEL:-mistral/zai-glm-5-3-flash}" "${AUTO_PLAN_OMP_FALLBACK:-openscale/deepseek/deepseek-v4.1-flash}"; do
+      echo "auto-plan: planning with $m" >&2
+      if timeout 3600 omp -p --approval-mode yolo --model "$m" "$prompt" </dev/null >&2 && [[ -f $dir/GOAL.md ]]; then ok=1; break; fi
+      echo "auto-plan: $m failed" >&2
+    done
+    (( ok )) || die "planner (omp) failed with every model"
     ;;
   claude)
     CLAUDE_CONFIG_DIR="${AUTO_CLAUDE_PROFILE:-$HOME/.claude-openscale}" timeout 3600 claude -p \

@@ -123,7 +123,12 @@ makes every runner check that live runs fit in `AUTO_AGENT_BUDGET` (default 4) b
 Each cycle builds on the last, so check in now and then: the planner picks the work, and nobody reviews
 its choices.
 
-### auto-omp.sh idle watchdog
+### auto-omp.sh watchdog
+
+omp records a goal as paused whenever it is stopped (restart, reboot, crash), and `--continue` keeps it
+paused. The watchdog types `/goal resume` into a paused session within a minute, so a run always picks up
+where it left off. (Pausing by hand while attached therefore doesn't stick; stop the run instead.)
+
 
 omp's goal mode can stall with the goal still active: its auto-continue tick is dropped while an
 agent-end advisor (the WATCHDOG steerer) is still running, and nothing reschedules it. `auto-omp.sh`
