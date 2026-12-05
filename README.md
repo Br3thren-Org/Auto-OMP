@@ -78,6 +78,7 @@ makes every runner check that live runs fit in `AUTO_AGENT_BUDGET` (default 4) b
 ./auto-team.sh start  ~/Documents/Projects/BrowserScope @GOAL.md   # tester + 3 coders
 ./auto-team.sh status ~/Documents/Projects/BrowserScope            # agents, claims, review queue
 ./auto-team.sh attach ~/Documents/Projects/BrowserScope coder2     # or: tester
+./auto-team.sh view   ~/Documents/Projects/BrowserScope            # all four: coders left, tester right
 ./auto-team.sh stop   ~/Documents/Projects/BrowserScope
 ./auto-team.sh resume ~/Documents/Projects/BrowserScope
 ```
@@ -91,6 +92,10 @@ makes every runner check that live runs fit in `AUTO_AGENT_BUDGET` (default 4) b
 - Each worker is an `auto-omp.sh` run with subagents disabled (`--config ~/.omp/auto-team/no-subagents.yml`
   sets `task.maxRecursionDepth: 0`, which removes omp's `task` tool), so the team is exactly 4 agents.
   Starting a team stops a solo run on the same repo; the tester picks up any uncommitted work.
+- `view` opens one tmux window (its own server, prefix **Ctrl-a**) with the three coders stacked on the
+  left and the tester full-height on the right. Each pane is a live attachment to that agent's session:
+  click a pane to type into it. Detach the whole view with **Ctrl-a d**. Ctrl-b keys go to the agent's
+  own tmux, so Ctrl-b d detaches only that pane, and it re-attaches after a few seconds.
 - Coordination (claims, review queue, inboxes, log) lives in `.git/auto-team/` and works through
   `auto-team.sh claim|claims|release|submit|queue|next|accept|reject|inbox`, which the agents call.
 - The WATCHDOG steerer (DeepSeek) runs only after a worker's turn ends, so it doesn't add a request on top.

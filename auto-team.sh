@@ -8,6 +8,7 @@
 #   auto-team.sh start  <repo> <goal-text | @goal-file> [coders]   # default 3 coders
 #   auto-team.sh status <repo>                  # agents, claims, review queue
 #   auto-team.sh attach <repo> [tester|coderN]  # detach: Ctrl-b d
+#   auto-team.sh view   <repo>    # all agents in one window: coders left, tester right
 #   auto-team.sh stop   <repo>
 #   auto-team.sh resume <repo>
 #
@@ -169,6 +170,7 @@ case "$cmd" in
     source "$(team_file "$repo")" 2>/dev/null || die "no team recorded for $repo"
     "$AUTO_OMP" "$cmd" "$REPO"
     for ((i = 1; i <= CODERS; i++)); do "$AUTO_OMP" "$cmd" "$(coder_dir "$REPO" "$i")"; done
+    [[ $cmd == stop ]] && tmux -L "auto-team-view-$(basename "$REPO" | tr -c 'A-Za-z0-9_-' '_' | sed 's/_*$//')" kill-server 2>/dev/null || true
     ;;
   status)
     [[ $# -ge 1 ]] || die "usage: $0 status <repo>"
@@ -182,6 +184,38 @@ case "$cmd" in
     echo "--- waiting for the tester ---"; "$SELF" queue
     for f in "$(team_dir)"/inbox-*.md; do [[ -e $f ]] && echo "--- unread: $(basename "$f" .md) ---" && cat "$f"; done
     echo "--- recent ---"; tail -n 8 "$(team_dir)/log" 2>/dev/null || true
+    ;;
+  view)
+    [[ $# -ge 1 ]] || die "usage: $0 view <repo>"
+    repo="$(repo_root "$1")"
+    # shellcheck disable=SC1090
+    source "$(team_file "$repo")" 2>/dev/null || die "no team recorded for $repo"
+    v="auto-team-view-$(basename "$REPO" | tr -c 'A-Za-z0-9_-' '_' | sed 's/_*$//')"
+    # Each pane attaches to one agent's own tmux server and re-attaches if that drops.
+    pane() {  # <run dir>
+      local n; n="$(run_name "$1")"
+      printf 'while :; do env -u TMUX tmux -L %q attach -t %q 2>/dev/null || { echo "%s is not running; retrying..."; sleep 5; }; done' \
+        "auto-$n" "$n" "$n"
+    }
+    if ! tmux -L "$v" has-session -t view 2>/dev/null; then
+      cols="$(tput cols 2>/dev/null || echo 240)"; lines="$(tput lines 2>/dev/null || echo 60)"
+      tmux -L "$v" new-session -d -s view -x "$cols" -y "$lines" "$(pane "$REPO")"
+      tmux -L "$v" select-pane -t view:0.0 -T tester
+      # Coders: a left column (half the width), split into equal rows.
+      tmux -L "$v" split-window -h -b -l 50% -t view:0.0 "$(pane "$(coder_dir "$REPO" 1)")"
+      tmux -L "$v" select-pane -T coder1
+      for ((i = 2; i <= CODERS; i++)); do
+        tmux -L "$v" split-window -v -l "$(( 100 * (CODERS - i + 1) / (CODERS - i + 2) ))%" \
+          "$(pane "$(coder_dir "$REPO" "$i")")"
+        tmux -L "$v" select-pane -T "coder$i"
+      done
+      # The viewer uses Ctrl-a, so Ctrl-b still reaches the agent's own tmux; click a pane to type into it.
+      tmux -L "$v" set -g prefix C-a \; set -g mouse on \; set -g status off \
+        \; set -g pane-border-status top \; set -g pane-border-format ' #{pane_title} ' \
+        \; set -g pane-active-border-style fg=green
+      tmux -L "$v" select-pane -t view:0.0
+    fi
+    exec tmux -L "$v" attach -t view
     ;;
   attach)
     [[ $# -ge 1 ]] || die "usage: $0 attach <repo> [tester|coderN]"
@@ -266,7 +300,7 @@ case "$cmd" in
     if [[ -s $f ]]; then locked sh -c 'cat "$1"; rm -f "$1"' _ "$f"; else echo "(no messages)"; fi
     ;;
   help|*)
-    sed -n '2,19p' "$SELF" | sed 's/^# \{0,1\}//'
+    sed -n '2,20p' "$SELF" | sed 's/^# \{0,1\}//'
     [[ $cmd == help ]] || exit 1
     ;;
 esac
