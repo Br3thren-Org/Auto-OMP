@@ -90,6 +90,11 @@ makes every runner check that live runs fit in `AUTO_AGENT_BUDGET` (default 4) b
 - **Coders (default 3):** work in worktrees next to the repo (`BrowserScope-coder1`, and so on). Each
   claims an item, implements it on `team/<item>` with unit tests only (no containers, so nothing clashes
   with the tester's stack), and submits it for review. A rejected item comes back through their inbox.
+- **Coders become reviewers** when nothing is left to claim. `review` hands one the oldest queued item that
+  isn't its own. The coder rebases it onto main on a `review/<item>` branch, resolves conflicts, gets
+  `make test` green, checks it against the acceptance criterion and fixes small problems, then marks it
+  `reviewed` (or rejects it to its author). The tester merges reviewed items without redoing that work.
+  Live gates stay with the tester, the only agent allowed to run the container stack.
 - Each worker is an `auto-omp.sh` run with subagents disabled (`--config ~/.omp/auto-team/no-subagents.yml`
   sets `task.maxRecursionDepth: 0`, which removes omp's `task` tool), so the team is exactly 4 agents.
   Starting a team stops a solo run on the same repo; the tester picks up any uncommitted work.

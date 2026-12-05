@@ -22,6 +22,8 @@
 #   claim <item> | release <item> | claims
 #   submit <item> "<note>"        coder: hand the current branch to the tester
 #   next | accept <item> | reject <item> "<reason>"     tester: review queue
+#   review | reviewed <item> "<notes>"   coder with nothing left to claim: pre-review
+#                                 a queued item (rebase, resolve conflicts, make test)
 #   inbox                         read and clear your messages
 set -euo pipefail
 
@@ -96,14 +98,17 @@ Every time you finish a step, work in this order:
 2. Review queue, in batches (\`T queue\` lists it; \`T next\` shows the oldest note). The live gates are
    slow, so run them once per batch, not once per item:
    a. \`git switch -C team/batch main\`. For each queued item, oldest first (up to about 12): review it
-      (\`git log/diff main...team/<item>\` and its note), \`git merge --no-ff team/<item>\` (resolve
-      conflicts yourself) and run \`make test\`. If the item is wrong or \`make test\` fails, undo that
-      merge (\`git reset --hard ORIG_HEAD\`) and \`T reject <item> "<specific reason>"\`.
+      (\`git log/diff main...<branch>\` and its note), \`git merge --no-ff <branch>\`, where <branch> is the
+      entry's \`branch:\` line (resolve conflicts yourself), and run \`make test\`. If the item is wrong or
+      \`make test\` fails, undo that merge (\`git reset --hard ORIG_HEAD\`) and \`T reject <item> "<reason>"\`.
+      Entries marked \`reviewed-by:\` were already rebased onto main, conflict-resolved, tested with
+      \`make test\` and reviewed by an idle coder on a \`review/<item>\` branch: prefer them, just skim
+      them, and run \`make test\` once after merging them rather than after each one.
    b. Run the full live gates ONCE on team/batch: build, stack, integration, isolation, and every browser
       or live check the batch's notes ask for.
    c. If they pass: \`git switch main && git merge --ff-only team/batch\`, record each item's evidence
       in the progress/backlog files, commit, push, \`T accept <item>\` for each, and delete the merged
-      \`team/<item>\` branches. main only ever moves forward to gated commits, because coders branch
+      \`team/<item>\` and \`review/<item>\` branches. main only ever moves forward to gated commits, because coders branch
       from it.
    d. If they fail: find the item at fault (rebuild the batch without it, or bisect), reject it with
       the evidence, keep the rest, and run the gates once more.
@@ -143,7 +148,12 @@ Loop:
    (\`feat(<item>): ...\`), then \`git rebase main\`.
 4. \`T submit <item> "<what changed, how it was tested, what the tester must check live>"\`, then go
    straight back to 1. Don't wait for the review.
-Stop only when no item you can claim remains.
+5. When no item is left to claim, help the tester instead: \`T review\` hands you the oldest queued item
+   that isn't yours and isn't being reviewed. Follow its instructions: rebase it onto main on a
+   \`review/<item>\` branch, resolve conflicts, get \`make test\` green, check it against the item's
+   acceptance criterion and fix small problems. Then \`T reviewed <item> "<notes>"\`, or, if it needs real
+   rework, \`T reject <item> "<specific reason>"\` (it goes back to its author). Then go back to 1.
+Stop only when there is nothing to claim, \`T review\` finds nothing, and your inbox is empty.
 EOF
 }
 
@@ -380,7 +390,13 @@ case "$cmd" in
     ;;
   queue)
     t="$(team_dir)"; found=0
-    for f in "$t"/ready/*; do [[ -e $f ]] || continue; found=1; sed -n '1,4p' "$f" | tr '\n' ' '; echo; done
+    for f in "$t"/ready/*; do
+      [[ -e $f ]] || continue; found=1
+      sed -n '1,4p' "$f" | tr '\n' ' '
+      r="$(sed -n 's/^reviewed-by: //p' "$f")"; [[ -n $r ]] && printf '[reviewed by %s]' "$r"
+      [[ -z $r && -d $t/reviewing/$(sed -n 's/^item: //p' "$f") ]] && printf '[being reviewed]'
+      echo
+    done
     [[ $found == 1 ]] || echo "(empty)"
     ;;
   next)
@@ -396,21 +412,64 @@ case "$cmd" in
     coder="$(sed -n 's/^coder: //p' "$f")"
     if [[ $cmd == accept ]]; then
       rm -rf "${t:?}/claims/$1"
-      echo "[$(date -Is)] tester accepted $1 from $coder" >>"$t/log"
+      echo "[$(date -Is)] $(me) accepted $1 from $coder" >>"$t/log"
     else
       [[ $# -ge 2 ]] || die "usage: $0 reject <item> \"<reason>\""
       locked sh -c 'printf "## %s rejected\n%s\n\n" "$1" "$2" >>"$3"' _ "$1" "$2" "$t/inbox-$coder.md"
-      echo "[$(date -Is)] tester rejected $1 from $coder" >>"$t/log"
+      echo "[$(date -Is)] $(me) rejected $1 from $coder" >>"$t/log"
     fi
-    rm -f "$f"
+    rm -f "$f"; rm -rf "${t:?}/reviewing/$1"
     echo "$1 ${cmd}ed"
+    ;;
+  review)
+    t="$(team_dir)"; who="$(me)"
+    [[ $who != tester ]] || die "review is for coders; the tester uses next"
+    mkdir -p "$t/reviewing"
+    find "$t/reviewing" -mindepth 1 -maxdepth 1 -type d -mmin +120 -exec rm -rf {} +  # stale locks
+    for f in $(find "$t/ready" -type f 2>/dev/null | sort); do
+      grep -q '^reviewed-by:' "$f" && continue
+      item="$(sed -n 's/^item: //p' "$f")"
+      [[ $(sed -n 's/^coder: //p' "$f") == "$who" ]] && continue
+      mkdir "$t/reviewing/$item" 2>/dev/null || continue
+      echo "$who" >"$t/reviewing/$item/owner"
+      echo "[$(date -Is)] $who reviewing $item" >>"$t/log"
+      cat "$f"
+      branch="$(sed -n 's/^branch: //p' "$f")"
+      cat <<EOF
+
+--- you are reviewing $item ---
+1. Commit or stash anything in your worktree, then: git switch -c review/$item $branch && git rebase main
+   (resolve any conflicts so the item still does what its note says).
+2. make test must be green. Check the change against $item's acceptance criterion in the backlog,
+   and fix small problems with extra commits on review/$item.
+3. Then: $SELF reviewed $item "<what you checked or fixed, what the tester must still verify live>"
+   Or, if it needs real rework: $SELF reject $item "<specific reason>"
+EOF
+      exit 0
+    done
+    echo "nothing to review"
+    ;;
+  reviewed)
+    [[ $# -ge 2 ]] || die "usage: $0 reviewed <item> \"<notes>\""
+    valid_item "$1"; t="$(team_dir)"; who="$(me)"
+    f="$(find "$t/ready" -type f -name "*-$1" 2>/dev/null | sort | head -1)"
+    [[ -n $f ]] || die "$1 is not in the review queue"
+    branch="$(git symbolic-ref --short HEAD 2>/dev/null)" || die "not on a branch"
+    [[ $branch == "review/$1" ]] || die "run this on branch review/$1 (you are on $branch)"
+    [[ -z $(git status --porcelain --untracked-files=no) ]] || die "commit your changes first"
+    git merge-base --is-ancestor main HEAD || die "rebase on main first: git rebase main"
+    sed -i -e "1,4s|^branch: .*|branch: review/$1|" -e "1,4s|^commit: .*|commit: $(git rev-parse --short HEAD)|" "$f"
+    printf '\nreviewed-by: %s\n%s\n' "$who" "$2" >>"$f"
+    rm -rf "${t:?}/reviewing/$1"
+    echo "[$(date -Is)] $who reviewed $1" >>"$t/log"
+    echo "$1 marked reviewed on review/$1; go back to step 1 of your loop"
     ;;
   inbox)
     t="$(team_dir)"; f="$t/inbox-$(me).md"
     if [[ -s $f ]]; then locked sh -c 'cat "$1"; rm -f "$1"' _ "$f"; else echo "(no messages)"; fi
     ;;
   help|*)
-    sed -n '2,27p' "$SELF" | sed 's/^# \{0,1\}//'
+    sed -n '2,29p' "$SELF" | sed 's/^# \{0,1\}//'
     [[ $cmd == help ]] || exit 1
     ;;
 esac
