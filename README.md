@@ -178,8 +178,10 @@ its choices.
 - Each run is a systemd user service, `auto-omp@<project>.service`, running omp in goal mode in its own
   tmux server (`tmux -L auto-omp-<project>`). The first launch sends the goal. Every later launch (crash,
   reboot, `resume`) runs `omp --continue`, so the same session carries on.
-- omp exiting cleanly (goal complete, or you quit) marks the run done: it won't restart at boot until you
-  `start` or `resume` it.
+- omp exiting cleanly with its goal complete marks the run done: it won't restart at boot until you
+  `start` or `resume` it. A clean exit while the goal is still active or paused restarts like a crash,
+  because omp has been seen closing its session mid-goal. To end a run on purpose, use `stop`; quitting
+  omp by hand just restarts it.
 - **Watchdog**, checked every minute:
   - **Paused goals:** omp pauses a goal whenever it is stopped, and `--continue` keeps it paused. The
     watchdog types `/goal resume`, so a run always picks up where it left off. Pausing by hand while

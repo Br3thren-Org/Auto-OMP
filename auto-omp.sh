@@ -12,8 +12,10 @@
 #
 # The first launch sends the goal; every later launch (crash, reboot, resume)
 # runs `omp --continue` in the project so the same session carries on.
-# omp exiting 0 (goal complete, or you quit) marks the run done: it will not
-# be restarted at boot until you `start` or `resume` it again.
+# omp exiting 0 with its goal complete (or with no goal) marks the run done: it
+# will not be restarted at boot until you `start` or `resume` it again. A clean
+# exit with the goal still active or paused restarts like a crash, so end a run
+# on purpose with `stop`, not by quitting omp.
 #
 # Idle watchdog: omp's goal mode can stall with the goal still active (its
 # continuation tick is dropped while an agent-end advisor is still running,
@@ -175,9 +177,15 @@ run_loop() {
     set -e
     echo "[$(date -Is)] omp exited with code $code" >>"$log"
     if [[ $code == 0 ]]; then
-      touch "$s.done"
-      echo "omp exited cleanly; run marked done (won't restart at boot)."
-      break
+      # A clean exit with the goal still unfinished isn't the end of the run (omp has been seen
+      # disposing its session mid-goal): restart it like a crash. Use `stop` to end a run on purpose.
+      gs="$(goal_state "$dir")"
+      if [[ $gs != active && $gs != paused ]]; then
+        touch "$s.done"
+        echo "omp exited cleanly; run marked done (won't restart at boot)."
+        break
+      fi
+      echo "[$(date -Is)] goal is still $gs after a clean exit; restarting" >>"$log"
     fi
     echo "omp exited with code $code; restarting in ${RESTART_DELAY}s (Ctrl-C to abort)..."
     sleep "$RESTART_DELAY"
