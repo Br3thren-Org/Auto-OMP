@@ -68,11 +68,14 @@ A team puts all 4 slots on one repo at once.
 
 - **Tester/integrator:** works in the main checkout (branch `main`) and is the only agent that runs the
   container stack, edits the backlog, progress and blockers files, tags milestones and pushes. It also
-  does the backlog items tagged `[tester]`, plus stack-heavy items when nothing is waiting for review.
+  does the backlog items tagged `[tester]`, plus stack work that needs hands-on debugging against the
+  running stack.
 - **Coders (default 3):** each works in a worktree next to the repo (`BrowserScope-coder1`, and so on).
   A coder claims an item and implements it on `team/<item>`, branched fresh from main. It runs
   unit-level checks only (`make test`, no containers, so nothing clashes with the tester's stack), then
-  submits it. Rejected items come back through its inbox.
+  submits it. That includes `[stack]` items: the coder writes the code and the live tests, and its submit
+  note lists the exact live checks, which the tester runs in its batch gate. Rejected items come back
+  through its inbox.
 - **Coders become reviewers** when nothing is left to claim. `review` hands one the oldest queued item that
   isn't its own. The coder rebases it onto main on a `review/<item>` branch and resolves conflicts. It
   gets `make test` green, checks the item against its acceptance criterion and fixes small problems.

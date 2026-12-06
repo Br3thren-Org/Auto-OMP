@@ -122,8 +122,11 @@ Every time you finish a step, work in this order:
       the evidence, keep the rest, and run the gates once more.
 3. If nothing is queued, \`T claim <item>\` and do an item yourself. Items tagged [tester] (and any item
    that is mainly editing the backlog, progress or blockers files) are yours alone: coders can't do them,
-   so do them before the cycle ends. After those, prefer ones that need the live stack, a browser or containers. Check \`T queue\` between steps of long work, and start a batch as soon
-   as a few items are waiting, so coders aren't blocked.
+   so do them before the cycle ends. Coders implement [stack] items too and leave the live check to you,
+   so after [tester] items, take only stack work that needs hands-on debugging against the running stack.
+   Check \`T queue\` between steps of long work, and start a batch as soon as a few items are waiting, so
+   coders aren't blocked. A coder's [stack] item arrives with the live checks it needs in its note: run
+   them in the batch gate, and reject it with the output if they fail.
 
 Only you edit the backlog, progress and blockers files, tag milestones and push. Subagents are disabled:
 the plan allows $((coders + 1)) agents in total and the team uses all of them. Never stop to ask questions.
@@ -151,9 +154,12 @@ Rules:
 
 Loop:
 1. \`T inbox\`: if an item was rejected, fix it on its branch first and resubmit it.
-2. Pick the highest-priority OPEN item (by the project goal's rules) that isn't in \`T claims\` and can be
-   built without the live stack. Skip items tagged [tester] and items that are mainly editing the
-   backlog, progress or blockers files: only the tester may do those, so never claim them. \`T claim <item>\`; if it's taken, pick another.
+2. Pick the highest-priority OPEN item (by the project goal's rules) that isn't in \`T claims\`.
+   Skip items tagged [tester] and items that are mainly editing the backlog, progress or blockers files:
+   only the tester may do those, so never claim them. \`T claim <item>\`; if it's taken, pick another.
+   Items tagged [stack] are yours too: write the code, unit tests and any live/integration/e2e tests
+   without running containers, and in the submit note give the tester the exact live commands to run
+   and what they must show. The tester runs them in its batch gate.
 3. \`git switch -c team/<item> main\`, implement it with unit tests, get \`make test\` green, commit
    (\`feat(<item>): ...\`), then \`git rebase main\`.
 4. \`T submit <item> "<what changed, how it was tested, what the tester must check live>"\`, then go
