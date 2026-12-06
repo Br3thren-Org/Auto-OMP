@@ -7,8 +7,8 @@
 # then writes and commits docs/goals/cycle-N/GOAL.md and BACKLOG.md. Prints the
 # GOAL.md path on success.
 #
-#   omp:    omp -p with AUTO_PLAN_OMP_MODEL (default the GLM planner via Mistral),
-#           falling back to AUTO_PLAN_OMP_FALLBACK (default DeepSeek on OpenScale)
+#   omp:    omp -p with AUTO_PLAN_OMP_MODEL (default DeepSeek on OpenScale), then
+#           AUTO_PLAN_OMP_FALLBACK if that is set and the first model fails
 #   claude: claude -p in the OpenScale profile with AUTO_PLAN_CLAUDE_MODEL
 #           (default "sonnet", which the profile maps to DeepSeek: on the plan)
 set -euo pipefail
@@ -50,9 +50,10 @@ $prev_text"
 cd "$repo"
 case "$harness" in
   omp)
-    # GLM gives a second perspective; fall back to DeepSeek (on the plan) if it's unavailable.
     ok=0
-    for m in "${AUTO_PLAN_OMP_MODEL:-mistral/zai-glm-5-3-flash}" "${AUTO_PLAN_OMP_FALLBACK:-openscale/deepseek/deepseek-v4.1-flash}"; do
+    models=("${AUTO_PLAN_OMP_MODEL:-openscale/deepseek/deepseek-v4.1-flash}")
+    [[ -n ${AUTO_PLAN_OMP_FALLBACK:-} ]] && models+=("$AUTO_PLAN_OMP_FALLBACK")
+    for m in "${models[@]}"; do
       echo "auto-plan: planning with $m" >&2
       if timeout 3600 omp -p --approval-mode yolo --model "$m" "$prompt" </dev/null >&2 && [[ -f $dir/GOAL.md ]]; then ok=1; break; fi
       echo "auto-plan: $m failed" >&2

@@ -17,19 +17,14 @@ All of them are bash scripts with no install step: run them from this directory.
 
 ### omp
 
-- **Models:** the agents work on `openscale/deepseek/deepseek-v4.1-flash` (unlimited on the OpenScale
-  plan). The advisors (architect and WATCHDOG steerer) and the planner use GLM via Mistral
-  (`mistral/zai-glm-5-3-flash`), which bills the Mistral key's budget.
-- **Fallback:** `~/.omp/agent/config.yml` sets `retry.fallbackChains` so any GLM call that fails (for
-  example a 402 once the Mistral budget is used up) is retried on DeepSeek. GLM is used again once it
-  recovers. omp reads its config only at startup, so restart the runs after changing it.
-- **Keys:** omp stores provider keys encrypted in `~/.omp/agent/agent.db`. To replace the Mistral key,
-  run `omp`, type `/login` and choose Mistral, or import it from a normal terminal without echoing it:
-
-  ```zsh
-  read -rs 'K?New Mistral key: '; echo
-  printf '{"version":1,"credentials":[{"provider":"mistral","credential":{"type":"api_key","key":"%s","source":"login"}}]}' "$K" | omp auth import -; unset K
-  ```
+- **Models:** everything runs on `openscale/deepseek/deepseek-v4.1-flash`, which is unlimited on the
+  OpenScale plan: the agents, omp's roles (`modelRoles` in `~/.omp/agent/config.yml`), the steerer advisor
+  and the planner. Mistral no longer allows third-party harnesses, so nothing uses it.
+- **Advisors** (`~/.omp/agent/WATCHDOG.yml`): only the `steerer`. It runs after the main agent's turn
+  ends, checks the work against the goal and raises the next step, so it never adds a request alongside
+  a running turn. The per-turn GLM `architect` advisor was removed with Mistral; review now comes from
+  the steerer, the coders' pre-reviews and the tester's gates.
+- omp reads its config only at startup, so restart the runs after changing it.
 
 ### Claude Code (for `auto-claude.sh`)
 
@@ -144,7 +139,7 @@ progress, backlog and blockers files, git log, the previous goal) and commits tw
   `- [ ] cN-NNN (<area>, S|M|L): <title> — <acceptance criterion>`. `[stack]` marks items that need
   containers or a browser, and `[tester]` marks items only the tester may do.
 
-With omp it plans with GLM (`AUTO_PLAN_OMP_MODEL`) and falls back to DeepSeek (`AUTO_PLAN_OMP_FALLBACK`).
+With omp it plans with DeepSeek (`AUTO_PLAN_OMP_MODEL`); set `AUTO_PLAN_OMP_FALLBACK` to try a second model if that fails.
 It fails if the backlog has fewer than 10 open items.
 
 - **Teams (on by default):** `start` enables `auto-team-pilot@<repo>.service`. Every 2 minutes, from 10
