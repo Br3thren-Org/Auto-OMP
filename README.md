@@ -112,7 +112,7 @@ makes every runner check that live runs fit in `AUTO_AGENT_BUDGET` (default 4) b
 `auto-plan.sh <repo> <omp|claude> [previous-goal]` runs a one-shot planner agent. It studies the repo
 (docs, progress and backlog files, blockers, git log, the previous goal) and writes and commits
 `docs/goals/cycle-N/GOAL.md` (mission, loop, gates, milestone tags, Definition of Done) and
-`docs/goals/cycle-N/BACKLOG.md` (30 to 60 prioritised items, `[stack]` marking ones that need containers).
+`docs/goals/cycle-N/BACKLOG.md` (30 to 60 prioritised items, `[stack]` marking ones that need containers, `[tester]` marking ones only the tester may do, such as reconciling the blockers file; `claim` refuses those to coders).
 
 - **Teams (on by default):** `start` enables `auto-team-pilot@<repo>.service`. Every 2 minutes it checks
   the goal state of each agent, read from omp's session file (`auto-omp.sh goal-state <dir>`). Once the

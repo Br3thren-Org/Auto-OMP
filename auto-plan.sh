@@ -38,6 +38,7 @@ prompt="You are the planner for an autonomous coding team that works on this rep
    - $rel/BACKLOG.md: 30 to 60 concrete items, each small enough for one agent to implement and test in about two hours, ordered by priority and grouped by area, one per line in this format:
      - [ ] c$n-NNN (<area>, S|M|L): <title> — <acceptance criterion>
      Add [stack] to items that need the live container stack or a browser to verify.
+     Add [tester] to items that only the integrator may do: work that is mainly editing the backlog, progress or blockers files, tagging, releasing or pushing. Coders skip them; the tester does them itself.
    - $rel/GOAL.md, under 3500 characters: the mission (2 to 4 sentences); the loop (pick the highest-priority OPEN item in $rel/BACKLOG.md, implement it, test it, mark it [x] with DONE(<sha>) or WONTFIX(<reason>), commit); the quality bar and gates, reusing the project's existing gates and conventions; a milestone tag cycle-$n.N every 10 finished items; and the Definition of Done: every item DONE or WONTFIX with a reason, the full gates green, and a summary of the cycle added to the progress file.
 4. Change no code. Commit only those two files, with explicit paths, even if other files are modified: git add $rel/GOAL.md $rel/BACKLOG.md && git commit -m \"plan: cycle $n goal and backlog\". Push if the repository has a remote.
 5. Reply with the path $rel/GOAL.md and nothing else.

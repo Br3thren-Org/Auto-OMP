@@ -74,6 +74,14 @@ team_dir() {
   echo "$d/auto-team"
 }
 # Who is calling: "tester" in the main checkout, "coderN" in a worktree.
+# Is <item> tagged [tester] in the newest cycle backlog on main? Coders may not claim those.
+tester_only() {
+  local b
+  b="$(git ls-tree -d --name-only main docs/goals/ 2>/dev/null | grep '/cycle-[0-9]*$' | sort -V | tail -1)" || return 1
+  [[ -n $b ]] || return 1
+  git show "main:$b/BACKLOG.md" 2>/dev/null | grep -E "^- \[.\] $1[ :(].*\[tester\]" -q
+}
+
 me() {
   local top main
   top="$(git rev-parse --show-toplevel)"
@@ -112,8 +120,9 @@ Every time you finish a step, work in this order:
       from it.
    d. If they fail: find the item at fault (rebuild the batch without it, or bisect), reject it with
       the evidence, keep the rest, and run the gates once more.
-3. If nothing is queued, \`T claim <item>\` and do an item yourself, preferring ones that need the live
-   stack, a browser or containers. Check \`T queue\` between steps of long work, and start a batch as soon
+3. If nothing is queued, \`T claim <item>\` and do an item yourself. Items tagged [tester] (and any item
+   that is mainly editing the backlog, progress or blockers files) are yours alone: coders can't do them,
+   so do them before the cycle ends. After those, prefer ones that need the live stack, a browser or containers. Check \`T queue\` between steps of long work, and start a batch as soon
    as a few items are waiting, so coders aren't blocked.
 
 Only you edit the backlog, progress and blockers files, tag milestones and push. Subagents are disabled:
@@ -143,7 +152,8 @@ Rules:
 Loop:
 1. \`T inbox\`: if an item was rejected, fix it on its branch first and resubmit it.
 2. Pick the highest-priority OPEN item (by the project goal's rules) that isn't in \`T claims\` and can be
-   built without the live stack. \`T claim <item>\`; if it's taken, pick another.
+   built without the live stack. Skip items tagged [tester] and items that are mainly editing the
+   backlog, progress or blockers files: only the tester may do those, so never claim them. \`T claim <item>\`; if it's taken, pick another.
 3. \`git switch -c team/<item> main\`, implement it with unit tests, get \`make test\` green, commit
    (\`feat(<item>): ...\`), then \`git rebase main\`.
 4. \`T submit <item> "<what changed, how it was tested, what the tester must check live>"\`, then go
@@ -351,6 +361,9 @@ case "$cmd" in
   claim)
     [[ $# -ge 1 ]] || die "usage: $0 claim <item>"
     valid_item "$1"; t="$(team_dir)"; mkdir -p "$t/claims"
+    if [[ $(me) != tester ]] && tester_only "$1"; then
+      die "$1 is tagged [tester]: only the tester may do it; pick another item"
+    fi
     if mkdir "$t/claims/$1" 2>/dev/null; then
       me >"$t/claims/$1/owner"
       echo "[$(date -Is)] $(me) claimed $1" >>"$t/log"
