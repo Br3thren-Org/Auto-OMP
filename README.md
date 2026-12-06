@@ -1,12 +1,37 @@
 # Auto-OMP
 
-Run a coding agent unattended, 24/7, on one goal per project — supervised by systemd so it survives
+Run coding agents unattended, 24/7, on one goal per project. systemd supervises them, so they survive
 crashes, logouts and reboots.
 
-The main runner is **`auto-claude.sh`** (Claude Code on the OpenScale unlimited plan). `auto-omp.sh` is the
-original oh-my-pi version, kept for reference.
+| Script | What it runs |
+| --- | --- |
+| `auto-team.sh` | A team of omp agents on one repo: a tester/integrator plus 3 coders (the main setup) |
+| `auto-omp.sh` | A single omp (oh-my-pi) agent in goal mode |
+| `auto-claude.sh` | A single Claude Code agent with `/goal`, on the OpenScale plan |
+| `auto-plan.sh` | A one-shot planner that writes the next cycle's goal and backlog |
+| `agent-budget.sh` | Shared helper that keeps every run inside the 4-agent plan limit |
+
+All of them are bash scripts with no install step: run them from this directory.
 
 ## Setup (already done on this machine)
+
+### omp
+
+- **Models:** the agents work on `openscale/deepseek/deepseek-v4.1-flash` (unlimited on the OpenScale
+  plan). The advisors (architect and WATCHDOG steerer) and the planner use GLM via Mistral
+  (`mistral/zai-glm-5-3-flash`), which bills the Mistral key's budget.
+- **Fallback:** `~/.omp/agent/config.yml` sets `retry.fallbackChains` so any GLM call that fails (for
+  example a 402 once the Mistral budget is used up) is retried on DeepSeek. GLM is used again once it
+  recovers. omp reads its config only at startup, so restart the runs after changing it.
+- **Keys:** omp stores provider keys encrypted in `~/.omp/agent/agent.db`. To replace the Mistral key,
+  run `omp`, type `/login` and choose Mistral, or import it from a normal terminal without echoing it:
+
+  ```zsh
+  read -rs 'K?New Mistral key: '; echo
+  printf '{"version":1,"credentials":[{"provider":"mistral","credential":{"type":"api_key","key":"%s","source":"login"}}]}' "$K" | omp auth import -; unset K
+  ```
+
+### Claude Code (for `auto-claude.sh`)
 
 - **Profile:** `~/.claude-openscale/` is a separate Claude Code profile (`CLAUDE_CONFIG_DIR`), so your normal
   `claude` keeps using your Claude subscription. Run it interactively with `claude-os` (`~/.local/bin/claude-os`).
@@ -20,7 +45,158 @@ original oh-my-pi version, kept for reference.
 - **Architect subagent:** `~/.claude-openscale/agents/architect.md` (GLM, read-only) plans before features and
   reviews after them.
 
-## Usage
+## Agent budget
+
+The OpenScale plan runs at most 4 requests at once, and it queues any extra calls on its side.
+Before starting, every runner checks that the live runs fit in `AUTO_AGENT_BUDGET` (default 4):
+
+- an `auto-claude.sh` run counts as 4 (main agent + 3 subagents)
+- an `auto-omp.sh` run counts as `AUTO_OMP_AGENTS` (default 4)
+- a team counts as 1 per worker, so tester + 3 coders = 4
+
+A run counts while its tmux session is up and it isn't marked done.
+
+## Teams: `auto-team.sh`
+
+A team puts all 4 slots on one repo at once.
+
+```bash
+./auto-team.sh start  ~/Documents/Projects/BrowserScope @GOAL.md   # tester + 3 coders (optional 3rd arg: coders)
+./auto-team.sh status ~/Documents/Projects/BrowserScope            # agents, claims, review queue, recent log
+./auto-team.sh view   ~/Documents/Projects/BrowserScope            # all four: coders left, tester right
+./auto-team.sh attach ~/Documents/Projects/BrowserScope coder2     # one agent (or: tester)
+./auto-team.sh stop   ~/Documents/Projects/BrowserScope            # stops the agents and the autopilot
+./auto-team.sh resume ~/Documents/Projects/BrowserScope
+```
+
+### Roles
+
+- **Tester/integrator:** works in the main checkout (branch `main`) and is the only agent that runs the
+  container stack, edits the backlog, progress and blockers files, tags milestones and pushes. It also
+  does the backlog items tagged `[tester]`, plus stack-heavy items when nothing is waiting for review.
+- **Coders (default 3):** each works in a worktree next to the repo (`BrowserScope-coder1`, and so on).
+  A coder claims an item and implements it on `team/<item>`, branched fresh from main. It runs
+  unit-level checks only (`make test`, no containers, so nothing clashes with the tester's stack), then
+  submits it. Rejected items come back through its inbox.
+- **Coders become reviewers** when nothing is left to claim. `review` hands one the oldest queued item that
+  isn't its own. The coder rebases it onto main on a `review/<item>` branch and resolves conflicts. It
+  gets `make test` green, checks the item against its acceptance criterion and fixes small problems.
+  It then marks the item `reviewed` (or rejects it to its author). A coder stops only when there is
+  nothing to claim, nothing to review and its inbox is empty.
+
+### Batch gating
+
+The live gates (image build, stack, integration, isolation, browser checks) are slow, so the tester runs
+them once per batch rather than once per item:
+
+1. `git switch -C team/batch main`, then merge up to about 12 queued items, oldest first. Reviewed
+   items get a skim; the rest get a full review. It runs `make test` along the way and rejects any
+   item that breaks it.
+2. Run the full live gates once on `team/batch`.
+3. If they pass: fast-forward main to `team/batch`, record the evidence in the progress and backlog files,
+   push, `accept` each item and delete its `team/` and `review/` branches. main only ever moves to
+   gated commits, because the coders branch from it.
+4. If they fail: find the culprit (rebuild without it, or bisect), reject it with the evidence and gate
+   the rest again.
+
+### Tester-only items
+
+The planner tags items only the tester may do with `[tester]`: mainly editing the blockers, progress or
+backlog files, tagging or releasing. Coders skip them, and `claim` refuses them to coders. It checks the
+newest `docs/goals/cycle-*/BACKLOG.md` on main. Without the tag, a coder could claim such an item and
+then never be able to finish it, and the cycle would never end.
+
+### How it runs
+
+- Each worker is an `auto-omp.sh` run (its own systemd service and tmux server) with
+  `AUTO_OMP_AGENTS=1`. Subagents are off: `--config ~/.omp/auto-team/no-subagents.yml` sets
+  `task.maxRecursionDepth: 0`, which removes omp's `task` tool, so the team is exactly 4 agents.
+- Starting a team stops a solo run on the same repo; the tester picks up any uncommitted work.
+- Each worker's goal is a role prompt followed by your goal. They are written to `~/.omp/auto-team/<repo>/`
+  (`tester.md`, `coderN.md`, `goal.md`). The team's settings are in `~/.omp/auto-team/<repo>.team`.
+- Coordination state (claims, review queue, review locks, inboxes, event log) lives in
+  `.git/auto-team/`, shared by every worktree. The agents call these subcommands themselves:
+
+  | Command | Used by | Does |
+  | --- | --- | --- |
+  | `claim <item>` / `release <item>` / `claims` | everyone | take, give back or list items |
+  | `submit <item> "<note>"` | coders | queue a branch for the tester (must be `team/<item>`, ahead of main) |
+  | `queue` / `next` | tester | list the review queue / show the oldest entry |
+  | `accept <item>` / `reject <item> "<why>"` | tester, reviewers | close an item / send it back to its author |
+  | `review` / `reviewed <item> "<notes>"` | idle coders | pre-review a queued item on `review/<item>` |
+  | `inbox` | coders | rejected items to fix |
+
+  The full log is `.git/auto-team/log`.
+- `view` opens one tmux window on its own server (prefix **Ctrl-a**, mouse on). The three coders are
+  stacked on the left and the tester runs full height on the right. Each pane is a live attachment to
+  that agent's session: click a pane to type into it. Detach the whole view with **Ctrl-a d**. Ctrl-b
+  keys go to the agent's own tmux, so Ctrl-b d detaches only that pane, and it reattaches after a few
+  seconds.
+
+## Autopilot: the next cycle starts by itself
+
+`auto-plan.sh <repo> <omp|claude> [previous-goal]` runs a one-shot planner agent. It reads the repo (docs,
+progress, backlog and blockers files, git log, the previous goal) and commits two files:
+
+- `docs/goals/cycle-N/GOAL.md`: the mission, the loop, the gates, a milestone tag every 10 items and
+  the Definition of Done
+- `docs/goals/cycle-N/BACKLOG.md`: 30 to 60 prioritised items in the form
+  `- [ ] cN-NNN (<area>, S|M|L): <title> — <acceptance criterion>`. `[stack]` marks items that need
+  containers or a browser, and `[tester]` marks items only the tester may do.
+
+With omp it plans with GLM (`AUTO_PLAN_OMP_MODEL`) and falls back to DeepSeek (`AUTO_PLAN_OMP_FALLBACK`).
+It fails if the backlog has fewer than 10 open items.
+
+- **Teams (on by default):** `start` enables `auto-team-pilot@<repo>.service`. Every 2 minutes, from 10
+  minutes after the team starts, it reads each agent's goal state from omp's session file
+  (`auto-omp.sh goal-state <dir>`). Once the tester and every coder have completed their goals, it runs
+  the handover:
+  1. stop the team and archive the old claims, queue and inboxes
+  2. put the checkouts back on main
+  3. plan the next cycle and restart the team on it
+
+  If planning fails, it tries again 20 minutes later. Log: `~/.omp/auto-team/<repo>/pilot.log`.
+  `stop` turns the pilot off and `resume` turns it back on. Disable it with `AUTO_TEAM_AUTOPLAN=0`, or
+  cap it with `AUTO_TEAM_MAX_CYCLES=N`.
+- **auto-claude (opt in):** start with `AUTO_CLAUDE_AUTOPLAN=1`. When a goal is met and nothing is
+  queued, it plans with DeepSeek (`AUTO_PLAN_CLAUDE_MODEL`, default `sonnet`). It then queues a short
+  goal pointing at the new plan, which keeps it under the `/goal` length limit. Cap it with
+  `AUTO_CLAUDE_MAX_CYCLES=N`.
+
+Each cycle builds on the last, so check in now and then: the planner picks the work, and nobody reviews
+its choices.
+
+## Solo omp: `auto-omp.sh`
+
+```bash
+./auto-omp.sh start  ~/code/my-app @goal.md   # or a goal string
+./auto-omp.sh attach ~/code/my-app            # the live omp session (detach: Ctrl-b d)
+./auto-omp.sh status ~/code/my-app            # service status and recent log
+./auto-omp.sh goal-state ~/code/my-app        # active | paused | complete | none
+./auto-omp.sh stop   ~/code/my-app            # stop, and don't restart at boot
+./auto-omp.sh resume ~/code/my-app
+./auto-omp.sh list
+```
+
+- Each run is a systemd user service, `auto-omp@<project>.service`, running omp in goal mode in its own
+  tmux server (`tmux -L auto-omp-<project>`). The first launch sends the goal. Every later launch (crash,
+  reboot, `resume`) runs `omp --continue`, so the same session carries on.
+- omp exiting cleanly (goal complete, or you quit) marks the run done: it won't restart at boot until you
+  `start` or `resume` it.
+- **Watchdog**, checked every minute:
+  - **Paused goals:** omp pauses a goal whenever it is stopped, and `--continue` keeps it paused. The
+    watchdog types `/goal resume`, so a run always picks up where it left off. Pausing by hand while
+    attached therefore doesn't stick; stop the run instead.
+  - **Stalls:** omp's goal mode can sit idle with the goal still active, because its auto-continue tick is
+    dropped while an agent-end advisor is running. After `AUTO_OMP_IDLE_MINUTES` (default 10) of
+    idleness with an active goal, the watchdog types a nudge.
+- State and logs live in `~/.omp/auto-omp/`.
+
+Overrides: `AUTO_OMP_AGENTS` (default 4), `AUTO_OMP_CONFIG` (extra omp config overlay),
+`AUTO_OMP_IDLE_MINUTES` (default 10), `AUTO_OMP_APPROVAL_MODE` (default `yolo`), `AUTO_OMP_RESTART_DELAY`
+(default 30), `AUTO_OMP_LOG_DIR`, `AUTO_OMP_BIN`.
+
+## Solo Claude Code: `auto-claude.sh`
 
 ```bash
 ./auto-claude.sh start  ~/code/my-app "Build out the app described in SPEC.md"
@@ -33,8 +209,6 @@ original oh-my-pi version, kept for reference.
 ./auto-claude.sh resume ~/code/my-app
 ./auto-claude.sh list
 ```
-
-How it works:
 
 - Each run is a systemd user service, `auto-claude@<project>.service`. It starts an interactive Claude
   Code session in its own tmux server (`tmux -L auto-claude-<project>`), with all permissions bypassed.
@@ -50,7 +224,7 @@ How it works:
   `/goal` in the same session. With an empty queue the run is marked done: the session stays open to
   attach to, but it won't be relaunched at boot. Queuing onto a finished run resumes it straight away.
 - **A goal with an end point stops at that end point.** To keep a run busy 24/7, queue follow-up goals,
-  or make the goal open-ended (e.g. "work through docs/BACKLOG.md until it is empty").
+  turn on the autopilot, or make the goal open-ended (e.g. "work through docs/BACKLOG.md until it is empty").
 - Idle watchdog: if the goal is unmet but the session has sat idle for 15 minutes (last message is a
   finished reply, no tool running), the runner types a "continue" nudge into it.
 - `/goal` conditions are limited to 4000 characters, the runner's suffix included; `start` and `queue`
@@ -63,88 +237,11 @@ Overrides: `AUTO_CLAUDE_PERMISSION_MODE` (default `bypassPermissions`), `AUTO_CL
 (default `30`), `AUTO_CLAUDE_IDLE_MINUTES` (default `15`), `AUTO_CLAUDE_PROFILE`, `AUTO_CLAUDE_STATE_DIR`,
 `AUTO_CLAUDE_BIN`.
 
-## Agent budget and teams
-
-The OpenScale plan runs at most 4 requests at once (extra calls queue on their side). `agent-budget.sh`
-makes every runner check that live runs fit in `AUTO_AGENT_BUDGET` (default 4) before starting:
-
-- an `auto-claude.sh` run counts as 4 (main agent + 3 subagents)
-- an `auto-omp.sh` run counts as `AUTO_OMP_AGENTS` (default 4)
-- a team counts as 1 per worker
-
-`auto-team.sh` puts all 4 slots on one repo at once, with omp:
-
-```bash
-./auto-team.sh start  ~/Documents/Projects/BrowserScope @GOAL.md   # tester + 3 coders
-./auto-team.sh status ~/Documents/Projects/BrowserScope            # agents, claims, review queue
-./auto-team.sh attach ~/Documents/Projects/BrowserScope coder2     # or: tester
-./auto-team.sh view   ~/Documents/Projects/BrowserScope            # all four: coders left, tester right
-./auto-plan.sh  ~/Documents/Projects/BrowserScope omp              # plan a next cycle by hand
-./auto-team.sh stop   ~/Documents/Projects/BrowserScope
-./auto-team.sh resume ~/Documents/Projects/BrowserScope
-```
-
-- **Tester/integrator:** works in the main checkout and owns the container stack. It reviews and merges
-  the coders' branches, runs every gate, updates the progress files, pushes, and does stack-heavy items
-  itself when nothing is waiting for review.
-- **Coders (default 3):** work in worktrees next to the repo (`BrowserScope-coder1`, and so on). Each
-  claims an item, implements it on `team/<item>` with unit tests only (no containers, so nothing clashes
-  with the tester's stack), and submits it for review. A rejected item comes back through their inbox.
-- **Coders become reviewers** when nothing is left to claim. `review` hands one the oldest queued item that
-  isn't its own. The coder rebases it onto main on a `review/<item>` branch, resolves conflicts, gets
-  `make test` green, checks it against the acceptance criterion and fixes small problems, then marks it
-  `reviewed` (or rejects it to its author). The tester merges reviewed items without redoing that work.
-  Live gates stay with the tester, the only agent allowed to run the container stack.
-- Each worker is an `auto-omp.sh` run with subagents disabled (`--config ~/.omp/auto-team/no-subagents.yml`
-  sets `task.maxRecursionDepth: 0`, which removes omp's `task` tool), so the team is exactly 4 agents.
-  Starting a team stops a solo run on the same repo; the tester picks up any uncommitted work.
-- `view` opens one tmux window (its own server, prefix **Ctrl-a**) with the three coders stacked on the
-  left and the tester full-height on the right. Each pane is a live attachment to that agent's session:
-  click a pane to type into it. Detach the whole view with **Ctrl-a d**. Ctrl-b keys go to the agent's
-  own tmux, so Ctrl-b d detaches only that pane, and it re-attaches after a few seconds.
-- Coordination (claims, review queue, inboxes, log) lives in `.git/auto-team/` and works through
-  `auto-team.sh claim|claims|release|submit|queue|next|accept|reject|inbox`, which the agents call.
-- The WATCHDOG steerer (DeepSeek) runs only after a worker's turn ends, so it doesn't add a request on top.
-  The architect advisor runs on Mistral, which isn't on the OpenScale plan.
-
-## Autopilot: plan the next cycle when a goal is finished
-
-`auto-plan.sh <repo> <omp|claude> [previous-goal]` runs a one-shot planner agent. It studies the repo
-(docs, progress and backlog files, blockers, git log, the previous goal) and writes and commits
-`docs/goals/cycle-N/GOAL.md` (mission, loop, gates, milestone tags, Definition of Done) and
-`docs/goals/cycle-N/BACKLOG.md` (30 to 60 prioritised items, `[stack]` marking ones that need containers, `[tester]` marking ones only the tester may do, such as reconciling the blockers file; `claim` refuses those to coders).
-
-- **Teams (on by default):** `start` enables `auto-team-pilot@<repo>.service`. Every 2 minutes it checks
-  the goal state of each agent, read from omp's session file (`auto-omp.sh goal-state <dir>`). Once the
-  tester and every coder have completed their goals, it stops the team, archives the old claims and
-  queue, puts the checkouts back on main, plans the next cycle with GLM (`AUTO_PLAN_OMP_MODEL`) and
-  restarts the team on the new goal. Log: `~/.omp/auto-team/<repo>/pilot.log`. Turn it off with
-  `AUTO_TEAM_AUTOPLAN=0`; cap the cycles with `AUTO_TEAM_MAX_CYCLES=N`.
-- **auto-claude (opt in):** start with `AUTO_CLAUDE_AUTOPLAN=1`. When a goal is met and nothing is
-  queued, it plans with DeepSeek (`AUTO_PLAN_CLAUDE_MODEL`, default `sonnet`) and queues a short goal
-  pointing at the new plan, which keeps it under the `/goal` length limit. Cap with
-  `AUTO_CLAUDE_MAX_CYCLES=N`.
-
-Each cycle builds on the last, so check in now and then: the planner picks the work, and nobody reviews
-its choices.
-
-### auto-omp.sh watchdog
-
-omp records a goal as paused whenever it is stopped (restart, reboot, crash), and `--continue` keeps it
-paused. The watchdog types `/goal resume` into a paused session within a minute, so a run always picks up
-where it left off. (Pausing by hand while attached therefore doesn't stick; stop the run instead.)
-
-
-omp's goal mode can stall with the goal still active: its auto-continue tick is dropped while an
-agent-end advisor (the WATCHDOG steerer) is still running, and nothing reschedules it. `auto-omp.sh`
-now watches the session file and types a nudge after `AUTO_OMP_IDLE_MINUTES` (default `10`) of idleness
-with an active goal. Existing runs pick this up the next time they launch (`resume`).
-
 ## Cautions
 
 - Every tool call is approved, shell commands included. Only use projects that live in git, ideally with a
   remote.
-- The agent commits with your global git identity (`git config --global user.name/user.email`).
+- The agents commit with your global git identity (`git config --global user.name/user.email`).
 - DeepSeek has mistyped long absolute paths in testing. Keep project paths short and check the work
   occasionally.
 - Anthropic doesn't support routing Claude Code to non-Claude models. Tool calling and thinking behaviour
