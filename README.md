@@ -149,8 +149,10 @@ It fails if the backlog has fewer than 10 open items.
 
 - **Teams (on by default):** `start` enables `auto-team-pilot@<repo>.service`. Every 2 minutes, from 10
   minutes after the team starts, it reads each agent's goal state from omp's session file
-  (`auto-omp.sh goal-state <dir>`). Once the tester and every coder have completed their goals, it runs
-  the handover:
+  (`auto-omp.sh goal-state <dir>`). It runs the handover once the tester has completed its goal and
+  either every coder has too, or the board (claims, queue, fresh review locks, inboxes) has stayed empty
+  for 10 minutes. The second case stops a coder that keeps its goal open with nothing left to do from
+  blocking the next cycle. The handover:
   1. stop the team and archive the old claims, queue and inboxes
   2. put the checkouts back on main
   3. plan the next cycle and restart the team on it

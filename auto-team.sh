@@ -233,18 +233,36 @@ case "$cmd" in
   __pilot)  # called by systemd: watch the team, plan the next cycle when it's finished
     name="$1"; log="$TEAM_HOME/$name/pilot.log"
     note() { echo "[$(date -Is)] $*" >>"$log"; }
+    # Is anything left on the board: claims, queued items, fresh review locks or unread inbox messages?
+    board_busy() {
+      local t="$1" f
+      [[ -n $(find "$t/claims" "$t/ready" -mindepth 1 -maxdepth 1 2>/dev/null | head -1) ]] && return 0
+      [[ -n $(find "$t/reviewing" -mindepth 1 -maxdepth 1 -type d -mmin -120 2>/dev/null | head -1) ]] && return 0
+      for f in "$t"/inbox-*.md; do [[ -s $f ]] && return 0; done
+      return 1
+    }
+    idle=0
     while sleep 120; do
       # shellcheck disable=SC1090
       source "$TEAM_HOME/$name.team" || exit 1
       [[ ${AUTOPLAN:-1} == 1 ]] || exit 0
       # Give a fresh team time to open its new sessions before reading their state.
       (( $(date +%s) - $(cat "$TEAM_HOME/$name/started" 2>/dev/null || echo 0) > 600 )) || continue
-      [[ $("$AUTO_OMP" goal-state "$REPO") == complete ]] || continue
-      busy=0
+      [[ $("$AUTO_OMP" goal-state "$REPO") == complete ]] || { idle=0; continue; }
+      busy=""
       for ((i = 1; i <= CODERS; i++)); do
-        [[ $("$AUTO_OMP" goal-state "$(coder_dir "$REPO" "$i")") == active ]] && busy=1
+        [[ $("$AUTO_OMP" goal-state "$(coder_dir "$REPO" "$i")") == active ]] && busy+=" coder$i"
       done
-      (( busy == 0 )) || continue
+      if [[ -n $busy ]]; then
+        # A coder can keep its goal open with nothing left to do (e.g. waiting on a tester-only
+        # item). Once the tester is done and the board has stayed empty for 10 minutes, hand over.
+        t="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team"
+        if board_busy "$t"; then idle=0; continue; fi
+        idle=$((idle + 1))
+        (( idle >= 5 )) || continue
+        note "tester finished and the board has been empty for 10 minutes; still-active coders:$busy"
+      fi
+      idle=0
       if (( MAX_CYCLES > 0 && CYCLE >= MAX_CYCLES )); then
         note "team finished; reached AUTO_TEAM_MAX_CYCLES=$MAX_CYCLES, not planning more"
         exit 0
@@ -255,7 +273,7 @@ case "$cmd" in
       # Archive the old cycle's coordination state and put every checkout back on main.
       t="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team"
       a="$t/archive/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$a" "$t/claims" "$t/ready"
-      mv "$t/claims" "$t/ready" "$a"/ 2>/dev/null || true
+      mv "$t/claims" "$t/ready" "$t/reviewing" "$a"/ 2>/dev/null || true
       mv "$t"/inbox-*.md "$a"/ 2>/dev/null || true
       mkdir -p "$t/claims" "$t/ready"
       if [[ -z $(git -C "$REPO" status --porcelain --untracked-files=no) ]]; then
@@ -272,7 +290,7 @@ case "$cmd" in
         fi
       done
       if ! goal="$("$HERE/auto-plan.sh" "$REPO" omp "$TEAM_HOME/$name/goal.md" 2>>"$log")"; then
-        note "planning failed (see above); retrying in 30 minutes"
+        note "planning failed (see above); retrying in about 20 minutes"
         date +%s >"$TEAM_HOME/$name/started"; sleep 1200
         continue
       fi
