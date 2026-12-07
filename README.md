@@ -5,21 +5,22 @@ crashes, logouts and reboots.
 
 | Script | What it runs |
 | --- | --- |
-| `auto-team.sh` | A team of omp agents on one repo: a tester/integrator plus N coders (default 3) |
+| `auto-team.sh` | A team of omp agents on one repo, from 2 agents to a 24-agent roster |
 | `auto-omp.sh` | A single omp (oh-my-pi) agent in goal mode |
 | `auto-claude.sh` | A single Claude Code agent driven by `/goal` |
 | `auto-plan.sh` | A one-shot planner that writes the next cycle's goal and backlog |
 | `agent-budget.sh` | Shared helper that keeps every run inside a concurrent-agent limit |
+| `team-backlog.py` | Helper for `auto-team.sh`: lists claimable backlog items and checks claims |
 
-All of them are bash scripts with no install step: clone the repo and run them from its directory.
+They are bash scripts (plus one small Python helper) with no install step: clone the repo and run them from its directory.
 
 ## Requirements
 
 - Linux with systemd user services. To keep runs alive after you log out, enable lingering once:
   `loginctl enable-linger $USER`.
-- `bash`, `git`, `tmux`, and the agent CLI you use: `omp` and/or `claude` on `PATH` (or point
+- `bash`, `git`, `tmux` (3.3 or later for the clickable team view), `python3`, and the agent CLI you use: `omp` and/or `claude` on `PATH` (or point
   `AUTO_OMP_BIN` / `AUTO_CLAUDE_BIN` at them).
-- For teams: `gh` (authenticated) if your repo uses GitHub Actions, because the coders fix CI with it.
+- For teams: `gh` (authenticated) if your repo uses GitHub Actions, because the agents fix CI with it.
 - Projects must be git repositories. A remote is strongly recommended.
 
 The scripts install their own systemd unit templates into `~/.config/systemd/user/` the first time you
@@ -58,27 +59,70 @@ Auto-OMP doesn't choose models: each agent uses whatever its CLI is configured w
 ## Agent budget
 
 Many providers cap concurrent requests. Before starting, every runner checks that the live runs fit in
-`AUTO_AGENT_BUDGET` (default 4):
+the agent budget: `AUTO_AGENT_BUDGET` if set, else the number in `~/.config/auto-omp/budget`, else 4.
+Set it once to your provider's limit:
+
+```bash
+./auto-team.sh budget 24   # writes ~/.config/auto-omp/budget (systemd services read it too)
+./auto-team.sh budget      # shows the budget and how much is in use
+```
 
 - an `auto-claude.sh` run counts as 4 (a main agent plus up to 3 subagents)
 - an `auto-omp.sh` run counts as `AUTO_OMP_AGENTS` (default 4)
-- a team counts as 1 per worker, so tester + 3 coders = 4
+- a team counts as 1 per agent, so a 24-agent roster needs a budget of 24
 
-A run counts while its tmux session is up and it isn't marked done. Set `AUTO_AGENT_BUDGET` to your
-provider's limit.
+A run counts while its tmux session is up and it isn't marked done.
 
 ## Teams: `auto-team.sh`
 
-A team puts several omp agents on one repo at once: one tester/integrator and N coders.
+A team puts several omp agents on one repo at once: one integrator plus any number of builders,
+reviewers and auditors, described by a roster file (or just a number of coders).
 
 ```bash
-./auto-team.sh start  ~/code/my-app @GOAL.md   # tester + 3 coders (optional 3rd arg: number of coders)
-./auto-team.sh status ~/code/my-app            # agents, claims, review queue, recent log
-./auto-team.sh view   ~/code/my-app            # every agent in one window: coders left, tester right
-./auto-team.sh attach ~/code/my-app coder2     # one agent (or: tester)
+./auto-team.sh start  ~/code/my-app @GOAL.md @team.roster   # a team from a roster file
+./auto-team.sh start  ~/code/my-app @GOAL.md 3              # an integrator ("tester") + 3 coders
+./auto-team.sh status ~/code/my-app            # every agent's state, claims, review queue, recent log
+./auto-team.sh view   ~/code/my-app            # every agent in one clickable window
+./auto-team.sh attach ~/code/my-app backend_a  # one agent (default: the integrator)
 ./auto-team.sh stop   ~/code/my-app            # stops the agents and the autopilot
 ./auto-team.sh resume ~/code/my-app
 ```
+
+Without a third argument, `start` reuses the team's last roster (or 3 coders for a new team).
+
+### The roster
+
+One agent per line: `name | kind | lanes | role`. `#` starts a comment.
+
+```text
+@area-cap 3
+lead      | integrator | *             | Runs the gates, keeps the backlog and progress files, pushes
+backend   | builder    | core,auth     | Data model, tenancy and authentication
+frontend  | builder    | ui            | Screens and components
+reviewer  | reviewer   | *             | Independent code review
+critic    | auditor    | *             | Audits merged work against the spec and the tests
+```
+
+- **name:** lowercase letters, digits and `_`, at most 16 characters. It names the agent's worktree
+  (`my-app-backend`) and is how agents address each other.
+- **kind:**
+  - `integrator`: exactly one. It works in the main checkout on `main`, is the only agent that runs the
+    container stack, edits the backlog, progress and blockers files, tags and pushes, and gates the
+    others' work in batches. It also does the items tagged `[tester]`.
+  - `builder`: claims backlog items, preferring its lanes, and implements them on `team/<item>`
+    branches. When nothing is claimable it pre-reviews queued work.
+  - `reviewer`: pre-reviews queued work first and builds only when there is nothing to review.
+  - `auditor`: checks what was gated onto main since its last audit (tests, acceptance criteria, spec
+    drift, untested claims, security) and reports findings to the integrator, which turns them into
+    backlog items. When there is nothing to audit it reviews or builds.
+- **lanes:** the backlog areas the agent prefers (the first field in an item's parentheses, e.g.
+  `(core, M, P0)`), or `*` for any. Agents take another lane's items only when theirs has none.
+- **role:** a sentence that goes into the agent's prompt, together with its lanes.
+- **`@area-cap N`** (optional): at most N items of one area may be in progress at once, which keeps
+  agents from colliding in the same module. Submitted items no longer count.
+
+A number instead of a roster (`start ... 3`) means an integrator called `tester` plus that many
+builders called `coder1`, `coder2`, ...
 
 ### What the team expects from your repo
 
@@ -87,80 +131,104 @@ The role prompts assume a few conventions. Adapt your repo to them, or edit the 
 
 - **`make test`** runs the fast checks (lint, types, unit tests) without containers.
 - **Slow or live checks** (image builds, a compose stack, integration, browser tests) are run only by
-  the tester. Coders are told never to start containers.
-- **A backlog file** with item IDs, such as the planner's `docs/goals/cycle-N/BACKLOG.md`, plus
-  progress and blockers files that only the tester edits.
+  the integrator. The others are told never to start containers.
+- **A backlog** in `docs/goals/cycle-N/BACKLOG.md` (the planner writes this layout), with lines like
+  `- [ ] c1-015 (connectors, M, P0) [stack]: Title — needs: c1-012. Acceptance criterion`, plus
+  progress and blockers files that only the integrator edits. Without that backlog the team still
+  runs, but `todo`, lanes, `needs:` and the area cap have nothing to work from.
 - **Branch `main`** is the integration branch.
 
-### Roles
+### Claiming work
 
-- **Tester/integrator:** works in the main checkout on `main`. It is the only agent that runs the
-  container stack, edits the backlog, progress and blockers files, tags milestones and pushes. It also
-  does the backlog items tagged `[tester]`, plus stack work that needs hands-on debugging.
-- **Coders:** each works in a git worktree next to the repo (`my-app-coder1`, and so on). A coder
-  claims an item and implements it on `team/<item>`, branched fresh from main. It runs only the fast
-  checks, so nothing clashes with the tester's stack, then submits it. That includes `[stack]` items:
-  the coder writes the code and the live tests, and its submit note lists the exact live checks, which
-  the tester runs in its batch gate. Rejected items come back through its inbox.
-- **CI belongs to the coders.** CI fixes need no local containers: a coder reads the failed run with
+- `T todo` (where `T` is `auto-team.sh`) lists the items an agent can claim now: open, unclaimed,
+  every `needs:` item already DONE (`[x]`) on main, and its area under the cap. It lists them in
+  backlog order, the agent's own lanes first.
+- `T claim` enforces the same rules. It refuses an item whose `needs:` aren't DONE, an area at its
+  cap, and `[tester]` items to anyone but the integrator. Without the `[tester]` tag, a builder could
+  claim an item only the integrator can finish, and the cycle would never end.
+- The integrator marks items DONE on main as soon as their batch passes, because that is what makes
+  their dependants claimable.
+- **Agents wait instead of finishing.** With `needs:` chains, most of a big team has nothing to claim
+  at first. An agent with nothing to do runs `T wait`, which returns as soon as there is a message, an
+  item to review, a claimable item or (for auditors) new commits on main, or after 5 minutes
+  (`AUTO_TEAM_WAIT`). Agents finish their goal only when `T todo` reports the backlog finished.
+- **Shared CPU.** The others run `make test` as `T heavy make test`, which waits for one of a few
+  shared slots (`AUTO_TEAM_HEAVY_SLOTS`, default half the CPU cores). Without it, 23 agents running
+  their test suites at once would swamp the machine. The integrator's gates don't wait.
+- `[stack]` items are implemented by builders too: they write the code and the live tests, and the
+  submit note lists the exact live checks, which the integrator runs in its batch gate.
+- **CI fixes need no local containers,** so anyone can claim them. The agent reads the failed run with
   `gh`, fixes it, pushes only its own `team/<item>` branch, runs the workflow on it with
   `gh workflow run <workflow> --ref team/<item>`, deletes the remote branch once it passes and submits
-  with the run URL. The tester doesn't debug CI; it notes failing runs on main in the progress file and
-  keeps gating.
-- **Coders become reviewers** when nothing is left to claim. `review` hands one the oldest queued item
-  that isn't its own. The coder rebases it onto main on a `review/<item>` branch, resolves conflicts,
-  gets `make test` green, checks the item against its acceptance criterion and fixes small problems.
-  It then marks the item `reviewed`, or rejects it to its author. A coder stops only when there is
-  nothing to claim, nothing to review and its inbox is empty.
+  with the run URL. The integrator doesn't debug CI; it notes failing runs on main in the progress
+  file and keeps gating.
+- **Pre-review.** `T review` hands an agent the oldest queued item that isn't its own. The reviewer
+  rebases it onto main on a `review/<item>` branch, resolves conflicts, gets `make test` green, checks
+  the item against its acceptance criterion and fixes small problems. It then marks the item
+  `reviewed`, or rejects it back to its author.
 
 ### Batch gating
 
-Live gates are slow, so the tester runs them once per batch rather than once per item:
+Live gates are slow, so the integrator runs them once per batch rather than once per item:
 
 1. `git switch -C team/batch main`, then merge up to about 12 queued items, oldest first. When more than
    20 are queued it takes up to about 25, reviewed ones first, so one gate run covers more work.
    Reviewed items get a skim and the rest a full review. It runs `make test` along the way and rejects
    any item that breaks it.
 2. Run the full live gates once on `team/batch`.
-3. If they pass: fast-forward main to `team/batch`, record the evidence in the progress and backlog
-   files, push, `accept` each item and delete its `team/` and `review/` branches. main only ever moves
-   to gated commits, because the coders branch from it.
+3. If they pass: fast-forward main to `team/batch`, record the evidence and mark the items DONE in the
+   progress and backlog files, push, `accept` each item and delete its `team/` and `review/` branches.
+   main only ever moves to gated commits, because everyone branches from it.
 4. If they fail: find the culprit (rebuild without it, or bisect), reject it with the evidence and gate
    the rest again.
 
-### Tester-only items
-
-Items only the tester may do are tagged `[tester]` in the backlog: mainly editing the blockers,
-progress or backlog files, tagging or releasing. Coders skip them, and `claim` refuses them to coders
-(it checks the newest `docs/goals/cycle-*/BACKLOG.md` on main). Without the tag, a coder could claim
-such an item and never be able to finish it, and the cycle would never end.
+One integrator gates for the whole team, so a big team produces work faster than one integrator can
+gate it. Pre-review by reviewers, and the large batches, are what keep that queue moving.
 
 ### How it runs
 
-- Each worker is an `auto-omp.sh` run (its own systemd service and tmux server) with
+- Each agent is an `auto-omp.sh` run (its own systemd service and tmux server) with
   `AUTO_OMP_AGENTS=1`. Subagents are off: the team passes an overlay config that sets
-  `task.maxRecursionDepth: 0`, which removes omp's `task` tool, so the team is exactly 1 + N agents.
-- Starting a team stops a solo run on the same repo; the tester picks up any uncommitted work.
-- Each worker's goal is a role prompt followed by your goal. They are written to
-  `~/.omp/auto-team/<repo>/` (`tester.md`, `coderN.md`, `goal.md`). The team's settings are in
+  `task.maxRecursionDepth: 0`, which removes omp's `task` tool, so a roster of N is exactly N agents.
+  Teams of more than 6 start their agents 2 seconds apart.
+- Starting a team stops a solo run on the same repo; the integrator picks up any uncommitted work.
+- Each agent's goal is its role prompt (kind, role, lanes, the team list and the loop) followed by your
+  goal. They are written to `~/.omp/auto-team/<repo>/` (`tester.md` for the integrator, `<name>.md` for
+  the others, `goal.md`, and a copy of the roster). The team's settings are in
   `~/.omp/auto-team/<repo>.team` (`AUTO_TEAM_HOME` moves both).
-- Coordination state (claims, review queue, review locks, inboxes, event log) lives in
-  `.git/auto-team/`, shared by every worktree. The agents call these subcommands themselves:
+- Coordination state (claims, review queue, review locks, inboxes, audit marks, CPU slots, event log)
+  lives in `.git/auto-team/`, shared by every worktree. The agents call these subcommands themselves:
 
   | Command | Used by | Does |
   | --- | --- | --- |
+  | `todo` | everyone | list the items you can claim now, your lanes first |
   | `claim <item>` / `release <item>` / `claims` | everyone | take, give back or list items |
-  | `submit <item> "<note>"` | coders | queue a branch for the tester (must be `team/<item>`, ahead of main) |
-  | `queue` / `next` | tester | list the review queue / show the oldest entry |
-  | `accept <item>` / `reject <item> "<why>"` | tester, reviewers | close an item / send it back to its author |
-  | `review` / `reviewed <item> "<notes>"` | idle coders | pre-review a queued item on `review/<item>` |
-  | `inbox` | coders | rejected items to fix |
+  | `submit <item> "<note>"` | everyone but the integrator | queue a branch for the integrator (must be `team/<item>`, ahead of main) |
+  | `queue` / `next` | integrator | list the review queue / show the oldest entry |
+  | `accept <item>` / `reject <item> "<why>"` | integrator, reviewers | close an item / send it back to its author |
+  | `review` / `reviewed <item> "<notes>"` | everyone but the integrator | pre-review a queued item on `review/<item>` |
+  | `inbox` / `tell <agent> "<message>"` | everyone | read your messages / message another agent |
+  | `wait` | everyone | block until there is something to do (at most 5 minutes) |
+  | `heavy <command...>` | everyone but the integrator | run a heavy command in a shared CPU slot |
+  | `audit` / `audited` | auditors | commits on main since the last audit / mark them audited |
 
   The full log is `.git/auto-team/log`.
-- `view` opens one tmux window on its own server (prefix **Ctrl-a**, mouse on). The coders are stacked
-  on the left and the tester runs full height on the right. Each pane is a live attachment to that
-  agent's session: click a pane to type into it. Detach the whole view with **Ctrl-a d**. Ctrl-b keys go
-  to the agent's own tmux, so Ctrl-b d detaches only that pane, and it reattaches after a few seconds.
+
+### Watching the team: `view`
+
+`view` opens every agent in one window, and everything in it works with the mouse:
+
+- **The grid:** every agent is a tile, named on its top border. Each tile is a live view of that agent's
+  session.
+- **Click a tile** to enlarge it to the full window. Clicks and typing then go to that agent.
+- **◀ Show all agents** (top bar, green) shrinks it back to the grid.
+- **Agent buttons** (the rows under the top bar) enlarge any agent directly, including while another
+  is enlarged. The enlarged agent's button is green.
+- **✕ Close view** (top right) closes the window. The agents keep running.
+
+The view runs on its own tmux server. Its keyboard prefix is Ctrl-a, so Ctrl-b still reaches the
+agent's own tmux. Ctrl-b d detaches only that tile, and it reattaches after a few seconds. The button
+rows are laid out for the terminal width at the time the view is first opened.
 
 ## Autopilot: the next cycle starts by itself
 
@@ -171,15 +239,15 @@ such an item and never be able to finish it, and the cycle would never end.
   the Definition of Done
 - `docs/goals/cycle-N/BACKLOG.md`: 30 to 60 prioritised items in the form
   `- [ ] cN-NNN (<area>, S|M|L): <title> — <acceptance criterion>`. `[stack]` marks items that need
-  containers or a browser, and `[tester]` marks items only the tester may do.
+  containers or a browser, and `[tester]` marks items only the integrator may do.
 
 It fails if the backlog has fewer than 10 open items.
 
 - **Teams (on by default):** `start` enables `auto-team-pilot@<repo>.service`. Every 2 minutes, from 10
   minutes after the team starts, it reads each agent's goal state from omp's session file
-  (`auto-omp.sh goal-state <dir>`). It runs the handover once the tester has completed its goal and
-  either every coder has too, or the board (claims, queue, fresh review locks, inboxes) has stayed empty
-  for 10 minutes. The second case stops a coder that keeps its goal open with nothing left to do from
+  (`auto-omp.sh goal-state <dir>`). It runs the handover once the integrator has completed its goal and
+  either every other agent has too, or the board (claims, queue, fresh review locks, inboxes) has stayed empty
+  for 10 minutes. The second case stops an agent that keeps its goal open with nothing left to do from
   blocking the next cycle. The handover:
   1. stop the team and archive the old claims, queue, review locks and inboxes
   2. put the checkouts back on main

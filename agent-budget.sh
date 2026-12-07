@@ -1,12 +1,12 @@
 # Shared agent budget for auto-omp.sh, auto-claude.sh and auto-team.sh (sourced).
 #
-# The OpenScale plan runs at most AUTO_AGENT_BUDGET (default 4) requests at once.
-# Every run records how many agents it can use at once (AGENTS= in its .env:
-# main agent + its subagent limit). A run only starts if the live runs plus the
-# new one fit in the budget. A run is live while its tmux session is up and it
-# isn't marked done.
+# Many providers cap concurrent requests. The budget is AUTO_AGENT_BUDGET if set, else the number in
+# ~/.config/auto-omp/budget ('auto-team.sh budget N' writes it), else 4. Every run records how
+# many agents it can use at once (AGENTS= in its .env: main agent + its subagent limit). A run only
+# starts if the live runs plus the new one fit in the budget. A run is live while its tmux session
+# is up and it isn't marked done.
 
-AGENT_BUDGET="${AUTO_AGENT_BUDGET:-4}"
+AGENT_BUDGET="${AUTO_AGENT_BUDGET:-$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/auto-omp/budget" 2>/dev/null || echo 4)}"
 BUDGET_OMP_DIR="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}"
 BUDGET_CLAUDE_DIR="${AUTO_CLAUDE_STATE_DIR:-${AUTO_CLAUDE_PROFILE:-$HOME/.claude-auto}/auto-claude}"
 

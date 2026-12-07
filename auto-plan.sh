@@ -7,10 +7,12 @@
 # then writes and commits docs/goals/cycle-N/GOAL.md and BACKLOG.md. Prints the
 # GOAL.md path on success.
 #
-#   omp:    omp -p with AUTO_PLAN_OMP_MODEL (default DeepSeek on OpenScale), then
+#   omp:    omp -p with omp's default model (or AUTO_PLAN_OMP_MODEL), then
 #           AUTO_PLAN_OMP_FALLBACK if that is set and the first model fails
-#   claude: claude -p in the OpenScale profile with AUTO_PLAN_CLAUDE_MODEL
-#           (default "sonnet", which the profile maps to DeepSeek: on the plan)
+#   claude: claude -p in the auto-claude profile with AUTO_PLAN_CLAUDE_MODEL (default "sonnet")
+#
+# If the repo has an auto-team roster (~/.omp/auto-team/<repo>/roster), the planner uses its lanes
+# as the backlog's area names, so lanes and the area cap keep working in the new cycle.
 set -euo pipefail
 
 die() { echo "auto-plan: $*" >&2; exit 1; }
@@ -27,6 +29,16 @@ for d in "$repo"/docs/goals/cycle-*/; do
 done
 rel="docs/goals/cycle-$n"; dir="$repo/$rel"
 
+# The team's lanes, if it has a roster: the backlog's areas should use these names.
+roster="${AUTO_TEAM_HOME:-$HOME/.omp/auto-team}/$(basename "$repo")/roster"
+lanes=""
+if [[ -f $roster ]]; then
+  lanes="$(sed -e 's/#.*//' -e '/^[[:space:]]*@/d' "$roster" | awk -F'|' 'NF >= 3 { gsub(/[[:space:]]/, "", $3); n = split($3, a, ","); for (i = 1; i <= n; i++) if (a[i] != "" && a[i] != "*") print a[i] }' | sort -u | paste -sd, -)"
+fi
+area_rule=""
+[[ -n $lanes ]] && area_rule="
+     Use these area names, which are the team's lanes (agents prefer items in their own lanes): $lanes. Add a new area only for work none of them fits."
+
 prev_text="(none recorded)"
 [[ -n $prev && -f $prev ]] && prev_text="$(cat "$prev")"
 
@@ -36,9 +48,10 @@ prompt="You are the planner for an autonomous coding team that works on this rep
 2. Choose the most valuable next goal for this project's users: open blockers, real gaps, hardening, reliability, performance, test depth, UX, docs, and WONTFIX items that have become feasible. Don't repeat finished work.
 3. Write two files:
    - $rel/BACKLOG.md: 30 to 60 concrete items, each small enough for one agent to implement and test in about two hours, ordered by priority and grouped by area, one per line in this format:
-     - [ ] c$n-NNN (<area>, S|M|L): <title> — <acceptance criterion>
+     - [ ] c$n-NNN (<area>, S|M|L, P0|P1|P2): <title> — needs: <item ids>. <acceptance criterion>
+     P0 items are required for the cycle's Definition of Done, P1 are expected, P2 are nice to have. Write \"needs: c$n-NNN, ...\" only for items that must be DONE on main first (agents can't claim an item until its needs are DONE); leave it out when there are none, and avoid long chains so many agents can work in parallel.$area_rule
      Add [stack] to items that need the live container stack or a browser to verify.
-     Add [tester] to items that only the integrator may do: work that is mainly editing the backlog, progress or blockers files, tagging, releasing or pushing. Coders skip them; the tester does them itself.
+     Add [tester] to items that only the integrator may do: work that is mainly editing the backlog, progress or blockers files, tagging, releasing or pushing. The other agents skip them; the integrator does them itself.
    - $rel/GOAL.md, under 3500 characters: the mission (2 to 4 sentences); the loop (pick the highest-priority OPEN item in $rel/BACKLOG.md, implement it, test it, mark it [x] with DONE(<sha>) or WONTFIX(<reason>), commit); the quality bar and gates, reusing the project's existing gates and conventions; a milestone tag cycle-$n.N every 10 finished items; and the Definition of Done: every item DONE or WONTFIX with a reason, the full gates green, and a summary of the cycle added to the progress file.
 4. Change no code. Commit only those two files, with explicit paths, even if other files are modified: git add $rel/GOAL.md $rel/BACKLOG.md && git commit -m \"plan: cycle $n goal and backlog\". Push if the repository has a remote.
 5. Reply with the path $rel/GOAL.md and nothing else.
