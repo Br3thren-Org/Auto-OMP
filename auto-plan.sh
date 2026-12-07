@@ -51,17 +51,18 @@ cd "$repo"
 case "$harness" in
   omp)
     ok=0
-    models=("${AUTO_PLAN_OMP_MODEL:-openscale/deepseek/deepseek-v4.1-flash}")
+    # An empty entry means omp's own default model (no --model flag).
+    models=("${AUTO_PLAN_OMP_MODEL:-}")
     [[ -n ${AUTO_PLAN_OMP_FALLBACK:-} ]] && models+=("$AUTO_PLAN_OMP_FALLBACK")
     for m in "${models[@]}"; do
-      echo "auto-plan: planning with $m" >&2
-      if timeout 3600 omp -p --approval-mode yolo --model "$m" "$prompt" </dev/null >&2 && [[ -f $dir/GOAL.md ]]; then ok=1; break; fi
-      echo "auto-plan: $m failed" >&2
+      echo "auto-plan: planning with ${m:-omp's default model}" >&2
+      if timeout 3600 omp -p --approval-mode yolo ${m:+--model "$m"} "$prompt" </dev/null >&2 && [[ -f $dir/GOAL.md ]]; then ok=1; break; fi
+      echo "auto-plan: ${m:-omp's default model} failed" >&2
     done
     (( ok )) || die "planner (omp) failed with every model"
     ;;
   claude)
-    CLAUDE_CONFIG_DIR="${AUTO_CLAUDE_PROFILE:-$HOME/.claude-openscale}" timeout 3600 claude -p \
+    CLAUDE_CONFIG_DIR="${AUTO_CLAUDE_PROFILE:-$HOME/.claude-auto}" timeout 3600 claude -p \
       --permission-mode bypassPermissions --model "${AUTO_PLAN_CLAUDE_MODEL:-sonnet}" "$prompt" >&2 \
       || die "planner (claude) failed"
     ;;

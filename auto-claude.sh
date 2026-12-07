@@ -28,8 +28,8 @@
 # AUTO_CLAUDE_IDLE_MINUTES (default 15), the runner types a nudge into it.
 set -euo pipefail
 
-STATE_DIR="${AUTO_CLAUDE_STATE_DIR:-$HOME/.claude-openscale/auto-claude}"
-PROFILE="${AUTO_CLAUDE_PROFILE:-$HOME/.claude-openscale}"
+PROFILE="${AUTO_CLAUDE_PROFILE:-$HOME/.claude-auto}"
+STATE_DIR="${AUTO_CLAUDE_STATE_DIR:-$PROFILE/auto-claude}"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 UNIT_NAME="auto-claude@.service"
 SELF="$(realpath "$0")"

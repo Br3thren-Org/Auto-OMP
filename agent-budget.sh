@@ -8,7 +8,7 @@
 
 AGENT_BUDGET="${AUTO_AGENT_BUDGET:-4}"
 BUDGET_OMP_DIR="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}"
-BUDGET_CLAUDE_DIR="${AUTO_CLAUDE_STATE_DIR:-$HOME/.claude-openscale/auto-claude}"
+BUDGET_CLAUDE_DIR="${AUTO_CLAUDE_STATE_DIR:-${AUTO_CLAUDE_PROFILE:-$HOME/.claude-auto}/auto-claude}"
 
 # Print "<agents> <runner>:<name>" for every live run.
 live_runs() {
