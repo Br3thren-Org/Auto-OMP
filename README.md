@@ -76,6 +76,11 @@ A team puts all 4 slots on one repo at once.
   submits it. That includes `[stack]` items: the coder writes the code and the live tests, and its submit
   note lists the exact live checks, which the tester runs in its batch gate. Rejected items come back
   through its inbox.
+- **CI belongs to the coders.** GitHub Actions fixes need no containers: a coder reads the failed run
+  with `gh`, fixes it, pushes only its own `team/<item>` branch, runs the workflow on it with
+  `gh workflow run <workflow> --ref team/<item>`, deletes the remote branch once it passes and submits
+  with the run URL. The tester doesn't debug CI; it notes failing runs on main in the progress file and
+  keeps gating.
 - **Coders become reviewers** when nothing is left to claim. `review` hands one the oldest queued item that
   isn't its own. The coder rebases it onto main on a `review/<item>` branch and resolves conflicts. It
   gets `make test` green, checks the item against its acceptance criterion and fixes small problems.
@@ -87,7 +92,8 @@ A team puts all 4 slots on one repo at once.
 The live gates (image build, stack, integration, isolation, browser checks) are slow, so the tester runs
 them once per batch rather than once per item:
 
-1. `git switch -C team/batch main`, then merge up to about 12 queued items, oldest first. Reviewed
+1. `git switch -C team/batch main`, then merge up to about 12 queued items, oldest first (up to about
+   25 when more than 20 are queued, reviewed ones first, since one gate run then covers twice the work). Reviewed
    items get a skim; the rest get a full review. It runs `make test` along the way and rejects any
    item that breaks it.
 2. Run the full live gates once on `team/batch`.

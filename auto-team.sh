@@ -104,8 +104,9 @@ and every gate that needs it. Team tool: \`$SELF\` (below: \`T\`). Always call i
 Every time you finish a step, work in this order:
 1. If the main checkout has uncommitted work left by an earlier run, finish it, gate it and commit it.
 2. Review queue, in batches (\`T queue\` lists it; \`T next\` shows the oldest note). The live gates are
-   slow, so run them once per batch, not once per item:
-   a. \`git switch -C team/batch main\`. For each queued item, oldest first (up to about 12): review it
+   slow, so run them once per batch, not once per item. Batch size: up to about 12 items; when more than
+   20 are queued, up to about 25, taking \`reviewed-by:\` entries first, so one gate run covers more work.
+   a. \`git switch -C team/batch main\`. For each queued item, oldest first: review it
       (\`git log/diff main...<branch>\` and its note), \`git merge --no-ff <branch>\`, where <branch> is the
       entry's \`branch:\` line (resolve conflicts yourself), and run \`make test\`. If the item is wrong or
       \`make test\` fails, undo that merge (\`git reset --hard ORIG_HEAD\`) and \`T reject <item> "<reason>"\`.
@@ -127,6 +128,8 @@ Every time you finish a step, work in this order:
    Check \`T queue\` between steps of long work, and start a batch as soon as a few items are waiting, so
    coders aren't blocked. A coder's [stack] item arrives with the live checks it needs in its note: run
    them in the batch gate, and reject it with the output if they fail.
+4. CI (GitHub Actions) belongs to the coders: don't debug CI yourself. If a run on main fails, note the
+   run id and failing job in the progress file so a coder can claim the CI item, and keep gating.
 
 Only you edit the backlog, progress and blockers files, tag milestones and push. Subagents are disabled:
 the plan allows $((coders + 1)) agents in total and the team uses all of them. Never stop to ask questions.
@@ -148,7 +151,12 @@ Rules:
   test-integration, test-isolation, test-sandbox, test-falco, *-image, check-engine, rules-*, falco-*).
   They would clash with the tester's stack. Allowed: editing, \`make test\` (lint, typecheck, unit),
   frontend install/typecheck/build, and other checks that need no containers.
-- Don't edit the backlog, progress or blockers files, don't tag, don't push, don't commit to main.
+- CI (GitHub Actions) items are yours: read failed runs with \`gh run list\` / \`gh run view <id> --log-failed\`,
+  fix the workflow or code, reproduce what you can without containers, then prove it on GitHub: push
+  only your own branch (\`git push -u origin team/<item>\`, never main), \`gh workflow run <workflow> --ref team/<item>\`,
+  and \`gh run watch\`. Once it passes, \`git push origin --delete team/<item>\` and submit with the run URL.
+- Don't edit the backlog, progress or blockers files, don't tag, don't commit to main, and push nothing but
+  your own branch for a CI item (above).
   Put evidence and anything the tester must verify live in your submit note.
 - Subagents are disabled. Never stop to ask questions.
 
