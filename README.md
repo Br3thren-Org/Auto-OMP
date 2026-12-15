@@ -115,9 +115,13 @@ critic    | auditor    | *             | Audits merged work against the spec and
   - `auditor`: checks what was gated onto main since its last audit (tests, acceptance criteria, spec
     drift, untested claims, security) and reports findings to the integrator, which turns them into
     backlog items. When there is nothing to audit it reviews or builds.
+  - `gatekeeper`: runs the fast lane (below): lands reviewed items that need no live stack on main,
+    and reviews items itself when none are reviewed yet. Optional; at most one is useful.
 - **lanes:** the backlog areas the agent prefers (the first field in an item's parentheses, e.g.
   `(core, M, P0)`), or `*` for any. Agents take another lane's items only when theirs has none.
 - **role:** a sentence that goes into the agent's prompt, together with its lanes.
+- **Settings** (optional lines): `@fast-gate <command>` (the fast lane's gate, default `make test`),
+  `@context-cap N` (default 150000), `@fresh off`, plus `@advisor` lines (below).
 - **`@area-cap N`** (optional): at most N items of one area may be in progress at once, which keeps
   agents from colliding in the same module. Submitted items no longer count.
 
@@ -175,8 +179,12 @@ The role prompts assume a few conventions. Adapt your repo to them, or edit the 
 - `T claim` enforces the same rules. It refuses an item whose `needs:` aren't DONE, an area at its
   cap, and `[tester]` items to anyone but the integrator. Without the `[tester]` tag, a builder could
   claim an item only the integrator can finish, and the cycle would never end.
-- The integrator marks items DONE on main as soon as their batch passes, because that is what makes
-  their dependants claimable.
+- Items are marked DONE on main the moment they land (`T land` / `T land-batch` do it), because that
+  is what makes their dependants claimable.
+- `T claim` prints the item's backlog line and, if the repo has one, `docs/goals/roles/<area>.md`: a
+  short brief for that kind of work (where the code is, how to verify it, mistakes to avoid). With
+  briefs, builders can be generalists (lanes `*`) that take the most important item in any area and
+  work it as the right specialist.
 - **Agents wait instead of finishing.** With `needs:` chains, most of a big team has nothing to claim
   at first. An agent with nothing to do runs `T wait`, which returns as soon as there is a message, an
   item to review, a claimable item or (for auditors) new commits on main, or after 5 minutes
@@ -196,29 +204,55 @@ The role prompts assume a few conventions. Adapt your repo to them, or edit the 
   the item against its acceptance criterion and fixes small problems. It then marks the item
   `reviewed`, or rejects it back to its author.
 
-### Batch gating
+### Fast lane and batch gating
 
-Live gates are slow, so the integrator runs them once per batch rather than once per item:
+Most items don't need the live stack, so they shouldn't wait for it. Items **not** tagged `[stack]`
+or `[tester]` take the **fast lane**: once reviewed, `T land <item>...` merges them onto main, runs the
+fast gate once (`@fast-gate`, default `make test`) in a CPU slot, moves main forward, marks them DONE,
+pushes and accepts them. A roster `gatekeeper` does this full time; without one, the integrator does it
+before each batch. If the gate fails with several items, the gatekeeper lands fewer to find the
+culprit and rejects it with the evidence. Landings take a lock, so they never race each other or the
+integrator.
+
+Because the fast lane moves main at any time, **nobody checks out main**: the integrator works on
+`team/batch` and the others on their own branches.
+
+The **live lane**, `[stack]` and `[tester]` items, is gated in batches because live gates are slow:
 
 1. `git switch -C team/batch main`, then merge up to about 12 queued items, oldest first. When more than
    20 are queued it takes up to about 25, reviewed ones first, so one gate run covers more work.
    Reviewed items get a skim and the rest a full review. It runs `make test` along the way and rejects
    any item that breaks it.
 2. Run the full live gates once on `team/batch`.
-3. If they pass: fast-forward main to `team/batch`, record the evidence and mark the items DONE in the
-   progress and backlog files, push, `accept` each item and delete its `team/` and `review/` branches.
-   main only ever moves to gated commits, because everyone branches from it.
+3. If they pass: record the evidence in the progress file on `team/batch`, then
+   `T land-batch <item>...`. It merges any newer main (fast-lane landings) into the batch, moves main
+   to it, marks the items DONE, pushes and accepts them. The integrator then deletes the merged
+   branches and starts a fresh session (`T fresh`).
 4. If they fail: find the culprit (rebuild without it, or bisect), reject it with the evidence and gate
    the rest again.
 
-One integrator gates for the whole team, so a big team produces work faster than one integrator can
-gate it. Pre-review by reviewers, and the large batches, are what keep that queue moving.
+One integrator gates the live lane for the whole team. With most items in the fast lane, batches stay
+small, and dependants of fast items unlock within minutes instead of waiting hours for a live gate.
+
+### Fresh sessions and context size
+
+A long-lived agent accumulates its whole history: after a day, contexts of 300k-700k tokens are
+normal on a 1M-token model, every turn re-reads them, and old history causes drift. So:
+
+- **One item per session.** `submit`, `reviewed`, `reject`, `audited` and `land` end the agent's omp
+  session about 20 s later, and its runner starts a fresh one from the role goal. Claims, branches, the
+  worktree and the inbox carry over, and `T mine` shows a fresh session any unfinished claim. The
+  integrator runs `T fresh` itself after each batch. `@fresh off` in the roster (or
+  `AUTO_TEAM_FRESH=0`) turns this off.
+- **A context cap.** The team's omp overlay sets `compaction.thresholdTokens` to `@context-cap`
+  (default 150000), so a long item compacts instead of growing without limit.
 
 ### How it runs
 
 - Each agent is an `auto-omp.sh` run (its own systemd service and tmux server) with
   `AUTO_OMP_AGENTS=1`. Subagents are off: the team passes an overlay config that sets
-  `task.maxRecursionDepth: 0`, which removes omp's `task` tool, so a roster of N is exactly N agents.
+  `task.maxRecursionDepth: 0`, which removes omp's `task` tool, so a roster of N is exactly N agents,
+  and the context cap (`~/.omp/auto-team/<repo>/omp.yml`).
   Teams of more than 6 start their agents 2 seconds apart.
 - Starting a team stops a solo run on the same repo; the integrator picks up any uncommitted work.
 - Each agent's goal is its role prompt (kind, role, lanes, the team list and the loop) followed by your
@@ -233,7 +267,11 @@ gate it. Pre-review by reviewers, and the large batches, are what keep that queu
   | `todo` | everyone | list the items you can claim now, your lanes first |
   | `claim <item>` / `release <item>` / `claims` | everyone | take, give back or list items |
   | `submit <item> "<note>"` | everyone but the integrator | queue a branch for the integrator (must be `team/<item>`, ahead of main) |
-  | `queue` / `next` | integrator | list the review queue / show the oldest entry |
+  | `mine` | everyone | your claims, and which are still in progress |
+  | `queue` / `next` | integrator, gatekeeper | list the review queue with each item's lane / show the oldest entry |
+  | `land <item>...` | gatekeeper (or integrator) | land reviewed fast-lane items: merge, fast gate, move main, mark DONE, push |
+  | `land-batch [<item>...]` | integrator | move main to the gated `team/batch` and mark its items DONE |
+  | `fresh` | everyone | end this session; a fresh one starts from the role goal |
   | `accept <item>` / `reject <item> "<why>"` | integrator, reviewers | close an item / send it back to its author |
   | `review` / `reviewed <item> "<notes>"` | everyone but the integrator | pre-review a queued item on `review/<item>` |
   | `inbox` / `tell <agent> "<message>"` | everyone | read your messages / message another agent |
@@ -254,6 +292,13 @@ gate it. Pre-review by reviewers, and the large batches, are what keep that queu
 - **Agent buttons** (the rows under the top bar) enlarge any agent directly, including while another
   is enlarged. The enlarged agent's button is green.
 - **✕ Close view** (top right) closes the window. The agents keep running.
+- **⚡ tok/s** (top bar, yellow): output tokens per second across the whole team over the last minute,
+  and how many agents produced any, refreshed every 15 s.
+
+`auto-team.sh rate <repo> [seconds] [--watch]` prints the same figures in detail: workers against
+advisors, by provider, input read per second, and a bar per agent. It reads token usage from omp's
+session files, so it is the real rate, not a sum of the live counters (which only show while an agent
+is streaming).
 
 The view runs on its own tmux server. Its keyboard prefix is Ctrl-a, so Ctrl-b still reaches the
 agent's own tmux. Ctrl-b d detaches only that tile, and it reattaches after a few seconds. The button

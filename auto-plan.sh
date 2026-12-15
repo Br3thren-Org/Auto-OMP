@@ -14,6 +14,7 @@
 # If the repo has an auto-team roster (~/.omp/auto-team/<repo>/roster), the planner uses its lanes
 # as the backlog's area names, so lanes and the area cap keep working in the new cycle, and sizes
 # the backlog to the team (about three items per agent, 30 to 100).
+# Areas also come from the repo's area briefs (docs/goals/roles/<area>.md).
 # If the repo has docs/goals/ROADMAP.md, every cycle is planned as the next step along it, so an
 # unattended team keeps heading for the same long-term target instead of choosing afresh each cycle.
 set -euo pipefail
@@ -43,18 +44,22 @@ if [[ -f $roster ]]; then
   fi
   lanes="$(sed -e 's/#.*//' -e '/^[[:space:]]*@/d' "$roster" | awk -F'|' 'NF >= 3 { gsub(/[[:space:]]/, "", $3); n = split($3, a, ","); for (i = 1; i <= n; i++) if (a[i] != "" && a[i] != "*") print a[i] }' | sort -u | paste -sd, -)"
 fi
+# Area briefs (docs/goals/roles/<area>.md, printed to agents when they claim an item) name areas too.
+roles="$(git -C "$repo" ls-tree --name-only main docs/goals/roles/ 2>/dev/null | sed -n 's|^docs/goals/roles/\(.*\)\.md$|\1|p' | grep -v '^README$' | paste -sd, -)" || true
+[[ -n $roles ]] && lanes="$(printf '%s,%s' "$lanes" "$roles" | tr ',' '\n' | grep -v '^$' | sort -u | paste -sd, -)"
 area_rule=""
 [[ -n $lanes ]] && area_rule="
      Use these area names, which are the team's lanes (agents prefer items in their own lanes): $lanes. Add a new area only for work none of them fits."
 
 roadmap_rule=""
-if [[ -f $repo/docs/goals/ROADMAP.md ]]; then
+roadmap="$(git -C "$repo" show main:docs/goals/ROADMAP.md 2>/dev/null || cat "$repo/docs/goals/ROADMAP.md" 2>/dev/null || true)"
+if [[ -n $roadmap ]]; then
   roadmap_rule="
    The project has a roadmap, docs/goals/ROADMAP.md, printed below. Plan this cycle as the next step along it: pick the unfinished roadmap work that matters most now, and keep the roadmap's standards and limits. If every phase of the roadmap is met, choose freely as above.
 
 Roadmap (docs/goals/ROADMAP.md):
 ---
-$(cat "$repo/docs/goals/ROADMAP.md")
+$roadmap
 ---
 "
 fi

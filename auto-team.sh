@@ -13,14 +13,29 @@
 #   auto-team.sh resume <repo>
 #   auto-team.sh budget [N]                     # show or set the total agent budget
 #   auto-team.sh advisors <repo>                # rewrite every agent's advisor config from the roster
+#   auto-team.sh rate   <repo> [seconds] [--watch]  # tokens/s across all agents (default: last 60 s)
 #
 # Roster file: one agent per line, "name | kind | lanes | role description". '#' starts a comment.
 #   kind:  integrator (exactly one) | builder | reviewer (reviews first) | auditor (audits main)
+#          | gatekeeper (lands reviewed fast-lane items on main; see "Fast lane" below)
 #   lanes: comma-separated backlog areas the agent prefers, or * for any
 #   "@area-cap N" limits how many items of one area are built at once (default: no limit).
 #   "@advisor <kind|*> <model>" pairs each agent of that kind with an omp advisor on <model> that
 #   reviews its work every few turns and steers it ("off" disables advisors for that kind).
 #   "@advisor-every N" sets how many turns apart those reviews are (default 3).
+#   "@fast-gate <command>" is the fast lane's gate (default "make test").
+#   "@context-cap N" makes omp compact an agent's context above N tokens (default 150000; 0: omp's own).
+#   "@fresh off" keeps one long session per agent instead of a fresh session per item.
+#
+# Fast lane: items not tagged [stack] or [tester] need no live stack, so once reviewed they land on
+# main straight away (T land: merge, fast gate, move main, mark DONE, push, accept), done by the
+# gatekeeper if the roster has one, else by the integrator. Only [stack]/[tester] items wait for the
+# integrator's slow live batches, which land with T land-batch. Nobody checks out main: the fast
+# lane moves it.
+#
+# Fresh sessions: submit, reviewed, reject, audited and land end the agent's omp session ~20 s later,
+# and its runner starts a new one from the role goal, so every item starts with a small context.
+# T claim prints the item and, if the repo has docs/goals/roles/<area>.md, the brief for its area.
 # A plain number instead of a roster means: an integrator called "tester" plus that many builders.
 #
 # Autopilot (on unless AUTO_TEAM_AUTOPLAN=0): a pilot service watches the team. When the integrator
@@ -30,7 +45,7 @@
 #
 # Commands the agents use (run inside the repo or a worktree):
 #   todo                          list the items you can claim now (yours first)
-#   claim <item> | release <item> | claims
+#   claim <item> | release <item> | claims | mine
 #   submit <item> "<note>"        hand the current branch to the integrator
 #   queue | next | accept <item> | reject <item> "<reason>"     integrator: review queue
 #   review | reviewed <item> "<notes>"     pre-review a queued item on review/<item>
@@ -38,12 +53,16 @@
 #   wait                          block until there is something to do (at most AUTO_TEAM_WAIT s)
 #   heavy <command...>            run a heavy command (make test) in a shared CPU slot
 #   audit | audited               auditors: commits on main since the last audit / mark them audited
+#   land <item>...                gatekeeper/integrator: land reviewed fast-lane items on main
+#   land-batch [<item>...]        integrator: move main to the gated team/batch, mark the items DONE
+#   fresh                         end this session; the runner starts a fresh one from the role goal
 set -euo pipefail
 
 SELF="$(realpath "$0")"
 HERE="$(dirname "$SELF")"
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
+RATE_PY="$HERE/team-rate.py"
 # shellcheck source=agent-budget.sh
 source "$HERE/agent-budget.sh"
 TEAM_HOME="${AUTO_TEAM_HOME:-$HOME/.omp/auto-team}"
@@ -102,6 +121,7 @@ roster_agents() {
   printf '%s' "$rest"
 }
 roster_setting() { sed -n "s/^[[:space:]]*@$2[[:space:]]\{1,\}\([0-9]\{1,\}\).*/\1/p" "$1" | tail -1; }
+roster_value() { sed -n "s/^[[:space:]]*@$2[[:space:]]\{1,\}\(.*[^[:space:]]\)[[:space:]]*$/\1/p" "$1" | tail -1; }
 roster_check() {  # <file>: die unless the roster is valid
   local f="$1" n=0 integ=0 line name kind lanes seen=" "
   [[ -f $f ]] || die "no roster file: $f"
@@ -115,8 +135,8 @@ roster_check() {  # <file>: die unless the roster is valid
     seen+="$name "
     case "$kind" in
       integrator) integ=$((integ + 1)) ;;
-      builder|reviewer|auditor) [[ $name != tester ]] || die "roster: only the integrator may be called 'tester'" ;;
-      *) die "roster: '$name' has unknown kind '$kind' (integrator, builder, reviewer or auditor)" ;;
+      builder|reviewer|auditor|gatekeeper) [[ $name != tester ]] || die "roster: only the integrator may be called 'tester'" ;;
+      *) die "roster: '$name' has unknown kind '$kind' (integrator, builder, reviewer, auditor or gatekeeper)" ;;
     esac
     [[ -z $lanes || $lanes =~ ^[*]$|^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ ]] || die "roster: '$name' has bad lanes '$lanes'"
     n=$((n + 1))
@@ -150,6 +170,12 @@ load_team() {
   fi
   load_roster "$ROSTER"
   AREA_CAP="$(roster_setting "$ROSTER" area-cap)"; AREA_CAP="${AREA_CAP:-0}"
+  FAST_GATE="$(roster_value "$ROSTER" fast-gate)"; FAST_GATE="${FAST_GATE:-make test}"
+  CONTEXT_CAP="$(roster_setting "$ROSTER" context-cap)"; CONTEXT_CAP="${CONTEXT_CAP:-150000}"
+  FRESH="$(roster_value "$ROSTER" fresh)"; FRESH="${FRESH:-on}"
+  GATEKEEPER=""
+  local k; for k in "${!KINDS[@]}"; do [[ ${KINDS[k]} == gatekeeper && -z $GATEKEEPER ]] && GATEKEEPER="${NAMES[k]}"; done
+  return 0
 }
 save_team() {
   printf 'REPO=%q\nROSTER=%q\nAUTOPLAN=%q\nMAX_CYCLES=%q\nCYCLE=%q\n' \
@@ -194,6 +220,71 @@ backlog() {  # <mode> [args...]: run team-backlog.py on the backlog for the call
   [[ -n $ref ]] || return 2
   git show "$ref" | python3 "$BACKLOG_PY" "$1" "$(team_dir)" "$ME" "$MY_LANES" "$(is_integ)" "${AREA_CAP:-0}" "${@:2}"
 }
+# An item's backlog line on main (empty if it isn't in the backlog).
+item_line() { local ref; ref="$(backlog_ref)"; [[ -n $ref ]] && git show "$ref" | grep -m1 -E "^- \[.\] ${1//./\\.}( |$)"; return 0; }
+# "live" for items that need the integrator's live stack ([stack] or [tester]), else "fast".
+item_lane() { local l; l="$(item_line "$1")"; [[ $l == *"[stack]"* || $l == *"[tester]"* ]] && echo live || echo fast; }
+# Worktrees that have main checked out (the fast lane moves main, so nobody may).
+main_checkouts() { git worktree list --porcelain | awk '/^worktree /{w=substr($0, 10)} $0 == "branch refs/heads/main" {print w}'; }
+check_no_main_checkout() {
+  local w; w="$(main_checkouts | head -1)"
+  [[ -z $w ]] || die "main is checked out in $w; switch that checkout to another branch first (the integrator: git switch -C team/batch)"
+}
+# Commit "[x] <item> DONE(<label>)" marks for the items onto main without any checkout.
+# Callers hold the landing lock.
+mark_done() {  # <label> <item>...
+  local label="$1"; shift
+  local ref path old tmp blob idx tree commit it
+  ref="$(backlog_ref)"; [[ -n $ref && $# -gt 0 ]] || return 0
+  path="${ref#main:}"; old="$(git rev-parse main)"; tmp="$(mktemp)"
+  git show "$ref" >"$tmp"
+  for it in "$@"; do sed -i -E "s/^- \[ \] ${it//./\\.}( |$)/- [x] $it DONE($label)\1/" "$tmp"; done
+  if git show "$ref" | cmp -s - "$tmp"; then rm -f "$tmp"; return 0; fi
+  blob="$(git hash-object -w "$tmp")"; rm -f "$tmp"
+  idx="$(mktemp -u)"
+  GIT_INDEX_FILE="$idx" git read-tree main
+  GIT_INDEX_FILE="$idx" git update-index --cacheinfo "100644,$blob,$path"
+  tree="$(GIT_INDEX_FILE="$idx" git write-tree)"; rm -f "$idx"
+  commit="$(git commit-tree "$tree" -p "$old" -m "chore: mark $* DONE")"
+  git update-ref refs/heads/main "$commit" "$old"
+}
+push_main() {
+  git remote get-url origin >/dev/null 2>&1 || return 0
+  timeout 120 git push -q origin main 2>&1 | tail -3 || true
+  [[ $(git rev-parse main) == "$(git rev-parse origin/main 2>/dev/null)" ]] \
+    || echo "auto-team: pushing main failed; it is landed locally and the next landing pushes it"
+}
+accept_item() {  # <item> <verb>: drop the item's claim, queue entry and review lock
+  local t f coder; t="$(team_dir)"
+  f="$(find "$t/ready" -type f -name "*-$1" 2>/dev/null | sort | head -1)"
+  coder="$([[ -n $f ]] && sed -n 's/^coder: //p' "$f")"
+  rm -rf "${t:?}/claims/$1" "${t:?}/reviewing/$1"; [[ -n $f ]] && rm -f "$f"
+  echo "[$(date -Is)] $(me) $2 $1${coder:+ from $coder}" >>"$t/log"
+}
+# End this agent's omp session shortly; its runner (auto-omp.sh) starts a fresh session from the
+# role goal because the run's .started marker is gone.
+fresh_session() {  # [delay]
+  local top run st pid comm=""
+  top="$(git rev-parse --show-toplevel)"; run="$(run_name "$top")"
+  st="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}/$run"
+  [[ -e $st.dir ]] || { echo "(not running under auto-omp: no fresh session)"; return 0; }
+  # The session is the topmost omp process above this shell (omp's helpers are called omp too).
+  local p=$$ top_omp=""
+  while p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"; [[ -n $p && $p -gt 1 ]]; do
+    comm="$(ps -o comm= -p "$p" 2>/dev/null)"; [[ $comm == omp ]] && top_omp="$p"
+  done
+  pid="$top_omp"
+  [[ -n $pid ]] || { echo "(no omp process above this shell: no fresh session)"; return 0; }
+  rm -f "$st.started"
+  setsid bash -c "sleep ${1:-20}; kill -TERM $pid" </dev/null >/dev/null 2>&1 &
+  echo "This session ends in ${1:-20} s; a fresh one starts from your role goal (your claims, branches and inbox carry over). Start nothing new now."
+}
+maybe_fresh() {  # automatic fresh session after finishing an item (never for the integrator)
+  whoami_team
+  [[ $MY_KIND != integrator && $FRESH != off && ${AUTO_TEAM_FRESH:-1} != 0 ]] || return 0
+  fresh_session 20
+}
+
 reviewable() {  # queued items the calling agent could pre-review
   local t; t="$(team_dir)"; local f n=0
   for f in "$t"/ready/*; do
@@ -215,12 +306,27 @@ team_table() {
   done
 }
 
+fast_lane_text() {
+  if [[ -n $GATEKEEPER ]]; then cat <<EOF
+   Items without [stack] or [tester] are the fast lane: the gatekeeper ($GATEKEEPER) lands them on main
+   after the fast gate (\`$FAST_GATE\`), so leave them to it unless it asks you for help.
+EOF
+  else cat <<EOF
+   Fast lane first: items without [stack] or [tester] need no live stack. For the reviewed ones,
+   \`T land <item> [<item>...]\` merges them onto main, runs the fast gate (\`$FAST_GATE\`) once, moves
+   main, marks them DONE, pushes and accepts them, in one step. If it fails it says why: land fewer
+   items to find the one at fault, then reject it with the evidence (or fix main if main is at fault).
+EOF
+  fi
+}
+
 integrator_goal() {
   local repo="$1" n="${#IDS[@]}"
   cat <<EOF
 # ROLE: integrator (1 of $n agents on this repo; roster name: ${NAMES[0]}${ROLES[0]:+ — ${ROLES[0]}})
 
-You work in the main checkout \`$repo\` on branch main. The other $((n - 1)) agents work in git worktrees
+You work in the main checkout \`$repo\`, on branch team/batch: never check out main, because the fast lane
+(below) moves it while you work. The other $((n - 1)) agents work in git worktrees
 named \`$repo-<name>\` on branches \`team/<item>\`. They cannot run containers: you own the container
 stack and every gate that needs it. Team tool: \`$SELF\` (below: \`T\`). Always call it by that full path.
 
@@ -231,10 +337,15 @@ Every time you finish a step, work in this order:
 1. If the main checkout has uncommitted work left by an earlier run, finish it, gate it and commit it.
 2. \`T inbox\`: messages from the other agents (auditors' findings, questions). Turn real findings into
    backlog items or a rejection, answer with \`T tell <agent> "<text>"\` when useful, and ignore noise.
-3. Review queue, in batches (\`T queue\` lists it; \`T next\` shows the oldest note). The live gates are
-   slow, so run them once per batch, not once per item. Batch size: up to about 12 items; when more than
+3. Review queue (\`T queue\` lists it with each item's lane; \`T next\` shows the oldest note).
+$(fast_lane_text)
+   The live lane, items tagged [stack] or [tester], goes in batches: the live gates are slow, so run
+   them once per batch, not once per item. Batch size: up to about 12 items; when more than
    20 are queued, up to about 25, taking \`reviewed-by:\` entries first, so one gate run covers more work.
-   a. \`git switch -C team/batch main\`. For each queued item, oldest first: review it
+   a. If team/batch already holds merged items from an earlier session (\`git log --oneline main..team/batch\`),
+      continue that batch: never recreate it, or its work is lost. Its items are the queued ones whose
+      branches \`git branch --merged team/batch\` lists. Otherwise \`git switch -C team/batch main\`.
+      For each queued item, oldest first: review it
       (\`git log/diff main...<branch>\` and its note), \`git merge --no-ff <branch>\`, where <branch> is the
       entry's \`branch:\` line (resolve conflicts yourself), and run \`make test\`. If the item is wrong or
       \`make test\` fails, undo that merge (\`git reset --hard ORIG_HEAD\`) and \`T reject <item> "<reason>"\`.
@@ -243,11 +354,13 @@ Every time you finish a step, work in this order:
       them, and run \`make test\` once after merging them rather than after each one.
    b. Run the full live gates ONCE on team/batch: build, stack, integration, isolation, and every browser
       or live check the batch's notes ask for.
-   c. If they pass: \`git switch main && git merge --ff-only team/batch\`, record each item's evidence
-      in the progress/backlog files, commit, push, \`T accept <item>\` for each, and delete the merged
-      \`team/<item>\` and \`review/<item>\` branches. main only ever moves forward to gated commits, because
-      the other agents branch from it, and an item's dependants can only be claimed once it is marked DONE
-      on main, so record DONE promptly.
+   c. If they pass: record each item's evidence in the progress file on team/batch and commit, then
+      \`T land-batch <item> <item> ...\` (every item in the batch). It merges any newer main (fast-lane
+      landings, already gated) into team/batch, moves main to it, marks those items DONE, pushes and
+      accepts them. Then delete the merged \`team/<item>\` and \`review/<item>\` branches and run \`T fresh\`:
+      it ends this session and starts a clean one from this goal, so every batch starts small. main only
+      ever moves forward to gated commits, and an item's dependants can only be claimed once it is DONE
+      on main, so land promptly.
    d. If they fail: find the item at fault (rebuild the batch without it, or bisect), reject it with
       the evidence, keep the rest, and run the gates once more.
 4. If nothing is queued, \`T todo\` and claim an item yourself. Items tagged [tester] (and any item that
@@ -262,7 +375,8 @@ Every time you finish a step, work in this order:
 6. If there is nothing to gate, nothing to claim and your inbox is empty, run \`T wait\` (it returns as
    soon as something arrives, or after 5 minutes) and start again from 1.
 
-Only you edit the backlog, progress and blockers files, tag milestones and push. Subagents are disabled:
+Only you edit the backlog, progress and blockers files and tag milestones (\`T land\` and \`T land-batch\`
+mark items DONE for you). Subagents are disabled:
 the plan allows $n agents in total and the team uses all of them. Never stop to ask questions.
 Stop only when the backlog is finished, the queue is empty and the project's Definition of Done is met.
 EOF
@@ -285,6 +399,10 @@ Rules:
 - Don't edit the backlog, progress or blockers files, don't tag, don't commit to main, and push nothing but
   your own branch for a CI item (above). Put evidence and anything the integrator must verify live in
   your submit note.
+- One item per session: \`T submit\`, \`T reviewed\`, \`T reject\` and \`T audited\` end this session about
+  20 s later and start a fresh one from this goal, so send any \`T tell\` before running them. Your
+  claims, branches, worktree and inbox carry over.
+- Never check out main (\`git switch main\`): branch from it (\`git switch -c team/<item> main\`) instead.
 - Subagents are disabled. Never stop to ask questions.
 EOF
 }
@@ -295,7 +413,8 @@ claim_steps() {  # the claim-and-build steps, numbered from $1
 $a. \`T todo\` lists the items you can claim now: open, unclaimed, every \`needs:\` item DONE on main, and
    its area not at the team's cap, highest priority first and your lanes first. Claim the first one in
    your lanes (\`T claim <item>\`); take one from another lane only when yours has none. \`T claim\`
-   refuses [tester] items, items whose needs aren't DONE and areas at the cap: pick another.
+   refuses [tester] items, items whose needs aren't DONE and areas at the cap: pick another. It prints
+   the item and, when the repo has one, the brief for its area: work the item as that specialist.
    Items tagged [stack] are yours too: write the code, unit tests and any live/integration/e2e tests
    without running containers, and in the submit note give the integrator the exact live commands to run
    and what they must show. The integrator runs them in its batch gate.
@@ -324,8 +443,10 @@ worker_goal() {  # <repo> <index into the roster arrays>
 # ROLE: $id — $kind (one of ${#IDS[@]} agents on this repo)
 
 ${ROLES[i]:+Your job: ${ROLES[i]}.
-}Your lanes (backlog areas): $lanes. Work mainly in your lanes' modules; use other modules through
-their API contracts and the repo map rather than reading them wholesale.
+}$(if [[ ${LANES[i]} == '*' ]]; then echo "You are a generalist: you take the highest-priority item in any area, and the brief \`T claim\` prints
+for its area tells you how to work it. Use other modules through their API contracts and the repo map
+rather than reading them wholesale."; else echo "Your lanes (backlog areas): $lanes. Work mainly in your lanes' modules; use other modules through
+their API contracts and the repo map rather than reading them wholesale."; fi)
 
 You work in the git worktree \`$dir\`. The integrator (${NAMES[0]}) works in \`$repo\` (branch main),
 owns the container stack, merges your branches and runs the live gates. Team tool: \`$SELF\`
@@ -339,6 +460,8 @@ $(worker_rules)
 
 Loop:
 1. \`T inbox\`: if an item was rejected, fix it on its branch first and resubmit it; act on other messages.
+   Then \`T mine\`: a claim of yours that isn't queued is unfinished work from an earlier session; switch
+   to its branch \`team/<item>\` and finish it before claiming anything new.
 EOF
   case "$kind" in
     builder)
@@ -358,6 +481,24 @@ EOF
    soon as something turns up, or after 5 minutes) and go back to step 1.
 Reviewing comes first: other agents' work waits on you. Never review your own items.
 Stop only when \`T todo\` says the backlog is finished, \`T review\` finds nothing and your inbox is empty.
+EOF
+      ;;
+    gatekeeper)
+      cat <<EOF
+2. \`T queue\` lists the queue with each item's lane. Take the [fast] items marked reviewed, oldest first,
+   up to about 6 at a time, and run \`T land <item> [<item>...]\`. It merges them onto main in your
+   worktree, runs the fast gate (\`$FAST_GATE\`) once in a CPU slot, moves main forward, marks them DONE,
+   pushes and accepts them. If it fails it prints why:
+   - a merge conflict: \`T reject <item> "conflicts with main; rebase onto main and resubmit"\`;
+   - the gate failed with several items: land them in smaller groups to find the one at fault;
+   - one item breaks the gate: \`T reject <item> "<the exact failing test and output>"\`;
+   - the failure is on main itself, or flaky: rerun once; if it persists, \`T tell ${NAMES[0]}\` the evidence.
+   Never land a [live] item: those need the integrator's live stack.
+3. If no [fast] item is reviewed yet, review the oldest one yourself (\`T review\`, then \`T reviewed\`), so
+   the lane keeps moving.
+4. Otherwise run \`T wait\` and go back to step 1.
+You keep main moving and green: never build backlog items, and change an item's code only for a small
+review fix. Stop only when \`T todo\` says the backlog is finished and the queue has no [fast] items.
 EOF
       ;;
     auditor)
@@ -405,6 +546,15 @@ runs every gate before it accepts, merges, keeps main green, pushes, and answers
 - building backlog items itself that builders could take, or editing a builder's branch for them;
 - rejecting without a concrete, actionable reason;
 - leaving main broken, or tagging and pushing without the gates passing.
+EOF
+    ;;
+    gatekeeper) cat <<'EOF'
+This agent is the gatekeeper. It lands reviewed fast-lane items on main with T land, which runs the
+fast gate, and rejects items that conflict or fail it. Flag:
+- landing an item tagged [stack] or [tester] (those need the integrator's live stack);
+- rerunning a failing gate over and over instead of narrowing it down and rejecting with evidence;
+- rewriting items' code beyond small review fixes, or building backlog items itself;
+- reviewed fast items sitting in the queue while it does something else.
 EOF
     ;;
     reviewer) cat <<'EOF'
@@ -494,7 +644,14 @@ write_all_advisors() {  # <repo>: needs load_team
 }
 
 start_worker() {  # <dir> <goal file>
-  AUTO_OMP_AGENTS=1 AUTO_OMP_CONFIG="$TEAM_HOME/no-subagents.yml" "$AUTO_OMP" start "$1" "@$2" 2>&1 | grep "^Started" || true
+  AUTO_OMP_AGENTS=1 AUTO_OMP_CONFIG="$TEAM_HOME/$(basename "$REPO")/omp.yml" "$AUTO_OMP" start "$1" "@$2" 2>&1 | grep "^Started" || true
+}
+
+# omp keeps each project's sessions in ~/.omp/agent/sessions/-<path under $HOME with / as ->.
+session_dir() { local p="${1#"$HOME"/}"; echo "${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/sessions/-${p//\//-}"; }
+rate_args() {  # <repo>: needs load_team
+  local i; printf '%s\n' "${NAMES[0]}=$(session_dir "$1")"
+  for ((i = 1; i < ${#IDS[@]}; i++)); do printf '%s\n' "${NAMES[i]}=$(session_dir "$(agent_dir "$1" "${IDS[i]}")")"; done
 }
 
 view_name() { echo "auto-team-view-$(safe "$(basename "$1")")"; }
@@ -543,7 +700,10 @@ case "$cmd" in
     fi
     check_budget "$n" || die "not enough agent budget for a team of $n (see '$0 budget')"
 
-    printf 'task:\n  maxRecursionDepth: 0\n' >"$TEAM_HOME/no-subagents.yml"
+    # omp settings for every agent: no subagents, and compact the context above the cap.
+    { printf 'task:\n  maxRecursionDepth: 0\n'
+      (( CONTEXT_CAP > 0 )) && printf 'compaction:\n  thresholdTokens: %s\n' "$CONTEXT_CAP"
+    } >"$TEAM_HOME/$name/omp.yml"
     t="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)/auto-team"
     mkdir -p "$t/claims" "$t/ready"
     for ((i = 1; i < n; i++)); do
@@ -701,7 +861,8 @@ case "$cmd" in
     done
     # Clickable controls: a top bar with "Show all agents" and "Close view", then one button per agent.
     base="#[bg=colour236 fg=colour250]"
-    top="#[align=left]${base} $(basename "$REPO"): $n agents   #{?window_zoomed_flag,#[range=user|grid]#[bg=colour28 fg=colour231 bold]  ◀ Show all agents  #[norange]${base}   #{pane_title} — click inside it to type to it,Click an agent to enlarge it}#[align=right]#[range=user|close]#[bg=colour88 fg=colour231]  ✕ Close view  #[norange]${base}"
+    rate_cmd="$(printf '%q ' "$SELF" rate "$REPO" --short)"
+    top="#[align=left]${base} $(basename "$REPO"): $n agents   #[fg=colour220]#($rate_cmd)${base}   #{?window_zoomed_flag,#[range=user|grid]#[bg=colour28 fg=colour231 bold]  ◀ Show all agents  #[norange]${base}   #{pane_title} — click inside it to type to it,Click an agent to enlarge it}#[align=right]#[range=user|close]#[bg=colour88 fg=colour231]  ✕ Close view  #[norange]${base}"
     btn_lines=(); cur=""; w=0
     for ((i = 0; i < n; i++)); do
       label=" ${NAMES[i]} "; len=$(( ${#label} + 1 ))
@@ -714,7 +875,7 @@ case "$cmd" in
     tmux -L "$v" set -g prefix C-a \; set -g mouse on \; set -g status "$(( 1 + ${#btn_lines[@]} ))" \
       \; set -g status-position top \; set -g status-style "bg=colour236 fg=colour250" \
       \; set -g pane-border-status top \; set -g pane-border-format ' #{pane_title} ' \
-      \; set -g pane-active-border-style fg=green \; set -g allow-set-title off
+      \; set -g pane-active-border-style fg=green \; set -g allow-set-title off \; set -g status-interval 15
     tmux -L "$v" set -g 'status-format[0]' "$top"
     for j in "${!btn_lines[@]}"; do tmux -L "$v" set -g "status-format[$((j + 1))]" "#[align=left]${base} ${btn_lines[j]}"; done
     # Click a tile in the grid: enlarge it. Click inside an enlarged agent: the click goes to the agent.
@@ -742,6 +903,23 @@ case "$cmd" in
       if [[ $who == "${IDS[i]}" || $who == "${NAMES[i]}" ]]; then exec "$AUTO_OMP" attach "$(agent_dir "$REPO" "${IDS[i]}")"; fi
     done
     die "no agent '$who' in this team (agents: ${NAMES[*]})"
+    ;;
+  rate)
+    [[ $# -ge 1 ]] || die "usage: $0 rate <repo> [seconds] [--watch | --short]"
+    repo="$(repo_root "$1")"; shift; load_team "$repo"
+    win=60; mode=""
+    for a in "$@"; do
+      case "$a" in
+        --watch|--short) mode="$a" ;;
+        *) [[ $a =~ ^[0-9]+$ ]] || die "seconds must be a number"; win="$a" ;;
+      esac
+    done
+    mapfile -t ra < <(rate_args "$repo")
+    if [[ $mode == --short ]]; then exec python3 "$RATE_PY" --short --window "$win" "${ra[@]}"; fi
+    if [[ $mode == --watch ]]; then
+      while :; do clear; python3 "$RATE_PY" --window "$win" "${ra[@]}"; echo; echo "(every 10 s; Ctrl-C to quit)"; sleep 10; done
+    fi
+    exec python3 "$RATE_PY" --window "$win" "${ra[@]}"
     ;;
   advisors)
     [[ $# -ge 1 ]] || die "usage: $0 advisors <repo>"
@@ -780,9 +958,107 @@ case "$cmd" in
         cur="$(git symbolic-ref --short HEAD 2>/dev/null || echo detached)"
         [[ $cur == "team/$1" ]] || echo "Next: git switch -c team/$1 main   (you are on $cur; never reuse another item's branch)"
       fi
+      line="$(item_line "$1")"
+      [[ -n $line ]] && printf '\nThe item (lane: %s):\n%s\n' "$(item_lane "$1")" "$line"
+      brief="docs/goals/roles/${area:--}.md"
+      if git cat-file -e "main:$brief" 2>/dev/null; then
+        printf '\n--- How to work a %s item (%s) ---\n' "$area" "$brief"; git show "main:$brief"
+      fi
     else
       die "$1 is already claimed by $(cat "$t/claims/$1/owner" 2>/dev/null || echo someone); pick another item (T todo)"
     fi
+    ;;
+  mine)
+    t="$(team_dir)"; who="$(me)"; found=0
+    for d in "$t"/claims/*/; do
+      [[ -d $d && $(cat "$d/owner" 2>/dev/null) == "$who" ]] || continue
+      found=1; item="$(basename "$d")"
+      if [[ -n $(find "$t/ready" -type f -name "*-$item" 2>/dev/null | head -1) ]]; then st="queued (nothing to do unless it is rejected)"
+      else st="IN PROGRESS: finish it on branch team/$item"; fi
+      printf '%-12s %s\n' "$item" "$st"
+    done
+    [[ $found == 1 ]] || echo "(no claims: T todo)"
+    ;;
+  fresh)
+    fresh_session "${1:-5}"
+    ;;
+  land)
+    [[ $# -ge 1 ]] || die "usage: $0 land <item> [<item>...]"
+    t="$(team_dir)"; whoami_team
+    [[ $MY_KIND == gatekeeper || $MY_KIND == integrator ]] || die "only the gatekeeper or the integrator lands items"
+    cd "$(git rev-parse --show-toplevel)"
+    [[ -z $(git status --porcelain --untracked-files=no) ]] || die "commit or stash the changes in this checkout first"
+    declare -A BR=()
+    keep=()
+    for item in "$@"; do
+      valid_item "$item"
+      f="$(find "$t/ready" -type f -name "*-$item" 2>/dev/null | sort | head -1)"
+      [[ -n $f ]] || die "$item is not in the queue (T queue)"
+      grep -q '^reviewed-by:' "$f" || die "$item hasn't been reviewed yet: review it first (T review) or pick reviewed items"
+      [[ $(item_lane "$item") == fast ]] || die "$item is tagged [stack] or [tester]: it goes through the integrator's live batch"
+      BR[$item]="$(sed -n 's/^branch: //p' "$f")"
+      if git rev-parse -q --verify team/batch >/dev/null && ! git merge-base --is-ancestor team/batch main \
+         && git merge-base --is-ancestor "${BR[$item]}" team/batch 2>/dev/null; then
+        echo "skipping $item: it is already merged into the integrator's team/batch, which lands it"
+      else keep+=("$item"); fi
+    done
+    (( ${#keep[@]} > 0 )) || exit 0
+    set -- "${keep[@]}"
+    check_no_main_checkout
+    exec {lk}>"$t/.land.lock"
+    flock -n "$lk" || { echo "waiting for the landing lock (another landing is in progress)..."; flock "$lk"; }
+    base="$(git rev-parse main)"
+    back="$(git symbolic-ref -q --short HEAD || git rev-parse HEAD)"
+    git switch -q --detach "$base"
+    for item in "$@"; do
+      if ! git merge -q --no-ff --no-edit -m "merge $item (fast lane)" "${BR[$item]}" >/dev/null 2>&1; then
+        git merge --abort 2>/dev/null || true; git switch -q --detach "$back" 2>/dev/null || git switch -q "$back" 2>/dev/null || true
+        die "${BR[$item]} ($item) conflicts with main$( (( $# > 1 )) && echo " plus the items merged before it"). Land it alone; if it still conflicts: T reject $item \"conflicts with main at $(git rev-parse --short "$base"); rebase onto main and resubmit\""
+      fi
+    done
+    log="$t/land-$(date +%s).log"
+    echo "merged $* onto main ($(git rev-parse --short "$base")); running the fast gate: $FAST_GATE"
+    if ! "$SELF" heavy bash -c "$FAST_GATE" >"$log" 2>&1; then
+      tail -n 40 "$log"
+      git switch -q --detach "$base"
+      die "the fast gate failed (full log: $log). $( (( $# > 1 )) && echo "Land fewer items to find the one at fault. ")If an item is at fault: T reject <item> \"<the failure>\"; if main or a flake is: rerun, then tell ${NAMES[0]}."
+    fi
+    [[ $(git rev-parse main) == "$base" ]] || die "main moved during the landing although the lock was held; run T land again"
+    git update-ref refs/heads/main HEAD "$base"
+    mark_done "$(git rev-parse --short HEAD)" "$@"
+    push_main
+    for item in "$@"; do accept_item "$item" landed; git branch -D "team/$item" "review/$item" >/dev/null 2>&1 || true; done
+    git switch -q --detach main
+    exec {lk}>&-
+    echo "landed $* on main ($(git rev-parse --short main)); gate log: $log"
+    maybe_fresh
+    ;;
+  land-batch)
+    t="$(team_dir)"; whoami_team
+    [[ $MY_KIND == integrator ]] || die "land-batch is for the integrator; the gatekeeper uses T land"
+    cd "$(git rev-parse --show-toplevel)"
+    branch="$(git symbolic-ref -q --short HEAD)" || die "not on a branch: land from team/batch"
+    [[ $branch != main ]] || die "you are on main: git switch -C team/batch, then T land-batch (never check out main)"
+    [[ -z $(git status --porcelain --untracked-files=no) ]] || die "commit your changes first"
+    for item in "$@"; do valid_item "$item"; done
+    exec {lk}>"$t/.land.lock"
+    flock -n "$lk" || { echo "waiting for the fast lane to finish its current landing..."; flock "$lk"; }
+    check_no_main_checkout
+    if ! git merge-base --is-ancestor main HEAD; then
+      n="$(git rev-list --count HEAD..main)"
+      if ! git merge -q --no-edit -m "merge main into $branch" main >/dev/null 2>&1; then
+        git merge --abort 2>/dev/null || true
+        die "main gained $n commit(s) that conflict with $branch: git merge main, resolve, make test, then T land-batch again"
+      fi
+      echo "merged $n new commit(s) from main into $branch (fast-lane landings, already gated)"
+    fi
+    old="$(git rev-parse main)"
+    git update-ref refs/heads/main HEAD "$old"
+    mark_done "$(git rev-parse --short HEAD)" "$@"
+    push_main
+    for item in "$@"; do accept_item "$item" accepted; done
+    exec {lk}>&-
+    echo "main is now $(git rev-parse --short main)${*:+ with $* DONE}. Delete the merged branches, then T fresh."
     ;;
   release)
     [[ $# -ge 1 ]] || die "usage: $0 release <item>"
@@ -807,12 +1083,14 @@ case "$cmd" in
     find "$t/ready" -type f -name "*-$1" -delete  # a resubmission replaces the earlier entry
     printf 'item: %s\ncoder: %s\nbranch: %s\ncommit: %s\n\n%s\n' "$1" "$who" "$branch" "$(git rev-parse --short HEAD)" "$2" >"$f"
     echo "[$(date -Is)] $who submitted $1 ($branch)" >>"$t/log"
-    echo "submitted $1 on $branch; carry on with your next item"
+    echo "submitted $1 on $branch"
+    maybe_fresh
     ;;
   queue)
     t="$(team_dir)"; found=0
     for f in "$t"/ready/*; do
       [[ -e $f ]] || continue; found=1
+      printf '[%s] ' "$(item_lane "$(sed -n 's/^item: //p' "$f")")"
       sed -n '1,4p' "$f" | tr '\n' ' '
       r="$(sed -n 's/^reviewed-by: //p' "$f")"; [[ -n $r ]] && printf '[reviewed by %s]' "$r"
       [[ -z $r && -d $t/reviewing/$(sed -n 's/^item: //p' "$f") ]] && printf '[being reviewed]'
@@ -841,6 +1119,8 @@ case "$cmd" in
     fi
     rm -f "$f"; rm -rf "${t:?}/reviewing/$1"
     echo "$1 ${cmd}ed"
+    [[ $cmd == reject ]] && maybe_fresh
+    true
     ;;
   review)
     t="$(team_dir)"; who="$(me)"
@@ -883,7 +1163,8 @@ EOF
     printf '\nreviewed-by: %s\n%s\n' "$who" "$2" >>"$f"
     rm -rf "${t:?}/reviewing/$1"
     echo "[$(date -Is)] $who reviewed $1" >>"$t/log"
-    echo "$1 marked reviewed on review/$1; go back to step 1 of your loop"
+    echo "$1 marked reviewed on review/$1"
+    maybe_fresh
     ;;
   inbox)
     t="$(team_dir)"; f="$t/inbox-$(me).md"
@@ -904,8 +1185,17 @@ EOF
     limit="${AUTO_TEAM_WAIT:-300}"; end=$((SECONDS + limit))
     while :; do
       [[ -s $t/inbox-$ME.md ]] && { echo "you have messages: T inbox"; exit 0; }
-      if [[ $MY_KIND == integrator ]]; then
-        [[ -n $(find "$t/ready" -type f 2>/dev/null | head -1) ]] && { echo "items are waiting in the queue: T queue"; exit 0; }
+      if [[ $MY_KIND == integrator || $MY_KIND == gatekeeper ]]; then
+        for f in "$t"/ready/*; do
+          [[ -e $f ]] || continue
+          lane="$(item_lane "$(sed -n 's/^item: //p' "$f")")"
+          if [[ $MY_KIND == integrator ]]; then
+            [[ $lane == live || -z $GATEKEEPER ]] && { echo "items are waiting in the queue: T queue"; exit 0; }
+          elif [[ $lane == fast ]] && grep -q '^reviewed-by:' "$f"; then
+            echo "reviewed fast-lane items are waiting: T queue, then T land"; exit 0
+          fi
+        done
+        [[ $MY_KIND == gatekeeper ]] && (( $(reviewable) > 0 )) && { echo "an item is waiting for review: T review"; exit 0; }
       else
         (( $(reviewable) > 0 )) && { echo "an item is waiting for review: T review"; exit 0; }
       fi
@@ -943,6 +1233,7 @@ EOF
     ;;
   audited)
     t="$(team_dir)"; git rev-parse main >"$t/audit-$(me).sha"; echo "audited up to $(git rev-parse --short main)"
+    maybe_fresh
     ;;
   help|*)
     awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"
