@@ -654,6 +654,43 @@ rate_args() {  # <repo>: needs load_team
   for ((i = 1; i < ${#IDS[@]}; i++)); do printf '%s\n' "${NAMES[i]}=$(session_dir "$(agent_dir "$1" "${IDS[i]}")")"; done
 }
 
+# What every agent is doing, as "index|state|label" lines (needs load_team). State is build, review,
+# gate (the integrator has a batch), wait, busy or off; the label is the item plus omp's own one-line
+# activity summary (the "⎋ ..." line it shows while working).
+agent_doing() {  # <repo>
+  local repo="$1" t d o item i id run st label act n
+  t="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)/auto-team"
+  local -A building=() reviewing=()
+  for d in "$t"/claims/*/; do
+    [[ -d $d ]] || continue
+    item="$(basename "$d")"; o="$(cat "$d/owner" 2>/dev/null)"
+    [[ -n $(find "$t/ready" -type f -name "*-$item" 2>/dev/null | head -1) ]] && continue  # queued, not in progress
+    building[$o]="$item"
+  done
+  for d in "$t"/reviewing/*/; do
+    [[ -d $d ]] || continue
+    o="$(cat "$d/owner" 2>/dev/null)"; reviewing[$o]="$(basename "$d")"
+  done
+  for i in "${!IDS[@]}"; do
+    id="${IDS[i]}"; run="$(run_name "$(agent_dir "$repo" "$id")")"
+    if ! tmux -L "auto-$run" has-session -t "$run" 2>/dev/null; then echo "$i|off|stopped"; continue; fi
+    act="$(tmux -L "auto-$run" capture-pane -p -t "$run" 2>/dev/null | grep '⎋' | tail -1 \
+      | sed -e 's/.*⎋[[:space:]]*//' -e 's/[[:space:]]*⚡.*//' -e 's/[[:space:]]*$//' -e 's/#/♯/g' -e 's/|/¦/g')"
+    label=""
+    if [[ -n ${reviewing[$id]:-} ]]; then st=review; label="reviewing ${reviewing[$id]}"
+    elif [[ -n ${building[$id]:-} ]]; then st=build; label="${building[$id]}"
+    elif [[ $id == tester ]] && n="$(git -C "$repo" log --merges --oneline main..team/batch 2>/dev/null | wc -l)" && (( n > 0 )); then
+      st=gate; label="batch of $n"
+    elif [[ ${act,,} == *wait* ]]; then st=wait; label="waiting"; act=""
+    else st=busy; fi
+    [[ -n $act ]] && label="${label:+$label · }$act"
+    printf '%s|%s|%s\n' "$i" "$st" "${label:0:70}"
+  done
+}
+state_colour() {
+  case "$1" in build) echo colour25 ;; review) echo colour91 ;; gate) echo colour130 ;; wait) echo colour240 ;; off) echo colour88 ;; *) echo colour31 ;; esac
+}
+
 view_name() { echo "auto-team-view-$(safe "$(basename "$1")")"; }
 
 cmd="${1:-}"; shift || true
@@ -823,10 +860,12 @@ case "$cmd" in
     load_team "$(repo_root "$1")"
     echo "agents in use: $(live_runs | awk '{s+=$1} END {print s+0}') of $AGENT_BUDGET   team size: ${#IDS[@]}"
     echo "autopilot: $( if [[ ${AUTOPLAN:-1} == 1 ]]; then systemctl --user is-active "$(pilot_unit "$(basename "$REPO")")" || true; else echo off; fi)   cycle: ${CYCLE:-0}$( (( ${MAX_CYCLES:-0} > 0 )) && echo " of $MAX_CYCLES")"
+    declare -A DOING=()
+    while IFS='|' read -r i st label; do DOING[$i]="$label"; done < <(agent_doing "$REPO")
     for ((i = 0; i < ${#IDS[@]}; i++)); do
       d="$(agent_dir "$REPO" "${IDS[i]}")"; n="$(run_name "$d")"
       if tmux -L "auto-$n" has-session -t "$n" 2>/dev/null; then up=running; else up=stopped; fi
-      printf '  %-16s %-10s %-8s goal: %s\n' "${NAMES[i]}" "${KINDS[i]}" "$up" "$("$AUTO_OMP" goal-state "$d")"
+      printf '  %-12s %-10s %-8s %-7s %s\n' "${NAMES[i]}" "${KINDS[i]}" "$up" "$("$AUTO_OMP" goal-state "$d")" "${DOING[$i]:-}"
     done
     tail -n 3 "$TEAM_HOME/$(basename "$REPO")/pilot.log" 2>/dev/null | sed 's/^/  pilot: /' || true
     cd "$REPO"
@@ -867,14 +906,14 @@ case "$cmd" in
     for ((i = 0; i < n; i++)); do
       label=" ${NAMES[i]} "; len=$(( ${#label} + 1 ))
       if (( w > 0 && w + len > cols - 2 )); then btn_lines+=("$cur"); cur=""; w=0; fi
-      cur+="#[range=user|p$i]#{?#{&&:#{window_zoomed_flag},#{==:#{pane_index},$i}},#[bg=colour28 fg=colour231 bold],#[bg=colour240 fg=colour231]}$label#[norange]${base} "
+      cur+="#[range=user|p$i]#{?#{&&:#{window_zoomed_flag},#{==:#{pane_index},$i}},#[bg=colour28 fg=colour231 bold],#[bg=#{?#{@st$i},#{@st$i},colour240} fg=colour231]}$label#[norange]${base} "
       w=$((w + len))
     done
     [[ -n $cur ]] && btn_lines+=("$cur")
     (( ${#btn_lines[@]} <= 4 )) || btn_lines=("${btn_lines[@]:0:4}")
     tmux -L "$v" set -g prefix C-a \; set -g mouse on \; set -g status "$(( 1 + ${#btn_lines[@]} ))" \
       \; set -g status-position top \; set -g status-style "bg=colour236 fg=colour250" \
-      \; set -g pane-border-status top \; set -g pane-border-format ' #{pane_title} ' \
+      \; set -g pane-border-status top \; set -g pane-border-format ' #[bold]#{pane_title}#[nobold] #[fg=#{?#{@col},#{@col},colour250}]#{@doing}#[default] ' \
       \; set -g pane-active-border-style fg=green \; set -g allow-set-title off \; set -g status-interval 15
     tmux -L "$v" set -g 'status-format[0]' "$top"
     for j in "${!btn_lines[@]}"; do tmux -L "$v" set -g "status-format[$((j + 1))]" "#[align=left]${base} ${btn_lines[j]}"; done
@@ -882,7 +921,24 @@ case "$cmd" in
     tmux -L "$v" bind -n MouseDown1Pane if -F '#{window_zoomed_flag}' 'select-pane -t = ; send-keys -M' 'select-pane -t = ; resize-pane -Z'
     tmux -L "$v" bind -n MouseDown1Status run-shell "$(printf '%q' "$SELF") __viewclick $(printf '%q' "$v") '#{mouse_status_range}' '#{client_name}'"
     tmux -L "$v" select-pane -t view:0.0
+    # Keep the tile titles, button colours and the agents' window names current while the view exists.
+    tmux -L "$v" run-shell -b "$(printf '%q ' "$SELF" __names "$REPO" "$v") >/dev/null 2>&1"
     exec tmux -L "$v" attach -t view
+    ;;
+  __names)  # <repo> <view server>: label every tile and agent window with what the agent is doing
+    repo="$1"; v="$2"; load_team "$repo"
+    declare -A LAST=()
+    while tmux -L "$v" has-session -t view 2>/dev/null; do
+      while IFS='|' read -r i st label; do
+        c="$(state_colour "$st")"
+        [[ ${LAST[$i]:-} == "$st|$label" ]] && continue
+        LAST[$i]="$st|$label"
+        tmux -L "$v" set -p -t "view:0.$i" @doing "$label" \; set -p -t "view:0.$i" @col "$c" \; set -g "@st$i" "$c" 2>/dev/null || true
+        run="$(run_name "$(agent_dir "$repo" "${IDS[i]}")")"
+        tmux -L "auto-$run" rename-window -t "$run" "${NAMES[i]}${label:+: ${label:0:40}}" 2>/dev/null || true
+      done < <(agent_doing "$repo")
+      sleep 10
+    done
     ;;
   __viewclick)  # a click on the view's status bar: <view server> <range> <client>
     v="$1"; r="${2:-}"; c="${3:-}"
