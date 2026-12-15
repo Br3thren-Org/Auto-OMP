@@ -286,11 +286,12 @@ normal on a 1M-token model, every turn re-reads them, and old history causes dri
 `view` opens every agent in one window, and everything in it works with the mouse:
 
 - **The grid:** every agent is a tile. Its top border shows the agent's name and what it is doing,
-  updated every 10 s: the item it is building or reviewing (or the integrator's batch), followed by
+  updated every 3 s: the item it is building or reviewing (or the integrator's batch), followed by
   omp's own one-line summary of its current step, or "waiting". Each tile is a live view of that
   agent's session, whose tmux window is renamed the same way, so `attach` shows it too.
-- **Agent buttons are coloured by state:** blue building, purple reviewing, orange gating a batch,
-  teal busy with something else, grey waiting, red stopped. `status` prints the same activity column.
+- **Agent buttons are coloured by state:** pink while one of its advisors is waiting on the advisor
+  model (the label starts with 👁), blue building, purple reviewing, orange gating a batch, teal busy
+  with something else, grey waiting, red stopped. `status` prints the same activity column.
 - **Click a tile** to enlarge it to the full window. Clicks and typing then go to that agent.
 - **◀ Show all agents** (top bar, green) shrinks it back to the grid.
 - **Agent buttons** (the rows under the top bar) enlarge any agent directly, including while another

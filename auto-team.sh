@@ -654,8 +654,25 @@ rate_args() {  # <repo>: needs load_team
   for ((i = 1; i < ${#IDS[@]}; i++)); do printf '%s\n' "${NAMES[i]}=$(session_dir "$(agent_dir "$1" "${IDS[i]}")")"; done
 }
 
+# Is one of the agent's advisors (WATCHDOG.yml: the guide or steerer, on the advisor model) waiting
+# for its model right now? omp appends a review's transcript to the advisor's own session file
+# (__advisor.<name>.jsonl) before the call and the model's answer after it, so a fresh file whose
+# last entry isn't a finished answer means a call is in flight.
+advisor_busy() {  # <agent dir>
+  local main f last
+  main="$(ls -t "$(session_dir "$1")"/*.jsonl 2>/dev/null | head -1)"; [[ -n $main ]] || return 1
+  for f in "${main%.jsonl}"/__advisor.*.jsonl; do
+    [[ -f $f && -n $(find "$f" -mmin -2 2>/dev/null) ]] || continue
+    last="$(tail -n 1 "$f" 2>/dev/null)"
+    [[ $last == *'"role":"assistant"'* && $last != *'"stopReason":"toolUse"'* ]] && continue
+    return 0
+  done
+  return 1
+}
+
 # What every agent is doing, as "index|state|label" lines (needs load_team). State is build, review,
-# gate (the integrator has a batch), wait, busy or off; the label is the item plus omp's own one-line
+# gate (the integrator has a batch), wait, busy, advise (an advisor call to its model is in flight)
+# or off; the label is the item plus omp's own one-line
 # activity summary (the "⎋ ..." line it shows while working).
 agent_doing() {  # <repo>
   local repo="$1" t d o item i id run st label act n
@@ -684,11 +701,12 @@ agent_doing() {  # <repo>
     elif [[ ${act,,} == *wait* ]]; then st=wait; label="waiting"; act=""
     else st=busy; fi
     [[ -n $act ]] && label="${label:+$label · }$act"
+    if advisor_busy "$(agent_dir "$repo" "$id")"; then st=advise; label="👁 advisor · $label"; fi
     printf '%s|%s|%s\n' "$i" "$st" "${label:0:70}"
   done
 }
 state_colour() {
-  case "$1" in build) echo colour25 ;; review) echo colour91 ;; gate) echo colour130 ;; wait) echo colour240 ;; off) echo colour88 ;; *) echo colour31 ;; esac
+  case "$1" in advise) echo colour163 ;; build) echo colour25 ;; review) echo colour91 ;; gate) echo colour130 ;; wait) echo colour240 ;; off) echo colour88 ;; *) echo colour31 ;; esac
 }
 
 view_name() { echo "auto-team-view-$(safe "$(basename "$1")")"; }
@@ -937,7 +955,7 @@ case "$cmd" in
         run="$(run_name "$(agent_dir "$repo" "${IDS[i]}")")"
         tmux -L "auto-$run" rename-window -t "$run" "${NAMES[i]}${label:+: ${label:0:40}}" 2>/dev/null || true
       done < <(agent_doing "$repo")
-      sleep 10
+      sleep 3
     done
     ;;
   __viewclick)  # a click on the view's status bar: <view server> <range> <client>
