@@ -12,7 +12,10 @@
 #   claude: claude -p in the auto-claude profile with AUTO_PLAN_CLAUDE_MODEL (default "sonnet")
 #
 # If the repo has an auto-team roster (~/.omp/auto-team/<repo>/roster), the planner uses its lanes
-# as the backlog's area names, so lanes and the area cap keep working in the new cycle.
+# as the backlog's area names, so lanes and the area cap keep working in the new cycle, and sizes
+# the backlog to the team (about three items per agent, 30 to 100).
+# If the repo has docs/goals/ROADMAP.md, every cycle is planned as the next step along it, so an
+# unattended team keeps heading for the same long-term target instead of choosing afresh each cycle.
 set -euo pipefail
 
 die() { echo "auto-plan: $*" >&2; exit 1; }
@@ -31,13 +34,30 @@ rel="docs/goals/cycle-$n"; dir="$repo/$rel"
 
 # The team's lanes, if it has a roster: the backlog's areas should use these names.
 roster="${AUTO_TEAM_HOME:-$HOME/.omp/auto-team}/$(basename "$repo")/roster"
-lanes=""
+lanes=""; min_items=30; max_items=60
 if [[ -f $roster ]]; then
+  agents="$(sed -e 's/#.*//' -e '/^[[:space:]]*@/d' "$roster" | grep -c '|' || true)"
+  if (( agents > 8 )); then
+    max_items=$(( agents * 3 )); (( max_items > 100 )) && max_items=100
+    min_items=$(( max_items * 2 / 3 ))
+  fi
   lanes="$(sed -e 's/#.*//' -e '/^[[:space:]]*@/d' "$roster" | awk -F'|' 'NF >= 3 { gsub(/[[:space:]]/, "", $3); n = split($3, a, ","); for (i = 1; i <= n; i++) if (a[i] != "" && a[i] != "*") print a[i] }' | sort -u | paste -sd, -)"
 fi
 area_rule=""
 [[ -n $lanes ]] && area_rule="
      Use these area names, which are the team's lanes (agents prefer items in their own lanes): $lanes. Add a new area only for work none of them fits."
+
+roadmap_rule=""
+if [[ -f $repo/docs/goals/ROADMAP.md ]]; then
+  roadmap_rule="
+   The project has a roadmap, docs/goals/ROADMAP.md, printed below. Plan this cycle as the next step along it: pick the unfinished roadmap work that matters most now, and keep the roadmap's standards and limits. If every phase of the roadmap is met, choose freely as above.
+
+Roadmap (docs/goals/ROADMAP.md):
+---
+$(cat "$repo/docs/goals/ROADMAP.md")
+---
+"
+fi
 
 prev_text="(none recorded)"
 [[ -n $prev && -f $prev ]] && prev_text="$(cat "$prev")"
@@ -45,9 +65,9 @@ prev_text="(none recorded)"
 prompt="You are the planner for an autonomous coding team that works on this repository 24/7. Its previous goal is finished. Plan the next cycle. You are running unattended: never ask questions, decide.
 
 1. Study the repository: README, docs (ADRs, architecture, capabilities), progress, backlog and blockers files, the git log, the code layout, and the previous goal below. Check what was actually finished and what is still open, blocked or WONTFIX.
-2. Choose the most valuable next goal for this project's users: open blockers, real gaps, hardening, reliability, performance, test depth, UX, docs, and WONTFIX items that have become feasible. Don't repeat finished work.
+2. Choose the most valuable next goal for this project's users: open blockers, real gaps, hardening, reliability, performance, test depth, UX, docs, and WONTFIX items that have become feasible. Don't repeat finished work.$roadmap_rule
 3. Write two files:
-   - $rel/BACKLOG.md: 30 to 60 concrete items, each small enough for one agent to implement and test in about two hours, ordered by priority and grouped by area, one per line in this format:
+   - $rel/BACKLOG.md: $min_items to $max_items concrete items, each small enough for one agent to implement and test in about two hours, ordered by priority and grouped by area, one per line in this format:
      - [ ] c$n-NNN (<area>, S|M|L, P0|P1|P2): <title> — needs: <item ids>. <acceptance criterion>
      P0 items are required for the cycle's Definition of Done, P1 are expected, P2 are nice to have. Write \"needs: c$n-NNN, ...\" only for items that must be DONE on main first (agents can't claim an item until its needs are DONE); leave it out when there are none, and avoid long chains so many agents can work in parallel.$area_rule
      Add [stack] to items that need the live container stack or a browser to verify.
