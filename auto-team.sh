@@ -12,11 +12,15 @@
 #   auto-team.sh stop   <repo>
 #   auto-team.sh resume <repo>
 #   auto-team.sh budget [N]                     # show or set the total agent budget
+#   auto-team.sh advisors <repo>                # rewrite every agent's advisor config from the roster
 #
 # Roster file: one agent per line, "name | kind | lanes | role description". '#' starts a comment.
 #   kind:  integrator (exactly one) | builder | reviewer (reviews first) | auditor (audits main)
 #   lanes: comma-separated backlog areas the agent prefers, or * for any
 #   "@area-cap N" limits how many items of one area are built at once (default: no limit).
+#   "@advisor <kind|*> <model>" pairs each agent of that kind with an omp advisor on <model> that
+#   reviews its work every few turns and steers it ("off" disables advisors for that kind).
+#   "@advisor-every N" sets how many turns apart those reviews are (default 3).
 # A plain number instead of a roster means: an integrator called "tester" plus that many builders.
 #
 # Autopilot (on unless AUTO_TEAM_AUTOPLAN=0): a pilot service watches the team. When the integrator
@@ -381,6 +385,114 @@ write_goal() {  # <role text> <user goal file> <out>
     cat "$2"; } >"$3"
 }
 
+# ---- advisors ----
+# Each agent gets <dir>/.omp/WATCHDOG.yml (kept out of git via info/exclude): a "steerer" that checks
+# its work whenever it stops, and, when the roster names an advisor model for its kind, a "guide"
+# that reviews every few turns. The steerer overrides any user-level advisor of the same name.
+roster_advisor() {  # <roster> <kind>: the advisor model for that kind, else for *, else ""
+  local m
+  m="$(sed -n "s/^[[:space:]]*@advisor[[:space:]]\{1,\}$2[[:space:]]\{1,\}\([^[:space:]#]\{1,\}\).*/\1/p" "$1" | tail -1)"
+  [[ -n $m ]] || m="$(sed -n 's/^[[:space:]]*@advisor[[:space:]]\{1,\}[*][[:space:]]\{1,\}\([^[:space:]#]\{1,\}\).*/\1/p' "$1" | tail -1)"
+  printf '%s' "$m"
+}
+advisor_focus() {  # <kind>: what an advisor watches for in that kind of agent
+  case "$1" in
+    integrator) cat <<'EOF'
+This agent is the integrator. It owns main: it reviews queued items in batches (T queue, T next),
+runs every gate before it accepts, merges, keeps main green, pushes, and answers its inbox. Flag:
+- accepting or merging without running the gates, or ignoring a failing gate;
+- letting the review queue or the inbox pile up while it does something else;
+- building backlog items itself that builders could take, or editing a builder's branch for them;
+- rejecting without a concrete, actionable reason;
+- leaving main broken, or tagging and pushing without the gates passing.
+EOF
+    ;;
+    reviewer) cat <<'EOF'
+This agent is a reviewer. It pre-reviews queued items (T review, T reviewed) before the integrator
+merges them. Flag:
+- approving without reading the diff against the item's criterion or without running its tests;
+- vague notes; every note needs a file, a line and the concrete fix;
+- drifting into building features itself instead of reviewing.
+EOF
+    ;;
+    auditor) cat <<'EOF'
+This agent is an auditor. It audits new commits on main (T audit, T audited) and reports problems to
+the owner with T tell. Flag:
+- findings without evidence (file:line, a reproduction or a failing command);
+- editing code itself instead of reporting;
+- marking commits audited without actually reading them.
+EOF
+    ;;
+    *) cat <<'EOF'
+This agent is a builder. It claims one backlog item (T claim), builds only that on its branch, meets
+the item's criterion with tests, runs the container-free checks, and hands it over with T submit.
+Flag:
+- working on something it hasn't claimed, or on two items at once;
+- changes outside the item's scope, or rewriting code another area owns without need;
+- missing or weak tests, or saying it's done without having run them;
+- retrying the same failing command or approach over and over instead of changing tack;
+- a finished item that was never submitted, or a claim held while it sits idle.
+EOF
+    ;;
+  esac
+}
+yaml_block() { sed 's/^/      /'; }  # indent text under a "|" block scalar in an advisor entry
+write_advisors() {  # <agent dir> <kind> <goal file>
+  local d="$1" kind="$2" goal="$3" model every f ex
+  f="$d/.omp/WATCHDOG.yml"
+  if git -C "$d" ls-files --error-unmatch .omp/WATCHDOG.yml >/dev/null 2>&1; then
+    echo "auto-team: $f is tracked by git; leaving it alone" >&2; return 0
+  fi
+  ex="$(git -C "$d" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+  mkdir -p "$(dirname "$ex")" "$d/.omp"
+  grep -qxF '/.omp/' "$ex" 2>/dev/null || echo '/.omp/' >>"$ex"
+  model="$(roster_advisor "$ROSTER" "$kind")"
+  every="$(roster_setting "$ROSTER" advisor-every)"; every="${every:-3}"
+  local shared
+  shared="You advise one agent of an autonomous team that builds this repo without a human watching.
+Its full role, rules and the project goal are in $goal; read it when you need to check something.
+Only flag what matters: quote the evidence and give the concrete next step in a sentence or two.
+Never tell it to stop, to wait for a human, or to use sudo. Don't repeat a note it has acted on."
+  {
+    echo "# Written by auto-team.sh from the roster; rewritten on every start."
+    echo "instructions: |"; printf '%s\n' "$shared" | sed 's/^/  /'
+    echo "advisors:"
+    echo "  - name: steerer"
+    if [[ $model == off ]]; then echo "    enabled: false"
+    elif [[ -n $model ]]; then printf '    model: "%s"\n' "$model"; fi
+    echo "    scope: main"
+    echo "    reviewMode: agent-end"
+    echo "    tools: [read, grep, glob]"
+    echo "    instructions: |"
+    { advisor_focus "$kind"
+      echo "It has just stopped. If its goal isn't finished, or the last piece of work is untested,"
+      echo "unsubmitted or off-scope, raise a concern with the exact next step (often: T wait, then T todo)."
+    } | yaml_block
+    if [[ -n $model && $model != off ]]; then
+      echo "  - name: guide"
+      printf '    model: "%s"\n' "$model"
+      echo "    scope: main"
+      echo "    reviewMode: turn"
+      echo "    reviewInterval: $every"
+      echo "    syncBacklog: \"off\""
+      echo "    tools: [read, grep, glob]"
+      echo "    instructions: |"
+      { advisor_focus "$kind"
+        echo "Review its recent turns while it works. Stay quiet when it's on track."
+      } | yaml_block
+    fi
+  } >"$f.tmp"
+  mv "$f.tmp" "$f"
+}
+write_all_advisors() {  # <repo>: needs load_team
+  local repo="$1" name i
+  name="$(basename "$repo")"
+  write_advisors "$repo" integrator "$TEAM_HOME/$name/tester.md"
+  for ((i = 1; i < ${#IDS[@]}; i++)); do
+    write_advisors "$(agent_dir "$repo" "${IDS[i]}")" "${KINDS[i]}" "$TEAM_HOME/$name/${IDS[i]}.md"
+  done
+}
+
 start_worker() {  # <dir> <goal file>
   AUTO_OMP_AGENTS=1 AUTO_OMP_CONFIG="$TEAM_HOME/no-subagents.yml" "$AUTO_OMP" start "$1" "@$2" 2>&1 | grep "^Started" || true
 }
@@ -444,6 +556,7 @@ case "$cmd" in
     done
 
     write_goal "$(integrator_goal "$repo")" "$TEAM_HOME/$name/goal.md" "$TEAM_HOME/$name/tester.md"
+    write_all_advisors "$repo"
     start_worker "$repo" "$TEAM_HOME/$name/tester.md"
     for ((i = 1; i < n; i++)); do
       write_goal "$(worker_goal "$repo" "$i")" "$TEAM_HOME/$name/goal.md" "$TEAM_HOME/$name/${IDS[i]}.md"
@@ -629,6 +742,14 @@ case "$cmd" in
       if [[ $who == "${IDS[i]}" || $who == "${NAMES[i]}" ]]; then exec "$AUTO_OMP" attach "$(agent_dir "$REPO" "${IDS[i]}")"; fi
     done
     die "no agent '$who' in this team (agents: ${NAMES[*]})"
+    ;;
+  advisors)
+    [[ $# -ge 1 ]] || die "usage: $0 advisors <repo>"
+    repo="$(repo_root "$1")"; load_team "$repo"
+    write_all_advisors "$repo"
+    m="$(roster_advisor "$ROSTER" builder)"
+    echo "Advisor configs written for ${#IDS[@]} agents (builder advisor model: ${m:-the omp 'advisor' role})."
+    echo "Running agents pick them up when they restart ('$0 stop $repo' then '$0 resume $repo')."
     ;;
   budget)
     f="${XDG_CONFIG_HOME:-$HOME/.config}/auto-omp/budget"

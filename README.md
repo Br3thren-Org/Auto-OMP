@@ -124,6 +124,35 @@ critic    | auditor    | *             | Audits merged work against the spec and
 A number instead of a roster (`start ... 3`) means an integrator called `tester` plus that many
 builders called `coder1`, `coder2`, ...
 
+### Advisors: a second model guiding each agent
+
+omp can pair a session with an advisor: a second model that reads the agent's turns and injects notes
+when it drifts. The team uses this to let a cheap or local model guide the workers. On every
+`start`, each agent gets `<its checkout>/.omp/WATCHDOG.yml`, which `.git/info/exclude` keeps out of
+git. Two advisors are defined:
+
+- `steerer` runs when the agent stops. If the goal isn't finished, or the last piece of work is
+  untested, unsubmitted or off-scope, it wakes the agent with the next step.
+- `guide` reviews every few turns while the agent works. It exists only when the roster names a model.
+
+Both get instructions written for the agent's kind. For example, builders get flagged for work they
+haven't claimed or for tests they say pass but never ran. Integrators get flagged for merging without
+running the gates or for letting the queue pile up. Choose the models in the roster:
+
+```text
+@advisor *          local/inkling-2-mini   # every agent without a more specific line
+@advisor integrator local/qwen4            # a stronger model for the integrator
+@advisor auditor    off                    # no advisors for auditors
+@advisor-every 3                           # the guide reviews every 3rd turn (default 3)
+```
+
+The model is any `provider/model` that omp knows (add a local endpoint in `~/.omp/agent/models.yml`).
+If no `@advisor` line matches, only the `steerer` runs, on omp's `advisor` model role. Advisors never
+make the agent wait for them. A team of 24 can still send a local server about one review per agent
+every few turns, so raise `@advisor-every` if it can't keep up.
+`auto-team.sh advisors <repo>` rewrites the files from the roster; running agents pick them up when
+they restart.
+
 ### What the team expects from your repo
 
 The role prompts assume a few conventions. Adapt your repo to them, or edit the prompts in
