@@ -297,11 +297,13 @@ normal on a 1M-token model, every turn re-reads them, and old history causes dri
 - **Agent buttons** (the rows under the top bar) enlarge any agent directly, including while another
   is enlarged. The enlarged agent's button is green.
 - **✕ Close view** (top right) closes the window. The agents keep running.
-- **⚡ tok/s** (top bar, yellow): output tokens per second across the whole team over the last minute,
-  and how many agents produced any, refreshed every 15 s.
+- **⚡ monitor** (top bar, yellow), refreshed every 15 s over the last minute, across the whole team:
+  output tokens/s, uncached input tokens/s, cache-read tokens/s, the cache hit rate (cache reads over
+  everything the models were sent) and how many agents produced output.
 
 `auto-team.sh rate <repo> [seconds] [--watch]` prints the same figures in detail: workers against
-advisors, by provider, input read per second, and a bar per agent. It reads token usage from omp's
+advisors, uncached input, cache reads and writes, output and the hit rate, by provider, and a bar per
+agent. It reads token usage from omp's
 session files, so it is the real rate, not a sum of the live counters (which only show while an agent
 is streaming).
 

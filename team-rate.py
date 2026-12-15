@@ -30,7 +30,7 @@ def when(msg, line):
 
 
 def usage(path, since):
-    """Yield (time, output tokens, input tokens, provider) for messages completed after `since`."""
+    """Yield (time, output, uncached input, cache read, cache write, provider) for messages after `since`."""
     try:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
@@ -55,7 +55,12 @@ def usage(path, since):
         t = when(msg, line)
         if t is None or t < since:
             continue
-        yield t, u.get("output") or 0, (u.get("input") or 0) + (u.get("cacheRead") or 0), msg.get("provider") or "?"
+        yield (t, u.get("output") or 0, u.get("input") or 0, u.get("cacheRead") or 0,
+               u.get("cacheWrite") or 0, msg.get("provider") or "?")
+
+
+def human(n):
+    return f"{n / 1000:.1f}k" if n >= 1000 else f"{n:.0f}"
 
 
 def newest(d):
@@ -75,7 +80,7 @@ def main():
     now = time.time()
     since = now - window
     agents = []
-    total = {"out": 0, "in": 0}
+    total = {"out": 0, "in": 0, "cread": 0, "cwrite": 0}
     by_kind = {"workers": 0, "advisors": 0}
     providers = {}
     for spec in args:
@@ -86,22 +91,28 @@ def main():
             files = [(main_file, "workers")]
             files += [(p, "advisors") for p in glob.glob(os.path.join(main_file[:-6], "__advisor.*.jsonl"))]
             for path, kind in files:
-                for _, o, i, prov in usage(path, since):
+                for _, o, i, cr, cw, prov in usage(path, since):
                     total["out"] += o
                     total["in"] += i
+                    total["cread"] += cr
+                    total["cwrite"] += cw
                     by_kind[kind] += o
                     providers[prov] = providers.get(prov, 0) + o
                     if kind == "workers":
                         out += o
         agents.append((label, out))
     rate = total["out"] / window
+    prompt = total["in"] + total["cread"] + total["cwrite"]
+    hit = f"{100 * total['cread'] / prompt:.0f}%" if prompt else "-"
     if short:
         busy = sum(1 for _, o in agents if o)
-        print(f"⚡ {rate:.0f} tok/s out · {busy}/{len(agents)} busy")
+        print(f"⚡ out {rate:.0f}/s · in {human(total['in'] / window)}/s · cache {human(total['cread'] / window)}/s"
+              f" · hit {hit} · {busy}/{len(agents)} busy")
         return
     print(f"Output tokens/s over the last {window} s, all agents: {rate:.1f}")
-    print(f"  workers {by_kind['workers'] / window:.1f}   advisors {by_kind['advisors'] / window:.1f}"
-          f"   input read {total['in'] / window:.0f}/s")
+    print(f"  workers {by_kind['workers'] / window:.1f}   advisors {by_kind['advisors'] / window:.1f}")
+    print(f"  tokens/s: in {total['in'] / window:.0f} (uncached)   cache read {total['cread'] / window:.0f}"
+          f"   cache write {total['cwrite'] / window:.0f}   out {rate:.1f}   cache hit rate {hit}")
     if providers:
         print("  by provider: " + "   ".join(f"{p} {o / window:.1f}" for p, o in sorted(providers.items())))
     width = max((len(a) for a, _ in agents), default=8)
