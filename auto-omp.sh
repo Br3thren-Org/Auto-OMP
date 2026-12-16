@@ -138,6 +138,10 @@ run_loop() {
   # shellcheck disable=SC1090
   source "$s.env"
   IDLE_MINUTES="${IDLE_MINUTES:-10}"
+  # Agents never act as root: guard/ shadows sudo, su, pkexec, doas, run0 and setenforce with a
+  # command that refuses and says why. A guard, not a sandbox: /usr/bin/sudo still works, so the
+  # prompts forbid it too. AUTO_OMP_ALLOW_SUDO=1 at start opts out.
+  [[ ${ALLOW_SUDO:-0} == 1 ]] || export PATH="$(dirname "$SELF")/guard:$PATH"
   cd "$(cat "$s.dir")"
   local log="$s.log" dir
   dir="$(pwd)"
@@ -223,6 +227,7 @@ case "$cmd" in
       printf 'IDLE_MINUTES=%q\n' "${AUTO_OMP_IDLE_MINUTES:-10}"
       printf 'AGENTS=%q\n' "$agents"
       printf 'OMP_CONFIG=%q\n' "${omp_config:-}"
+      printf 'ALLOW_SUDO=%q\n' "${AUTO_OMP_ALLOW_SUDO:-0}"
     } >"$s.env"
     rm -f "$s.started" "$s.done"
     install_unit

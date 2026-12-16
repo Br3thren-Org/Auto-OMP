@@ -1,0 +1,9 @@
+#!/bin/sh
+# Auto-OMP puts this directory first on every agent's PATH (set AUTO_OMP_ALLOW_SUDO=1 to opt out).
+# Agents must not act as root or change the host: SELinux, setuid bits, packages and system services
+# belong to the machine's owner.
+echo "$(basename "$0"): refused by Auto-OMP. Agents must not run commands as root or change the host" \
+  "(SELinux, file modes under /usr, packages, services). If the host blocks you, record it as a" \
+  "blocker with the exact error (integrator: in the blockers file; others: T tell the integrator)" \
+  "and carry on with other work." >&2
+exit 1

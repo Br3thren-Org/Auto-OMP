@@ -391,6 +391,8 @@ $(fast_lane_text)
 6. If there is nothing to gate, nothing to claim and your inbox is empty, run \`T wait\` (it returns as
    soon as something arrives, or after 5 minutes) and start again from 1.
 
+$(host_rule)
+
 Only you edit the backlog, progress and blockers files and tag milestones (\`T land\` and \`T land-batch\`
 mark items DONE for you). Subagents are disabled:
 the plan allows $n agents in total and the team uses all of them. Never stop to ask questions.
@@ -398,9 +400,20 @@ Stop only when the backlog is finished, the queue is empty and the project's Def
 EOF
 }
 
+host_rule() {
+  cat <<'EOF'
+- NEVER use sudo, su, pkexec or any other way to act as root, and never change the host: no
+  setenforce or SELinux changes, no chmod/chown outside the repo, no packages, no system services or
+  files under /etc or /usr. If the host blocks you (podman, user namespaces, SELinux, permissions),
+  stop debugging it: record the exact error as a blocker and work on something else. The machine's
+  owner fixes the host.
+EOF
+}
+
 worker_rules() {
   cat <<EOF
 Rules:
+$(host_rule)
 - NEVER run containers or anything that starts them: no docker/podman/compose, and no \`make\` targets
   that build images or start/stop the stack (dev, up, build, down, reset, clean, wait, restart, health,
   test-integration, test-isolation, e2e, sim-day, *-image and the like). They would clash with the

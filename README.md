@@ -376,9 +376,15 @@ its choices.
   - **Stalls:** omp's goal mode can sit idle with the goal still active (for example when its
     auto-continue tick is dropped while an agent-end advisor runs). After `AUTO_OMP_IDLE_MINUTES` of
     idleness with an active goal, the watchdog types a nudge.
+- **No root:** agents run in yolo mode, so on a machine with passwordless sudo they could change the
+  host. Every run puts `guard/` first on omp's `PATH`: its `sudo`, `su`, `pkexec`, `doas`, `run0` and
+  `setenforce` refuse and tell the agent to record a blocker instead, and every team prompt forbids
+  acting as root or changing the host. It is a guard, not a sandbox (`/usr/bin/sudo` still works);
+  the real fix is not giving the agents' user passwordless sudo. It applies to runs (re)started
+  after this version; `AUTO_OMP_ALLOW_SUDO=1` at start opts out.
 - State and logs live in `~/.omp/auto-omp/`.
 
-Overrides: `AUTO_OMP_AGENTS` (default 4), `AUTO_OMP_CONFIG` (extra omp config overlay),
+Overrides: `AUTO_OMP_AGENTS` (default 4), `AUTO_OMP_ALLOW_SUDO` (default 0), `AUTO_OMP_CONFIG` (extra omp config overlay),
 `AUTO_OMP_IDLE_MINUTES` (default 10), `AUTO_OMP_APPROVAL_MODE` (default `yolo`), `AUTO_OMP_RESTART_DELAY`
 (default 30), `AUTO_OMP_LOG_DIR`, `AUTO_OMP_BIN`.
 
