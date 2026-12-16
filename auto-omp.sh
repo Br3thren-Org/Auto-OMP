@@ -85,6 +85,9 @@ Description=Auto-OMP goal runner (%i)
 Type=oneshot
 RemainAfterExit=yes
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Agents yield to the desktop: their tests and builds are capped separately (auto-team's heavy slice).
+Nice=5
+CPUWeight=60
 ExecStart=$(printf '%q' "$SELF") __launch %i
 ExecStop=$(printf '%q' "$SELF") __kill %i
 

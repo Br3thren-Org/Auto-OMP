@@ -71,6 +71,25 @@ die() { echo "auto-team: $*" >&2; exit 1; }
 
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 pilot_unit() { echo "auto-team-pilot@$1.service"; }
+# Every T heavy command runs in this slice: together they get at most AUTO_TEAM_HEAVY_CPU percent
+# of one core (default 70% of the machine) and a low CPU weight, so tests and builds can't starve
+# the agents or the desktop however many threads each one starts.
+HEAVY_SLICE=auto-team-heavy.slice
+install_heavy_slice() {
+  local tmp; tmp="$(mktemp)"; mkdir -p "$UNIT_DIR"
+  printf '[Unit]\nDescription=Auto-OMP team: tests and builds (T heavy)\n\n[Slice]\nCPUQuota=%s%%\nCPUWeight=40\nIOWeight=40\n' \
+    "${AUTO_TEAM_HEAVY_CPU:-$(( $(nproc) * 70 ))}" >"$tmp"
+  if cmp -s "$tmp" "$UNIT_DIR/$HEAVY_SLICE"; then rm -f "$tmp"
+  else mv "$tmp" "$UNIT_DIR/$HEAVY_SLICE"; systemctl --user daemon-reload 2>/dev/null || true; fi
+}
+# exec a heavy command: in the capped slice when the user's systemd is reachable, always at nice 10.
+exec_heavy() {
+  if [[ -f $UNIT_DIR/$HEAVY_SLICE ]] && systemctl --user show-environment >/dev/null 2>&1; then
+    exec systemd-run --user --scope --quiet --collect --slice="$HEAVY_SLICE" -- nice -n 10 "$@"
+  fi
+  exec nice -n 10 "$@"
+}
+
 install_pilot_unit() {
   mkdir -p "$UNIT_DIR"
   local tmp; tmp="$(mktemp)"
@@ -783,6 +802,7 @@ case "$cmd" in
       "$AUTO_OMP" stop "$repo" >/dev/null
     fi
     check_budget "$n" || die "not enough agent budget for a team of $n (see '$0 budget')"
+    install_heavy_slice
 
     # omp settings for every agent: no subagents, and compact the context above the cap.
     { printf 'task:\n  maxRecursionDepth: 0\n'
@@ -889,6 +909,7 @@ case "$cmd" in
   stop|resume)
     [[ $# -ge 1 ]] || die "usage: $0 $cmd <repo>"
     load_team "$(repo_root "$1")"
+    [[ $cmd == resume ]] && install_heavy_slice
     if [[ $cmd == stop ]]; then
       systemctl --user disable -q --now "$(pilot_unit "$(basename "$REPO")")" 2>/dev/null || true
     elif [[ ${AUTOPLAN:-1} == 1 ]]; then
@@ -1327,16 +1348,18 @@ EOF
   heavy)
     [[ $# -ge 1 ]] || die "usage: $0 heavy <command...>"
     t="$(team_dir)"; mkdir -p "$t/slots"
-    slots="${AUTO_TEAM_HEAVY_SLOTS:-$(( $(nproc) / 2 ))}"; (( slots >= 2 )) || slots=2
+    # Tests and builds use several cores each (pytest, mypy, vitest, tsc, next build), so a quarter
+    # of the cores as slots already fills the machine; the slice caps them together.
+    slots="${AUTO_TEAM_HEAVY_SLOTS:-$(( $(nproc) / 4 ))}"; (( slots >= 2 )) || slots=2
     for ((i = 0; i < slots; i++)); do
       exec {fd}>"$t/slots/$i"
-      if flock -n "$fd"; then exec "$@"; fi  # the lock is held until the command exits
+      if flock -n "$fd"; then exec_heavy "$@"; fi  # the lock is held until the command exits
       exec {fd}>&-
     done
     echo "auto-team: all $slots heavy-command slots are busy; waiting for one" >&2
     exec {fd}>"$t/slots/$((RANDOM % slots))"
     flock "$fd"
-    exec "$@"
+    exec_heavy "$@"
     ;;
   audit)
     t="$(team_dir)"; f="$t/audit-$(me).sha"

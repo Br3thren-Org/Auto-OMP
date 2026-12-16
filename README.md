@@ -192,8 +192,15 @@ The role prompts assume a few conventions. Adapt your repo to them, or edit the 
   item to review, a claimable item or (for auditors) new commits on main, or after 5 minutes
   (`AUTO_TEAM_WAIT`). Agents finish their goal only when `T todo` reports the backlog finished.
 - **Shared CPU.** The others run `make test` as `T heavy make test`, which waits for one of a few
-  shared slots (`AUTO_TEAM_HEAVY_SLOTS`, default half the CPU cores). Without it, 23 agents running
-  their test suites at once would swamp the machine. The integrator's gates don't wait.
+  shared slots (`AUTO_TEAM_HEAVY_SLOTS`, default a quarter of the CPU cores, since pytest, mypy,
+  vitest and `tsc` each use several). Every heavy command runs at nice 10 in the systemd user slice
+  `auto-team-heavy.slice`, which caps them together at `AUTO_TEAM_HEAVY_CPU` percent of one core
+  (default 70% of the machine) with a low CPU weight, so tests and builds can't starve the agents or
+  the desktop. The agents themselves run at nice 5. The integrator's gates don't wait.
+- **Keeping a laptop responsive:** more builders than the gatekeeper and integrator can land only add
+  load, so size the team to what lands (watch `T queue`: a long queue of reviewed items means fewer
+  builders would do); make the fast gate not repeat checks (`@fast-gate`); and close the view when
+  you aren't watching, since redrawing every agent's screen costs about a core.
 - `[stack]` items are implemented by builders too: they write the code and the live tests, and the
   submit note lists the exact live checks, which the integrator runs in its batch gate.
 - **CI fixes need no local containers,** so anyone can claim them. The agent reads the failed run with
@@ -302,7 +309,8 @@ normal on a 1M-token model, every turn re-reads them, and old history causes dri
 - **◀ Show all agents** (top bar, green) shrinks it back to the grid.
 - **Agent buttons** (the rows under the top bar) enlarge any agent directly, including while another
   is enlarged. The enlarged agent's button is green.
-- **✕ Close view** (top right) closes the window. The agents keep running.
+- **✕ Close view** (top right) closes the window. The agents keep running. Close it when you aren't
+  watching: mirroring every agent's live screen costs about a core.
 - **⚡ monitor** (top bar, yellow), refreshed every 15 s over the last minute, across the whole team:
   output tokens/s, uncached input tokens/s, cache-read tokens/s, the cache hit rate (cache reads over
   everything the models were sent) and how many agents produced output.
