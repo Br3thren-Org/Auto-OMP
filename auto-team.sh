@@ -53,7 +53,7 @@
 #   wait                          block until there is something to do (at most AUTO_TEAM_WAIT s)
 #   heavy <command...>            run a heavy command (make test) in a shared CPU slot
 #   audit | audited               auditors: commits on main since the last audit / mark them audited
-#   land <item>...                gatekeeper/integrator: land reviewed fast-lane items on main
+#   land [--only] [<item>...]     gatekeeper/integrator: land reviewed fast-lane items on main
 #   land-batch [<item>...]        integrator: move main to the gated team/batch, mark the items DONE
 #   fresh                         end this session; the runner starts a fresh one from the role goal
 set -euo pipefail
@@ -192,6 +192,7 @@ load_team() {
   FAST_GATE="$(roster_value "$ROSTER" fast-gate)"; FAST_GATE="${FAST_GATE:-make test}"
   BATCH_CAP="$(roster_value "$ROSTER" batch-cap)"; [[ $BATCH_CAP =~ ^[0-9]+$ ]] || BATCH_CAP=60
   GATE_RETRIES="$(roster_value "$ROSTER" gate-retries)"; [[ $GATE_RETRIES =~ ^[0-9]+$ ]] || GATE_RETRIES=1
+  LAND_MAX="$(roster_value "$ROSTER" land-max)"; [[ $LAND_MAX =~ ^[1-9][0-9]*$ ]] || LAND_MAX=6
   CONTEXT_CAP="$(roster_setting "$ROSTER" context-cap)"; CONTEXT_CAP="${CONTEXT_CAP:-150000}"
   FRESH="$(roster_value "$ROSTER" fresh)"; FRESH="${FRESH:-on}"
   GATEKEEPER=""
@@ -361,9 +362,10 @@ fast_lane_text() {
 EOF
   else cat <<EOF
    Fast lane first: items without [stack] or [tester] need no live stack. For the reviewed ones,
-   \`T land <item> [<item>...]\` merges them onto main, runs the fast gate (\`$FAST_GATE\`) once, moves
-   main, marks them DONE, pushes and accepts them, in one step. If it fails it says why: land fewer
-   items to find the one at fault, then reject it with the evidence (or fix main if main is at fault).
+   \`T land\` (no arguments) takes every reviewed fast item (up to $LAND_MAX), merges them onto main, runs
+   the fast gate (\`$FAST_GATE\`) once, moves main, marks them DONE, pushes and accepts them, in one step.
+   If the gate fails it narrows the group down itself, lands what passes and names the item at fault:
+   reject it with the evidence (or fix main if main is at fault).
 EOF
   fi
 }
@@ -553,16 +555,17 @@ EOF
       ;;
     gatekeeper)
       cat <<EOF
-2. \`T queue\` lists the queue with each item's lane. Take the [fast] items marked reviewed, oldest first,
-   up to about 6 at a time, and run \`T land <item> [<item>...]\`. It merges them onto main in your
-   worktree, runs the fast gate (\`$FAST_GATE\`) once in a CPU slot, moves main forward, marks them DONE,
-   pushes and accepts them. If it fails it prints why:
-   - a merge conflict: \`T reject <item> "conflicts with main; rebase onto main and resubmit"\`;
-   - the gate failed with several items: land them in smaller groups to find the one at fault;
-   - one item breaks the gate: \`T reject <item> "<the exact failing test and output>"\`;
-   - the failure is on main itself, or flaky: rerun once; if it persists, \`T tell ${NAMES[0]}\` the evidence.
+2. If \`T queue\` shows any [fast] item marked reviewed, run \`T land\` with no arguments. It takes every
+   reviewed [fast] item (oldest first, up to $LAND_MAX), merges them onto main in your worktree, runs the
+   fast gate (\`$FAST_GATE\`) ONCE for the whole group in a CPU slot, moves main forward, marks them DONE,
+   pushes and accepts them. Don't land items one at a time: every gate run costs 10+ minutes. If the
+   gate fails, \`T land\` narrows the group down itself and lands what passes. Then act on what it prints:
+   - CONFLICT: run the \`T reject\` line it gives;
+   - FAILED (an item fails the gate alone): read the failure; if the item is at fault,
+     \`T reject <item> "<the exact failing test and output>"\`; if main or a flake is, rerun \`T land\`
+     once, and if it persists, \`T tell ${NAMES[0]}\` the evidence.
    Never land a [live] item: those need the integrator's live stack.
-3. If no [fast] item is reviewed yet, review the oldest one yourself (\`T review\`, then \`T reviewed\`), so
+3. Only if no [fast] item is reviewed yet, review the oldest one yourself (\`T review\`, then \`T reviewed\`), so
    the lane keeps moving.
 4. Otherwise run \`T wait\` and go back to step 1.
 You keep main moving and green: never build backlog items, and change an item's code only for a small
@@ -1165,14 +1168,31 @@ case "$cmd" in
     fresh_session "${1:-5}"
     ;;
   land)
-    [[ $# -ge 1 ]] || die "usage: $0 land <item> [<item>...]"
+    # Lands reviewed fast-lane items under ONE fast gate: the named items plus (unless --only) every
+    # other reviewed fast item, oldest first, up to LAND_MAX (@land-max). A failing group is halved
+    # until the culprit fails alone; the items that pass land on the way. An item that conflicts is
+    # left out. It stops at the first item that fails alone (that could be main or a flake, and
+    # every later single would fail too), leaving the rest queued.
     t="$(team_dir)"; whoami_team
     [[ $MY_KIND == gatekeeper || $MY_KIND == integrator ]] || die "only the gatekeeper or the integrator lands items"
+    only=0; [[ ${1:-} == --only ]] && { only=1; shift; }
+    (( only == 0 || $# > 0 )) || die "usage: $0 land [--only] [<item>...]"
     cd "$(git rev-parse --show-toplevel)"
     [[ -z $(git status --porcelain --untracked-files=no) ]] || die "commit or stash the changes in this checkout first"
+    want=("$@")
+    if (( ! only )); then
+      while IFS= read -r f; do
+        (( ${#want[@]} < LAND_MAX )) || break
+        grep -q '^reviewed-by:' "$f" || continue
+        it="$(sed -n 's/^item: //p' "$f")"
+        [[ " ${want[*]} " == *" $it "* ]] && continue
+        [[ $(item_lane "$it") == fast ]] && want+=("$it")
+      done < <(find "$t/ready" -type f 2>/dev/null | sort)
+    fi
+    (( ${#want[@]} > 0 )) || { echo "no reviewed fast-lane items to land (T queue)"; exit 0; }
     declare -A BR=()
     keep=()
-    for item in "$@"; do
+    for item in "${want[@]}"; do
       valid_item "$item"
       f="$(find "$t/ready" -type f -name "*-$item" 2>/dev/null | sort | head -1)"
       [[ -n $f ]] || die "$item is not in the queue (T queue)"
@@ -1185,41 +1205,84 @@ case "$cmd" in
       else keep+=("$item"); fi
     done
     (( ${#keep[@]} > 0 )) || exit 0
-    set -- "${keep[@]}"
     check_no_main_checkout
     exec {lk}>"$t/.land.lock"
     flock -n "$lk" || { echo "waiting for the landing lock (another landing is in progress)..."; flock "$lk"; }
-    base="$(git rev-parse main)"
     back="$(git symbolic-ref -q --short HEAD || git rev-parse HEAD)"
-    git switch -q --detach "$base"
-    for item in "$@"; do
-      if ! git merge -q --no-ff --no-edit -m "merge $item (fast lane)" "${BR[$item]}" >/dev/null 2>&1; then
-        git merge --abort 2>/dev/null || true; git switch -q --detach "$back" 2>/dev/null || git switch -q "$back" 2>/dev/null || true
-        die "${BR[$item]} ($item) conflicts with main$( (( $# > 1 )) && echo " plus the items merged before it"). Land it alone; if it still conflicts: T reject $item \"conflicts with main at $(git rev-parse --short "$base"); rebase onto main and resubmit\""
-      fi
-    done
-    log="$t/land-$(date +%s).log"
-    echo "merged $* onto main ($(git rev-parse --short "$base")); running the fast gate: $FAST_GATE"
-    # A timing flake under load fails a different test each run: rerun a failed gate (GATE_RETRIES
-    # times, @gate-retries) before calling it a failure. A real fault fails every run.
-    tries=0
-    until "$SELF" heavy bash -c "$FAST_GATE" >>"$log" 2>&1; do
-      (( ++tries > GATE_RETRIES )) && break
-      echo "the fast gate failed; rerunning it to rule out a flake ($tries of $GATE_RETRIES)" | tee -a "$log"
-    done
-    if (( tries > GATE_RETRIES )); then
-      tail -n 40 "$log"
+    without() { local x="$1" i; shift; for i in "$@"; do [[ $i == "$x" ]] || printf '%s\n' "$i"; done; }
+    # attempt <item>...: 0 landed, 1 gate failed (FAILLOG), 2 a merge conflict (CONFLICT)
+    attempt() {
+      local base item tries=0 log
+      base="$(git rev-parse main)"
       git switch -q --detach "$base"
-      die "the fast gate failed $tries times (full log: $log). $( (( $# > 1 )) && echo "Land fewer items to find the one at fault. ")If an item is at fault: T reject <item> \"<the failure>\"; if main or a flake is: rerun, then tell ${NAMES[0]}."
-    fi
-    [[ $(git rev-parse main) == "$base" ]] || die "main moved during the landing although the lock was held; run T land again"
-    git update-ref refs/heads/main HEAD "$base"
-    mark_done "$(git rev-parse --short HEAD)" "$@"
-    push_main
-    for item in "$@"; do accept_item "$item" landed; git branch -D "team/$item" "review/$item" >/dev/null 2>&1 || true; done
+      for item in "$@"; do
+        if ! git merge -q --no-ff --no-edit -m "merge $item (fast lane)" "${BR[$item]}" >/dev/null 2>&1; then
+          git merge --abort 2>/dev/null || true; git switch -q --detach "$base"
+          CONFLICT="$item"; return 2
+        fi
+      done
+      log="$t/land-$(date +%s).log"
+      echo "merged $* onto main ($(git rev-parse --short "$base")); running the fast gate: $FAST_GATE"
+      # A timing flake under load fails a different test each run: rerun a failed gate (GATE_RETRIES
+      # times, @gate-retries) before calling it a failure. A real fault fails every run.
+      until "$SELF" heavy bash -c "$FAST_GATE" >>"$log" 2>&1; do
+        (( ++tries > GATE_RETRIES )) && break
+        echo "the fast gate failed; rerunning it to rule out a flake ($tries of $GATE_RETRIES)" | tee -a "$log"
+      done
+      if (( tries > GATE_RETRIES )); then
+        echo "the fast gate failed $tries times with $* (log: $log)"
+        git switch -q --detach "$base"; FAILLOG="$log"; return 1
+      fi
+      [[ $(git rev-parse main) == "$base" ]] || die "main moved during the landing although the lock was held; run T land again"
+      git update-ref refs/heads/main HEAD "$base" || die "could not move main"
+      mark_done "$(git rev-parse --short HEAD)" "$@"
+      push_main
+      for item in "$@"; do accept_item "$item" landed; git branch -D "team/$item" "review/$item" >/dev/null 2>&1 || true; done
+      echo "landed $* on main ($(git rev-parse --short main)); gate log: $log"
+      return 0
+    }
+    pending=("${keep[@]}"); landed=(); conflicted=(); failed=""; failed_log=""
+    stop=0
+    while (( ${#pending[@]} > 0 && ! stop )); do
+      try=("${pending[@]}")
+      while :; do
+        rc=0; attempt "${try[@]}" || rc=$?
+        if (( rc == 0 )); then
+          landed+=("${try[@]}")
+          for item in "${try[@]}"; do mapfile -t pending < <(without "$item" "${pending[@]}"); done
+          break
+        elif (( rc == 2 )); then
+          if (( ${#try[@]} == 1 )); then
+            conflicted+=("$CONFLICT"); mapfile -t pending < <(without "$CONFLICT" "${pending[@]}"); break
+          fi
+          echo "$CONFLICT conflicts with main or an item merged before it: trying the group without it"
+          mapfile -t try < <(without "$CONFLICT" "${try[@]}")
+        else
+          # After the culprit is found the rest get one more try as a group; if that fails too, stop
+          # (main may be at fault) and leave them queued for the next T land.
+          [[ -n $failed ]] && { stop=1; break; }
+          if (( ${#try[@]} == 1 )); then
+            failed="${try[0]}"; failed_log="$FAILLOG"
+            mapfile -t pending < <(without "$failed" "${pending[@]}"); break
+          fi
+          half=$(( (${#try[@]} + 1) / 2 ))
+          try=("${try[@]:0:half}")
+          echo "narrowing down: trying ${try[*]}"
+        fi
+      done
+    done
     git switch -q --detach main
     exec {lk}>&-
-    echo "landed $* on main ($(git rev-parse --short main)); gate log: $log"
+    (( ${#landed[@]} > 0 )) && echo "LANDED: ${landed[*]} (main $(git rev-parse --short main))"
+    for item in "${conflicted[@]}"; do
+      echo "CONFLICT: $item conflicts with main: T reject $item \"conflicts with main at $(git rev-parse --short main); rebase onto main and resubmit\""
+    done
+    if [[ -n $failed ]]; then
+      tail -n 40 "$failed_log"
+      echo "FAILED: $failed fails the fast gate alone (full log: $failed_log). If $failed is at fault: T reject $failed \"<the failing test and output>\"; if main or a flake is (the failure has nothing to do with $failed): rerun T land, and if it persists T tell ${NAMES[0]} the evidence."
+      (( ${#pending[@]} > 0 )) && echo "not landed (still queued): ${pending[*]}. They failed the gate again without $failed, which points at main or a flake: compare the two logs before you reject anything."
+    fi
+    [[ -z $failed && ${#conflicted[@]} -eq 0 ]] || exit 1
     maybe_fresh
     ;;
   land-batch)

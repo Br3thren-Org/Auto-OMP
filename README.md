@@ -122,6 +122,7 @@ critic    | auditor    | *             | Audits merged work against the spec and
 - **role:** a sentence that goes into the agent's prompt, together with its lanes.
 - **Settings** (optional lines): `@fast-gate <command>` (the fast lane's gate, default `make test`),
   `@gate-retries N` (reruns of a failed fast gate before it counts as failed, default 1),
+  `@land-max N` (most reviewed fast-lane items `T land` gates together, default 6),
   `@batch-cap N` (minutes the integrator's live batch may stay open, default 60),
   `@context-cap N` (default 150000), `@fresh off`, plus `@advisor` lines (below).
 - **`@area-cap N`** (optional): at most N items of one area may be in progress at once, which keeps
@@ -216,13 +217,18 @@ The role prompts assume a few conventions. Adapt your repo to them, or edit the 
 ### Fast lane and batch gating
 
 Most items don't need the live stack, so they shouldn't wait for it. Items **not** tagged `[stack]`
-or `[tester]` take the **fast lane**: once reviewed, `T land <item>...` merges them onto main, runs the
-fast gate once (`@fast-gate`, default `make test`) in a CPU slot, rerunning it once if it fails so a
+or `[tester]` take the **fast lane**: once reviewed, `T land` (no arguments) takes every reviewed fast
+item, oldest first, up to `@land-max` (default 6), merges them onto main, runs the
+fast gate once for the whole group (`@fast-gate`, default `make test`) in a CPU slot, rerunning it once if it fails so a
 timing flake under load doesn't reject a good batch (`@gate-retries N`, default 1; a real fault fails
 every run), moves main forward, marks them DONE,
 pushes and accepts them. A roster `gatekeeper` does this full time; without one, the integrator does it
-before each batch. If the gate fails with several items, the gatekeeper lands fewer to find the
-culprit and rejects it with the evidence. Landings take a lock, so they never race each other or the
+before each batch. If the gate fails with several items, `T land` narrows the group down itself:
+it halves it until the culprit fails alone, lands the items that pass on the way, then gives the
+rest one more try without the culprit (if they fail too, main or a flake is the likelier cause, so it
+stops and leaves them queued). Items that conflict are left out. It prints LANDED, CONFLICT and
+FAILED lines, and the gatekeeper rejects the culprit with the evidence. `T land --only <item>...`
+lands exactly the named items. Landings take a lock, so they never race each other or the
 integrator. The integrator's live batch is time-capped (`@batch-cap`, default 60 minutes; `T queue` and
 the `lead` tile show its age): past the cap it stops debugging, rejects the items a failing check
 points at, turns a failure no item owns into a P0 backlog item, and lands the rest. The cap is enforced, not
@@ -286,7 +292,7 @@ normal on a 1M-token model, every turn re-reads them, and old history causes dri
   | `submit <item> "<note>"` | everyone but the integrator | queue a branch for the integrator (must be `team/<item>`, ahead of main) |
   | `mine` | everyone | your claims, and which are still in progress |
   | `queue` / `next` | integrator, gatekeeper | list the review queue with each item's lane / show the oldest entry |
-  | `land <item>...` | gatekeeper (or integrator) | land reviewed fast-lane items: merge, fast gate, move main, mark DONE, push |
+  | `land [--only] [<item>...]` | gatekeeper (or integrator) | land every reviewed fast-lane item (up to `@land-max`) under one fast gate, narrowing down failures itself: merge, gate, move main, mark DONE, push |
   | `land-batch [<item>...]` | integrator | move main to the gated `team/batch` and mark its items DONE |
   | `fresh` | everyone | end this session; a fresh one starts from the role goal |
   | `accept <item>` / `reject <item> "<why>"` | integrator, reviewers | close an item / send it back to its author |
