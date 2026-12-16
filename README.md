@@ -122,6 +122,7 @@ critic    | auditor    | *             | Audits merged work against the spec and
 - **role:** a sentence that goes into the agent's prompt, together with its lanes.
 - **Settings** (optional lines): `@fast-gate <command>` (the fast lane's gate, default `make test`),
   `@gate-retries N` (reruns of a failed fast gate before it counts as failed, default 1),
+  `@batch-cap N` (minutes the integrator's live batch may stay open, default 60),
   `@context-cap N` (default 150000), `@fresh off`, plus `@advisor` lines (below).
 - **`@area-cap N`** (optional): at most N items of one area may be in progress at once, which keeps
   agents from colliding in the same module. Submitted items no longer count.
@@ -215,7 +216,9 @@ every run), moves main forward, marks them DONE,
 pushes and accepts them. A roster `gatekeeper` does this full time; without one, the integrator does it
 before each batch. If the gate fails with several items, the gatekeeper lands fewer to find the
 culprit and rejects it with the evidence. Landings take a lock, so they never race each other or the
-integrator.
+integrator. The integrator's live batch is time-capped (`@batch-cap`, default 60 minutes; `T queue` and
+the `lead` tile show its age): past the cap it stops debugging, rejects the items a failing check
+points at, turns a failure no item owns into a P0 backlog item, and lands the rest.
 
 Because the fast lane moves main at any time, **nobody checks out main**: the integrator works on
 `team/batch` and the others on their own branches.

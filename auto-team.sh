@@ -171,6 +171,7 @@ load_team() {
   load_roster "$ROSTER"
   AREA_CAP="$(roster_setting "$ROSTER" area-cap)"; AREA_CAP="${AREA_CAP:-0}"
   FAST_GATE="$(roster_value "$ROSTER" fast-gate)"; FAST_GATE="${FAST_GATE:-make test}"
+  BATCH_CAP="$(roster_value "$ROSTER" batch-cap)"; [[ $BATCH_CAP =~ ^[0-9]+$ ]] || BATCH_CAP=60
   GATE_RETRIES="$(roster_value "$ROSTER" gate-retries)"; [[ $GATE_RETRIES =~ ^[0-9]+$ ]] || GATE_RETRIES=1
   CONTEXT_CAP="$(roster_setting "$ROSTER" context-cap)"; CONTEXT_CAP="${CONTEXT_CAP:-150000}"
   FRESH="$(roster_value "$ROSTER" fresh)"; FRESH="${FRESH:-on}"
@@ -185,6 +186,14 @@ save_team() {
 
 # ---- agent-side context ----
 # Shared coordination state lives in the repo's common git dir, visible from every worktree.
+# How long the integrator's live batch has been open, in minutes: since its oldest item merge (merges
+# of main into the batch don't count). Empty when there is no batch.
+batch_age() {  # [repo]
+  local ts; ts="$(git -C "${1:-.}" log --merges --format=%ct --invert-grep --grep='^Merge main' main..team/batch 2>/dev/null | tail -1)"
+  [[ -n $ts ]] && echo $(( ($(date +%s) - ts) / 60 ))
+}
+human_min() { (( $1 >= 60 )) && echo "$(( $1 / 60 ))h$(( $1 % 60 ))m" || echo "$1m"; }
+
 team_dir() {
   local d; d="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || die "run this inside the repo or one of its worktrees"
   echo "$d/auto-team"
@@ -364,6 +373,12 @@ $(fast_lane_text)
       on main, so land promptly.
    d. If they fail: find the item at fault (rebuild the batch without it, or bisect), reject it with
       the evidence, keep the rest, and run the gates once more.
+   e. Time cap: a batch may stay open at most ${BATCH_CAP} minutes (\`T queue\` prints its age). Past that,
+      stop debugging. Take every item that a failing check points at out of the batch and \`T reject\` it
+      with the evidence; for a failure no item owns (a flaky or broken live test, the stack itself), add
+      a P0 backlog item describing it with the failing output, tagged [stack] if it needs the stack.
+      Then land the rest whose gates passed with \`T land-batch\`, and \`T fresh\`. Debugging a live
+      failure for hours while a batch waits blocks every dependent item; a builder can fix it instead.
 4. If nothing is queued, \`T todo\` and claim an item yourself. Items tagged [tester] (and any item that
    is mainly editing the backlog, progress or blockers files) are yours alone: the others can't do them,
    so do them before the cycle ends. The others implement [stack] items too and leave the live check to
@@ -697,8 +712,8 @@ agent_doing() {  # <repo>
     label=""
     if [[ -n ${reviewing[$id]:-} ]]; then st=review; label="reviewing ${reviewing[$id]}"
     elif [[ -n ${building[$id]:-} ]]; then st=build; label="${building[$id]}"
-    elif [[ $id == tester ]] && n="$(git -C "$repo" log --merges --oneline main..team/batch 2>/dev/null | wc -l)" && (( n > 0 )); then
-      st=gate; label="batch of $n"
+    elif [[ $id == tester ]] && n="$(git -C "$repo" log --merges --oneline --invert-grep --grep='^Merge main' main..team/batch 2>/dev/null | wc -l)" && (( n > 0 )); then
+      st=gate; label="batch of $n"; a="$(batch_age "$repo")"; [[ -n $a ]] && label+=" · $(human_min "$a") old"
     elif [[ ${act,,} == *wait* ]]; then st=wait; label="waiting"; act=""
     else st=busy; fi
     [[ -n $act ]] && label="${label:+$label · }$act"
@@ -1169,7 +1184,10 @@ case "$cmd" in
     maybe_fresh
     ;;
   queue)
-    t="$(team_dir)"; found=0
+    t="$(team_dir)"; found=0; whoami_team
+    if a="$(batch_age)" && [[ -n $a ]]; then
+      echo "team/batch: $(git log --merges --oneline --invert-grep --grep='^Merge main' main..team/batch | wc -l) items, open $(human_min "$a")$( (( a > BATCH_CAP )) && echo " — OVER the ${BATCH_CAP}-minute cap: land what passes now (step 3e)")"
+    fi
     for f in "$t"/ready/*; do
       [[ -e $f ]] || continue; found=1
       printf '[%s] ' "$(item_lane "$(sed -n 's/^item: //p' "$f")")"
