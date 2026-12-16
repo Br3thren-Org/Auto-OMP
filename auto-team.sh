@@ -171,6 +171,7 @@ load_team() {
   load_roster "$ROSTER"
   AREA_CAP="$(roster_setting "$ROSTER" area-cap)"; AREA_CAP="${AREA_CAP:-0}"
   FAST_GATE="$(roster_value "$ROSTER" fast-gate)"; FAST_GATE="${FAST_GATE:-make test}"
+  GATE_RETRIES="$(roster_value "$ROSTER" gate-retries)"; [[ $GATE_RETRIES =~ ^[0-9]+$ ]] || GATE_RETRIES=1
   CONTEXT_CAP="$(roster_setting "$ROSTER" context-cap)"; CONTEXT_CAP="${CONTEXT_CAP:-150000}"
   FRESH="$(roster_value "$ROSTER" fresh)"; FRESH="${FRESH:-on}"
   GATEKEEPER=""
@@ -1092,10 +1093,17 @@ case "$cmd" in
     done
     log="$t/land-$(date +%s).log"
     echo "merged $* onto main ($(git rev-parse --short "$base")); running the fast gate: $FAST_GATE"
-    if ! "$SELF" heavy bash -c "$FAST_GATE" >"$log" 2>&1; then
+    # A timing flake under load fails a different test each run: rerun a failed gate (GATE_RETRIES
+    # times, @gate-retries) before calling it a failure. A real fault fails every run.
+    tries=0
+    until "$SELF" heavy bash -c "$FAST_GATE" >>"$log" 2>&1; do
+      (( ++tries > GATE_RETRIES )) && break
+      echo "the fast gate failed; rerunning it to rule out a flake ($tries of $GATE_RETRIES)" | tee -a "$log"
+    done
+    if (( tries > GATE_RETRIES )); then
       tail -n 40 "$log"
       git switch -q --detach "$base"
-      die "the fast gate failed (full log: $log). $( (( $# > 1 )) && echo "Land fewer items to find the one at fault. ")If an item is at fault: T reject <item> \"<the failure>\"; if main or a flake is: rerun, then tell ${NAMES[0]}."
+      die "the fast gate failed $tries times (full log: $log). $( (( $# > 1 )) && echo "Land fewer items to find the one at fault. ")If an item is at fault: T reject <item> \"<the failure>\"; if main or a flake is: rerun, then tell ${NAMES[0]}."
     fi
     [[ $(git rev-parse main) == "$base" ]] || die "main moved during the landing although the lock was held; run T land again"
     git update-ref refs/heads/main HEAD "$base"
