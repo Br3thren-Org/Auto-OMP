@@ -234,8 +234,12 @@ the `lead` tile show its age): past the cap it stops debugging, rejects the item
 points at, turns a failure no item owns into a P0 backlog item, and lands the rest. The cap is enforced, not
 just asked for: git hooks in the repo (`pre-merge-commit`, `pre-commit`, written only where the
 project has none of its own) refuse new item merges into an over-cap `team/batch`, while merging
-main in stays allowed; and once the batch is 30 minutes past the cap, the autopilot ends the
-integrator's session (at most once an hour) with a note to land, reject or file what's there.
+main in stays allowed, and refuse any other commit on it except reverts and `docs/goals/` edits (a
+failing item goes back to its builder instead of being debugged on the batch). The autopilot
+reminds the integrator through its inbox once the batch passes the cap, and 30 minutes past it ends
+the integrator's session (at most once every 30 minutes) with a note to land, reject or file what's
+there. It never ends it in the middle of a test, gate, build or stack command, so the run isn't
+wasted; a running command holds the restart off for at most 45 minutes.
 
 Because the fast lane moves main at any time, **nobody checks out main**: the integrator works on
 `team/batch` and the others on their own branches.

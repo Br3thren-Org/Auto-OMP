@@ -231,6 +231,21 @@ integrator_pid() {  # <repo>
   done
 }
 
+# What the integrator is running that a restart would waste: a test, gate, build or stack command
+# among its session's descendants (omp's own helper processes don't count). Empty when idle.
+integrator_running() {  # <omp pid>
+  local q=("$1") p c out=""
+  while (( ${#q[@]} )); do
+    p="${q[0]}"; q=("${q[@]:1}")
+    for c in $(pgrep -P "$p"); do
+      q+=("$c")
+      [[ $(ps -o comm= -p "$c") == omp ]] && continue
+      tr '\0' ' ' <"/proc/$c/cmdline" 2>/dev/null | grep -qE 'auto-team\.sh (heavy|land)|pytest|make |npm |npx |playwright|docker|podman|uv run' \
+        && { out="$(tr '\0' ' ' <"/proc/$c/cmdline" | cut -c1-80)"; break 2; }
+    done
+  done
+  printf '%s' "$out"
+}
 human_min() { (( $1 >= 60 )) && echo "$(( $1 / 60 ))h$(( $1 % 60 ))m" || echo "$1m"; }
 
 team_dir() {
@@ -414,8 +429,9 @@ $(fast_lane_text)
    d. If they fail: find the item at fault (rebuild the batch without it, or bisect), reject it with
       the evidence, keep the rest, and run the gates once more.
    e. Time cap: a batch may stay open at most ${BATCH_CAP} minutes (\`T queue\` prints its age). Past that,
-      a git hook refuses new item merges into it and the autopilot ends your session 30 minutes later,
-      so stop debugging. Take every item that a failing check points at out of the batch and \`T reject\` it
+      git hooks refuse new item merges into it and any commit on it except a revert or a docs/goals/
+      change (no fixing items on the batch), and the autopilot ends your session 30 minutes later (once
+      the command you are running has finished), so stop debugging. Take every item that a failing check points at out of the batch and \`T reject\` it
       with the evidence; for a failure no item owns (a flaky or broken live test, the stack itself), add
       a P0 backlog item describing it with the failing output, tagged [stack] if it needs the stack.
       Then land the rest whose gates passed with \`T land-batch\`, and \`T fresh\`. Debugging a live
@@ -868,7 +884,19 @@ case "$cmd" in
     else
       mapfile -d '' -t args </proc/$PPID/cmdline 2>/dev/null || args=()
       for ((k = 1; k < ${#args[@]}; k++)); do [[ ${args[k]} == merge ]] && break; done
-      (( k < ${#args[@]} )) || exit 0  # a plain commit, not a merge
+      if (( k >= ${#args[@]} )); then
+        # A plain commit. Over the cap only reverts and backlog/progress edits (docs/goals/) may go on
+        # the batch: fixing a failing item there is the debugging the cap exists to stop.
+        [[ " ${args[*]} " == *" revert "* || " ${args[*]} " == *" cherry-pick "* ]] && exit 0
+        whoami_team
+        a="$(batch_age)"; [[ -n $a ]] && (( a > BATCH_CAP )) || exit 0
+        [[ -z $(git diff --cached --name-only | grep -v '^docs/goals/') ]] && exit 0
+        echo "auto-team: team/batch has been open $(human_min "$a"), past the ${BATCH_CAP}-minute cap, so it takes no fixes:" >&2
+        echo "  only reverts and docs/goals/ edits. Don't debug items on the batch: T reject the item with the failing" >&2
+        echo "  output (its builder fixes it) and take it out (git revert -m 1 <its merge>), T land-batch what passes," >&2
+        echo "  file a failure no item owns as a P0 backlog item, then T fresh and start a new batch." >&2
+        exit 1
+      fi
       for x in "${args[@]:k+1}"; do
         [[ $x == -* ]] && continue
         r="$(git rev-parse -q --verify "$x^{commit}" 2>/dev/null)" && heads+=("$r")
@@ -901,18 +929,41 @@ case "$cmd" in
       REPO="$(source "$TEAM_HOME/$name.team"; echo "$REPO")"
       load_team "$REPO"
       install_batch_guard "$REPO"
-      # Batch cap: once team/batch is 30 minutes past it, end the integrator's session (at most once an
-      # hour), so a fresh one starts with step 3e: land what passes, reject or file the rest.
+      # Batch cap. At the cap: one inbox reminder per batch. 30 minutes past it: end the integrator's
+      # session (at most once every 30 minutes) so a fresh one starts with step 3e, but never while it
+      # is running a test, gate or build (that would throw the run away); a run holds that off for at
+      # most 45 minutes.
       a="$(batch_age "$REPO")"; st="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}/$(run_name "$REPO")"
-      if [[ -n $a && -e $st.started ]] && (( a > BATCH_CAP + 30 && $(date +%s) - $(stat -c %Y "$st.started") > 3600 )); then
+      t="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team"
+      if [[ -n $a ]] && (( a > BATCH_CAP )); then
+        first="$(git -C "$REPO" log --merges --format=%H --invert-grep --grep='^Merge main' main..team/batch 2>/dev/null | tail -1)"
+        if [[ -n $first && $(cat "$t/.cap-nudged" 2>/dev/null) != "$first" ]]; then
+          echo "$first" >"$t/.cap-nudged"
+          printf '## from the autopilot (%s)
+%s
+
+' "$(date -Is)" "team/batch has been open $(human_min "$a"), past the ${BATCH_CAP}-minute cap. Finish the command you are running, then do step 3e: T land-batch what passes, T reject each item a failing check points at (its builder fixes it; don't fix it on the batch), file a failure no item owns as a P0 backlog item, then T fresh. Your session is ended 30 minutes past the cap." >>"$t/inbox-tester.md"
+          note "team/batch passed the ${BATCH_CAP}-minute cap: reminded the integrator"
+        fi
+      fi
+      if [[ -n $a && -e $st.started ]] && (( a > BATCH_CAP + 30 && $(date +%s) - $(stat -c %Y "$st.started") > 1800 )); then
         pid="$(integrator_pid "$REPO")"
+        if [[ -n $pid ]] && running="$(integrator_running "$pid")" && [[ -n $running ]] \
+           && (( $(date +%s) - $(stat -c %Y "$t/.cap-wait" 2>/dev/null || date +%s) < 2700 )); then
+          [[ -e $t/.cap-wait ]] || { touch "$t/.cap-wait"; note "batch over cap; waiting for the integrator's running command to finish: $running"; }
+          pid=""
+        fi
         if [[ -n $pid ]]; then
+          rm -f "$t/.cap-wait"
           note "team/batch open $(human_min "$a"), over the ${BATCH_CAP}-minute cap: ending the integrator's session"
-          t="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team"
-          printf '## from the autopilot (%s)\n%s\n\n' "$(date -Is)" "Your previous session was ended because team/batch has been open $(human_min "$a"), past the ${BATCH_CAP}-minute cap. No new items can be merged into it. Do step 3e now: T reject each item a failing check points at, file any failure no item owns as a P0 backlog item, T land-batch the rest, then T fresh." >>"$t/inbox-tester.md"
+          printf '## from the autopilot (%s)
+%s
+
+' "$(date -Is)" "Your previous session was ended because team/batch has been open $(human_min "$a"), past the ${BATCH_CAP}-minute cap. No new items can be merged into it and it takes no fixes. Do step 3e now: T reject each item a failing check points at, file any failure no item owns as a P0 backlog item, T land-batch the rest, then T fresh." >>"$t/inbox-tester.md"
           echo "[$(date -Is)] autopilot ended the integrator's session (batch over cap)" >>"$t/log"
           rm -f "$st.started"; kill -TERM "$pid" 2>/dev/null || true
         fi
+      else rm -f "$t/.cap-wait"
       fi
       [[ ${AUTOPLAN:-1} == 1 ]] || exit 0
       # Give a fresh team time to open its new sessions before reading their state.
