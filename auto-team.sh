@@ -209,8 +209,27 @@ save_team() {
 # of main into the batch don't count). Empty when there is no batch.
 batch_age() {  # [repo]
   local ts; ts="$(git -C "${1:-.}" log --merges --format=%ct --invert-grep --grep='^Merge main' main..team/batch 2>/dev/null | tail -1)"
-  [[ -n $ts ]] && echo $(( ($(date +%s) - ts) / 60 ))
+  [[ -z $ts ]] || echo $(( ($(date +%s) - ts) / 60 ))
 }
+# Enforce the batch cap in git: hooks in the shared hooks dir (every worktree uses it) refuse a new
+# item merge into an over-cap team/batch. Only our own hooks are written; a project's are left alone.
+install_batch_guard() {  # <repo>
+  local h f; h="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)/hooks"
+  [[ -z $(git -C "$1" config core.hooksPath) ]] || return 0
+  mkdir -p "$h"
+  for f in pre-merge-commit pre-commit; do
+    [[ ! -e $h/$f ]] || grep -q 'auto-team batch guard' "$h/$f" || continue
+    printf '#!/bin/sh\n# auto-team batch guard: no new items into an over-cap team/batch\nexec %q __batch-guard\n' "$SELF" >"$h/$f"
+    chmod +x "$h/$f"
+  done
+}
+# The integrator's omp session in the main checkout: the omp process there whose parent isn't omp.
+integrator_pid() {  # <repo>
+  local p; for p in $(pgrep -x omp); do
+    [[ $(readlink "/proc/$p/cwd") == "$1" && $(ps -o comm= -p "$(ps -o ppid= -p "$p" | tr -d ' ')") != omp ]] && { echo "$p"; return; }
+  done
+}
+
 human_min() { (( $1 >= 60 )) && echo "$(( $1 / 60 ))h$(( $1 % 60 ))m" || echo "$1m"; }
 
 team_dir() {
@@ -393,7 +412,8 @@ $(fast_lane_text)
    d. If they fail: find the item at fault (rebuild the batch without it, or bisect), reject it with
       the evidence, keep the rest, and run the gates once more.
    e. Time cap: a batch may stay open at most ${BATCH_CAP} minutes (\`T queue\` prints its age). Past that,
-      stop debugging. Take every item that a failing check points at out of the batch and \`T reject\` it
+      a git hook refuses new item merges into it and the autopilot ends your session 30 minutes later,
+      so stop debugging. Take every item that a failing check points at out of the batch and \`T reject\` it
       with the evidence; for a failure no item owns (a flaky or broken live test, the stack itself), add
       a P0 backlog item describing it with the failing output, tagged [stack] if it needs the stack.
       Then land the rest whose gates passed with \`T land-batch\`, and \`T fresh\`. Debugging a live
@@ -802,7 +822,7 @@ case "$cmd" in
       "$AUTO_OMP" stop "$repo" >/dev/null
     fi
     check_budget "$n" || die "not enough agent budget for a team of $n (see '$0 budget')"
-    install_heavy_slice
+    install_heavy_slice; install_batch_guard "$repo"
 
     # omp settings for every agent: no subagents, and compact the context above the cap.
     { printf 'task:\n  maxRecursionDepth: 0\n'
@@ -836,6 +856,30 @@ case "$cmd" in
     echo "Team of $n running on $repo. '$0 status $repo' to check on it, '$0 view $repo' to watch it."
     if [[ $AUTOPLAN == 1 ]]; then echo "Autopilot on: when the team finishes, it plans the next cycle and restarts the team."; fi
     ;;
+  __batch-guard)  # git hook: refuse new item merges into an over-cap team/batch
+    [[ $(git branch --show-current 2>/dev/null) == team/batch ]] || exit 0
+    # What is being merged: MERGE_HEAD when committing a resolved merge (pre-commit); in
+    # pre-merge-commit git hasn't written it yet, so read the revisions off the git merge command line.
+    gd="$(git rev-parse --git-dir)"; heads=()
+    if [[ -f $gd/MERGE_HEAD ]]; then mapfile -t heads <"$gd/MERGE_HEAD"
+    else
+      mapfile -d '' -t args </proc/$PPID/cmdline 2>/dev/null || args=()
+      for ((k = 1; k < ${#args[@]}; k++)); do [[ ${args[k]} == merge ]] && break; done
+      (( k < ${#args[@]} )) || exit 0  # a plain commit, not a merge
+      for x in "${args[@]:k+1}"; do
+        [[ $x == -* ]] && continue
+        r="$(git rev-parse -q --verify "$x^{commit}" 2>/dev/null)" && heads+=("$r")
+      done
+    fi
+    ok=1; for r in "${heads[@]}"; do git merge-base --is-ancestor "$r" main 2>/dev/null || ok=0; done
+    (( ${#heads[@]} > 0 && ok )) && exit 0  # merging main (or something already on it) in
+    whoami_team
+    a="$(batch_age)"; [[ -n $a ]] && (( a > BATCH_CAP )) || exit 0
+    echo "auto-team: team/batch has been open $(human_min "$a"), past the ${BATCH_CAP}-minute cap, so no new items go into it." >&2
+    echo "  Abort this merge (git merge --abort). Land what passes (T land-batch <items>), T reject what fails, file an" >&2
+    echo "  unowned failure as a P0 backlog item, then T fresh and start a new batch." >&2
+    exit 1
+    ;;
   __pilot)  # called by systemd: watch the team, plan the next cycle when it's finished
     name="$1"; log="$TEAM_HOME/$name/pilot.log"
     note() { echo "[$(date -Is)] $*" >>"$log"; }
@@ -853,6 +897,20 @@ case "$cmd" in
       # shellcheck disable=SC1090
       REPO="$(source "$TEAM_HOME/$name.team"; echo "$REPO")"
       load_team "$REPO"
+      install_batch_guard "$REPO"
+      # Batch cap: once team/batch is 30 minutes past it, end the integrator's session (at most once an
+      # hour), so a fresh one starts with step 3e: land what passes, reject or file the rest.
+      a="$(batch_age "$REPO")"; st="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}/$(run_name "$REPO")"
+      if [[ -n $a && -e $st.started ]] && (( a > BATCH_CAP + 30 && $(date +%s) - $(stat -c %Y "$st.started") > 3600 )); then
+        pid="$(integrator_pid "$REPO")"
+        if [[ -n $pid ]]; then
+          note "team/batch open $(human_min "$a"), over the ${BATCH_CAP}-minute cap: ending the integrator's session"
+          t="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team"
+          printf '## from the autopilot (%s)\n%s\n\n' "$(date -Is)" "Your previous session was ended because team/batch has been open $(human_min "$a"), past the ${BATCH_CAP}-minute cap. No new items can be merged into it. Do step 3e now: T reject each item a failing check points at, file any failure no item owns as a P0 backlog item, T land-batch the rest, then T fresh." >>"$t/inbox-tester.md"
+          echo "[$(date -Is)] autopilot ended the integrator's session (batch over cap)" >>"$t/log"
+          rm -f "$st.started"; kill -TERM "$pid" 2>/dev/null || true
+        fi
+      fi
       [[ ${AUTOPLAN:-1} == 1 ]] || exit 0
       # Give a fresh team time to open its new sessions before reading their state.
       (( $(date +%s) - $(cat "$TEAM_HOME/$name/started" 2>/dev/null || echo 0) > 600 )) || continue
@@ -909,7 +967,7 @@ case "$cmd" in
   stop|resume)
     [[ $# -ge 1 ]] || die "usage: $0 $cmd <repo>"
     load_team "$(repo_root "$1")"
-    [[ $cmd == resume ]] && install_heavy_slice
+    [[ $cmd == resume ]] && { install_heavy_slice; install_batch_guard "$REPO"; }
     if [[ $cmd == stop ]]; then
       systemctl --user disable -q --now "$(pilot_unit "$(basename "$REPO")")" 2>/dev/null || true
     elif [[ ${AUTOPLAN:-1} == 1 ]]; then

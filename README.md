@@ -225,7 +225,11 @@ before each batch. If the gate fails with several items, the gatekeeper lands fe
 culprit and rejects it with the evidence. Landings take a lock, so they never race each other or the
 integrator. The integrator's live batch is time-capped (`@batch-cap`, default 60 minutes; `T queue` and
 the `lead` tile show its age): past the cap it stops debugging, rejects the items a failing check
-points at, turns a failure no item owns into a P0 backlog item, and lands the rest.
+points at, turns a failure no item owns into a P0 backlog item, and lands the rest. The cap is enforced, not
+just asked for: git hooks in the repo (`pre-merge-commit`, `pre-commit`, written only where the
+project has none of its own) refuse new item merges into an over-cap `team/batch`, while merging
+main in stays allowed; and once the batch is 30 minutes past the cap, the autopilot ends the
+integrator's session (at most once an hour) with a note to land, reject or file what's there.
 
 Because the fast lane moves main at any time, **nobody checks out main**: the integrator works on
 `team/batch` and the others on their own branches.
