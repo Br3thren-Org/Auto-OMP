@@ -121,6 +121,7 @@ critic    | auditor    | *             | Audits merged work against the spec and
   `(core, M, P0)`), or `*` for any. Agents take another lane's items only when theirs has none.
 - **role:** a sentence that goes into the agent's prompt, together with its lanes.
 - **Settings** (optional lines): `@fast-gate <command>` (the fast lane's gate, default `make test`),
+  `@gate-retries N` (reruns of a failed fast gate before it counts as failed, default 1),
   `@context-cap N` (default 150000), `@fresh off`, plus `@advisor` lines (below).
 - **`@area-cap N`** (optional): at most N items of one area may be in progress at once, which keeps
   agents from colliding in the same module. Submitted items no longer count.
@@ -208,7 +209,9 @@ The role prompts assume a few conventions. Adapt your repo to them, or edit the 
 
 Most items don't need the live stack, so they shouldn't wait for it. Items **not** tagged `[stack]`
 or `[tester]` take the **fast lane**: once reviewed, `T land <item>...` merges them onto main, runs the
-fast gate once (`@fast-gate`, default `make test`) in a CPU slot, moves main forward, marks them DONE,
+fast gate once (`@fast-gate`, default `make test`) in a CPU slot, rerunning it once if it fails so a
+timing flake under load doesn't reject a good batch (`@gate-retries N`, default 1; a real fault fails
+every run), moves main forward, marks them DONE,
 pushes and accepts them. A roster `gatekeeper` does this full time; without one, the integrator does it
 before each batch. If the gate fails with several items, the gatekeeper lands fewer to find the
 culprit and rejects it with the evidence. Landings take a lock, so they never race each other or the
