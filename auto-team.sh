@@ -569,7 +569,7 @@ $a. \`T todo\` lists the items you can claim now: open, unclaimed, every \`needs
    refuses [tester] items, items whose needs aren't DONE and areas at the cap: pick another. It prints
    the item and, when the repo has one, the brief for its area: work the item as that specialist.
    Items tagged [stack] are yours too: write the code, unit tests and any live/integration/e2e tests
-   without running containers, and in the submit note give the integrator the exact live commands to run
+   without running containers (run the ones that need no stack yourself), and in the submit note give the integrator the exact live commands to run
    and what they must show. The integrator runs them in its batch gate.
 $((a + 1)). \`git switch -c team/<item> main\`, write the tests first, implement the item, get \`T heavy make test\`
    green, commit (\`feat(<item>): ...\`), then \`git rebase main\`.

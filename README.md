@@ -224,8 +224,10 @@ The role prompts assume a few conventions. Adapt your repo to them, or edit the 
 `auto-team.sh`:
 
 - **`make test`** runs the fast checks (lint, types, unit tests) without containers.
-- **Slow or live checks** (image builds, a compose stack, integration, browser tests) are run only by
-  the integrator. The others are told never to start containers.
+- **Slow or live checks** (image builds, a compose stack, integration, browser tests against the stack)
+  are run only by the integrator. The others are told never to start containers. If some of your browser
+  tests stub the backend, give them a command that needs no stack and add it to `@fast-gate`: those items
+  then land through the fast lane instead of waiting for a live batch.
 - **A backlog** in `docs/goals/cycle-N/BACKLOG.md` (the planner writes this layout), with lines like
   `- [ ] c1-015 (connectors, M, P0) [stack]: Title — needs: c1-012. Acceptance criterion`, plus
   progress and blockers files that only the integrator edits. Without that backlog the team still
@@ -436,8 +438,8 @@ only that mirror, and it reattaches.
 - `docs/goals/cycle-N/GOAL.md`: the mission, the loop, the gates, a milestone tag every 10 items and
   the Definition of Done
 - `docs/goals/cycle-N/BACKLOG.md`: 30 to 60 prioritised items in the form
-  `- [ ] cN-NNN (<area>, S|M|L): <title> — <acceptance criterion>`. `[stack]` marks items that need
-  containers or a browser, and `[tester]` marks items only the integrator may do.
+  `- [ ] cN-NNN (<area>, S|M|L): <title> — <acceptance criterion>`. `[stack]` marks items that can't
+  be checked without real running services (browser tests that stub the backend can), and `[tester]` marks items only the integrator may do.
 
 It fails if the backlog has fewer than 10 open items.
 

@@ -51,6 +51,11 @@ area_rule=""
 [[ -n $lanes ]] && area_rule="
      Use these area names, which are the team's lanes (agents prefer items in their own lanes): $lanes. Add a new area only for work none of them fits."
 
+# What the fast lane already proves, so the planner doesn't send that work to the live lane.
+gate_rule=""
+fast_gate="$(sed -n 's/^[[:space:]]*@fast-gate[[:space:]]\{1,\}//p' "$roster" 2>/dev/null | tail -1)" || true
+[[ -n $fast_gate ]] && gate_rule=" Every item without [stack] lands after this gate passes, so whatever it covers needs no [stack]: $fast_gate"
+
 roadmap_rule=""
 roadmap="$(git -C "$repo" show main:docs/goals/ROADMAP.md 2>/dev/null || cat "$repo/docs/goals/ROADMAP.md" 2>/dev/null || true)"
 if [[ -n $roadmap ]]; then
@@ -75,7 +80,7 @@ prompt="You are the planner for an autonomous coding team that works on this rep
    - $rel/BACKLOG.md: $min_items to $max_items concrete items, each small enough for one agent to implement and test in about two hours, ordered by priority and grouped by area, one per line in this format:
      - [ ] c$n-NNN (<area>, S|M|L, P0|P1|P2): <title> — needs: <item ids>. <acceptance criterion>
      P0 items are required for the cycle's Definition of Done, P1 are expected, P2 are nice to have. Write \"needs: c$n-NNN, ...\" only for items that must be DONE on main first (agents can't claim an item until its needs are DONE); leave it out when there are none, and avoid long chains so many agents can work in parallel.$area_rule
-     Add [stack] to items that need the live container stack or a browser to verify.
+     Add [stack] only to items whose acceptance can't be checked without real running services: the container stack, a sandbox, host networking, or a measurement on them. It puts an item in a slow batch, so never add it just because the item concerns that area. Unit and contract tests, builds, and browser or accessibility tests that stub the backend's replies are not [stack] when the repository can run them without the stack. If one small part of an item needs live services, split that part into its own [stack] item.$gate_rule
      Add [tester] to items that only the integrator may do: work that is mainly editing the backlog, progress or blockers files, tagging, releasing or pushing. The other agents skip them; the integrator does them itself.
    - $rel/GOAL.md, under 3500 characters: the mission (2 to 4 sentences); the loop (pick the highest-priority OPEN item in $rel/BACKLOG.md, implement it, test it, mark it [x] with DONE(<sha>) or WONTFIX(<reason>), commit); the quality bar and gates, reusing the project's existing gates and conventions; a milestone tag cycle-$n.N every 10 finished items; and the Definition of Done: every item DONE or WONTFIX with a reason, the full gates green, and a summary of the cycle added to the progress file.
 4. Change no code. Commit only those two files, with explicit paths, even if other files are modified: git add $rel/GOAL.md $rel/BACKLOG.md && git commit -m \"plan: cycle $n goal and backlog\". Push if the repository has a remote.
@@ -99,9 +104,9 @@ case "$harness" in
     [[ -n $fb && -z ${AUTO_PLAN_OMP_FALLBACK:-} ]] && models+=("$fb")
     [[ -n ${AUTO_PLAN_OMP_FALLBACK:-} ]] && models+=("$AUTO_PLAN_OMP_FALLBACK")
     for m in "${models[@]}"; do
-      echo "auto-plan: planning with ${m:-omp's default model}" >&2
+      echo "auto-plan: planning with ${m:-the omp default model}" >&2
       if timeout 3600 omp -p --approval-mode yolo ${m:+--model "$m"} "$prompt" </dev/null >&2 && [[ -f $dir/GOAL.md ]]; then ok=1; break; fi
-      echo "auto-plan: ${m:-omp's default model} failed" >&2
+      echo "auto-plan: ${m:-the omp default model} failed" >&2
     done
     (( ok )) || die "planner (omp) failed with every model"
     ;;
