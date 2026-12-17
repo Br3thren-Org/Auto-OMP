@@ -96,6 +96,19 @@ class Team(unittest.TestCase):
     def agent(self, e, name):
         return next(a for a in self.snap(e)["agents"] if a["name"] == name)
 
+    def test_every_agent_gets_the_leaked_key_steps(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e, ROSTER.replace("@fast-gate true", "@fast-gate make scan") + FAKE)
+            goals = {a: e.read(e.home, ".omp/auto-team/app", f"{a}.md") for a in ("tester", "coder1", "coder2", "keeper")}
+            e.team("stop", e.repo)
+            lead = goals.pop("tester")
+            self.assertIn("`git switch -C team/batch main`, merge the other items again", lead)
+            self.assertIn("add it at the top of the blockers", lead)
+            for g in goals.values():
+                self.assertIn("`git reset --soft main`", g)
+                self.assertIn("gate, `make scan`)", g)
+                self.assertIn('leaked key: <kind>', g)
+
     def test_full_run_with_a_rejection_headless(self):
         """Four items land, the rejected one is redone on the strong tier, and no view is involved."""
         with Env(FAKE_OMP_REJECT="c1-002") as e:
@@ -347,6 +360,46 @@ class View(unittest.TestCase):
             self.assertNotIn("\x1b", get())
             self.assertFalse(os.path.exists(e.tmp + "/owned"))
             self.assertFalse(c.ended())
+
+
+
+class LeakedKey(unittest.TestCase):
+    """The steps in the agents' instructions get a key out of history (no agents are run)."""
+    KEY = "not-a-real-key-0123456789"
+
+    def leaks(self, e, rev):
+        return self.KEY in e.sh("git", "log", "-p", "-m", rev).stdout
+
+    def commit(self, e, name, text, msg):
+        with open(os.path.join(e.repo, name), "w") as f:
+            f.write(text)
+        e.sh("git", "add", name)
+        e.sh("git", "commit", "-qm", msg)
+
+    def test_builder_steps_and_batch_rebuild(self):
+        with Env() as e:
+            e.git_repo(ITEMS)
+            e.sh("git", "switch", "-qc", "team/c1-001", "main")
+            self.commit(e, "a.txt", f"work\n{self.KEY}\n", "add")
+            self.commit(e, "a.txt", "work\n", "a later commit removes it")
+            e.sh("git", "switch", "-qc", "team/c1-002", "main")
+            self.commit(e, "b.txt", "other\n", "b")
+            e.sh("git", "switch", "-q", "team/batch")
+            for i in ("c1-001", "c1-002"):
+                e.sh("git", "merge", "-q", "--no-ff", "--no-edit", f"team/{i}")
+            self.assertTrue(self.leaks(e, "team/batch"))
+            # the integrator: rebuild the batch without the item
+            e.sh("git", "switch", "-q", "-C", "team/batch", "main")
+            e.sh("git", "merge", "-q", "--no-ff", "--no-edit", "team/c1-002")
+            self.assertFalse(self.leaks(e, "team/batch"))
+            # the author: squash it out
+            e.sh("git", "switch", "-q", "team/c1-001")
+            e.sh("git", "rebase", "-q", "main")
+            self.assertTrue(self.leaks(e, "team/c1-001"))
+            e.sh("git", "reset", "-q", "--soft", "main")
+            e.sh("git", "commit", "-qm", "feat(c1-001): work")
+            self.assertFalse(self.leaks(e, "team/c1-001"))
+            self.assertEqual(e.read(e.repo, "a.txt"), "work\n")
 
 
 if __name__ == "__main__":

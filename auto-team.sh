@@ -517,6 +517,8 @@ $(fast_lane_text)
 
 $(host_rule)
 
+$(leaked_key_integrator)
+
 Only you edit the backlog, progress and blockers files and tag milestones (\`T land\` and \`T land-batch\`
 mark items DONE for you). Subagents are disabled:
 the plan allows $n agents in total and the team uses all of them. Never stop to ask questions.
@@ -531,6 +533,47 @@ host_rule() {
   files under /etc or /usr. If the host blocks you (podman, user namespaces, SELinux, permissions),
   stop debugging it: record the exact error as a blocker and work on something else. The machine's
   owner fixes the host.
+EOF
+}
+
+# A leaked key: git keeps every commit and landing pushes them all, so a commit that deletes the key
+# doesn't help. The commit has to go, and the owner has to replace the key.
+leaked_key_worker() {
+  cat <<EOF
+- A key, password or token in any commit of a branch (the secret scan in the fast gate fails, or you see
+  one) is a LEAK, even if a later commit deletes it: landing would push every commit. Never land it,
+  never fix it with another commit, and never write the value in a note, message, commit or log: give
+  the file, the commit and the kind of key.
+  - Reviewing or landing it: don't fix it yourself. If you are on review/<item>, run
+    \`git switch --detach main && git branch -D review/<item>\`; then \`T reject <item> "leaked key:
+    <file>, <commit>, <kind>; squash it out, see the leaked key rule"\`.
+  - It is your item: on team/<item>, \`git rebase main\`, \`git reset --soft main\` (your work stays staged,
+    its old commits leave the branch), take the key out of the files (read it from the environment or
+    use an obvious placeholder), \`git add\` them, commit once, rerun the scan (it is part of the fast
+    gate, \`$FAST_GATE\`), then \`T submit\`. If you
+    had pushed the branch, \`git push origin --delete team/<item>\` first.
+  - If it could be a real key, before you submit or reject: \`T tell ${NAMES[0]} "leaked key: <kind>, <file>,
+    <commit>, pushed or not: the owner must replace it"\`. Never use, test or replace a key yourself.
+  - If it is certainly fake (a test fixture), prefer a value the scan accepts. Otherwise allow that exact
+    string in the scanner's config and say so in your submit note; never allow a path, a rule or a wide
+    pattern, and never skip the scan.
+EOF
+}
+
+leaked_key_integrator() {
+  cat <<'EOF'
+Leaked keys: a key, password or token in any commit is a leak, even if a later commit deletes it, because
+landing pushes every commit. Never write its value anywhere: give the file, the commit and the kind.
+- `T land-batch` pushes without running the fast gate, so if the repo has a secret scan, run it on
+  team/batch before landing.
+- In a batch: don't `git revert` the item, that keeps the commit. `T reject` it ("leaked key: <file>,
+  <commit>, <kind>; squash it out, see the leaked key rule"), then rebuild the batch without it:
+  `git switch -C team/batch main`, merge the other items again and rerun the gates.
+- Already on main: never rewrite main or force-push. Remove the key from the files in a new commit, and
+  allow only that one finding in the scanner's ignore list, so the gate works again.
+- Every leak that could be real, yours or reported by another agent: add it at the top of the blockers
+  file, with whether it was pushed, as "the owner must replace this key". Replacing it is the owner's
+  job: never use, test or replace a key yourself, and leave the entry open until the owner says it's done.
 EOF
 }
 
@@ -552,6 +595,7 @@ $(host_rule)
 - Don't edit the backlog, progress or blockers files, don't tag, don't commit to main, and push nothing but
   your own branch for a CI item (above). Put evidence and anything the integrator must verify live in
   your submit note.
+$(leaked_key_worker)
 - One item per session: \`T submit\`, \`T reviewed\`, \`T reject\` and \`T audited\` end this session about
   20 s later and start a fresh one from this goal, so send any \`T tell\` before running them. Your
   claims, branches, worktree and inbox carry over.
@@ -645,7 +689,8 @@ EOF
    gate fails, \`T land\` narrows the group down itself and lands what passes. Then act on what it prints:
    - CONFLICT: run the \`T reject\` line it gives;
    - FAILED (an item fails the gate alone): read the failure; if the item is at fault,
-     \`T reject <item> "<the exact failing test and output>"\`; if main or a flake is, rerun \`T land\`
+     \`T reject <item> "<the exact failing test and output>"\` (a secret scan failure: the leaked key
+     rule above); if main or a flake is, rerun \`T land\`
      once, and if it persists, \`T tell ${NAMES[0]}\` the evidence.
    Never land a [live] item: those need the integrator's live stack.
 3. Only if no [fast] item is reviewed yet, review the oldest one yourself (\`T review\`, then \`T reviewed\`), so
@@ -1587,7 +1632,8 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
 1. Commit or stash anything in your worktree, then: git switch -c review/$item $branch && git rebase main
    (resolve any conflicts so the item still does what its note says).
 2. $SELF heavy make test must be green. Check the change against $item's acceptance criterion in the
-   backlog, and fix small problems with extra commits on review/$item.
+   backlog, and fix small problems with extra commits on review/$item (never a leaked key: reject it,
+   as your leaked key rule says).
 3. Then: $SELF reviewed $item "<what you checked or fixed, what the integrator must still verify live>"
    Or, if it needs real rework: $SELF reject $item "<specific reason>"
 EOF
