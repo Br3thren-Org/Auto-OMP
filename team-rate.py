@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Token throughput of a team, read from omp's session files (used by auto-team.sh rate/view).
 
-  team-rate.py [--window S] [--short] <label>=<session dir> ...
+  team-rate.py [--window S] [--short [--part workers|advisors]] <label>=<session dir> ...
 
 Every assistant message omp records carries its token usage and completion time, so the rate is
 real tokens produced over the window, not a snapshot of the live counters. Each agent's newest
@@ -68,53 +68,83 @@ def newest(d):
     return files[-1] if files else None
 
 
+def blank():
+    return {"out": 0, "in": 0, "cread": 0, "cwrite": 0, "providers": {}}
+
+
+def add(acc, o, i, cr, cw, prov):
+    acc["out"] += o
+    acc["in"] += i
+    acc["cread"] += cr
+    acc["cwrite"] += cw
+    acc["providers"][prov] = acc["providers"].get(prov, 0) + o
+
+
+def hit_rate(acc):
+    prompt = acc["in"] + acc["cread"] + acc["cwrite"]
+    return f"{100 * acc['cread'] / prompt:.0f}%" if prompt else "-"
+
+
 def main():
     args = sys.argv[1:]
-    window, short = 60, False
+    window, short, part = 60, False, "all"
     while args and args[0].startswith("--"):
         a = args.pop(0)
         if a == "--short":
             short = True
+        elif a == "--part":
+            part = args.pop(0)
         elif a == "--window":
             window = max(5, int(args.pop(0)))
     now = time.time()
     since = now - window
     agents = []
-    total = {"out": 0, "in": 0, "cread": 0, "cwrite": 0}
-    by_kind = {"workers": 0, "advisors": 0}
-    providers = {}
+    # Workers and advisors are counted apart, so one doesn't skew the other's cache hit rate (an
+    # advisor sends the agent's whole context, often to a different provider). An advisor call is
+    # one in an __advisor.*.jsonl session, or one in an agent's own session that went to another
+    # provider than the team's workers use (the inline steerer). The workers' provider is the one
+    # most of the team's own-session calls went to.
+    kinds = {"workers": blank(), "advisors": blank()}
+    own, side, counts = {}, [], {}
     for spec in args:
         label, _, d = spec.partition("=")
         main_file = newest(d)
-        out = 0
+        own[label] = list(usage(main_file, since)) if main_file else []
+        for rec in own[label]:
+            counts[rec[5]] = counts.get(rec[5], 0) + 1
         if main_file:
-            files = [(main_file, "workers")]
-            files += [(p, "advisors") for p in glob.glob(os.path.join(main_file[:-6], "__advisor.*.jsonl"))]
-            for path, kind in files:
-                for _, o, i, cr, cw, prov in usage(path, since):
-                    total["out"] += o
-                    total["in"] += i
-                    total["cread"] += cr
-                    total["cwrite"] += cw
-                    by_kind[kind] += o
-                    providers[prov] = providers.get(prov, 0) + o
-                    if kind == "workers":
-                        out += o
+            for p in glob.glob(os.path.join(main_file[:-6], "__advisor.*.jsonl")):
+                side += list(usage(p, since))
+    mine = max(counts, key=counts.get) if counts else None
+    for label, recs in own.items():
+        out = 0
+        for _, o, i, cr, cw, prov in recs:
+            kind = "workers" if prov == mine else "advisors"
+            add(kinds[kind], o, i, cr, cw, prov)
+            if kind == "workers":
+                out += o
         agents.append((label, out))
-    rate = total["out"] / window
-    prompt = total["in"] + total["cread"] + total["cwrite"]
-    hit = f"{100 * total['cread'] / prompt:.0f}%" if prompt else "-"
+    for _, o, i, cr, cw, prov in side:
+        add(kinds["advisors"], o, i, cr, cw, prov)
+    w, adv = kinds["workers"], kinds["advisors"]
     if short:
-        busy = sum(1 for _, o in agents if o)
-        print(f"⚡ out {rate:.0f}/s · in {human(total['in'] / window)}/s · cache {human(total['cread'] / window)}/s"
-              f" · hit {hit} · {busy}/{len(agents)} busy")
+        if part == "advisors":
+            names = "/".join(sorted(adv["providers"])) or "advisors"
+            print(f"👁 {names} out {adv['out'] / window:.0f}/s · in {human(adv['in'] / window)}/s"
+                  f" · cache {human(adv['cread'] / window)}/s · hit {hit_rate(adv)}")
+        else:
+            busy = sum(1 for _, o in agents if o)
+            names = "/".join(sorted(w["providers"])) or "workers"
+            print(f"⚡ {names} out {w['out'] / window:.0f}/s · in {human(w['in'] / window)}/s"
+                  f" · cache {human(w['cread'] / window)}/s · hit {hit_rate(w)} · {busy}/{len(agents)} busy")
         return
-    print(f"Output tokens/s over the last {window} s, all agents: {rate:.1f}")
-    print(f"  workers {by_kind['workers'] / window:.1f}   advisors {by_kind['advisors'] / window:.1f}")
-    print(f"  tokens/s: in {total['in'] / window:.0f} (uncached)   cache read {total['cread'] / window:.0f}"
-          f"   cache write {total['cwrite'] / window:.0f}   out {rate:.1f}   cache hit rate {hit}")
-    if providers:
-        print("  by provider: " + "   ".join(f"{p} {o / window:.1f}" for p, o in sorted(providers.items())))
+    total = w["out"] + adv["out"]
+    print(f"Output tokens/s over the last {window} s, all agents: {total / window:.1f}")
+    for name, acc in (("workers", w), ("advisors", adv)):
+        provs = ", ".join(f"{p} {o / window:.1f}" for p, o in sorted(acc["providers"].items())) or "-"
+        print(f"  {name:<8} out {acc['out'] / window:6.1f}/s   in {acc['in'] / window:6.0f} (uncached)"
+              f"   cache read {acc['cread'] / window:7.0f}   cache write {acc['cwrite'] / window:5.0f}"
+              f"   hit {hit_rate(acc):>4}   ({provs})")
     width = max((len(a) for a, _ in agents), default=8)
     for label, o in sorted(agents, key=lambda x: -x[1]):
         bar = "█" * min(40, int(o / window))

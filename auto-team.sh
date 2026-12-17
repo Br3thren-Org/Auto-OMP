@@ -1080,8 +1080,11 @@ case "$cmd" in
     done
     # Clickable controls: a top bar with "Show all agents" and "Close view", then one button per agent.
     base="#[bg=colour236 fg=colour250]"
+    # Two monitors over 5 minutes: the workers' provider, and the advisors' apart from it so their
+    # whole-context calls don't drag the workers' cache hit rate down.
     rate_cmd="$(printf '%q ' "$SELF" rate "$REPO" --short)"
-    top="#[align=left]${base} $(basename "$REPO"): $n agents   #[fg=colour220]#($rate_cmd)${base}   #{?window_zoomed_flag,#[range=user|grid]#[bg=colour28 fg=colour231 bold]  ◀ Show all agents  #[norange]${base}   #{pane_title} — click inside it to type to it,Click an agent to enlarge it}#[align=right]#[range=user|close]#[bg=colour88 fg=colour231]  ✕ Close view  #[norange]${base}"
+    adv_cmd="$(printf '%q ' "$SELF" rate "$REPO" --short-advisors)"
+    top="#[align=left]${base} $(basename "$REPO"): $n agents   #[fg=colour220]#($rate_cmd)${base}  #[fg=colour213]#($adv_cmd)${base}   #{?window_zoomed_flag,#[range=user|grid]#[bg=colour28 fg=colour231 bold]  ◀ Show all agents  #[norange]${base}   #{pane_title} — click inside it to type to it,Click an agent to enlarge it}#[align=right]#[range=user|close]#[bg=colour88 fg=colour231]  ✕ Close view  #[norange]${base}"
     btn_lines=(); cur=""; w=0
     for ((i = 0; i < n; i++)); do
       label=" ${NAMES[i]} "; len=$(( ${#label} + 1 ))
@@ -1141,17 +1144,20 @@ case "$cmd" in
     die "no agent '$who' in this team (agents: ${NAMES[*]})"
     ;;
   rate)
-    [[ $# -ge 1 ]] || die "usage: $0 rate <repo> [seconds] [--watch | --short]"
+    [[ $# -ge 1 ]] || die "usage: $0 rate <repo> [seconds] [--watch | --short | --short-advisors]"
     repo="$(repo_root "$1")"; shift; load_team "$repo"
-    win=60; mode=""
+    win=""; mode=""
     for a in "$@"; do
       case "$a" in
-        --watch|--short) mode="$a" ;;
+        --watch|--short|--short-advisors) mode="$a" ;;
         *) [[ $a =~ ^[0-9]+$ ]] || die "seconds must be a number"; win="$a" ;;
       esac
     done
+    # The one-line monitors average over 5 minutes: over 1 a few big uncached calls swing them wildly.
+    [[ -n $win ]] || { [[ $mode == --short* ]] && win=300 || win=60; }
     mapfile -t ra < <(rate_args "$repo")
     if [[ $mode == --short ]]; then exec python3 "$RATE_PY" --short --window "$win" "${ra[@]}"; fi
+    if [[ $mode == --short-advisors ]]; then exec python3 "$RATE_PY" --short --part advisors --window "$win" "${ra[@]}"; fi
     if [[ $mode == --watch ]]; then
       while :; do clear; python3 "$RATE_PY" --window "$win" "${ra[@]}"; echo; echo "(every 10 s; Ctrl-C to quit)"; sleep 10; done
     fi

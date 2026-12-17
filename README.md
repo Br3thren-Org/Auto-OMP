@@ -325,13 +325,18 @@ normal on a 1M-token model, every turn re-reads them, and old history causes dri
   is enlarged. The enlarged agent's button is green.
 - **✕ Close view** (top right) closes the window. The agents keep running. Close it when you aren't
   watching: mirroring every agent's live screen costs about a core.
-- **⚡ monitor** (top bar, yellow), refreshed every 15 s over the last minute, across the whole team:
-  output tokens/s, uncached input tokens/s, cache-read tokens/s, the cache hit rate (cache reads over
-  everything the models were sent) and how many agents produced output.
+- **⚡ monitor** (top bar, yellow), refreshed every 15 s over the last 5 minutes, for the workers'
+  provider: output tokens/s, uncached input tokens/s, cache-read tokens/s, the cache hit rate (cache
+  reads over everything the model was sent) and how many agents produced output.
+- **👁 monitor** (top bar, pink, next to it): the same figures for the advisors' provider, kept apart
+  because an advisor sends the agent's whole context, often to another provider with a smaller
+  cache, and would drag the workers' hit rate down. Advisor calls are those in advisor sessions and
+  those in an agent's own session that went to another provider than the workers'.
 
-`auto-team.sh rate <repo> [seconds] [--watch]` prints the same figures in detail: workers against
-advisors, uncached input, cache reads and writes, output and the hit rate, by provider, and a bar per
-agent. It reads token usage from omp's
+`auto-team.sh rate <repo> [seconds] [--watch | --short | --short-advisors]` prints the same figures in
+detail (default: the last minute): workers and advisors on separate lines, each with uncached input,
+cache reads and writes, output, hit rate and providers, and a bar per agent. `--short` and
+`--short-advisors` are the two one-line monitors (default: the last 5 minutes). It reads token usage from omp's
 session files, so it is the real rate, not a sum of the live counters (which only show while an agent
 is streaming).
 
