@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Even tmux layouts for a grid of 1 to 32 tiles (auto-team.sh view).
+
+  team-grid.py <width> <height> <tiles>    prints a layout for `tmux select-layout`
+
+tmux's own `tiled` layout always uses a near-square grid and stretches whatever is left over on the
+last row, so 15 tiles end in two slivers and one huge one. Here every row gets the same number of
+tiles, or one fewer, and the shape that gives the smallest tile the most room wins. Exit 1 when the
+tiles can't fit.
+"""
+import sys
+
+MAX = 32
+TILE_W, TILE_H = 80, 24  # the screen a tile would like to show
+
+
+def split(total, parts):
+    """total cells in parts that differ by at most one."""
+    return [total // parts + (i < total % parts) for i in range(parts)]
+
+
+def sizes(w, h, counts):
+    """Tile widths per row and row heights, or None if a tile would vanish. Tiles are separated by
+    one cell; the top row is one higher because its title line comes out of it."""
+    rows = len(counts)
+    inner = h - rows  # rows - 1 separators and the top title
+    if inner < rows or any(w - (c - 1) < 2 * c for c in counts):
+        return None
+    heights = split(inner, rows)
+    heights[0] += 1
+    return [split(w - (c - 1), c) for c in counts], heights
+
+
+def shape(w, h, n):
+    """Tiles per row, top to bottom."""
+    best = None
+    for rows in range(1, n + 1):
+        counts = split(n, rows)
+        got = sizes(w, h, counts)
+        if not got:
+            continue
+        widths, heights = got
+        room = min(min(map(min, widths)) / TILE_W, min(heights[1:] + [heights[0] - 1]) / TILE_H, 1)
+        score = room * (1 if n % rows == 0 else 0.75)  # equal tiles are worth some room
+        if best is None or score > best[0] + 1e-9:
+            best = (score, counts)
+    return best and best[1]
+
+
+def checksum(s):
+    c = 0
+    for ch in s:
+        c = ((c >> 1) + ((c & 1) << 15) + ord(ch)) & 0xFFFF
+    return c
+
+
+def layout(w, h, n):
+    counts = shape(w, h, n)
+    if not counts:
+        return None
+    widths, heights = sizes(w, h, counts)
+    pane, y, rows = 0, 0, []
+    for ws, rh in zip(widths, heights):
+        x, cells = 0, []
+        for cw in ws:
+            cells.append(f"{cw}x{rh},{x},{y},{pane}")
+            x, pane = x + cw + 1, pane + 1
+        rows.append(cells[0] if len(cells) == 1 else f"{w}x{rh},0,{y}{{{','.join(cells)}}}")
+        y += rh + 1
+    body = rows[0] if len(rows) == 1 else f"{w}x{h},0,0[{','.join(rows)}]"
+    return f"{checksum(body):04x},{body}"
+
+
+if __name__ == "__main__":
+    try:
+        w, h, n = map(int, sys.argv[1:])
+    except ValueError:
+        sys.exit(__doc__)
+    out = layout(w, h, n) if 1 <= n <= MAX else None
+    if not out:
+        sys.exit(1)
+    print(out)

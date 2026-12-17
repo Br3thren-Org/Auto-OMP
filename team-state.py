@@ -310,14 +310,19 @@ def write_json(path, data):
 
 def watch(team, view, out):
     """Refresh the snapshot, the grid's tile titles and colours, and the agents' window names."""
-    shown, grid, before, wrote = {}, None, None, 0
+    shown, grid, before, wrote, on_page = {}, None, None, 0, ()
     while True:
-        r = tmux(view, "list-windows", "-t", "view", "-F", "#{window_name} #{window_id}")
+        r = tmux(view, "list-windows", "-t", "view", "-F", "#{window_name} #{window_id}.#{@first}")
         if r.returncode:
             return
         wins = dict(l.rsplit(" ", 1) for l in r.stdout.splitlines())
         if wins.get("grid") != grid:
             grid, shown = wins.get("grid"), {}
+            # The grid may show one page of the agents: its tile 0 is agent `first`.
+            win, first = (grid or ".").split(".")
+            first = int(first or 0)
+            tiles = tmux(view, "display", "-p", "-t", win, "#{window_panes}").stdout.strip() if win else ""
+            on_page = range(first, first + int(tiles or 0))
         try:
             snap = team.snapshot()
         except Exception as ex:  # e.g. the board archived mid-read: the next pass sees it whole
@@ -335,8 +340,9 @@ def watch(team, view, out):
             shown[i] = (a["state"], text)
             c = COLOUR.get(a["state"], "colour31")
             tmux(view, "set", "-g", f"@st{i}", c)
-            if grid:
-                tmux(view, "set", "-p", "-t", f"{grid}.{i}", "@doing", text, ";", "set", "-p", "-t", f"{grid}.{i}", "@col", c)
+            if i in on_page:
+                tile = f"{win}.{i - first}"
+                tmux(view, "set", "-p", "-t", tile, "@doing", text, ";", "set", "-p", "-t", tile, "@col", c)
             if a["state"] not in ("off",):
                 tmux("auto-" + ag["run"], "rename-window", "-t", ag["run"], f"{a['name']}: {text[:40]}" if text else a["name"])
         time.sleep(3)

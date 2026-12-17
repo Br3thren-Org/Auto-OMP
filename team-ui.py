@@ -358,6 +358,8 @@ HELP = [
     ("tmux", "title"),
     ("Ctrl-a o  back to this overview", ""),
     ("Ctrl-a ?  this help", ""),
+    ("Ctrl-a + -  more or fewer tiles in the grid    Ctrl-a t  type how many (1-32)", ""),
+    ("Ctrl-a n p  the grid's next or previous page", ""),
     ("Ctrl-a d  detach (agents keep running)", ""),
     ("In an agent window keys go to the agent; Ctrl-b d there only drops the mirror", ""),
     ("States", "title"),

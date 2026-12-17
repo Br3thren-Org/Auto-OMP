@@ -7,7 +7,7 @@
 #
 #   auto-team.sh start  <repo> <goal-text | @goal-file> [coders | @roster-file]   # default 3 coders
 #   auto-team.sh status <repo> [--json]         # agents, models, problems, claims, review queue
-#   auto-team.sh view   <repo> [--grid]         # overview: state, model, problems; opens agents and logs
+#   auto-team.sh view   <repo> [--grid [N]]     # overview: state, model, problems; opens agents and logs
 #   auto-team.sh attach <repo> [agent]          # one agent (default: the integrator); detach: Ctrl-b d
 #   auto-team.sh logs   <repo> <agent> [--follow]   # its runner log and what its session is doing
 #   auto-team.sh cancel <repo> <agent>          # stop one agent; its claim and branch are kept
@@ -73,6 +73,8 @@ RATE_PY="$HERE/team-rate.py"
 ROUTE_PY="$HERE/team-route.py"
 STATE_PY="$HERE/team-state.py"
 UI_PY="$HERE/team-ui.py"
+GRID_PY="$HERE/team-grid.py"
+GRID_MAX=32  # tiles on one page of the view's grid
 RUNS_DIR="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}"
 # shellcheck source=agent-budget.sh
 source "$HERE/agent-budget.sh"
@@ -1140,7 +1142,10 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     echo "--- recent ---"; tail -n 8 "$(team_dir)/log" 2>/dev/null || true
     ;;
   view)
-    [[ $# -ge 1 ]] || die "usage: $0 view <repo> [--grid]"
+    [[ $# -ge 1 ]] || die "usage: $0 view <repo> [--grid [tiles per page, 1-$GRID_MAX]]"
+    if [[ ${2:-} == --grid && -n ${3:-} ]]; then
+      [[ $3 =~ ^[0-9]{1,2}$ ]] && (( 10#$3 >= 1 && 10#$3 <= GRID_MAX )) || die "--grid takes 1 to $GRID_MAX tiles per page"
+    fi
     load_team "$(repo_root "$1")"; v="$(view_name "$REPO")"; me="$(printf '%q' "$SELF")"
     # tmux expands # in the commands it runs, so a # in a path has to be doubled.
     esc() { printf '%s' "${1//#/##}"; }
@@ -1160,8 +1165,10 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       base="#[bg=colour236 fg=colour250]"
       button() { printf '#[range=user|%s]#[bg=%s fg=colour231] %s #[norange]%s ' "$1" "$2" "$3" "$base"; }
       top="#[align=left]${base} $(esc "$(basename "$REPO")")  #{?#{==:#{window_name},overview},,$(button overview colour28 '◀ Overview')}"
-      top+="#{?#{==:#{window_name},grid},#{?window_zoomed_flag,$(button grid colour28 '◀ All agents'),},$(button grid colour25 '▦ Grid')}$(button help colour240 '? Help')"
-      top+="#{?#{e|>=:#{client_width},170},#[fg=colour220]#($rate_cmd)${base}  #[fg=colour213]#($adv_cmd)${base},}"
+      top+="#{?#{==:#{window_name},grid},#{?window_zoomed_flag,$(button grid colour28 '◀ All agents'),},$(button grid colour25 '▦ Grid')}"
+      tiles="$(button less colour25 '−')#{@grid_per} per page $(button more colour25 '+')#{?#{==:#{@grid_pages},1},$(button prev colour25 '◀')#{@grid_at} $(button next colour25 '▶'),}"
+      top+="#{?#{&&:#{==:#{window_name},grid},#{!=:#{window_zoomed_flag},1}},${tiles},}$(button help colour240 '? Help')"
+      top+="#{?#{e|>=:#{client_width},#{?#{==:#{window_name},grid},220,170}},#[fg=colour220]#($rate_cmd)${base}  #[fg=colour213]#($adv_cmd)${base},}"
       top+="#[align=right]$(button close colour88 '✕ Close view')"
       tmux -L "$v" set -g prefix C-a \; unbind C-b \; bind C-a send-prefix \; set -g mouse on \; set -s escape-time 10 \
         \; set -g status on \; set -g status-position top \; set -g status-style "bg=colour236 fg=colour250" \
@@ -1169,16 +1176,21 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
         \; set -g pane-active-border-style fg=green \; set -g allow-set-title off \; set -g allow-rename off \
         \; set -g automatic-rename off \; set -g status-interval 15 \; set -g 'status-format[0]' "$top" \; set -g @agents "${IDS[*]}" \
         \; set -g @layout "$me __ui $(printf '%q' "$REPO") $v layout"
-      # Ctrl-a then: o overview, g grid, ? help. d detaches (tmux's own).
+      # Ctrl-a then: o overview, g grid, ? help, + - t tiles per page, n p pages. d detaches (tmux's own).
       for k in "o overview" "g grid" "? help"; do tmux -L "$v" bind "${k%% *}" run-shell "$(ui_cmd "${k#* }")"; done
+      for k in "+ size more" "= size more" "- size less"; do tmux -L "$v" bind "${k%% *}" run-shell "$(ui_cmd "${k#* }")"; done
+      tmux -L "$v" bind t command-prompt -N -p "Tiles per page (1-$GRID_MAX):" "run-shell \"$(ui_cmd "size '%%'")\""
+      for k in "n next" "p prev"; do
+        tmux -L "$v" bind "${k% *}" if -F '#{==:#{window_name},grid}' "run-shell \"$(ui_cmd "page ${k#* }")\"" "$([[ $k == n* ]] && echo next-window || echo previous-window)"
+      done
       # Click a tile in the grid: enlarge it. Anywhere else the click goes to the program in the pane.
-      tmux -L "$v" bind -n MouseDown1Pane if -F '#{||:#{window_zoomed_flag},#{!=:#{window_name},grid}}' 'select-pane -t = ; send-keys -M' 'select-pane -t = ; resize-pane -Z'
+      tmux -L "$v" bind -n MouseDown1Pane if -F '#{||:#{==:#{window_panes},1},#{||:#{window_zoomed_flag},#{!=:#{window_name},grid}}}' 'select-pane -t = ; send-keys -M' 'select-pane -t = ; resize-pane -Z'
       tmux -L "$v" bind -n MouseDown1Status run-shell "$(ui_cmd click) '#{mouse_status_range}' '#{client_name}'"
       # The grid's agent buttons need more status rows, laid out for the terminal as it is now.
       for h in session-window-changed client-resized client-attached; do tmux -L "$v" set-hook -g "$h" 'run-shell "#{@layout}"'; done
       tmux -L "$v" run-shell -b "$(esc "$(printf '%q ' "$SELF" __names "$REPO" "$v")") >/dev/null 2>&1"
     fi
-    if [[ ${2:-} == --grid ]]; then "$SELF" __ui "$REPO" "$v" grid; fi
+    if [[ ${2:-} == --grid ]]; then "$SELF" __ui "$REPO" "$v" ${3:+size} "${3:-grid}"; fi
     exec env -u TMUX tmux -L "$v" attach -t view
     ;;
   __names)  # <repo> <view server>: keep the snapshot, tile titles and window names current
@@ -1196,22 +1208,78 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       local r; r="$(run_name "$(agent_dir "$REPO" "${IDS[$1]}")")"
       printf 'while :; do env -u TMUX tmux -L %q attach -t %q 2>/dev/null || { clear; echo "%s is not running. Ctrl-a o: overview"; sleep 5; }; done' "auto-$r" "$r" "${NAMES[$1]}"
     }
+    # The grid shows `per` tiles on each of `pages` pages; tile t of page p is agent p * per + t.
+    n="${#IDS[@]}"; most=$(( n < GRID_MAX ? n : GRID_MAX ))
+    read -r per page < <(vt display -p '#{?@grid_size,#{@grid_size},0} #{?@grid_page,#{@grid_page},0}' 2>/dev/null) || true
+    per="${per:-0}"; (( per >= 1 && per <= most )) || per="$most"
+    pages=$(( (n + per - 1) / per )); page="${page:-0}"; (( page < pages )) || page=$((pages - 1))
+    show_page() {  # <page>: go to that page, building its tiles if they aren't the ones on screen
+      vt set -g @grid_page "$1"
+      local lock i first last new
+      exec {lock}>"$TEAM_HOME/$(basename "$REPO")/grid.lock"; flock "$lock"
+      # Keys pressed meanwhile have moved on: build only what is wanted now.
+      read -r per page < <(vt display -p "#{?@grid_size,#{@grid_size},$per} #{@grid_page}")
+      pages=$(( (n + per - 1) / per )); (( page < pages )) || page=$((pages - 1))
+      if [[ $(vt show -wqv -t view:=grid @tiles 2>/dev/null) != "$per:$page" ]]; then
+        first=$((page * per)); last=$(( first + per < n ? first + per : n ))
+        # Build on a big virtual screen so every split fits, then give it back to the client's size.
+        new="$(vt new-window -dP -F '#{window_id}' -t view: -n grid-next "$(mirror "$first")")"
+        vt set -w -t "$new" pane-border-status top \; set -w -t "$new" @tiles "$per:$page" \; set -w -t "$new" @first "$first" \
+          \; resize-window -t "$new" -x 400 -y 120 \; select-pane -t "$new.0" -T "${NAMES[first]}"
+        for ((i = first + 1; i < last; i++)); do
+          vt split-window -t "$new" "$(mirror "$i")" \; select-pane -T "${NAMES[i]}" \; select-layout -t "$new" tiled
+        done
+        vt select-pane -t "$new.0" \; set -wu -t "$new" window-size \; select-window -t "$new"
+        vt kill-window -t view:=grid 2>/dev/null || true
+        vt rename-window -t "$new" grid
+      else vt select-window -t view:=grid; fi
+      fit
+      exec {lock}>&-
+    }
+    # Lay the grid out for the terminal as it is now: the rows of agent buttons, then even tiles.
+    fit() {
+      local cols rows cur w i j label len base first got shape
+      if [[ $(vt display -p -t view: '#{window_name}') != grid ]]; then
+        [[ $(vt show -gv status) == on ]] || vt set -g status on
+        return 0
+      fi
+      first="$(vt show -wqv -t view:=grid @first)"; first="${first:-0}"
+      cols="$(vt display -p -t view: '#{window_width}')"; base="#[bg=colour236 fg=colour250]"; rows=(); cur=""; w=0
+      for i in "${!IDS[@]}"; do
+        label=" ${NAMES[i]} "; len=$(( ${#label} + 1 ))
+        if (( w > 0 && w + len > cols - 2 )); then rows+=("$cur"); cur=""; w=0; fi
+        cur+="#[range=user|p$i]#{?#{&&:#{window_zoomed_flag},#{==:#{pane_index},$((i - first))}},#[bg=colour28 fg=colour231 bold],#[bg=#{?#{@st$i},#{@st$i},colour240} fg=colour231]}$label#[norange]${base} "
+        w=$((w + len))
+      done
+      rows+=("$cur")
+      (( ${#rows[@]} <= 4 )) || { rows=("${rows[@]:0:4}"); rows[3]="more agents than fit here: $(printf '#[range=user|overview]#[bg=colour28 fg=colour231] open the overview #[norange]')"; }
+      for j in "${!rows[@]}"; do vt set -g "status-format[$((j + 1))]" "#[align=left]${base} ${rows[j]}"; done
+      vt set -g status "$(( 1 + ${#rows[@]} ))"
+      read -r cols w j got < <(vt display -p -t view:=grid '#{window_width} #{window_height} #{window_panes} #{window_zoomed_flag}')
+      # A new layout would shrink an enlarged tile again; the button that does that calls us after.
+      if [[ $got == 0 ]] && shape="$(python3 -B "$GRID_PY" "$cols" "$w" "$j")"; then vt select-layout -t view:=grid "$shape" || true; fi
+      vt set -g @grid_per "$per" \; set -g @grid_pages "$(( pages > 1 ))" \; set -g @grid_at "$((page + 1))/$pages"
+    }
     window() {  # <name> <command>: go to that window, opening it if it isn't there
       vt select-window -t "view:=$1" 2>/dev/null || vt new-window -t view: -n "$1" "$2"
     }
     if [[ $act == click ]]; then
       case "$arg" in
         p[0-9]*)
-          i="${arg#p}"; [[ $i =~ ^[0-9]+$ ]] || exit 0
+          i="${arg#p}"; [[ $i =~ ^[0-9]{1,3}$ ]] && (( i < n )) || exit 0
+          vt set -g @grid_anchor "$i"
+          (( i / per == page )) || show_page $((i / per))
           zoomed() { [[ $(vt display -p -t view:=grid '#{window_zoomed_flag}') == 1 ]]; }
-          vt select-pane -t "view:=grid.$i"; zoomed || vt resize-pane -Z -t "view:=grid.$i"; exit 0 ;;
+          vt select-pane -t "view:=grid.$((i % per))"; zoomed || vt resize-pane -Z -t "view:=grid.$((i % per))"; exit 0 ;;
         grid)
-          if [[ $(vt display -p -t view: '#{window_name}#{window_zoomed_flag}') == grid1 ]]; then vt resize-pane -Z -t view:=grid; exit 0; fi ;;
+          if [[ $(vt display -p -t view: '#{window_name}#{window_zoomed_flag}') == grid1 ]]; then vt resize-pane -Z -t view:=grid; fit; exit 0; fi ;;
+        more|less) act=size ;;
+        prev|next) act=page ;;
         close) arg=detach ;;
         overview|help) ;;
         *) exit 0 ;;
       esac
-      act="$arg"
+      [[ $act != click ]] || act="$arg"
     fi
     case "$act" in
       overview) vt select-window -t view:=overview ;;
@@ -1221,33 +1289,20 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       detach)
         [[ -n $client ]] || client="$(vt list-clients -F '#{client_activity} #{client_name}' | sort -n | tail -1 | cut -d' ' -f2-)"
         [[ -z $client ]] || vt detach-client -t "$client" ;;
-      grid)
-        if ! vt select-window -t view:=grid 2>/dev/null; then
-          n="${#IDS[@]}"
-          # Build on a big virtual screen so every split fits, then give it back to the client's size.
-          vt new-window -d -t view: -n grid "$(mirror 0)"
-          vt set -w -t view:=grid pane-border-status top \; resize-window -t view:=grid -x 400 -y 120 \; select-pane -t view:=grid.0 -T "${NAMES[0]}"
-          for ((i = 1; i < n; i++)); do
-            vt split-window -t view:=grid "$(mirror "$i")" \; select-pane -T "${NAMES[i]}" \; select-layout -t view:=grid tiled
-          done
-          vt select-pane -t view:=grid.0 \; set -wu -t view:=grid window-size \; select-window -t view:=grid
-        fi ;;
-      layout)
-        if [[ $(vt display -p -t view: '#{window_name}') != grid ]]; then
-          [[ $(vt show -gv status) == on ]] || vt set -g status on
-          exit 0
-        fi
-        cols="$(vt display -p -t view: '#{window_width}')"; base="#[bg=colour236 fg=colour250]"; rows=(); cur=""; w=0
-        for i in "${!IDS[@]}"; do
-          label=" ${NAMES[i]} "; len=$(( ${#label} + 1 ))
-          if (( w > 0 && w + len > cols - 2 )); then rows+=("$cur"); cur=""; w=0; fi
-          cur+="#[range=user|p$i]#{?#{&&:#{window_zoomed_flag},#{==:#{pane_index},$i}},#[bg=colour28 fg=colour231 bold],#[bg=#{?#{@st$i},#{@st$i},colour240} fg=colour231]}$label#[norange]${base} "
-          w=$((w + len))
-        done
-        rows+=("$cur")
-        (( ${#rows[@]} <= 4 )) || { rows=("${rows[@]:0:4}"); rows[3]="more agents than fit here: $(printf '#[range=user|overview]#[bg=colour28 fg=colour231] open the overview #[norange]')"; }
-        for j in "${!rows[@]}"; do vt set -g "status-format[$((j + 1))]" "#[align=left]${base} ${rows[j]}"; done
-        vt set -g status "$(( 1 + ${#rows[@]} ))" ;;
+      grid) vt select-window -t view:=grid 2>/dev/null || show_page 0 ;;
+      size)  # + | - | a number: tiles per page
+        case "$arg" in
+          more) want=$((per + 1)) ;; less) want=$((per - 1)) ;;
+          *) [[ $arg =~ ^[0-9]{1,4}$ ]] || exit 0; want=$((10#$arg)) ;;
+        esac
+        (( want >= 1 )) || want=1; (( want <= most )) || want="$most"
+        # Stay on the page of the agent last paged or clicked to, however often the size changes.
+        first="$(vt show -gqv @grid_anchor)"; per="$want"; vt set -g @grid_size "$per"
+        show_page $((${first:-0} / per)) ;;
+      page)
+        if [[ $arg == prev ]]; then want=$(( (page + pages - 1) % pages )); else want=$(( (page + 1) % pages )); fi
+        vt set -g @grid_anchor "$((want * per))"; show_page "$want" ;;
+      layout) fit ;;
       *) die "unknown view action '$act'" ;;
     esac
     ;;

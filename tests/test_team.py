@@ -20,6 +20,7 @@ from harness import ROOT, ROSTER, Env  # noqa: E402
 sys.path.insert(0, ROOT)
 sys.dont_write_bytecode = True
 route = importlib.import_module("team-route")
+grid = importlib.import_module("team-grid")
 TIERS = "@model fast p/f\n@model balanced p/b\n@model strong p/s\n"
 FAKE = "@model fast fake/fast\n@model balanced fake/balanced\n@model strong fake/strong\n"
 ITEMS = [f"c1-00{i} (core, S, P0): Item {i} — works" for i in range(1, 5)]
@@ -254,6 +255,35 @@ class Team(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
 
 
+class Grid(unittest.TestCase):
+    def test_every_size_is_even(self):
+        for w, h in ((80, 22), (130, 30), (180, 42), (400, 120)):
+            for n in range(1, 33):
+                counts = grid.shape(w, h, n)
+                self.assertEqual(sum(counts), n)
+                self.assertLessEqual(max(counts) - min(counts), 1, (w, h, n))
+                widths, heights = grid.sizes(w, h, counts)
+                self.assertTrue(all(sum(r) + len(r) - 1 == w and max(r) - min(r) <= 1 for r in widths))
+                self.assertEqual(sum(heights) + len(heights) - 1, h)
+                self.assertLessEqual(max(heights) - min(heights), 2)
+        self.assertEqual(grid.shape(130, 30, 15), [5, 5, 5])
+        self.assertIsNone(grid.layout(10, 4, 32))
+
+    def test_tmux_takes_every_size(self):
+        with Env() as e:
+            t = lambda *a: e.tmux("g", *a).stdout
+            e.tmux("g", "-f", "/dev/null", "new-session", "-d", "-x", "180", "-y", "42", "cat")
+            t("set", "-g", "status", "off")
+            for n in range(1, 33):
+                if n > 1:
+                    t("resize-window", "-x", "400", "-y", "120", ";", "split-window", "cat", ";", "select-layout", "tiled", ";", "resize-window", "-x", "180", "-y", "42")
+                t("select-layout", grid.layout(180, 42, n))
+                tops = [l.split() for l in t("list-panes", "-F", "#{pane_top} #{pane_width}").splitlines()]
+                rows = [[int(w) for top, w in tops if top == y] for y in dict.fromkeys(y for y, _ in tops)]
+                self.assertEqual([len(r) for r in rows], grid.shape(180, 42, n))
+                self.assertTrue(all(sum(r) + len(r) - 1 == 180 for r in rows))
+
+
 class Client:
     """A real tmux client on a pty, like an operator's terminal."""
     def __init__(self, e, cols, rows, *argv, env=None):
@@ -341,6 +371,48 @@ class View(unittest.TestCase):
             self.assertNotEqual(e.tmux(VIEW, "has-session", check=False).returncode, 0)
             self.assertEqual(e.tmux("other", "show", "-g").stdout + e.tmux("other", "list-keys").stdout, mine)
             self.assertTrue(e.tmux("other", "has-session", "-t", "mine", check=False).returncode == 0)
+
+    def test_grid_sizes_and_pages(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            names = [f"c{i}" for i in range(1, 7)]
+            e.git_repo(ITEMS)
+            e.team("start", e.repo, "x", "@" + e.write("roster", "lead | integrator | * | L\n" + "".join(f"{n} | builder | * | B\n" for n in names) + "@fast-gate true\n"))
+            agents = ["lead", *names]
+            T = e.scripts + "/auto-team.sh"
+            self.assertNotEqual(e.team("view", e.repo, "--grid", "33", check=False).returncode, 0)
+            c = Client(e, 150, 40, T, "view", e.repo, "--grid", "3")
+            fmt = lambda f: e.tmux(VIEW, "list-panes", "-t", "view:=grid", "-F", f, check=False).stdout.split()
+            shows = lambda want: e.until(lambda: fmt("#{pane_title}") == want and len(e.tmux(VIEW, "list-windows").stdout.splitlines()) == 2, 15, f"tiles {want}")
+            zoomed = lambda: e.tmux(VIEW, "display", "-p", "-t", "view:=grid", "#{window_zoomed_flag} #{pane_title}", check=False).stdout.split()
+            def even():
+                def ok():
+                    w, h, n = map(int, e.tmux(VIEW, "display", "-p", "-t", "view:=grid", "#{window_width} #{window_height} #{window_panes}").stdout.split())
+                    tops = fmt("#{pane_top}")
+                    return w < 200 and [tops.count(t) for t in dict.fromkeys(tops)] == grid.shape(w, h, n) and \
+                        fmt("#{pane_width}") == [str(x) for r in grid.sizes(w, h, grid.shape(w, h, n))[0] for x in r]
+                e.until(ok, 8, "even tiles")
+            click = lambda r: e.team("__ui", e.repo, VIEW, "click", r)
+            shows(agents[:3]); even()
+            e.until(lambda: e.tmux(VIEW, "show", "-pqv", "-t", "view:=grid.2", "@col").stdout, 15, "tile colours")
+            c.type(b"\x01n"); shows(agents[3:6]); even()
+            e.until(lambda: e.tmux(VIEW, "show", "-pqv", "-t", "view:=grid.2", "@col").stdout, 15, "colours on page 2")
+            c.type(b"\x01n"); shows(agents[6:])
+            c.type(b"\x01n"); shows(agents[:3])  # round again
+            c.type(b"\x01p"); shows(agents[6:])
+            # Pressed quickly: 4, 5, then 6 tiles, and c6 is still on screen.
+            c.type(b"\x01+\x01+\x01+"); e.until(lambda: e.tmux(VIEW, "show", "-gv", "@grid_size").stdout.strip() == "6", 10, "6 tiles"); shows(agents[6:]); even()
+            c.type(b"\x01t"); time.sleep(0.5); c.type(b"32\r"); shows(agents)
+            c.type(b"\x01-"); shows(agents[6:])
+            c.type(b"\x01p"); shows(agents[:6]); even()
+            c.size(90, 30); time.sleep(1.5); even()
+            # An agent's button opens its page with that agent enlarged, and back.
+            click("p6"); shows(agents[6:])
+            click("less"); click("less"); click("less"); shows(agents[6:])
+            click("p1"); e.until(lambda: zoomed() == ["1", "c1"], 8, "c1 enlarged")
+            c.size(150, 40); time.sleep(1.5)
+            self.assertEqual(zoomed(), ["1", "c1"])
+            click("grid"); e.until(lambda: zoomed()[0] == "0", 8, "shrinking"); even()
+            e.team("stop", e.repo)
 
     def test_model_text_never_reaches_tmux_as_a_command(self):
         with Env(FAKE_OMP_IDLE="1") as e:

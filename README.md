@@ -14,6 +14,7 @@ crashes, logouts and reboots.
 | `team-route.py` | Helper: picks the model for an agent's next session from the roster |
 | `team-state.py` | Helper: the team's state from its files, for `status`, `view`, `logs` and `report` |
 | `team-ui.py` | Helper: the overview screen `view` opens |
+| `team-grid.py` | Helper: even layouts for the view's grid, 1 to 32 tiles |
 | `omp_session.py` | Helper: reads omp's session files (goal state, failing calls) |
 
 They are bash scripts (plus small Python helpers, standard library only) with no install step: clone the repo and run them from its directory.
@@ -399,6 +400,9 @@ Token counts are measured, for each agent's current session. Cost is omp's own e
 | ? | all keys and what the states mean |
 | q | detach; the agents keep running, and `view` comes back to the same place |
 | Ctrl-a o, Ctrl-a g, Ctrl-a ? | the overview, the grid, the help, from any window |
+| Ctrl-a + / Ctrl-a - | one more / one fewer tile per page of the grid |
+| Ctrl-a t | type the number of tiles per page, 1 to 32 |
+| Ctrl-a n / Ctrl-a p | the grid's next / previous page |
 
 The top bar has the same as buttons. **BLOCKED** means the agent's calls keep failing with an error that
 retrying can't fix (a refused key, billing, an unknown model): fix the cause, then press r. **FAILED** means
@@ -407,9 +411,11 @@ the runner gave up starting it. `retrying` is a temporary provider error; the ru
 - `cancel` stops the agent and the tests it started through `T heavy`. Its claim, branch and worktree are
   kept, and `retry` continues the same session. It is refused while a landing is in progress.
 - **The grid** (`view --grid` opens it directly): click a tile to enlarge it, then clicks and typing go to
-  that agent; "◀ All agents" shrinks it back. The agent buttons are coloured by state. Mirroring every
-  agent's live screen costs CPU, so close the window (Ctrl-a &) when you aren't using it.
-- **⚡ and 👁 monitors** (top bar, on terminals at least 170 columns wide): the workers' and the advisors'
+  that agent; "◀ All agents" shrinks it back. The agent buttons are coloured by state. The grid shows up to 32
+  agents at once in even tiles, laid out for the terminal's size; `view --grid 4` (or any number from 1 to
+  32) shows that many per page, with ◀ ▶ to page through the rest. Mirroring every agent's live screen
+  costs CPU (fewer tiles cost less), so close the window (Ctrl-a &) when you aren't using it.
+- **⚡ and 👁 monitors** (top bar, on terminals at least 170 columns wide, or 220 in the grid): the workers' and the advisors'
   tokens/s and cache hit rate over 5 minutes, kept apart because an advisor sends the agent's whole
   context, often to another provider.
 
