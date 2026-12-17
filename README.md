@@ -239,7 +239,12 @@ failing item goes back to its builder instead of being debugged on the batch). T
 reminds the integrator through its inbox once the batch passes the cap, and 30 minutes past it ends
 the integrator's session (at most once every 30 minutes) with a note to land, reject or file what's
 there. It never ends it in the middle of a test, gate, build or stack command, so the run isn't
-wasted; a running command holds the restart off for at most 45 minutes.
+wasted; a running command holds the restart off for at most 45 minutes. The note carries the
+FAILED lines and test summaries from the ended session's output, and from the second ended session
+on the same batch it says not to rebuild the stack or rerun the full suites, only the failing tests.
+A failure in a test whose file and covered code no batch item changed (`git diff --stat
+main...team/batch -- ...`) is main's, typically a fast-lane landing the live gates never ran on:
+the integrator files it as a P0 item and lands the batch anyway instead of bisecting.
 
 Because the fast lane moves main at any time, **nobody checks out main**: the integrator works on
 `team/batch` and the others on their own branches.

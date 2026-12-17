@@ -246,6 +246,27 @@ integrator_running() {  # <omp pid>
   done
   printf '%s' "$out"
 }
+# The test failures the integrator's latest omp session saw: FAILED/ERROR lines and summaries from
+# its tool output, deduplicated, newest last. Handed to the next session so it reruns only those.
+session_failures() {  # <repo>
+  local d="${1#"$HOME"/}" f
+  d="$HOME/.omp/agent/sessions/-${d//\//-}"
+  f="$(command ls -t "$d"/*.jsonl 2>/dev/null | head -1)"; [[ -n $f ]] || return 0
+  python3 - "$f" <<'PY2'
+import json, re, sys
+pat = re.compile(r'^(FAILED \S+.*|ERROR \S+::.*|=+ .*\b\d+ (failed|error).*=+|\s*\d+ (failed|flaky)\b.*|\s*✘ .*|\s*\d+\) \[.*\] › .*)$')
+seen = {}
+for line in open(sys.argv[1], errors='replace'):
+    try: msg = json.loads(line).get('message') or {}
+    except ValueError: continue
+    if msg.get('role') != 'toolResult': continue
+    for block in msg.get('content') or []:
+        for l in (block.get('text') or '').splitlines():
+            if pat.match(l):
+                l = l.strip()[:200]; seen.pop(l, None); seen[l] = 1
+for l in list(seen)[-12:]: print(l)
+PY2
+}
 human_min() { (( $1 >= 60 )) && echo "$(( $1 / 60 ))h$(( $1 % 60 ))m" || echo "$1m"; }
 
 team_dir() {
@@ -426,8 +447,11 @@ $(fast_lane_text)
       it ends this session and starts a clean one from this goal, so every batch starts small. main only
       ever moves forward to gated commits, and an item's dependants can only be claimed once it is DONE
       on main, so land promptly.
-   d. If they fail: find the item at fault (rebuild the batch without it, or bisect), reject it with
-      the evidence, keep the rest, and run the gates once more.
+   d. If they fail: first check the failure is the batch's. \`git diff --stat main...team/batch -- <the
+      failing test> <the code it covers>\`: if no batch item touched them, main already fails it (a
+      fast-lane landing skips the live gates). Then don't bisect: file it as a P0 backlog item with the
+      failing output and land the batch anyway. Otherwise find the item at fault (rebuild the batch
+      without it, or bisect), reject it with the evidence, keep the rest, and run the gates once more.
    e. Time cap: a batch may stay open at most ${BATCH_CAP} minutes (\`T queue\` prints its age). Past that,
       git hooks refuse new item merges into it and any commit on it except a revert or a docs/goals/
       change (no fixing items on the batch), and the autopilot ends your session 30 minutes later (once
@@ -955,11 +979,22 @@ case "$cmd" in
         fi
         if [[ -n $pid ]]; then
           rm -f "$t/.cap-wait"
-          note "team/batch open $(human_min "$a"), over the ${BATCH_CAP}-minute cap: ending the integrator's session"
-          printf '## from the autopilot (%s)
-%s
-
-' "$(date -Is)" "Your previous session was ended because team/batch has been open $(human_min "$a"), past the ${BATCH_CAP}-minute cap. No new items can be merged into it and it takes no fixes. Do step 3e now: T reject each item a failing check points at, file any failure no item owns as a P0 backlog item, T land-batch the rest, then T fresh." >>"$t/inbox-tester.md"
+          # How many sessions has this batch cost? Past the first, the next one must not start over.
+          kb="" kn=""; [[ -f $t/.cap-kills ]] && read -r kb kn <"$t/.cap-kills"
+          [[ ${kb:-} == "$first" ]] && kn=$(( ${kn:-0} + 1 )) || kn=1
+          echo "$first $kn" >"$t/.cap-kills"
+          fails="$(session_failures "$REPO")"
+          note "team/batch open $(human_min "$a"), over the ${BATCH_CAP}-minute cap: ending the integrator's session ($kn on this batch)"
+          msg="Your previous session was ended because team/batch has been open $(human_min "$a"), past the ${BATCH_CAP}-minute cap. No new items can be merged into it and it takes no fixes. Do step 3e now: T reject each item a failing check points at, file any failure no item owns as a P0 backlog item, T land-batch the rest, then T fresh."
+          if (( kn >= 2 )); then
+            msg+=" This is session $kn ended on this batch without landing it. Don't rebuild the stack or rerun the full suites: the earlier runs already show what fails, so rerun only those tests."
+          fi
+          if [[ -n $fails ]]; then
+            msg+=" Your last session's test output showed:
+$(sed 's/^/    /' <<<"$fails")
+For each failing test, \`git diff --stat main...team/batch -- <test file> <the code it covers>\`: if no batch item changed them, it fails on main too, so it is not the batch's. File it as a P0 backlog item with the output and land the batch anyway (step 3e)."
+          fi
+          printf '## from the autopilot (%s)\n%s\n\n' "$(date -Is)" "$msg" >>"$t/inbox-tester.md"
           echo "[$(date -Is)] autopilot ended the integrator's session (batch over cap)" >>"$t/log"
           rm -f "$st.started"; kill -TERM "$pid" 2>/dev/null || true
         fi
