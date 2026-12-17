@@ -11,8 +11,12 @@ crashes, logouts and reboots.
 | `auto-plan.sh` | A one-shot planner that writes the next cycle's goal and backlog |
 | `agent-budget.sh` | Shared helper that keeps every run inside a concurrent-agent limit |
 | `team-backlog.py` | Helper for `auto-team.sh`: lists claimable backlog items and checks claims |
+| `team-route.py` | Helper: picks the model for an agent's next session from the roster |
+| `team-state.py` | Helper: the team's state from its files, for `status`, `view`, `logs` and `report` |
+| `team-ui.py` | Helper: the overview screen `view` opens |
+| `omp_session.py` | Helper: reads omp's session files (goal state, failing calls) |
 
-They are bash scripts (plus one small Python helper) with no install step: clone the repo and run them from its directory.
+They are bash scripts (plus small Python helpers, standard library only) with no install step: clone the repo and run them from its directory.
 
 ## Requirements
 
@@ -28,7 +32,9 @@ start a run.
 
 ## Configuring models
 
-Auto-OMP doesn't choose models: each agent uses whatever its CLI is configured with.
+By default Auto-OMP doesn't choose models: each agent uses whatever its CLI is configured with. A team's
+roster can give roles or kinds of work their own model ([Choosing models per role](#choosing-models-per-role)),
+and a solo omp run takes `AUTO_OMP_MODEL=<provider/model>`.
 
 ### omp
 
@@ -52,7 +58,8 @@ Auto-OMP doesn't choose models: each agent uses whatever its CLI is configured w
 
 ### Planner
 
-- With omp, `auto-plan.sh` uses omp's default model, or `AUTO_PLAN_OMP_MODEL` if it is set. Set
+- With omp, `auto-plan.sh` uses `AUTO_PLAN_OMP_MODEL` if it is set, else the roster's `@route planner`
+  line, else omp's default model. Set
   `AUTO_PLAN_OMP_FALLBACK` to try a second model if the first fails.
 - With Claude it uses `AUTO_PLAN_CLAUDE_MODEL` (default `sonnet`) in the same profile as `auto-claude.sh`.
 
@@ -71,7 +78,7 @@ Set it once to your provider's limit:
 - an `auto-omp.sh` run counts as `AUTO_OMP_AGENTS` (default 4)
 - a team counts as 1 per agent, so a 24-agent roster needs a budget of 24
 
-A run counts while its tmux session is up and it isn't marked done.
+A run counts while its tmux session is up and it isn't marked done or failed.
 
 ## Teams: `auto-team.sh`
 
@@ -82,7 +89,12 @@ reviewers and auditors, described by a roster file (or just a number of coders).
 ./auto-team.sh start  ~/code/my-app @GOAL.md @team.roster   # a team from a roster file
 ./auto-team.sh start  ~/code/my-app @GOAL.md 3              # an integrator ("tester") + 3 coders
 ./auto-team.sh status ~/code/my-app            # every agent's state, claims, review queue, recent log
-./auto-team.sh view   ~/code/my-app            # every agent in one clickable window
+./auto-team.sh view   ~/code/my-app            # the overview: state, model and problem of every agent
+./auto-team.sh logs   ~/code/my-app backend_a --follow   # what one agent is doing, as text
+./auto-team.sh cancel ~/code/my-app backend_a  # stop one agent (its claim and branch are kept)
+./auto-team.sh retry  ~/code/my-app backend_a  # start a stopped, blocked or failed agent again
+./auto-team.sh route  ~/code/my-app            # which model each agent's next session gets, and why
+./auto-team.sh report ~/code/my-app 24         # the last 24 h: time per stage, calls, retries, tokens
 ./auto-team.sh attach ~/code/my-app backend_a  # one agent (default: the integrator)
 ./auto-team.sh stop   ~/code/my-app            # stops the agents and the autopilot
 ./auto-team.sh resume ~/code/my-app
@@ -123,6 +135,7 @@ critic    | auditor    | *             | Audits merged work against the spec and
 - **Settings** (optional lines): `@fast-gate <command>` (the fast lane's gate, default `make test`),
   `@gate-retries N` (reruns of a failed fast gate before it counts as failed, default 1),
   `@land-max N` (most reviewed fast-lane items `T land` gates together, default 6),
+  `@gate-timeout N` (end a fast gate that runs longer than N minutes and count it as failed, default 0: no limit),
   `@batch-cap N` (minutes the integrator's live batch may stay open, default 60),
   `@context-cap N` (default 150000), `@fresh off`, plus `@advisor` lines (below).
 - **`@area-cap N`** (optional): at most N items of one area may be in progress at once, which keeps
@@ -130,6 +143,51 @@ critic    | auditor    | *             | Audits merged work against the spec and
 
 A number instead of a roster (`start ... 3`) means an integrator called `tester` plus that many
 builders called `coder1`, `coder2`, ...
+
+### Choosing models per role
+
+Without these lines every agent runs on omp's default model, as before. With them, the roster says
+what `fast`, `balanced` and `strong` mean and who gets which:
+
+```text
+@model fast     openscale/deepseek/deepseek-v4.1-flash      # any provider/model that omp knows
+@model balanced anthropic/claude-sonnet-5-5
+@model strong   anthropic/claude-opus-5-5:high              # an omp thinking level may follow
+
+@route *          balanced
+@route gatekeeper fast          # lands reviewed items: bounded, mostly tool calls
+@route auditor    strong        # high-risk review
+@route planner    strong        # auto-plan.sh, when it plans the next cycle
+@route size:L     strong        # a claimed item's size, also prio:P0, area:billing, tag:stack
+@route critic     openai/gpt-5.2   # an explicit model instead of a tier
+
+@escalate-after 1               # default 1; 0 turns escalation off
+@fallback strong  openscale/deepseek/deepseek-v4.1-flash    # only if the tier's model isn't available
+```
+
+`@route` takes an agent's name, a kind, `*`, `planner`, or an item rule. A model is chosen when a session
+starts, and the first of these that applies wins:
+
+1. **An override:** `auto-team.sh route <repo> <agent> <tier | provider/model>`, from the agent's next
+   session until you set it to `auto`. Use `cancel` and `retry` to apply it right away.
+2. **Escalation:** an item that was rejected `@escalate-after` times (a failed gate or review; a conflict
+   with main doesn't count) is reworked on `strong`, if the roster defines it. Only that item: once it is
+   submitted the agent goes back to its usual model.
+3. **Item rules** for the item the agent has claimed (the last matching line).
+4. The agent's **name**, then its **kind**, then **`*`**.
+
+If `T claim` or a rejection gives an agent work that belongs on another model, it ends the session and the
+next one continues that claim on the right model. That costs one extra session start, and is off
+with `@fresh off`.
+
+**Fallback isn't escalation.** Before a session starts, the runner checks (without a provider call) that
+omp knows the exact model. If it doesn't, the runner uses the tier's `@fallback`; without one the agent is
+marked FAILED. Auto-OMP never picks another provider by itself. omp has its own fallback for calls that
+fail mid-session (`retry.modelFallback` in its config), which Auto-OMP leaves alone; the overview shows
+the model that really answered.
+
+`start` refuses a roster with mistakes in these lines. Each session's model, tier and reason are in
+`~/.omp/auto-omp/<run>.events.jsonl`.
 
 ### Advisors: a second model guiding each agent
 
@@ -315,28 +373,50 @@ normal on a 1M-token model, every turn re-reads them, and old history causes dri
 
 ### Watching the team: `view`
 
-`view` opens every agent in one window, and everything in it works with the mouse:
+`view` opens the overview, which fits an 80x24 (or narrower) SSH terminal:
 
-- **The grid:** every agent is a tile. Its top border shows the agent's name and what it is doing,
-  updated every 3 s: the item it is building or reviewing (or the integrator's batch), followed by
-  omp's own one-line summary of its current step, or "waiting". Each tile is a live view of that
-  agent's session, whose tmux window is renamed the same way, so `attach` shows it too.
-- **Agent buttons are coloured by state:** pink while one of its advisors is waiting on the advisor
-  model (the label starts with 👁), blue building, purple reviewing, orange gating a batch, teal busy
-  with something else, grey waiting, red stopped. `status` prints the same activity column.
-- **Click a tile** to enlarge it to the full window. Clicks and typing then go to that agent.
-- **◀ Show all agents** (top bar, green) shrinks it back to the grid.
-- **Agent buttons** (the rows under the top bar) enlarge any agent directly, including while another
-  is enlarged. The enlarged agent's button is green.
-- **✕ Close view** (top right) closes the window. The agents keep running. Close it when you aren't
-  watching: mirroring every agent's live screen costs about a core.
-- **⚡ monitor** (top bar, yellow), refreshed every 15 s over the last 5 minutes, for the workers'
-  provider: output tokens/s, uncached input tokens/s, cache-read tokens/s, the cache hit rate (cache
-  reads over everything the model was sent) and how many agents produced output.
-- **👁 monitor** (top bar, pink, next to it): the same figures for the advisors' provider, kept apart
-  because an advisor sends the agent's whole context, often to another provider with a smaller
-  cache, and would drag the workers' hit rate down. Advisor calls are those in advisor sessions and
-  those in an agent's own session that went to another provider than the workers'.
+```text
+app  BUILDING  up 2h05m  cycle 4  autopilot on
+! coder1: auth: Invalid API key — fix the key, then retry
+workers 2 running 1 waiting 1 BLOCKED 0 FAILED 0 stopped
+tasks 10/40 done · 2 in progress · 3 queued (1 reviewed) · 2 blocked
+  agent  state    item    for  model           doing
+  lead   gate     batch…  12m  fake/strong     Running the live gates
+> coder1 BLOCKED  c4-015  31m  fake/balanced   auth: Invalid API key
+```
+
+Token counts are measured, for each agent's current session. Cost is omp's own estimate from its price table.
+
+| Key | Does |
+| --- | --- |
+| ↑ ↓ (or j k, or a click) | select an agent |
+| Enter | open that agent's live session in a window |
+| l | follow its logs (Ctrl-c closes them) |
+| c / r | cancel / retry it, after y. Offered only when the runner can do it |
+| g | the grid: every agent's live screen at once |
+| ? | all keys and what the states mean |
+| q | detach; the agents keep running, and `view` comes back to the same place |
+| Ctrl-a o, Ctrl-a g, Ctrl-a ? | the overview, the grid, the help, from any window |
+
+The top bar has the same as buttons. **BLOCKED** means the agent's calls keep failing with an error that
+retrying can't fix (a refused key, billing, an unknown model): fix the cause, then press r. **FAILED** means
+the runner gave up starting it. `retrying` is a temporary provider error; the runner tries again by itself.
+
+- `cancel` stops the agent and the tests it started through `T heavy`. Its claim, branch and worktree are
+  kept, and `retry` continues the same session. It is refused while a landing is in progress.
+- **The grid** (`view --grid` opens it directly): click a tile to enlarge it, then clicks and typing go to
+  that agent; "◀ All agents" shrinks it back. The agent buttons are coloured by state. Mirroring every
+  agent's live screen costs CPU, so close the window (Ctrl-a &) when you aren't using it.
+- **⚡ and 👁 monitors** (top bar, on terminals at least 170 columns wide): the workers' and the advisors'
+  tokens/s and cache hit rate over 5 minutes, kept apart because an advisor sends the agent's whole
+  context, often to another provider.
+
+The view only shows state; closing or killing it changes nothing. It reads the claims and queue in
+`.git/auto-team`, the runner's files and omp's session records, never the agents' screens. It runs on its
+own tmux server with its own settings (your `tmux.conf` isn't loaded there).
+
+**Without tmux windows:** `status` prints the same per agent, `status <repo> --json` gives the whole snapshot
+for scripts, and `logs` and `report` are plain text. (The agents themselves still each live in a tmux server.)
 
 `auto-team.sh rate <repo> [seconds] [--watch | --short | --short-advisors]` prints the same figures in
 detail (default: the last minute): workers and advisors on separate lines, each with uncached input,
@@ -345,9 +425,8 @@ cache reads and writes, output, hit rate and providers, and a bar per agent. `--
 session files, so it is the real rate, not a sum of the live counters (which only show while an agent
 is streaming).
 
-The view runs on its own tmux server. Its keyboard prefix is Ctrl-a, so Ctrl-b still reaches the
-agent's own tmux. Ctrl-b d detaches only that tile, and it reattaches after a few seconds. The button
-rows are laid out for the terminal width at the time the view is first opened.
+The view's keyboard prefix is Ctrl-a, so Ctrl-b still reaches the agent's own tmux. Ctrl-b d detaches
+only that mirror, and it reattaches.
 
 ## Autopilot: the next cycle starts by itself
 
@@ -408,6 +487,12 @@ its choices.
   - **Stalls:** omp's goal mode can sit idle with the goal still active (for example when its
     auto-continue tick is dropped while an agent-end advisor runs). After `AUTO_OMP_IDLE_MINUTES` of
     idleness with an active goal, the watchdog types a nudge.
+  - **Failing calls:** after a temporary error (rate limit, overload, network) the pause before each nudge
+    doubles, up to an hour. A refused key, a billing error or an unknown model that outlasts one nudge marks
+    the run BLOCKED and stops the nudges; `status` shows why, and `resume` tries again.
+- **Restarts:** a session that was ended for a fresh one restarts at once. omp exiting within a minute
+  of its start is restarted after 30 s, 60 s, 2 min and so on up to 10 min, and after
+  `AUTO_OMP_MAX_RESTARTS` times in a row the run is marked FAILED. A reboot tries a failed run again.
 - **No root:** agents run in yolo mode, so on a machine with passwordless sudo they could change the
   host. Every run puts `guard/` first on omp's `PATH`: its `sudo`, `su`, `pkexec`, `doas`, `run0` and
   `setenforce` refuse and tell the agent to record a blocker instead, and every team prompt forbids
@@ -416,7 +501,8 @@ its choices.
   after this version; `AUTO_OMP_ALLOW_SUDO=1` at start opts out.
 - State and logs live in `~/.omp/auto-omp/`.
 
-Overrides: `AUTO_OMP_AGENTS` (default 4), `AUTO_OMP_ALLOW_SUDO` (default 0), `AUTO_OMP_CONFIG` (extra omp config overlay),
+Overrides: `AUTO_OMP_MODEL` (default: omp's), `AUTO_OMP_MAX_RESTARTS` (default 10; 0: no limit),
+`AUTO_OMP_WATCH_SECONDS` (how often the watchdog looks, default 60), `AUTO_OMP_AGENTS` (default 4), `AUTO_OMP_ALLOW_SUDO` (default 0), `AUTO_OMP_CONFIG` (extra omp config overlay),
 `AUTO_OMP_IDLE_MINUTES` (default 10), `AUTO_OMP_APPROVAL_MODE` (default `yolo`), `AUTO_OMP_RESTART_DELAY`
 (default 30), `AUTO_OMP_LOG_DIR`, `AUTO_OMP_BIN`.
 
@@ -460,6 +546,19 @@ Overrides: `AUTO_OMP_AGENTS` (default 4), `AUTO_OMP_ALLOW_SUDO` (default 0), `AU
 Overrides: `AUTO_CLAUDE_PERMISSION_MODE` (default `bypassPermissions`), `AUTO_CLAUDE_RESTART_DELAY`
 (default `30`), `AUTO_CLAUDE_IDLE_MINUTES` (default `15`), `AUTO_CLAUDE_PROFILE` (default
 `~/.claude-auto`), `AUTO_CLAUDE_STATE_DIR`, `AUTO_CLAUDE_BIN`.
+
+## Tests and benchmark
+
+```bash
+python3 -B -m unittest discover tests          # about 5 minutes; needs git and tmux
+python3 -B tests/bench.py                      # this checkout
+git worktree add /tmp/base 22a2a01             # the commit to compare with
+python3 -B tests/bench.py --scripts /tmp/base --trials 3 team
+```
+
+Both use a fake omp (`tests/fakes/omp`) and a fake `systemctl` in a temporary HOME, with their own tmux
+sockets: no network, no charges, and nothing outside that directory is touched. The benchmark's numbers
+measure the orchestration only; they say nothing about how fast or good a real model is.
 
 ## Editing the scripts while runs are live
 

@@ -90,7 +90,13 @@ case "$harness" in
   omp)
     ok=0
     # An empty entry means omp's own default model (no --model flag).
-    models=("${AUTO_PLAN_OMP_MODEL:-}")
+    # AUTO_PLAN_OMP_MODEL wins; else the roster's "@route planner" line, if the team has one.
+    routed="" fb=""
+    if [[ -z ${AUTO_PLAN_OMP_MODEL:-} && -f $roster ]]; then
+      IFS=$'\x1f' read -r routed _ _ fb < <(python3 -B "$(dirname "$(realpath "$0")")/team-route.py" resolve "$roster" /dev/null /dev/null planner | tr '\t' '\037') || true
+    fi
+    models=("${AUTO_PLAN_OMP_MODEL:-$routed}")
+    [[ -n $fb && -z ${AUTO_PLAN_OMP_FALLBACK:-} ]] && models+=("$fb")
     [[ -n ${AUTO_PLAN_OMP_FALLBACK:-} ]] && models+=("$AUTO_PLAN_OMP_FALLBACK")
     for m in "${models[@]}"; do
       echo "auto-plan: planning with ${m:-omp's default model}" >&2

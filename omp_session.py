@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Reads omp's session files (used by auto-omp.sh, team-state.py).
+
+  omp_session.py goal-state <project>                     active | paused | complete | none
+  omp_session.py check <project> <idle minutes> <since>   what the watchdog should do, "<action>\\t<detail>":
+      paused     the goal is paused (omp was restarted): resume it
+      idle       nothing happened for the idle time with the goal still active: nudge it
+      retrying   the last call failed and it's too early to try again (the wait doubles per failure)
+      blocked    it keeps failing with an error another try can't fix (key, billing, model): stop trying
+      ok         working, or finished
+  <since> is when omp was launched (epoch): errors from before that don't count against the new run.
+"""
+import glob
+import json
+import os
+import re
+import sys
+import time
+
+MAX_WAIT = 3600  # the longest pause between nudges while calls keep failing
+FATAL = (
+    ("auth", r"^\s*(401|403)\b|authentication_error|permission_error|invalid (api|x-api)[ -]?key|unauthorized"),
+    ("billing", r"^\s*402\b|billing_error|insufficient (credit|balance|funds)|insufficient_quota"),
+    ("config", r"model[^.]{0,80}(not found|does not exist|not available)|unknown model|no model selected|not_found_error"),
+)
+
+
+def clean(text, limit=200):
+    """Model and tool output is untrusted: one line of printable text, safe to show in a terminal."""
+    s = "".join(c if c.isprintable() else " " for c in str(text or ""))
+    return re.sub(r"\s+", " ", s).strip()[:limit]
+
+
+def classify(message):
+    if re.match(r"\s*(429|5\d\d)\b", message or ""):
+        return "transient"  # whatever the text says: the provider is busy or down
+    for kind, pat in FATAL:
+        if re.search(pat, message or "", re.I):
+            return kind
+    return "transient"
+
+
+def brief(message):
+    """The human part of a provider error, without the JSON around it."""
+    m = re.search(r'"message"\s*:\s*"((?:[^"\\]|\\.)*)"', message or "")
+    return clean(m[1] if m else message, 160).rstrip(".")
+
+
+def session_dir(project):
+    home = os.environ.get("HOME", "")
+    rel = project[len(home):] if home and project.startswith(home + "/") else project
+    agent = os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(home, ".omp/agent")
+    return os.path.join(agent, "sessions", rel.replace("/", "-"))
+
+
+def sessions(project):
+    """Session files, newest first."""
+    def mtime(f):
+        try:
+            return os.path.getmtime(f)
+        except OSError:
+            return 0
+    return sorted(glob.glob(os.path.join(glob.escape(session_dir(project)), "*.jsonl")), key=mtime, reverse=True)
+
+
+def stamp(msg):
+    t = msg.get("completedAt") or msg.get("timestamp")
+    return t / 1000 if isinstance(t, (int, float)) else 0
+
+
+def records(path, want, size=1 << 20):
+    """Parsed records whose line contains one of `want`, from the last `size` bytes (0: all)."""
+    with open(path, "rb") as f:
+        end = f.seek(0, os.SEEK_END)
+        start = max(0, end - size) if size else 0
+        f.seek(start)
+        data = f.read()
+    for raw in data.split(b"\n")[1 if start else 0:]:
+        if any(w in raw for w in want):
+            try:
+                r = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(r, dict):
+                yield r
+
+
+def goal_of(recs):
+    state = "none"
+    for d in recs:
+        if d.get("type") != "mode_change":
+            continue
+        goal = (d.get("data") or {}).get("goal") or {}
+        if d.get("mode") == "goal" and goal.get("status") == "active":
+            state = "active"
+        elif d.get("mode") == "goal_paused" or goal.get("status") == "paused":
+            state = "paused"
+        elif state != "none" or goal:
+            state = "complete"
+    return state
+
+
+def goal_state(project):
+    # The newest session that ever had a goal; one-shot runs (e.g. the planner) have none. A goal the
+    # agent completed, dropped or left goal mode for counts as complete.
+    for f in sessions(project):
+        try:
+            for size in (1 << 20, 0):  # the state is nearly always near the end
+                state = goal_of(records(f, (b'"mode_change"',), size))
+                if state != "none":
+                    return state
+        except OSError:
+            continue
+    return "none"
+
+
+def trailing_errors(msgs, since=0):
+    """The failed calls since the last one that worked, oldest first, as (time, text)."""
+    errs = []
+    for m in msgs:
+        if m.get("role") != "assistant":
+            continue
+        if m.get("stopReason") == "error":
+            if stamp(m) >= since:
+                errs.append((stamp(m), str(m.get("errorMessage") or "unknown error")))
+        elif m.get("stopReason") != "aborted":
+            errs = []
+    return errs
+
+
+def check(project, minutes, since):
+    files = sessions(project)
+    if not files:
+        return "ok", ""
+    goal = goal_state(project)
+    if goal == "paused":
+        return "paused", ""
+    if goal != "active":
+        return "ok", ""
+    try:
+        quiet = time.time() - os.path.getmtime(files[0])
+        for size in (1 << 20, 0):  # one tool result can be larger than the first read
+            msgs = [r["message"] for r in records(files[0], (b'"message"',), size)
+                    if r.get("type") == "message" and isinstance(r.get("message"), dict)]
+            if msgs:
+                break
+    except OSError:
+        return "ok", ""
+    if not msgs or msgs[-1].get("role") != "assistant" or msgs[-1].get("stopReason") == "toolUse":
+        return "ok", ""
+    errs = trailing_errors(msgs, since)
+    wait = minutes * 60
+    if errs:
+        kind, text = classify(errs[-1][1]), brief(errs[-1][1])
+        # Blocked once it has outlasted a nudge, so a provider that refuses keys for a minute isn't.
+        if kind != "transient" and errs[-1][0] - errs[0][0] >= wait * 0.9:
+            return "blocked", f"{kind}: {text}"
+        wait = min(max(MAX_WAIT, wait), wait * 2 ** min(len(errs) - 1, 10))
+        if quiet < wait:
+            return "retrying", f"{kind}: {text}"
+    return ("idle", "") if quiet >= wait else ("ok", "")
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "goal-state":
+        print(goal_state(sys.argv[2]))
+    elif len(sys.argv) == 5 and sys.argv[1] == "check":
+        print("\t".join(check(sys.argv[2], float(sys.argv[3]), float(sys.argv[4] or 0))))
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

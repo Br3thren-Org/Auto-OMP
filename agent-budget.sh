@@ -4,7 +4,7 @@
 # ~/.config/auto-omp/budget ('auto-team.sh budget N' writes it), else 4. Every run records how
 # many agents it can use at once (AGENTS= in its .env: main agent + its subagent limit). A run only
 # starts if the live runs plus the new one fit in the budget. A run is live while its tmux session
-# is up and it isn't marked done.
+# is up and it isn't marked done or failed.
 
 AGENT_BUDGET="${AUTO_AGENT_BUDGET:-$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/auto-omp/budget" 2>/dev/null || echo 4)}"
 BUDGET_OMP_DIR="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}"
@@ -16,7 +16,7 @@ live_runs() {
   for f in "$BUDGET_OMP_DIR"/*.env; do
     [[ -e $f ]] || continue
     n="$(basename "$f" .env)"
-    [[ -e ${f%.env}.done ]] && continue
+    [[ -e ${f%.env}.done || -e ${f%.env}.failed ]] && continue
     tmux -L "auto-$n" has-session -t "$n" 2>/dev/null || continue
     a="$(sed -n 's/^AGENTS=//p' "$f")"
     echo "${a:-4} omp:$n"

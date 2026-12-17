@@ -6,9 +6,14 @@
 # the agent budget (agent-budget.sh).
 #
 #   auto-team.sh start  <repo> <goal-text | @goal-file> [coders | @roster-file]   # default 3 coders
-#   auto-team.sh status <repo>                  # agents, claims, review queue
-#   auto-team.sh view   <repo>                  # every agent in one clickable window
+#   auto-team.sh status <repo> [--json]         # agents, models, problems, claims, review queue
+#   auto-team.sh view   <repo> [--grid]         # overview: state, model, problems; opens agents and logs
 #   auto-team.sh attach <repo> [agent]          # one agent (default: the integrator); detach: Ctrl-b d
+#   auto-team.sh logs   <repo> <agent> [--follow]   # its runner log and what its session is doing
+#   auto-team.sh cancel <repo> <agent>          # stop one agent; its claim and branch are kept
+#   auto-team.sh retry  <repo> <agent>          # start a stopped, blocked or failed agent again
+#   auto-team.sh route  <repo> [<agent> <tier | provider/model | auto>]   # show or override the models
+#   auto-team.sh report <repo> [hours]          # time per stage, calls, retries and tokens per model
 #   auto-team.sh stop   <repo>
 #   auto-team.sh resume <repo>
 #   auto-team.sh budget [N]                     # show or set the total agent budget
@@ -24,6 +29,8 @@
 #   reviews its work every few turns and steers it ("off" disables advisors for that kind).
 #   "@advisor-every N" sets how many turns apart those reviews are (default 3).
 #   "@fast-gate <command>" is the fast lane's gate (default "make test").
+#   "@gate-timeout N" ends a fast gate that runs longer than N minutes (default 0: no limit).
+#   "@model", "@route", "@fallback" and "@escalate-after" choose models per role or item: see team-route.py.
 #   "@context-cap N" makes omp compact an agent's context above N tokens (default 150000; 0: omp's own).
 #   "@fresh off" keeps one long session per agent instead of a fresh session per item.
 #
@@ -63,6 +70,10 @@ HERE="$(dirname "$SELF")"
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
 RATE_PY="$HERE/team-rate.py"
+ROUTE_PY="$HERE/team-route.py"
+STATE_PY="$HERE/team-state.py"
+UI_PY="$HERE/team-ui.py"
+RUNS_DIR="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}"
 # shellcheck source=agent-budget.sh
 source "$HERE/agent-budget.sh"
 TEAM_HOME="${AUTO_TEAM_HOME:-$HOME/.omp/auto-team}"
@@ -85,7 +96,9 @@ install_heavy_slice() {
 # exec a heavy command: in the capped slice when the user's systemd is reachable, always at nice 10.
 exec_heavy() {
   if [[ -f $UNIT_DIR/$HEAVY_SLICE ]] && systemctl --user show-environment >/dev/null 2>&1; then
-    exec systemd-run --user --scope --quiet --collect --slice="$HEAVY_SLICE" -- nice -n 10 "$@"
+    # Named after the agent's run, so stopping the agent stops its tests too (auto-omp.sh __kill).
+    exec systemd-run --user --scope --quiet --collect --slice="$HEAVY_SLICE" \
+      --unit="auto-heavy:$(run_name "$(git rev-parse --show-toplevel)"):$$-$RANDOM" -- nice -n 10 "$@"
   fi
   exec nice -n 10 "$@"
 }
@@ -162,6 +175,7 @@ roster_check() {  # <file>: die unless the roster is valid
   done <"$f"
   (( integ == 1 )) || die "roster: needs exactly one integrator (found $integ)"
   (( n >= 2 )) || die "roster: needs the integrator plus at least one other agent"
+  python3 -B "$ROUTE_PY" check "$f" || exit 1
 }
 gen_roster() {  # <coders> <out>
   { echo "# generated: an integrator plus $1 coders"
@@ -193,6 +207,7 @@ load_team() {
   BATCH_CAP="$(roster_value "$ROSTER" batch-cap)"; [[ $BATCH_CAP =~ ^[0-9]+$ ]] || BATCH_CAP=60
   GATE_RETRIES="$(roster_value "$ROSTER" gate-retries)"; [[ $GATE_RETRIES =~ ^[0-9]+$ ]] || GATE_RETRIES=1
   LAND_MAX="$(roster_value "$ROSTER" land-max)"; [[ $LAND_MAX =~ ^[1-9][0-9]*$ ]] || LAND_MAX=6
+  GATE_TIMEOUT="$(roster_setting "$ROSTER" gate-timeout)"; GATE_TIMEOUT="${GATE_TIMEOUT:-0}"
   CONTEXT_CAP="$(roster_setting "$ROSTER" context-cap)"; CONTEXT_CAP="${CONTEXT_CAP:-150000}"
   FRESH="$(roster_value "$ROSTER" fresh)"; FRESH="${FRESH:-on}"
   GATEKEEPER=""
@@ -343,7 +358,7 @@ accept_item() {  # <item> <verb>: drop the item's claim, queue entry and review 
   local t f coder; t="$(team_dir)"
   f="$(find "$t/ready" -type f -name "*-$1" 2>/dev/null | sort | head -1)"
   coder="$([[ -n $f ]] && sed -n 's/^coder: //p' "$f")"
-  rm -rf "${t:?}/claims/$1" "${t:?}/reviewing/$1"; [[ -n $f ]] && rm -f "$f"
+  rm -rf "${t:?}/claims/$1" "${t:?}/reviewing/$1" "${t:?}/rejects/$1"; [[ -n $f ]] && rm -f "$f"
   echo "[$(date -Is)] $(me) $2 $1${coder:+ from $coder}" >>"$t/log"
 }
 # End this agent's omp session shortly; its runner (auto-omp.sh) starts a fresh session from the
@@ -352,14 +367,14 @@ fresh_session() {  # [delay]
   local top run st pid comm=""
   top="$(git rev-parse --show-toplevel)"; run="$(run_name "$top")"
   st="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}/$run"
-  [[ -e $st.dir ]] || { echo "(not running under auto-omp: no fresh session)"; return 0; }
+  [[ -e $st.dir ]] || { echo "(not running under auto-omp: no fresh session)"; return 1; }
   # The session is the topmost omp process above this shell (omp's helpers are called omp too).
   local p=$$ top_omp=""
   while p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"; [[ -n $p && $p -gt 1 ]]; do
     comm="$(ps -o comm= -p "$p" 2>/dev/null)"; [[ $comm == omp ]] && top_omp="$p"
   done
   pid="$top_omp"
-  [[ -n $pid ]] || { echo "(no omp process above this shell: no fresh session)"; return 0; }
+  [[ -n $pid ]] || { echo "(no omp process above this shell: no fresh session)"; return 1; }
   rm -f "$st.started"
   setsid bash -c "sleep ${1:-20}; kill -TERM $pid" </dev/null >/dev/null 2>&1 &
   echo "This session ends in ${1:-20} s; a fresh one starts from your role goal (your claims, branches and inbox carry over). Start nothing new now."
@@ -367,7 +382,30 @@ fresh_session() {  # [delay]
 maybe_fresh() {  # automatic fresh session after finishing an item (never for the integrator)
   whoami_team
   [[ $MY_KIND != integrator && $FRESH != off && ${AUTO_TEAM_FRESH:-1} != 0 ]] || return 0
-  fresh_session 20
+  fresh_session 20 || true
+}
+
+# ---- model routing (team-route.py has the rules) ----
+routed() { python3 -B "$ROUTE_PY" resolve "$ROSTER" "$TEAM_HOME/$(basename "$1")/overrides" \
+  "$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)/auto-team" "$2"; }  # <repo> <agent id>
+# The work just taken on may call for another model than this session runs on (a rejected item goes to the
+# strong tier; @route size:/prio:/area:/tag: lines). Then end the session: the next one starts on it, with the
+# claim and inbox intact. Succeeds if it did. It compares with what this session asked for, not with the fallback it
+# may have got, so it can't go round in circles.
+reroute() {
+  local want asked why st own="omp's default model"
+  [[ $FRESH != off && ${AUTO_TEAM_FRESH:-1} != 0 && -f ${ROSTER:-} ]] && grep -qE '^[[:space:]]*@(model|route)[[:space:]]' "$ROSTER" || return 1
+  st="$RUNS_DIR/$(run_name "$(git rev-parse --show-toplevel)").route"
+  # Only if the runner asks the roster (runs started before routing existed don't), and once per target:
+  # a session that still isn't on it is worked as it is, not ended again.
+  [[ -f $st ]] && grep -q '^ROUTER=.*__route' "${st%.route}.env" 2>/dev/null || return 1
+  IFS=$'\x1f' read -r want _ why _ < <(routed "$(main_repo)" "$ME" | tr '\t' '\037')
+  asked="$(cut -f4 "$st")"
+  [[ ${want:-} != "$asked" ]] || return 1
+  [[ ! -e ${st%.route}.rerouted || $(cat "${st%.route}.rerouted") != "$want" ]] || return 1
+  echo "This work is routed to ${want:-$own} ($why); this session runs on ${asked:-$own}."
+  fresh_session 5 || return 1
+  printf '%s\n' "$want" >"${st%.route}.rerouted"
 }
 
 reviewable() {  # queued items the calling agent could pre-review
@@ -383,11 +421,16 @@ reviewable() {  # queued items the calling agent could pre-review
 }
 
 # ---- role prompts ----
-team_table() {
-  local i lanes
+team_table() {  # agents with the same kind, lanes and role share a line: every request carries this text
+  local i j lanes names seen=" "
   for i in "${!IDS[@]}"; do
+    [[ $seen == *" $i "* ]] && continue
+    names="${NAMES[i]}"
+    for ((j = i + 1; j < ${#IDS[@]}; j++)); do
+      [[ "${KINDS[j]}|${LANES[j]}|${ROLES[j]}" == "${KINDS[i]}|${LANES[i]}|${ROLES[i]}" ]] && { names+=", ${NAMES[j]}"; seen+="$j "; }
+    done
     lanes="${LANES[i]}"; [[ $lanes == '*' ]] && lanes="any area"
-    printf -- '- %s (%s; %s)%s\n' "${NAMES[i]}" "${KINDS[i]}" "$lanes" "${ROLES[i]:+: ${ROLES[i]}}"
+    printf -- '- %s (%s; %s)%s\n' "$names" "${KINDS[i]}" "$lanes" "${ROLES[i]:+: ${ROLES[i]}}"
   done
 }
 
@@ -755,6 +798,8 @@ write_all_advisors() {  # <repo>: needs load_team
 }
 
 start_worker() {  # <dir> <goal file>
+  local id="${1#"$REPO"}"; id="${id#-}"
+  AUTO_OMP_ROUTER="$(printf '%q ' "$SELF" __route "$REPO" "${id:-tester}")" \
   AUTO_OMP_AGENTS=1 AUTO_OMP_CONFIG="$TEAM_HOME/$(basename "$REPO")/omp.yml" "$AUTO_OMP" start "$1" "@$2" 2>&1 | grep "^Started" || true
 }
 
@@ -765,60 +810,20 @@ rate_args() {  # <repo>: needs load_team
   for ((i = 1; i < ${#IDS[@]}; i++)); do printf '%s\n' "${NAMES[i]}=$(session_dir "$(agent_dir "$1" "${IDS[i]}")")"; done
 }
 
-# Is one of the agent's advisors (WATCHDOG.yml: the guide or steerer, on the advisor model) waiting
-# for its model right now? omp appends a review's transcript to the advisor's own session file
-# (__advisor.<name>.jsonl) before the call and the model's answer after it, so a fresh file whose
-# last entry isn't a finished answer means a call is in flight.
-advisor_busy() {  # <agent dir>
-  local main f last
-  main="$(ls -t "$(session_dir "$1")"/*.jsonl 2>/dev/null | head -1)"; [[ -n $main ]] || return 1
-  for f in "${main%.jsonl}"/__advisor.*.jsonl; do
-    [[ -f $f && -n $(find "$f" -mmin -2 2>/dev/null) ]] || continue
-    last="$(tail -n 1 "$f" 2>/dev/null)"
-    [[ $last == *'"role":"assistant"'* && $last != *'"stopReason":"toolUse"'* ]] && continue
-    return 0
-  done
-  return 1
+# Run team-state.py on the team (needs load_team).
+state_py() {  # <command> [args...]
+  python3 -B "$STATE_PY" "$1" --repo "$REPO" --roster "$ROSTER" --runs "$RUNS_DIR" --home "$TEAM_HOME" \
+    --batch-cap "$BATCH_CAP" --cycle "${CYCLE:-0}" --autopilot "${AUTOPLAN:-1}" "${@:2}"
 }
-
-# What every agent is doing, as "index|state|label" lines (needs load_team). State is build, review,
-# gate (the integrator has a batch), wait, busy, advise (an advisor call to its model is in flight)
-# or off; the label is the item plus omp's own one-line
-# activity summary (the "⎋ ..." line it shows while working).
-agent_doing() {  # <repo>
-  local repo="$1" t d o item i id run st label act n
-  t="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)/auto-team"
-  local -A building=() reviewing=()
-  for d in "$t"/claims/*/; do
-    [[ -d $d ]] || continue
-    item="$(basename "$d")"; o="$(cat "$d/owner" 2>/dev/null)"
-    [[ -n $(find "$t/ready" -type f -name "*-$item" 2>/dev/null | head -1) ]] && continue  # queued, not in progress
-    building[$o]="$item"
-  done
-  for d in "$t"/reviewing/*/; do
-    [[ -d $d ]] || continue
-    o="$(cat "$d/owner" 2>/dev/null)"; reviewing[$o]="$(basename "$d")"
-  done
+find_agent() {  # <agent>: sets WHO (roster index), AGENT_DIR and RUN, or dies
+  local i
   for i in "${!IDS[@]}"; do
-    id="${IDS[i]}"; run="$(run_name "$(agent_dir "$repo" "$id")")"
-    if ! tmux -L "auto-$run" has-session -t "$run" 2>/dev/null; then echo "$i|off|stopped"; continue; fi
-    act="$(tmux -L "auto-$run" capture-pane -p -t "$run" 2>/dev/null | grep '⎋' | tail -1 \
-      | sed -e 's/.*⎋[[:space:]]*//' -e 's/[[:space:]]*⚡.*//' -e 's/[[:space:]]*$//' -e 's/#/♯/g' -e 's/|/¦/g')"
-    label=""
-    if [[ -n ${reviewing[$id]:-} ]]; then st=review; label="reviewing ${reviewing[$id]}"
-    elif [[ -n ${building[$id]:-} ]]; then st=build; label="${building[$id]}"
-    elif [[ $id == tester ]] && n="$(git -C "$repo" log --merges --oneline --invert-grep --grep='^Merge main' main..team/batch 2>/dev/null | wc -l)" && (( n > 0 )); then
-      st=gate; label="batch of $n"; a="$(batch_age "$repo")"; [[ -n $a ]] && label+=" · $(human_min "$a") old"
-    elif [[ ${act,,} == *wait* ]]; then st=wait; label="waiting"; act=""
-    else st=busy; fi
-    [[ -n $act ]] && label="${label:+$label · }$act"
-    if advisor_busy "$(agent_dir "$repo" "$id")"; then st=advise; label="👁 advisor · $label"; fi
-    printf '%s|%s|%s\n' "$i" "$st" "${label:0:70}"
+    [[ $1 == "${IDS[i]}" || $1 == "${NAMES[i]}" ]] || continue
+    WHO="$i"; AGENT_DIR="$(agent_dir "$REPO" "${IDS[i]}")"; RUN="$(run_name "$AGENT_DIR")"; return 0
   done
+  die "no agent '$1' in this team (agents: ${NAMES[*]})"
 }
-state_colour() {
-  case "$1" in advise) echo colour163 ;; build) echo colour25 ;; review) echo colour91 ;; gate) echo colour130 ;; wait) echo colour240 ;; off) echo colour88 ;; *) echo colour31 ;; esac
-}
+team_log() { echo "[$(date -Is)] $*" >>"$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team/log"; }
 
 view_name() { echo "auto-team-view-$(safe "$(basename "$1")")"; }
 
@@ -1027,7 +1032,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       # Archive the old cycle's coordination state and put every checkout back on main.
       t="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team"
       a="$t/archive/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$a" "$t/claims" "$t/ready"
-      mv "$t/claims" "$t/ready" "$t/reviewing" "$a"/ 2>/dev/null || true
+      mv "$t/claims" "$t/ready" "$t/reviewing" "$t/rejects" "$a"/ 2>/dev/null || true
       mv "$t"/inbox-*.md "$a"/ 2>/dev/null || true
       mkdir -p "$t/claims" "$t/ready"
       if [[ -z $(git -C "$REPO" status --porcelain --untracked-files=no) ]]; then
@@ -1071,17 +1076,17 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     [[ $cmd == stop ]] && tmux -L "$(view_name "$REPO")" kill-server 2>/dev/null || true
     ;;
   status)
-    [[ $# -ge 1 ]] || die "usage: $0 status <repo>"
+    [[ $# -ge 1 ]] || die "usage: $0 status <repo> [--json]"
     load_team "$(repo_root "$1")"
+    if [[ ${2:-} == --json ]]; then state_py show; exit; fi
     echo "agents in use: $(live_runs | awk '{s+=$1} END {print s+0}') of $AGENT_BUDGET   team size: ${#IDS[@]}"
     echo "autopilot: $( if [[ ${AUTOPLAN:-1} == 1 ]]; then systemctl --user is-active "$(pilot_unit "$(basename "$REPO")")" || true; else echo off; fi)   cycle: ${CYCLE:-0}$( (( ${MAX_CYCLES:-0} > 0 )) && echo " of $MAX_CYCLES")"
-    declare -A DOING=()
-    while IFS='|' read -r i st label; do DOING[$i]="$label"; done < <(agent_doing "$REPO")
-    for ((i = 0; i < ${#IDS[@]}; i++)); do
-      d="$(agent_dir "$REPO" "${IDS[i]}")"; n="$(run_name "$d")"
-      if tmux -L "auto-$n" has-session -t "$n" 2>/dev/null; then up=running; else up=stopped; fi
-      printf '  %-12s %-10s %-8s %-7s %s\n' "${NAMES[i]}" "${KINDS[i]}" "$up" "$("$AUTO_OMP" goal-state "$d")" "${DOING[$i]:-}"
-    done
+    while IFS=$'\x1f' read -r i name kind st model label; do
+      case "$st" in off) up=stopped ;; done) up=finished ;; blocked|failed) up="${st^^}" ;; *) up=running ;; esac
+      printf '  %-12s %-10s %-8s %-7s %-28s %s\n' "$name" "$kind" "$up" \
+        "$("$AUTO_OMP" goal-state "$(agent_dir "$REPO" "${IDS[i]}")")" "$model" "$label"
+    done < <(state_py lines)
+    echo "  (details: $0 logs $REPO <agent>; runner logs: $RUNS_DIR/)"
     tail -n 3 "$TEAM_HOME/$(basename "$REPO")/pilot.log" 2>/dev/null | sed 's/^/  pilot: /' || true
     cd "$REPO"
     echo "--- claims ---"; "$SELF" claims
@@ -1090,85 +1095,171 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     echo "--- recent ---"; tail -n 8 "$(team_dir)/log" 2>/dev/null || true
     ;;
   view)
-    [[ $# -ge 1 ]] || die "usage: $0 view <repo>"
-    load_team "$(repo_root "$1")"
-    v="$(view_name "$REPO")"; n="${#IDS[@]}"
-    if tmux -L "$v" has-session -t view 2>/dev/null \
-       && [[ $(tmux -L "$v" list-panes -t view:0 2>/dev/null | wc -l) == "$n" ]]; then
-      exec tmux -L "$v" attach -t view
+    [[ $# -ge 1 ]] || die "usage: $0 view <repo> [--grid]"
+    load_team "$(repo_root "$1")"; v="$(view_name "$REPO")"; me="$(printf '%q' "$SELF")"
+    # tmux expands # in the commands it runs, so a # in a path has to be doubled.
+    esc() { printf '%s' "${1//#/##}"; }
+    if [[ $(tmux -L "$v" show -gqv @agents 2>/dev/null) != "${IDS[*]}" ]]; then
+      tmux -L "$v" kill-server 2>/dev/null || true
+      # An updater from before (it may be an older version) would take the new view for its own.
+      pkill -f "__names $(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$REPO") $v\$" 2>/dev/null || true
+      state="$TEAM_HOME/$(basename "$REPO")/state.json"
+      state_py show >"$state.tmp" && mv "$state.tmp" "$state"
+      # Its own server without the user's tmux.conf: the settings below can't touch other sessions,
+      # and theirs (base-index, key bindings) can't break the view.
+      ui="$(printf '%q ' python3 -B "$UI_PY" "$state" "$SELF" "$REPO" "$v")"
+      tmux -L "$v" -f /dev/null new-session -d -s view -n overview -x "$(tput cols 2>/dev/null || echo 120)" -y "$(tput lines 2>/dev/null || echo 40)" \
+        "while :; do $ui; sleep 1; done"
+      ui_cmd() { esc "$me __ui $(printf '%q' "$REPO") $v $1"; }
+      rate_cmd="$(esc "$(printf '%q ' "$SELF" rate "$REPO" --short)")"; adv_cmd="$(esc "$(printf '%q ' "$SELF" rate "$REPO" --short-advisors)")"
+      base="#[bg=colour236 fg=colour250]"
+      button() { printf '#[range=user|%s]#[bg=%s fg=colour231] %s #[norange]%s ' "$1" "$2" "$3" "$base"; }
+      top="#[align=left]${base} $(esc "$(basename "$REPO")")  #{?#{==:#{window_name},overview},,$(button overview colour28 '◀ Overview')}"
+      top+="#{?#{==:#{window_name},grid},#{?window_zoomed_flag,$(button grid colour28 '◀ All agents'),},$(button grid colour25 '▦ Grid')}$(button help colour240 '? Help')"
+      top+="#{?#{e|>=:#{client_width},170},#[fg=colour220]#($rate_cmd)${base}  #[fg=colour213]#($adv_cmd)${base},}"
+      top+="#[align=right]$(button close colour88 '✕ Close view')"
+      tmux -L "$v" set -g prefix C-a \; unbind C-b \; bind C-a send-prefix \; set -g mouse on \; set -s escape-time 10 \
+        \; set -g status on \; set -g status-position top \; set -g status-style "bg=colour236 fg=colour250" \
+        \; set -g pane-border-format ' #[bold]#{pane_title}#[nobold] #[fg=#{?#{@col},#{@col},colour250}]#{@doing}#[default] ' \
+        \; set -g pane-active-border-style fg=green \; set -g allow-set-title off \; set -g allow-rename off \
+        \; set -g automatic-rename off \; set -g status-interval 15 \; set -g 'status-format[0]' "$top" \; set -g @agents "${IDS[*]}" \
+        \; set -g @layout "$me __ui $(printf '%q' "$REPO") $v layout"
+      # Ctrl-a then: o overview, g grid, ? help. d detaches (tmux's own).
+      for k in "o overview" "g grid" "? help"; do tmux -L "$v" bind "${k%% *}" run-shell "$(ui_cmd "${k#* }")"; done
+      # Click a tile in the grid: enlarge it. Anywhere else the click goes to the program in the pane.
+      tmux -L "$v" bind -n MouseDown1Pane if -F '#{||:#{window_zoomed_flag},#{!=:#{window_name},grid}}' 'select-pane -t = ; send-keys -M' 'select-pane -t = ; resize-pane -Z'
+      tmux -L "$v" bind -n MouseDown1Status run-shell "$(ui_cmd click) '#{mouse_status_range}' '#{client_name}'"
+      # The grid's agent buttons need more status rows, laid out for the terminal as it is now.
+      for h in session-window-changed client-resized client-attached; do tmux -L "$v" set-hook -g "$h" 'run-shell "#{@layout}"'; done
+      tmux -L "$v" run-shell -b "$(esc "$(printf '%q ' "$SELF" __names "$REPO" "$v")") >/dev/null 2>&1"
     fi
-    tmux -L "$v" kill-server 2>/dev/null || true
-    # Each pane attaches to one agent's own tmux server and re-attaches if that drops.
-    pane() {  # <run dir>
-      local r; r="$(run_name "$1")"
-      printf 'while :; do env -u TMUX tmux -L %q attach -t %q 2>/dev/null || { echo "%s is not running; retrying..."; sleep 5; }; done' \
-        "auto-$r" "$r" "$r"
+    if [[ ${2:-} == --grid ]]; then "$SELF" __ui "$REPO" "$v" grid; fi
+    exec env -u TMUX tmux -L "$v" attach -t view
+    ;;
+  __names)  # <repo> <view server>: keep the snapshot, tile titles and window names current
+    load_team "$1"
+    state_py watch --view "$2" --out "$TEAM_HOME/$(basename "$REPO")/state.json"
+    ;;
+  __route)  # <repo> <agent id>: the model for its next session (called by auto-omp.sh)
+    load_team "$1"; routed "$REPO" "$2"
+    ;;
+  __ui)  # <repo> <view server> <action> [agent | click range] [client]: what the view's keys and buttons do
+    load_team "$1"; v="$2"; act="${3:-}"; arg="${4:-}"; client="${5:-}"
+    vt() { tmux -L "$v" "$@"; }
+    # Each mirror attaches to one agent's own tmux server and re-attaches if that drops.
+    mirror() {  # <roster index>
+      local r; r="$(run_name "$(agent_dir "$REPO" "${IDS[$1]}")")"
+      printf 'while :; do env -u TMUX tmux -L %q attach -t %q 2>/dev/null || { clear; echo "%s is not running. Ctrl-a o: overview"; sleep 5; }; done' "auto-$r" "$r" "${NAMES[$1]}"
     }
-    cols="$(tput cols 2>/dev/null || echo 200)"
-    # Build on a big virtual screen so every split fits; attaching resizes it to the real terminal.
-    tmux -L "$v" new-session -d -s view -x 400 -y 120 "$(pane "$REPO")"
-    tmux -L "$v" select-pane -t view:0.0 -T "${NAMES[0]}"
-    for ((i = 1; i < n; i++)); do
-      tmux -L "$v" split-window -t view:0 "$(pane "$(agent_dir "$REPO" "${IDS[i]}")")"
-      tmux -L "$v" select-pane -T "${NAMES[i]}"
-      tmux -L "$v" select-layout -t view:0 tiled >/dev/null
-    done
-    # Clickable controls: a top bar with "Show all agents" and "Close view", then one button per agent.
-    base="#[bg=colour236 fg=colour250]"
-    # Two monitors over 5 minutes: the workers' provider, and the advisors' apart from it so their
-    # whole-context calls don't drag the workers' cache hit rate down.
-    rate_cmd="$(printf '%q ' "$SELF" rate "$REPO" --short)"
-    adv_cmd="$(printf '%q ' "$SELF" rate "$REPO" --short-advisors)"
-    top="#[align=left]${base} $(basename "$REPO"): $n agents   #[fg=colour220]#($rate_cmd)${base}  #[fg=colour213]#($adv_cmd)${base}   #{?window_zoomed_flag,#[range=user|grid]#[bg=colour28 fg=colour231 bold]  ◀ Show all agents  #[norange]${base}   #{pane_title} — click inside it to type to it,Click an agent to enlarge it}#[align=right]#[range=user|close]#[bg=colour88 fg=colour231]  ✕ Close view  #[norange]${base}"
-    btn_lines=(); cur=""; w=0
-    for ((i = 0; i < n; i++)); do
-      label=" ${NAMES[i]} "; len=$(( ${#label} + 1 ))
-      if (( w > 0 && w + len > cols - 2 )); then btn_lines+=("$cur"); cur=""; w=0; fi
-      cur+="#[range=user|p$i]#{?#{&&:#{window_zoomed_flag},#{==:#{pane_index},$i}},#[bg=colour28 fg=colour231 bold],#[bg=#{?#{@st$i},#{@st$i},colour240} fg=colour231]}$label#[norange]${base} "
-      w=$((w + len))
-    done
-    [[ -n $cur ]] && btn_lines+=("$cur")
-    (( ${#btn_lines[@]} <= 4 )) || btn_lines=("${btn_lines[@]:0:4}")
-    tmux -L "$v" set -g prefix C-a \; set -g mouse on \; set -g status "$(( 1 + ${#btn_lines[@]} ))" \
-      \; set -g status-position top \; set -g status-style "bg=colour236 fg=colour250" \
-      \; set -g pane-border-status top \; set -g pane-border-format ' #[bold]#{pane_title}#[nobold] #[fg=#{?#{@col},#{@col},colour250}]#{@doing}#[default] ' \
-      \; set -g pane-active-border-style fg=green \; set -g allow-set-title off \; set -g status-interval 15
-    tmux -L "$v" set -g 'status-format[0]' "$top"
-    for j in "${!btn_lines[@]}"; do tmux -L "$v" set -g "status-format[$((j + 1))]" "#[align=left]${base} ${btn_lines[j]}"; done
-    # Click a tile in the grid: enlarge it. Click inside an enlarged agent: the click goes to the agent.
-    tmux -L "$v" bind -n MouseDown1Pane if -F '#{window_zoomed_flag}' 'select-pane -t = ; send-keys -M' 'select-pane -t = ; resize-pane -Z'
-    tmux -L "$v" bind -n MouseDown1Status run-shell "$(printf '%q' "$SELF") __viewclick $(printf '%q' "$v") '#{mouse_status_range}' '#{client_name}'"
-    tmux -L "$v" select-pane -t view:0.0
-    # Keep the tile titles, button colours and the agents' window names current while the view exists.
-    tmux -L "$v" run-shell -b "$(printf '%q ' "$SELF" __names "$REPO" "$v") >/dev/null 2>&1"
-    exec tmux -L "$v" attach -t view
-    ;;
-  __names)  # <repo> <view server>: label every tile and agent window with what the agent is doing
-    repo="$1"; v="$2"; load_team "$repo"
-    declare -A LAST=()
-    while tmux -L "$v" has-session -t view 2>/dev/null; do
-      while IFS='|' read -r i st label; do
-        c="$(state_colour "$st")"
-        [[ ${LAST[$i]:-} == "$st|$label" ]] && continue
-        LAST[$i]="$st|$label"
-        tmux -L "$v" set -p -t "view:0.$i" @doing "$label" \; set -p -t "view:0.$i" @col "$c" \; set -g "@st$i" "$c" 2>/dev/null || true
-        run="$(run_name "$(agent_dir "$repo" "${IDS[i]}")")"
-        tmux -L "auto-$run" rename-window -t "$run" "${NAMES[i]}${label:+: ${label:0:40}}" 2>/dev/null || true
-      done < <(agent_doing "$repo")
-      sleep 3
-    done
-    ;;
-  __viewclick)  # a click on the view's status bar: <view server> <range> <client>
-    v="$1"; r="${2:-}"; c="${3:-}"
-    zoomed() { [[ $(tmux -L "$v" display -p -t view:0 '#{window_zoomed_flag}') == 1 ]]; }
-    case "$r" in
-      close) tmux -L "$v" detach-client ${c:+-t "$c"} ;;
-      grid) zoomed && tmux -L "$v" resize-pane -Z -t view:0 ;;
-      p[0-9]*)
-        tmux -L "$v" select-pane -t "view:0.${r#p}"
-        zoomed || tmux -L "$v" resize-pane -Z -t "view:0.${r#p}" ;;
+    window() {  # <name> <command>: go to that window, opening it if it isn't there
+      vt select-window -t "view:=$1" 2>/dev/null || vt new-window -t view: -n "$1" "$2"
+    }
+    if [[ $act == click ]]; then
+      case "$arg" in
+        p[0-9]*)
+          i="${arg#p}"; [[ $i =~ ^[0-9]+$ ]] || exit 0
+          zoomed() { [[ $(vt display -p -t view:=grid '#{window_zoomed_flag}') == 1 ]]; }
+          vt select-pane -t "view:=grid.$i"; zoomed || vt resize-pane -Z -t "view:=grid.$i"; exit 0 ;;
+        grid)
+          if [[ $(vt display -p -t view: '#{window_name}#{window_zoomed_flag}') == grid1 ]]; then vt resize-pane -Z -t view:=grid; exit 0; fi ;;
+        close) arg=detach ;;
+        overview|help) ;;
+        *) exit 0 ;;
+      esac
+      act="$arg"
+    fi
+    case "$act" in
+      overview) vt select-window -t view:=overview ;;
+      help) vt select-window -t view:=overview; vt send-keys -t view:=overview '?' ;;
+      open) find_agent "$arg"; window "${NAMES[WHO]}" "$(mirror "$WHO")" ;;
+      logs) find_agent "$arg"; window "logs-${NAMES[WHO]}" "$(printf '%q ' "$SELF" logs "$REPO" "${IDS[WHO]}" --follow)" ;;
+      detach)
+        [[ -n $client ]] || client="$(vt list-clients -F '#{client_activity} #{client_name}' | sort -n | tail -1 | cut -d' ' -f2-)"
+        [[ -z $client ]] || vt detach-client -t "$client" ;;
+      grid)
+        if ! vt select-window -t view:=grid 2>/dev/null; then
+          n="${#IDS[@]}"
+          # Build on a big virtual screen so every split fits, then give it back to the client's size.
+          vt new-window -d -t view: -n grid "$(mirror 0)"
+          vt set -w -t view:=grid pane-border-status top \; resize-window -t view:=grid -x 400 -y 120 \; select-pane -t view:=grid.0 -T "${NAMES[0]}"
+          for ((i = 1; i < n; i++)); do
+            vt split-window -t view:=grid "$(mirror "$i")" \; select-pane -T "${NAMES[i]}" \; select-layout -t view:=grid tiled
+          done
+          vt select-pane -t view:=grid.0 \; set -wu -t view:=grid window-size \; select-window -t view:=grid
+        fi ;;
+      layout)
+        if [[ $(vt display -p -t view: '#{window_name}') != grid ]]; then
+          [[ $(vt show -gv status) == on ]] || vt set -g status on
+          exit 0
+        fi
+        cols="$(vt display -p -t view: '#{window_width}')"; base="#[bg=colour236 fg=colour250]"; rows=(); cur=""; w=0
+        for i in "${!IDS[@]}"; do
+          label=" ${NAMES[i]} "; len=$(( ${#label} + 1 ))
+          if (( w > 0 && w + len > cols - 2 )); then rows+=("$cur"); cur=""; w=0; fi
+          cur+="#[range=user|p$i]#{?#{&&:#{window_zoomed_flag},#{==:#{pane_index},$i}},#[bg=colour28 fg=colour231 bold],#[bg=#{?#{@st$i},#{@st$i},colour240} fg=colour231]}$label#[norange]${base} "
+          w=$((w + len))
+        done
+        rows+=("$cur")
+        (( ${#rows[@]} <= 4 )) || { rows=("${rows[@]:0:4}"); rows[3]="more agents than fit here: $(printf '#[range=user|overview]#[bg=colour28 fg=colour231] open the overview #[norange]')"; }
+        for j in "${!rows[@]}"; do vt set -g "status-format[$((j + 1))]" "#[align=left]${base} ${rows[j]}"; done
+        vt set -g status "$(( 1 + ${#rows[@]} ))" ;;
+      *) die "unknown view action '$act'" ;;
     esac
-    exit 0
+    ;;
+  cancel|retry)
+    [[ $# -ge 2 ]] || die "usage: $0 $cmd <repo> <agent>"
+    load_team "$(repo_root "$1")"; find_agent "$2"; name="${NAMES[WHO]}"; st="$RUNS_DIR/$RUN"
+    up=0; tmux -L "auto-$RUN" has-session -t "$RUN" 2>/dev/null && up=1
+    if [[ $cmd == cancel ]]; then
+      (( up )) || die "$name isn't running"
+      [[ ! -e $st.done && ! -e $st.failed ]] || die "$name has already ended"
+      if [[ ${KINDS[WHO]} == gatekeeper || ${KINDS[WHO]} == integrator ]]; then
+        # Hold the landing lock while stopping it, so it is never cut off between moving main and its records.
+        lock="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team/.land.lock"
+        exec {lk}>"$lock"; flock -n "$lk" || die "a landing is in progress; try again when it's finished"
+      fi
+      "$AUTO_OMP" stop "$AGENT_DIR" >/dev/null || die "could not stop $name"
+      team_log "operator cancelled $name"
+      echo "stopped $name; its claims, branch and worktree are kept ('$0 retry $REPO $name' starts it again)"
+    else
+      (( ! up )) || [[ -e $st.failed || -e $st.blocked ]] || die "$name is running; cancel it first"
+      [[ ! -e $st.done ]] || die "$name has finished its goal"
+      [[ -e $st.dir ]] || die "$name was never started: $0 start"
+      "$AUTO_OMP" resume "$AGENT_DIR" >/dev/null || die "could not start $name"
+      team_log "operator retried $name"
+      echo "started $name again"
+    fi
+    ;;
+  logs)
+    [[ $# -ge 2 ]] || die "usage: $0 logs <repo> <agent> [--follow]"
+    load_team "$(repo_root "$1")"
+    state_py logs --agent "$2" ${3:+--follow}
+    ;;
+  report)
+    [[ $# -ge 1 ]] || die "usage: $0 report <repo> [hours]"
+    load_team "$(repo_root "$1")"
+    [[ ${2:-24} =~ ^[0-9]+$ ]] || die "hours must be a number"
+    state_py report --hours "${2:-24}"
+    ;;
+  route)
+    [[ $# -eq 1 || $# -eq 3 ]] || die "usage: $0 route <repo> [<agent> <fast|balanced|strong | provider/model | auto>]"
+    load_team "$(repo_root "$1")"; f="$TEAM_HOME/$(basename "$REPO")/overrides"
+    if [[ $# -eq 3 ]]; then
+      find_agent "$2"; id="${IDS[WHO]}"
+      case "$3" in
+        auto) ;;
+        fast|balanced|strong) grep -qE "^[[:space:]]*@model[[:space:]]+$3[[:space:]]" "$ROSTER" || die "the roster has no '@model $3 <provider/model>' line" ;;
+        *) [[ $3 =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._:/@+-]+$ ]] || die "'$3' is neither a tier nor a <provider/model>" ;;
+      esac
+      { grep -v "^$id"$'\t' "$f" 2>/dev/null || true; [[ $3 == auto ]] || printf '%s\t%s\n' "$id" "$3"; } >"$f.tmp"
+      mv "$f.tmp" "$f"
+      echo "${NAMES[WHO]}: $3, from its next session"
+    fi
+    printf '%-12s %-10s %-9s %-40s %s\n' agent kind tier "next session's model" why
+    for i in "${!IDS[@]}"; do
+      IFS=$'\x1f' read -r m tier why fb < <(routed "$REPO" "${IDS[i]}" | tr '\t' '\037')
+      printf '%-12s %-10s %-9s %-40s %s\n' "${NAMES[i]}" "${KINDS[i]}" "$tier" "${m:-(omp default)}" "$why${fb:+ (fallback: $fb)}"
+    done
     ;;
   attach)
     [[ $# -ge 1 ]] || die "usage: $0 attach <repo> [agent]"
@@ -1236,6 +1327,8 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
         [[ $cur == "team/$1" ]] || echo "Next: git switch -c team/$1 main   (you are on $cur; never reuse another item's branch)"
       fi
       line="$(item_line "$1")"
+      [[ -n $line ]] && printf '%s\n' "$line" >"$t/claims/$1/line"
+      if [[ $ME != tester ]] && reroute; then exit 0; fi
       [[ -n $line ]] && printf '\nThe item (lane: %s):\n%s\n' "$(item_lane "$1")" "$line"
       brief="docs/goals/roles/${area:--}.md"
       if git cat-file -e "main:$brief" 2>/dev/null; then
@@ -1257,7 +1350,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     [[ $found == 1 ]] || echo "(no claims: T todo)"
     ;;
   fresh)
-    fresh_session "${1:-5}"
+    fresh_session "${1:-5}" || true
     ;;
   land)
     # Lands reviewed fast-lane items under ONE fast gate: the named items plus (unless --only) every
@@ -1317,7 +1410,8 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       echo "merged $* onto main ($(git rev-parse --short "$base")); running the fast gate: $FAST_GATE"
       # A timing flake under load fails a different test each run: rerun a failed gate (GATE_RETRIES
       # times, @gate-retries) before calling it a failure. A real fault fails every run.
-      until "$SELF" heavy bash -c "$FAST_GATE" >>"$log" 2>&1; do
+      local limit=(); (( GATE_TIMEOUT > 0 )) && limit=(timeout --kill-after=30 "${GATE_TIMEOUT}m")
+      until "$SELF" heavy "${limit[@]}" bash -c "$FAST_GATE" >>"$log" 2>&1; do
         (( ++tries > GATE_RETRIES )) && break
         echo "the fast gate failed; rerunning it to rule out a flake ($tries of $GATE_RETRIES)" | tee -a "$log"
       done
@@ -1457,12 +1551,16 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     [[ -n $f ]] || die "$1 is not in the review queue"
     coder="$(sed -n 's/^coder: //p' "$f")"
     if [[ $cmd == accept ]]; then
-      rm -rf "${t:?}/claims/$1"
+      rm -rf "${t:?}/claims/$1" "${t:?}/rejects/$1"
       echo "[$(date -Is)] $(me) accepted $1 from $coder" >>"$t/log"
     else
       [[ $# -ge 2 ]] || die "usage: $0 reject <item> \"<reason>\""
       locked sh -c 'printf "## %s rejected\n%s\n\n" "$1" "$2" >>"$3"' _ "$1" "$2" "$t/inbox-$coder.md"
       echo "[$(date -Is)] $(me) rejected $1 from $coder" >>"$t/log"
+      # Failed gates and reviews count towards escalation to the strong model; a conflict with main doesn't.
+      if [[ $2 != "conflicts with main"* ]]; then
+        mkdir -p "$t/rejects"; echo $(( $(cat "$t/rejects/$1" 2>/dev/null || echo 0) + 1 )) >"$t/rejects/$1"
+      fi
     fi
     rm -f "$f"; rm -rf "${t:?}/reviewing/$1"
     echo "$1 ${cmd}ed"
@@ -1514,7 +1612,9 @@ EOF
     maybe_fresh
     ;;
   inbox)
-    t="$(team_dir)"; f="$t/inbox-$(me).md"
+    t="$(team_dir)"; f="$t/inbox-$(me).md"; whoami_team
+    # Before reading: the messages must still be there for the session on the other model.
+    if [[ -s $f ]] && reroute; then exit 0; fi
     if [[ -s $f ]]; then locked sh -c 'cat "$1"; rm -f "$1"' _ "$f"; else echo "(no messages)"; fi
     ;;
   tell)

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Test stand-in for `systemctl --user`: runs the auto-omp units' __launch/__kill directly, so tests
+# never touch the real user manager. State is a marker file per unit under $HOME/.fake-systemd.
+d="$HOME/.fake-systemd"; mkdir -p "$d"
+args=(); now=0
+for a in "$@"; do case "$a" in --now) now=1 ;; -*) ;; *) args+=("$a") ;; esac; done
+verb="${args[0]:-}"
+unitrun() {  # <unit> <ExecStart|ExecStop>
+  local t="${1%%@*}@.service" i="${1#*@}" line; i="${i%.service}"
+  line="$(sed -n "s/^$2=//p" "$HOME/.config/systemd/user/$t" 2>/dev/null)"
+  [[ $1 == auto-omp@* && -n $line ]] && bash -c "${line//%i/$i}" >/dev/null 2>&1
+}
+start() { touch "$d/$1"; unitrun "$1" ExecStart; }
+stop() { [[ -e $d/$1 ]] || return 0; unitrun "$1" ExecStop; rm -f "$d/$1"; }
+echo "$*" >>"$d/calls"
+for u in "${args[@]:1}"; do
+  case "$verb" in
+    start) start "$u" ;; stop) stop "$u" ;; restart) stop "$u"; start "$u" ;;
+    enable) (( now )) && start "$u" ;; disable) (( now )) && stop "$u" ;;
+    is-active) [[ -e $d/$u ]] || exit 3 ;;
+  esac
+done
+[[ $verb != show-environment ]]  # no systemd-run in tests: T heavy falls back to nice

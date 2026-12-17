@@ -1,0 +1,353 @@
+"""Routing, the state snapshot, operator controls and the tmux view, with the fake omp."""
+import fcntl
+import importlib
+import json
+import os
+import pty
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from harness import ROOT, ROSTER, Env  # noqa: E402
+
+sys.path.insert(0, ROOT)
+sys.dont_write_bytecode = True
+route = importlib.import_module("team-route")
+TIERS = "@model fast p/f\n@model balanced p/b\n@model strong p/s\n"
+FAKE = "@model fast fake/fast\n@model balanced fake/balanced\n@model strong fake/strong\n"
+ITEMS = [f"c1-00{i} (core, S, P0): Item {i} — works" for i in range(1, 5)]
+VIEW = "auto-team-view-app"
+
+
+class Routing(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory()
+        self.dir = self.t.name
+        self.addCleanup(self.t.cleanup)
+
+    def put(self, path, text):
+        p = os.path.join(self.dir, path)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def resolve(self, lines, agent="coder1", overrides=""):
+        r, errors = route.load(self.put("roster", ROSTER + lines))
+        self.assertEqual(errors, [])
+        return route.resolve(r, self.put("overrides", overrides), self.dir, agent)
+
+    def claim(self, item, line="", owner="coder1", rejects=0):
+        self.put(f"claims/{item}/owner", owner)
+        self.put(f"claims/{item}/line", line)
+        if rejects:
+            self.put(f"rejects/{item}", str(rejects))
+
+    def test_no_lines_keep_the_default(self):
+        self.claim("c1-1", rejects=5)
+        self.assertEqual(self.resolve("")[:2], ("", "default"))
+
+    def test_precedence(self):
+        base = TIERS + "@route * fast\n@route builder balanced\n"
+        self.assertEqual(self.resolve(base, "keeper")[0], "p/f")
+        self.assertEqual(self.resolve(base, "tester")[0], "p/f")
+        self.assertEqual(self.resolve(base)[0], "p/b")
+        self.assertEqual(self.resolve(base + "@route coder1 x/explicit\n")[:2], ("x/explicit", "override"))
+        items = base + "@route size:S fast\n@route tag:stack strong\n"
+        self.claim("c1-1", "- [ ] c1-1 (core, S, P0) [stack]: A — b")
+        self.assertEqual(self.resolve(items)[:3], ("p/s", "strong", "@route tag:stack (c1-1)"))
+        self.assertEqual(self.resolve(items, "coder2")[0], "p/b")
+        self.assertEqual(self.resolve(items, overrides="coder1\tfast\n")[0], "p/f")
+
+    def test_escalation_needs_a_failed_gate_and_ends_with_the_item(self):
+        lines = TIERS + "@route builder balanced\n@escalate-after 2\n"
+        self.claim("c1-1", rejects=1)
+        self.assertEqual(self.resolve(lines)[0], "p/b")
+        self.claim("c1-1", rejects=2)
+        self.assertEqual(self.resolve(lines)[:3], ("p/s", "strong", "escalated: c1-1 was rejected 2x"))
+        self.assertEqual(self.resolve(lines.replace("after 2", "after 0"))[0], "p/b")
+        self.put("ready/1-c1-1", "item: c1-1")  # handed in again: back to the usual tier
+        self.assertEqual(self.resolve(lines)[0], "p/b")
+
+    def test_fallback_is_only_what_is_configured(self):
+        self.assertEqual(self.resolve(TIERS + "@route builder strong\n")[3], "")
+        self.assertEqual(self.resolve(TIERS + "@route builder strong\n@fallback strong q/z\n")[3], "q/z")
+
+    def test_mistakes_are_reported(self):
+        for bad in ("@model strong opus", "@route builder strong", "@route nobody p/x", "@escalate-after x", "@model huge p/x", "@fallback fast p/x", "@route builder"):
+            self.assertTrue(route.load(self.put("roster", ROSTER + bad + "\n"))[1], bad)
+
+
+class Team(unittest.TestCase):
+    def start(self, e, roster=ROSTER, items=ITEMS, **env):
+        e.git_repo(items)
+        e.team("start", e.repo, "Build it", "@" + e.write("roster", roster), **env)
+
+    def snap(self, e):
+        return json.loads(e.team("status", e.repo, "--json").stdout)
+
+    def agent(self, e, name):
+        return next(a for a in self.snap(e)["agents"] if a["name"] == name)
+
+    def test_full_run_with_a_rejection_headless(self):
+        """Four items land, the rejected one is redone on the strong tier, and no view is involved."""
+        with Env(FAKE_OMP_REJECT="c1-002") as e:
+            self.start(e, ROSTER + FAKE + "@route builder balanced\n@route gatekeeper fast\n")
+            runs = ["omp-app", "omp-app-coder1", "omp-app-coder2", "omp-app-keeper"]
+            e.until(lambda: all(os.path.exists(f"{e.runs}/{r}.done") for r in runs), 280, "the team to finish")
+            self.assertEqual(e.sh("git", "show", "main:docs/goals/cycle-1/BACKLOG.md").stdout.count("- [x]"), 4)
+            for i in range(1, 5):  # nobody's work landed twice
+                self.assertEqual(len(e.sh("git", "show", f"main:c1-00{i}.txt").stdout.split()), 2 if i == 2 else 1)
+            calls = e.calls()
+            strong = [c for c in calls if c[2] == "fake/strong"]
+            self.assertTrue(any("c1-002" in c[3] for c in strong))
+            self.assertFalse(any("Building" in c[3] and "c1-002" not in c[3] for c in strong))
+            self.assertEqual({c[2] for c in calls if c[1] == "app-keeper"}, {"fake/fast"})
+            self.assertEqual(self.snap(e)["stage"], "finished")
+            self.assertFalse(os.path.exists(f"{e.tmp}/t/tmux-{os.getuid()}/{VIEW}"))
+            self.assertIn("rejections: 1", e.team("report", e.repo).stdout)
+
+    def test_failure_is_visible_and_contained(self):
+        """One agent on a refused key: it is reported by name and cause, and the others keep working."""
+        with Env(AUTO_OMP_WATCH_SECONDS="0.5", AUTO_OMP_IDLE_MINUTES="0.05") as e:
+            self.start(e, ROSTER + "@route coder1 fake/auth\n@route coder2 fake/nosuch\n")
+            e.until(lambda: self.agent(e, "coder1")["state"] == "blocked", 30, "blocked")
+            s = self.snap(e)
+            a = {x["name"]: x for x in s["agents"]}
+            self.assertEqual(a["coder1"]["problem"], "auth: Invalid API key")
+            self.assertEqual((a["coder1"]["model"], a["coder1"]["can"]), ("fake/auth", ["retry", "cancel"]))
+            self.assertEqual((a["coder2"]["state"], a["coder2"]["can"]), ("failed", ["retry"]))
+            self.assertIn(a["lead"]["state"], ("busy", "wait"))
+            self.assertEqual(s["alert"]["action"][:3], "fix")
+            out = e.team("status", e.repo).stdout
+            self.assertRegex(out, r"coder1 +builder +BLOCKED .*Invalid API key")
+            self.assertRegex(out, r"keeper +gatekeeper +running")  # later agents aren't lost
+            self.assertIn("ERROR", e.team("logs", e.repo, "coder1").stdout)
+            # Set another model by hand and retry: it works again, in the same session.
+            e.team("route", e.repo, "coder1", "fake/balanced")
+            e.team("retry", e.repo, "coder1")
+            e.until(lambda: any(c[1:3] == ["app-coder1", "fake/balanced"] and c[3] != "error" for c in e.calls()), 20, "recovery")
+
+    def test_configured_fallback_is_used_and_shown(self):
+        with Env() as e:
+            self.start(e, ROSTER + "@model strong fake/nosuch\n@fallback strong fake/balanced\n@route builder strong\n")
+            e.until(lambda: self.agent(e, "coder1")["requests"], 20, "a call")
+            a = self.agent(e, "coder1")
+            self.assertEqual((a["model"], a["fallback"]), ("fake/balanced", True))
+            self.assertIn("fallback: fake/nosuch isn't available", a["route_reason"])
+
+    def test_item_rule_moves_the_claim_to_its_model(self):
+        with Env() as e:
+            self.start(e, ROSTER + FAKE + "@route builder fast\n@route size:L strong\n", ["c1-001 (core, L, P0): Big — works"])
+            log = e.repo + "/.git/auto-team/log"
+            e.until(lambda: "submitted c1-001" in e.read(log), 60, "the submission")
+            who = e.read(log).split("claimed c1-001")[0].split()[-1]
+            self.assertEqual(e.read(log).count("claimed c1-001"), 1)
+            self.assertEqual({c[2] for c in e.calls() if "Building" in c[3] and who in c[1]}, {"fake/strong"})
+
+    def test_runs_without_a_router_never_reroute(self):
+        """A team started by an older version has no ROUTER in its .env: no endless fresh sessions."""
+        with Env(AUTO_OMP_WATCH_SECONDS="0.5") as e:
+            self.start(e, items=["c1-001 (core, L, P0): Big — works"], FAKE_OMP_IDLE="1")
+            for r in ("omp-app-coder1", "omp-app-coder2"):
+                p = f"{e.runs}/{r}.env"
+                env = "".join(l for l in e.read(p).splitlines(True) if not l.startswith("ROUTER="))
+                e.omp("stop", e.repo + r[7:])
+                with open(p, "w") as f:
+                    f.write(env)
+                os.remove(f"{e.runs}/{r}.started")
+            with open(e.home + "/.omp/auto-team/app/roster", "a") as f:
+                f.write(FAKE + "@route size:L strong\n@route builder fast\n")
+            for c in ("coder1", "coder2"):
+                e.omp("resume", e.repo + "-" + c)
+            e.until(lambda: "submitted c1-001" in e.read(e.repo, ".git/auto-team/log"), 60, "the submission")
+            events = e.read(e.runs, "omp-app-coder1.events.jsonl") + e.read(e.runs, "omp-app-coder2.events.jsonl")
+            self.assertNotIn('"event":"fresh"', events)
+
+    def test_state_survives_odd_records_and_names(self):
+        state = importlib.import_module("team-state")
+        self.assertEqual(state.safe("éapp."), "__app")
+        s = state.Session("/nowhere")
+        s.add({"type": "message", "message": {"role": "assistant", "stopReason": "error", "errorMessage": {"a": 1}}})
+        self.assertEqual(state.omp.classify(s.errors[0][1]), "transient")
+
+    def test_cancel_and_retry(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e)
+            e.sh(e.scripts + "/auto-team.sh", "claim", "c1-001", cwd=e.repo + "-coder1")
+            self.assertIn("is running", e.team("retry", e.repo, "coder1", check=False).stderr)
+            e.team("cancel", e.repo, "coder1")
+            a = self.agent(e, "coder1")
+            self.assertEqual((a["state"], a["can"]), ("off", ["retry"]))
+            self.assertIn("c1-001       coder1", e.team("claims").stdout)
+            self.assertEqual(self.agent(e, "coder2")["can"], ["cancel"])
+            self.assertIn("isn't running", e.team("cancel", e.repo, "coder1", check=False).stderr)
+            e.team("retry", e.repo, "coder1")
+            self.assertEqual(self.agent(e, "coder1")["item"], "c1-001")
+            with open(e.repo + "/.git/auto-team/.land.lock", "w") as f:  # never in the middle of a landing
+                fcntl.flock(f, fcntl.LOCK_EX)
+                self.assertIn("landing is in progress", e.team("cancel", e.repo, "keeper", check=False).stderr)
+                self.assertEqual(self.agent(e, "keeper")["can"], [])
+            e.team("cancel", e.repo, "keeper")
+
+    def test_rejections_count_towards_escalation_but_conflicts_dont(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e, ROSTER + FAKE + "@route builder fast\n")
+            w = e.repo + "-coder1"
+            T = e.scripts + "/auto-team.sh"
+            e.sh(T, "claim", "c1-001", cwd=w)
+            e.sh("bash", "-c", "git switch -q -c team/c1-001 main && echo x >x && git add x && git commit -qm x", cwd=w)
+            for why, model in (("conflicts with main at abc", "fake/fast"), ("the test fails", "fake/strong")):
+                e.sh(T, "submit", "c1-001", "n", cwd=w)
+                e.sh(T, "reject", "c1-001", why, cwd=e.repo)
+                self.assertRegex(e.team("route", e.repo).stdout, rf"coder1 .* {model} ")
+
+    def test_hung_gate_hits_its_deadline(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e, ROSTER.replace("@fast-gate true", "@fast-gate sleep 60") + "@gate-timeout 1\n@gate-retries 0\n")
+            w, T = e.repo + "-coder1", e.scripts + "/auto-team.sh"
+            src = e.read(T)
+            self.assertIn('"${GATE_TIMEOUT}m"', src)
+            shim = os.path.join(e.tmp, "bin")  # minutes become seconds
+            os.makedirs(shim)
+            e.write("bin/timeout", '#!/bin/bash\na=(); for x; do [[ $x =~ ^[0-9]+m$ ]] && x="${x%m}s"; a+=("$x"); done; exec /usr/bin/timeout "${a[@]}"\n')
+            os.chmod(shim + "/timeout", 0o755)
+            path = {"PATH": f"{shim}:{e.env['PATH']}"}
+            e.sh(T, "claim", "c1-001", cwd=w)
+            e.sh("bash", "-c", "git switch -q -c team/c1-001 main && echo x >x && git add x && git commit -qm x", cwd=w)
+            e.sh(T, "submit", "c1-001", "n", cwd=w)
+            k = e.repo + "-keeper"
+            e.sh(T, "review", cwd=k)
+            e.sh("git", "switch", "-q", "-c", "review/c1-001", "team/c1-001", cwd=k)
+            e.sh(T, "reviewed", "c1-001", "ok", cwd=k)
+            before, t0 = e.sh("git", "rev-parse", "main").stdout, time.time()
+            r = e.sh(T, "land", cwd=k, check=False, **path)
+            self.assertIn("FAILED: c1-001", r.stdout)
+            self.assertLess(time.time() - t0, 20)
+            self.assertEqual(e.sh("git", "rev-parse", "main").stdout, before)
+
+    def test_bad_routing_is_refused_at_start(self):
+        with Env() as e:
+            e.git_repo(ITEMS)
+            r = e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER + "@route builder strong\n"), check=False)
+            self.assertIn("needs an '@model strong", r.stderr)
+            self.assertEqual(r.returncode, 1)
+
+
+class Client:
+    """A real tmux client on a pty, like an operator's terminal."""
+    def __init__(self, e, cols, rows, *argv, env=None):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.chdir(e.repo)
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            os.execvpe(argv[0], argv, {**e.env, **(env or {})})
+        threading.Thread(target=self.drain, daemon=True).start()
+
+    def drain(self):
+        try:
+            while os.read(self.fd, 65536):
+                pass
+        except OSError:
+            pass
+
+    def size(self, cols, rows):
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        os.kill(self.pid, signal.SIGWINCH)
+
+    def type(self, keys):
+        os.write(self.fd, keys)
+
+    def ended(self):
+        return os.waitpid(self.pid, os.WNOHANG)[0] == self.pid
+
+
+class View(unittest.TestCase):
+    def window(self, e):
+        return e.tmux(VIEW, "display", "-p", "-t", "view:", "#{window_name}", check=False).stdout.strip()
+
+    def screen(self, e, win="overview"):
+        return e.tmux(VIEW, "capture-pane", "-p", "-t", f"view:={win}", check=False).stdout
+
+    def test_lifecycle(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(ITEMS)
+            e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+            T = e.scripts + "/auto-team.sh"
+            other = subprocess.run(["tmux", "-L", "other", "new-session", "-d", "-s", "mine", "sleep 999"], env=e.env)
+            self.assertEqual(other.returncode, 0)
+            mine = e.tmux("other", "show", "-g").stdout + e.tmux("other", "list-keys").stdout
+            stale = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(99)", "__names", e.repo, VIEW])  # an older updater
+            # Opened from inside another tmux, on a narrow terminal.
+            c = Client(e, 50, 20, T, "view", e.repo, env={"TMUX": f"{e.tmp}/t/x,1,0"})
+            e.until(lambda: "coder2" in self.screen(e) and "select" in self.screen(e), 15, "the overview")
+            for cols, rows in ((200, 50), (80, 24), (30, 8)):
+                c.size(cols, rows)
+                e.until(lambda: e.tmux(VIEW, "display", "-p", "-t", "view:", "#{window_width}").stdout.strip() == str(cols), 5, "the resize")
+                e.until(lambda: "lead" in self.screen(e) or "app" in self.screen(e), 5, "a redraw")
+            c.size(80, 24)
+            time.sleep(1)
+            # Keys: down, Enter opens coder1; Ctrl-a o comes back; ? shows the help.
+            c.type(b"j"); time.sleep(0.5); c.type(b"\r")
+            e.until(lambda: self.window(e) == "coder1", 8, "coder1's window")
+            e.until(lambda: "Running tests" in self.screen(e, "coder1"), 8, "the agent's screen")
+            c.type(b"\x01o")
+            e.until(lambda: self.window(e) == "overview", 8, "the overview again")
+            self.assertIsNotNone(stale.poll())
+            c.type(b"?")
+            e.until(lambda: "Ctrl-a o" in self.screen(e), 5, "help")
+            c.type(b"x"); time.sleep(0.7); c.type(b"g")
+            e.until(lambda: self.window(e) == "grid", 8, "the grid")
+            e.until(lambda: e.tmux(VIEW, "show", "-gv", "status").stdout.strip() == "2", 5, "the button row")
+            self.assertEqual(len(e.tmux(VIEW, "list-panes", "-t", "view:=grid").stdout.splitlines()), 4)
+            titles = e.tmux(VIEW, "list-panes", "-t", "view:=grid", "-F", "#{pane_title}").stdout.split()
+            self.assertEqual(titles, ["lead", "coder1", "coder2", "keeper"])
+            c.type(b"\x01o")
+            e.until(lambda: e.tmux(VIEW, "show", "-gv", "status").stdout.strip() == "on", 5, "one status row")
+            # Detach, see that the agents and the view go on, and come back to the same view.
+            c.type(b"q")
+            e.until(c.ended, 8, "the detach")
+            pid = e.tmux(VIEW, "display", "-p", "#{pid}").stdout
+            self.assertEqual(e.team("budget").stdout.splitlines()[-1], "in use: 4")
+            c = Client(e, 80, 24, T, "view", e.repo)
+            e.until(lambda: e.tmux(VIEW, "list-clients").stdout, 10, "the reattach")
+            self.assertEqual(e.tmux(VIEW, "display", "-p", "#{pid}").stdout, pid)
+            # Cancel from the keyboard shows up as real state.
+            c.type(b"\x1b[H"); time.sleep(0.5); c.type(b"j"); time.sleep(0.6); c.type(b"c"); time.sleep(0.6); c.type(b"y")
+            e.until(lambda: json.loads(e.team("status", e.repo, "--json").stdout)["agents"][1]["state"] == "off", 15, "the cancel")
+            e.until(lambda: "r retry" in self.screen(e), 10, "the retry hint")
+            # Stopping the team closes its view and nothing else.
+            e.team("stop", e.repo)
+            self.assertNotEqual(e.tmux(VIEW, "has-session", check=False).returncode, 0)
+            self.assertEqual(e.tmux("other", "show", "-g").stdout + e.tmux("other", "list-keys").stdout, mine)
+            self.assertTrue(e.tmux("other", "has-session", "-t", "mine", check=False).returncode == 0)
+
+    def test_model_text_never_reaches_tmux_as_a_command(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(ITEMS)
+            e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+            d = e.home + "/.omp/agent/sessions/-app-coder1"
+            os.makedirs(d)
+            evil = f"#(touch {e.tmp}/owned) #[bg=red] $(touch {e.tmp}/owned); \x1b]0;x\x07 'a' \"b\""
+            with open(d + "/s.jsonl", "w") as f:
+                f.write(json.dumps({"type": "message", "message": {"role": "assistant", "stopReason": "toolUse", "provider": "p", "model": evil, "completedAt": time.time() * 1000 + 5000,
+                        "content": [{"type": "toolCall", "name": "bash", "arguments": {"i": evil}}]}}, separators=(",", ":")) + "\n")
+            c = Client(e, 120, 30, e.scripts + "/auto-team.sh", "view", e.repo, "--grid")
+            get = lambda: e.tmux(VIEW, "show", "-pqv", "-t", "view:=grid.1", "@doing", check=False).stdout
+            e.until(lambda: "touch" in get(), 20, "the label")
+            time.sleep(4)
+            self.assertNotIn("#", get())
+            self.assertNotIn("\x1b", get())
+            self.assertFalse(os.path.exists(e.tmp + "/owned"))
+            self.assertFalse(c.ended())
+
+
+if __name__ == "__main__":
+    unittest.main()

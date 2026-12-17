@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Deterministic fake omp: no network, no model. It writes the same session records as omp 19.7
+(checked against real sessions) and plays a team agent through the real `T` commands.
+
+Model ids choose the behaviour: */auth fails every call like a bad key, */flaky fails the first
+two calls with a 529, anything else answers. `omp models` lists $FAKE_OMP_MODELS. Calls are logged
+to $FAKE_OMP_CALLS as "<time> <agent> <model> <what>". FAKE_OMP_THINK is the time per call.
+"""
+import json, os, re, select, subprocess, sys, time, uuid
+
+A = sys.argv[1:]
+MODELS = os.environ.get("FAKE_OMP_MODELS", "fake/default fake/fast fake/balanced fake/strong fake/auth fake/flaky").split()
+THINK = float(os.environ.get("FAKE_OMP_THINK", "0.2"))
+if A[:1] == ["models"]:
+    print(json.dumps({"models": [{"selector": m, "provider": m.split("/")[0], "id": m.split("/", 1)[1]} for m in MODELS]}))
+    sys.exit()
+open("/proc/self/comm", "w").write("omp")  # fresh_session looks for a process called omp
+opt = lambda k, d=None: A[A.index(k) + 1] if k in A else d
+cwd, home = os.getcwd(), os.environ["HOME"]
+model = opt("--model", "fake/default")
+if model not in MODELS:  # what omp's TUI does: it stays open without a model
+    print("Error: No model selected."); sys.stdout.flush(); time.sleep(1e6)
+if os.environ.get("FAKE_OMP_IDLE"):  # a live screen that makes no calls (the ui benchmark)
+    print("\u238b Running tests", flush=True); time.sleep(1e6)
+rel = cwd[len(home):] if cwd.startswith(home + "/") else cwd
+sdir = os.path.join(home, ".omp/agent/sessions", rel.replace("/", "-")); os.makedirs(sdir, exist_ok=True)
+old = sorted((os.path.join(sdir, f) for f in os.listdir(sdir)), key=os.path.getmtime)
+cont = "--continue" in A and old
+path = old[-1] if cont else os.path.join(sdir, f"{time.time_ns()}_{uuid.uuid4()}.jsonl")
+out = open(path, "a")
+calls = 0
+agent = os.path.basename(cwd)
+
+
+def rec(**k):
+    out.write(json.dumps({**k, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, separators=(",", ":")) + "\n"); out.flush()
+
+
+def goal(status):
+    rec(type="mode_change", mode="goal", data={"goal": {"id": "g", "objective": "x", "status": status}})
+
+
+def call(intent, cmd=None):
+    """One provider call, then (when it asks for one) one shell command. Returns its output or None."""
+    global calls
+    calls += 1
+    t0 = time.time(); time.sleep(THINK)
+    err = None
+    if model.endswith("/auth"):
+        err = '401 {"type":"error","error":{"type":"authentication_error","message":"Invalid API key."}}'
+    elif model.endswith("/flaky") and calls <= 2:
+        err = '529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
+    with open(os.environ.get("FAKE_OMP_CALLS", "/dev/null"), "a") as f:
+        f.write(f"{time.time():.2f} {agent} {model} {'error' if err else intent}\n")
+    prov, mid = model.split("/", 1)
+    msg = {"role": "assistant", "provider": prov, "model": mid, "timestamp": int(t0 * 1000), "completedAt": int(time.time() * 1000),
+           "duration": (time.time() - t0) * 1000, "content": [], "stopReason": "stop",
+           "usage": {"input": 0 if err else 1000, "output": 0 if err else 50, "cacheRead": 0 if err else 9000, "cacheWrite": 0, "cost": {"total": 0}}}
+    if err:
+        msg.update(stopReason="error", errorMessage=err)
+    elif cmd:
+        msg.update(stopReason="toolUse", content=[{"type": "toolCall", "name": "bash", "arguments": {"i": intent, "command": cmd}}])
+    else:
+        msg["content"] = [{"type": "text", "text": intent}]
+    rec(type="message", message=msg)
+    if err or not cmd:
+        return None
+    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    rec(type="message", message={"role": "toolResult", "toolName": "bash", "content": [{"type": "text", "text": (r.stdout + r.stderr)[-4000:]}]})
+    print("⎋ " + intent, flush=True)
+    return r.stdout + r.stderr
+
+
+text = opt("--goal", "")
+if cont:
+    text = next((json.loads(l)["message"]["content"] for l in open(path) if '"role":"user"' in l), "")
+    goal("paused")
+else:
+    rec(type="session", cwd=cwd)
+    rec(type="model_change", model=model, resolvedModelIsFallback=False)
+    goal("active")
+    rec(type="message", message={"role": "user", "content": text})
+
+
+def play():
+    """A scripted team agent. True when its goal is complete; None when its session is ending."""
+    role = re.search(r"^# ROLE: (\w+)(?: — (\w+))?", text, re.M)
+    tool = re.search(r"Team tool:\s*`([^`]+)`", text)
+    if not role or not tool:
+        return None if call("working on the goal") is None else True
+    kind, T = role[2] or "integrator", tool[1]
+    ending = lambda o: "This session ends" in (o or "")
+    while True:
+        o = call("Checking inbox and claims", f"{T} inbox; {T} mine; {T} todo")
+        if o is None:
+            return None
+        if ending(o):
+            time.sleep(1e6)
+        if "backlog finished" in o and "IN PROGRESS" not in o:
+            return True
+        mine = re.search(r"^(\S+)\s+IN PROGRESS", o, re.M)
+        if kind == "integrator":
+            call("Waiting for team work", f"AUTO_TEAM_WAIT=5 {T} wait"); continue
+        if kind == "gatekeeper":
+            o = call("Landing reviewed items", f"{T} land")
+            if ending(o): time.sleep(1e6)
+            if "no reviewed" in o:
+                o = call("Reviewing", f"{T} review")
+                m = re.search(r"reviewing (\S+) ---", o)
+                if m:
+                    i = m[1]
+                    bad = os.environ.get("FAKE_OMP_REJECT") == i and not os.path.exists(f"{home}/rejected-{i}")
+                    if bad:
+                        open(f"{home}/rejected-{i}", "w").close()
+                        o = call(f"Rejecting {i}", f'{T} reject {i} "the acceptance test fails"')
+                    else:
+                        o = call(f"Reviewed {i}", f"git switch -q -c review/{i} team/{i} && git rebase -q main && {T} reviewed {i} ok")
+                    if ending(o): time.sleep(1e6)
+                else: call("Waiting for team work", f"AUTO_TEAM_WAIT=5 {T} wait")
+            continue
+        m = re.search(r"claimable now.*?\n\s+(\S+)", o, re.S)
+        item = mine[1] if mine else m[1] if m and m[1] not in ("nothing", "...") else None
+        if not item:
+            call("Waiting for team work", f"AUTO_TEAM_WAIT=5 {T} wait"); continue
+        if not mine:
+            o = call(f"Claiming {item}", f"{T} claim {item}")
+            if ending(o): time.sleep(1e6)
+            if not re.search(r"^claimed ", o, re.M): continue
+        o = call(f"Building {item}", f"(git switch -q team/{item} 2>/dev/null || git switch -q -c team/{item} main) && echo $RANDOM >>{item}.txt"
+                 f" && git add -A && git commit -qm 'feat({item})' && git rebase -q main && {T} submit {item} done")
+        if ending(o): time.sleep(1e6)
+
+
+done = False if cont else play()
+while True:
+    if done:
+        goal("complete"); sys.exit(0)
+    line = sys.stdin.readline()  # typed by the watchdog
+    if not line:
+        time.sleep(1e6)
+    rec(type="message", message={"role": "user", "content": line.strip()})
+    if "resume" in line:
+        goal("active")
+    done = play()
