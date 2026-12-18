@@ -919,8 +919,10 @@ case "$cmd" in
     check_budget "$n" || die "not enough agent budget for a team of $n (see '$0 budget')"
     install_heavy_slice; install_batch_guard "$repo"
 
-    # omp settings for every agent: no subagents, and compact the context above the cap.
+    # omp settings for every agent: no subagents, no desktop notifications (nobody is at these
+    # sessions, and a team would send one per turn), and compact the context above the cap.
     { printf 'task:\n  maxRecursionDepth: 0\n'
+      printf '%s:\n  notify: "off"\n' completion ask pty error
       (( CONTEXT_CAP > 0 )) && printf 'compaction:\n  thresholdTokens: %s\n' "$CONTEXT_CAP"
     } >"$TEAM_HOME/$name/omp.yml"
     t="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)/auto-team"
