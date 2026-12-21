@@ -348,6 +348,176 @@ class Check(unittest.TestCase):
                 p.stdout.close()
                 p.stderr.close()
 
+    def test_rate_same_size_middle_rewrite_is_detected(self):
+        import importlib
+        import tempfile
+        rate = importlib.import_module("team-rate")
+        old_cache = rate.CACHE
+        with tempfile.TemporaryDirectory() as d:
+            rate.CACHE = os.path.join(d, "cache")
+            try:
+                now = time.time()
+
+                def line(t, out):
+                    return json.dumps({"type": "message", "message": {
+                        "role": "assistant", "provider": "p", "completedAt": int(t * 1000),
+                        "usage": {"output": out}}}, separators=(",", ":")) + "\n"
+
+                old = "".join(line(now - 50 + 10 * i, i) for i in range(1, 6))
+                new = "".join(line(now - 50 + 10 * i, 9 if i == 2 else i + 1) for i in range(5))
+                self.assertEqual(len(old), len(new))
+                p = os.path.join(d, "s.jsonl")
+                with open(p, "w") as f:
+                    f.write(old)
+                self.assertEqual([r[1] for r in rate.usage_cached(p, now - 60, now, 60)], [1, 2, 3, 4, 5])
+                with open(p, "w") as f:  # only the middle record changes, same size
+                    f.write(new)
+                self.assertEqual([r[1] for r in rate.usage_cached(p, now - 60, now, 60)], [1, 2, 9, 4, 5])
+                cache = {}
+                self.assertEqual([r[1] for r in rate.usage_mem(cache, p, now - 60, now)], [1, 2, 9, 4, 5])
+            finally:
+                rate.CACHE = old_cache
+
+    def test_rate_memory_tracker_bounds_retention_and_rows(self):
+        import importlib
+        import tempfile
+        rate = importlib.import_module("team-rate")
+        old_mem = rate.MEM_KEEP
+        with tempfile.TemporaryDirectory() as d:
+            now = time.time()
+
+            def line(t, out):
+                return json.dumps({"type": "message", "message": {
+                    "role": "assistant", "provider": "p", "completedAt": int(t * 1000),
+                    "usage": {"output": out}}}, separators=(",", ":")) + "\n"
+
+            try:
+                rate.MEM_KEEP = 3600
+                self.assertEqual(rate.mem_keep(60), 3600)
+                self.assertEqual(rate.mem_keep(5000), min(rate.KEEP, 10000))
+                p = os.path.join(d, "s.jsonl")
+                with open(p, "w") as f:
+                    f.write(line(now - 5000, 1) + line(now - 500, 2) + line(now - 100, 3) + line(now - 10, 4))
+                cache = {}
+                got = [r[1] for r in rate.usage_mem(cache, p, now - 200, now, 1000, 0)]
+                self.assertEqual(got, [3, 4])
+                self.assertEqual([r[1] for r in cache[p]["rows"]], [2, 3, 4])
+                # The current window is always kept, even when it alone is over the row cap;
+                # older records are capped.
+                with open(p, "w") as f:
+                    f.write("".join(line(now - 1000 + i, i) for i in range(20)))
+                    f.write(line(now - 20, 50) + line(now - 10, 51))
+                cache = {}
+                got = rate.usage_mem(cache, p, now - 25, now, 100000, 3)
+                self.assertEqual([r[1] for r in got], [50, 51])
+                self.assertEqual(len(cache[p]["rows"]), 3)
+            finally:
+                rate.MEM_KEEP = old_mem
+
+    def test_rate_cache_writes_are_throttled(self):
+        import importlib
+        import tempfile
+        rate = importlib.import_module("team-rate")
+        old_cache, old_every = rate.CACHE, rate.SAVE_EVERY
+        with tempfile.TemporaryDirectory() as d:
+            rate.CACHE, rate.SAVE_EVERY = os.path.join(d, "cache"), 5
+            try:
+                now = time.time()
+
+                def line(t, out):
+                    return json.dumps({"type": "message", "message": {
+                        "role": "assistant", "provider": "p", "completedAt": int(t * 1000),
+                        "usage": {"output": out}}}, separators=(",", ":")) + "\n"
+
+                p = os.path.join(d, "s.jsonl")
+                with open(p, "w") as f:
+                    f.write(line(now - 10, 1) + line(now - 5, 2))
+                self.assertEqual([r[1] for r in rate.usage_cached(p, now - 60, now, 60)], [1, 2])
+                cpath = rate._cache_path(p)
+                with open(cpath) as f:
+                    saved = json.load(f)
+                self.assertEqual((saved["saved"], len(saved["rows"])), (now, 2))
+                with open(p, "a") as f:
+                    f.write(line(now - 1, 3))
+                self.assertEqual([r[1] for r in rate.usage_cached(p, now - 60, now + 1, 60)], [1, 2, 3])
+                with open(cpath) as f:
+                    still = json.load(f)
+                self.assertEqual((still["saved"], len(still["rows"])), (now, 2))  # throttled
+                self.assertEqual([r[1] for r in rate.usage_cached(p, now - 60, now + 6, 60)], [1, 2, 3])
+                with open(cpath) as f:
+                    later = json.load(f)
+                self.assertEqual((later["saved"], len(later["rows"])), (now + 6, 3))
+            finally:
+                rate.CACHE, rate.SAVE_EVERY = old_cache, old_every
+
+    def test_bench_metric_counts_only_successful_execve(self):
+        import importlib.util
+        import tempfile
+        spec = importlib.util.spec_from_file_location("bench_metric", os.path.join(TESTS, "bench.py"))
+        bench = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench)
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "trace")
+            with open(log, "w") as f:
+                f.write('1 execve("/usr/bin/tmux", ["tmux"], 0x7f) = 0\n')
+                f.write('2 execve("/nope", ["nope"], 0x7f) = -1 ENOENT (No such file)\n')
+                f.write('3 execve("/usr/bin/git", ["git"], 0x7f) = 0\n')
+            self.assertEqual(bench.execs(log, 2), 1.0)
+            self.assertIsNone(bench.execs(os.path.join(d, "missing"), 2))
+
+
+    def test_rate_reports_each_llm_in_out_cached_per_second(self):
+        import importlib
+        rate = importlib.import_module("team-rate")
+        w = rate.blank()
+        rate.add(w, 600, 1200, 2400, 300, "openscale")
+        rate.add(w, 300, 300, 300, 0, "openai")
+        self.assertEqual(w["providers"]["openscale"],
+                         {"out": 600, "in": 1200, "cread": 2400, "cwrite": 300})
+        self.assertEqual(w["providers"]["openai"],
+                         {"out": 300, "in": 300, "cread": 300, "cwrite": 0})
+        line = rate.short_workers(w, [("a", 600), ("b", 300)], 300)
+        self.assertTrue(line.startswith("⚡ openai out 1/s · in 1/s · cached 1/s · hit 50% | "))
+        self.assertIn("openscale out 2/s · in 4/s · cached 8/s · hit 62% · cache write 1/s", line)
+        self.assertIn("2/2 busy", line)
+        adv = rate.blank()
+        rate.add(adv, 60, 30, 90, 0, "other")
+        self.assertEqual(rate.short_advisors(adv, 30),
+                         "👁 other out 2/s · in 1/s · cached 3/s · hit 75%")
+        detailed = "\n".join(rate.lines(w, adv, [("a", 600), ("b", 300)], 300))
+        self.assertIn("openscale: in 4/s · out 2/s · cached 8/s · cache write 1/s · hit 62%", detailed)
+        self.assertIn("openai: in 1/s · out 1/s · cached 1/s · cache write 0/s · hit 50%", detailed)
+        self.assertIn("other: in 0/s · out 0/s · cached 0/s · cache write 0/s · hit 75%", detailed)
+        self.assertIn("  each llm:\n    openai: in 1/s · out 1/s · cached 1/s", detailed)
+        self.assertIn("  each llm:", detailed)
+        self.assertEqual(detailed.count("openscale: in 4/s · out 2/s · cached 8/s"), 2)
+
+    def test_rate_gather_keeps_each_llm_provider_apart(self):
+        import importlib
+        rate = importlib.import_module("team-rate")
+        now = time.time()
+        recs = {
+            "a": [(now - 10, 60, 120, 240, 30, "openscale")],
+            "b": [(now - 10, 30, 30, 30, 0, "openai")],
+            "c": [(now - 10, 15, 15, 45, 0, "openscale")],
+        }
+        old = rate.newest
+        rate.newest = lambda d: d
+        try:
+            w, adv, agents, active = rate.gather(
+                [("a", "a"), ("b", "b"), ("c", "c")], lambda p, s: recs[p], now, 60)
+        finally:
+            rate.newest = old
+        # openscale is the workers' provider; the openai call is kept apart as an advisor call.
+        self.assertEqual(w["providers"]["openscale"],
+                         {"out": 75, "in": 135, "cread": 285, "cwrite": 30})
+        self.assertNotIn("openai", w["providers"])
+        self.assertEqual(adv["providers"]["openai"],
+                         {"out": 30, "in": 30, "cread": 30, "cwrite": 0})
+        self.assertEqual(agents, [("a", 60), ("b", 0), ("c", 15)])
+        self.assertEqual(active, ["a", "b", "c"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

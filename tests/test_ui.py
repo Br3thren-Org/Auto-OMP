@@ -208,6 +208,26 @@ class TimeSigTests(unittest.TestCase):
             u.refresh()
             self.assertEqual(u.gen, gen + 1)
 
+    def test_terminal_loss_stops_the_view_but_a_resize_does_not(self):
+        u = ui.UI("/nowhere", "/no/auto-team", "/no/repo", "srv")
+
+        class Lost:
+            def getch(self):
+                raise OSError("terminal gone")
+
+        class Resize:
+            def getch(self):
+                raise ui.curses.error("resize")
+
+        class Key:
+            def getch(self):
+                return 65
+
+        self.assertIsNone(u.read_key(Lost()))
+        self.assertEqual(u.read_key(Resize()), -1)
+        self.assertEqual(u.read_key(Key()), 65)
+
+
 
 class OnceTests(unittest.TestCase):
     def test_once(self):

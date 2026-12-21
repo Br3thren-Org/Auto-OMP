@@ -416,7 +416,8 @@ the runner gave up starting it. `retrying` is a temporary provider error; the ru
   32) shows that many per page, with ◀ ▶ to page through the rest. Mirroring every agent's live screen
   costs CPU (fewer tiles cost less), so close the window (Ctrl-a &) when you aren't using it.
 - **⚡ and 👁 monitors** (top bar, on terminals at least 170 columns wide, or 220 in the grid): the workers' and the advisors'
-  tokens/s and cache hit rate over 5 minutes, kept apart because an advisor sends the agent's whole
+  input, output and cached tokens/s and cache hit rate over 5 minutes, for each LLM provider
+  (for example `openscale` and `openai`), kept apart because an advisor sends the agent's whole
   context, often to another provider.
 
 The view only shows state; closing or killing it changes nothing. It reads the claims and queue in
@@ -428,8 +429,10 @@ for scripts, and `logs` and `report` are plain text. (The agents themselves stil
 
 `auto-team.sh rate <repo> [seconds] [--watch | --short | --short-advisors]` prints the same figures in
 detail (default: the last minute): workers and advisors on separate lines, each with uncached input,
-cache reads and writes, output, hit rate and providers, and a bar per agent. `--short` and
-`--short-advisors` are the two one-line monitors (default: the last 5 minutes). It reads token usage from omp's
+cache reads and writes, output, hit rate and providers, then one line per LLM provider with its
+in/out/cached tokens/s (and an `each llm` summary across workers and advisors), and a bar per agent. `--short` and
+`--short-advisors` are the two one-line monitors (default: the last 5 minutes), with one segment per
+LLM provider (input, output, cached, hit rate). It reads token usage from omp's
 session files, so it is the real rate, not a sum of the live counters (which only show while an agent
 is streaming).
 
@@ -566,7 +569,9 @@ python3 -B tests/bench.py --scripts /tmp/base --trials 3 team
 
 Both use a fake omp (`tests/fakes/omp`) and a fake `systemctl` in a temporary HOME, with their own tmux
 sockets: no network, no charges, and nothing outside that directory is touched. The benchmark's numbers
-measure the orchestration only; they say nothing about how fast or good a real model is.
+measure the orchestration only; they say nothing about how fast or good a real model is. `ui` also reports
+the view updater's steady-state process starts when `strace` is available (traced separately with
+`--seccomp-bpf`, so it doesn't distort the CPU figure), alongside the whole-machine count.
 
 ## Editing the scripts while runs are live
 

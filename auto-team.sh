@@ -1155,8 +1155,8 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       tmux -L "$v" kill-server 2>/dev/null || true
       # An updater from before (it may be an older version) would take the new view for its own.
       pkill -f "__names $(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$REPO") $v\$" 2>/dev/null || true
-      state="$TEAM_HOME/$(basename "$REPO")/state.json"; state_tmp="$state.$$.tmp"
-      if state_py show >"$state_tmp"; then mv "$state_tmp" "$state"; else rm -f "$state_tmp"; die "could not write the team state to $state"; fi
+      state="$TEAM_HOME/$(basename "$REPO")/state.json"
+      rm -f "$state"  # the long-lived updater writes the first snapshot; don't show an old one or take two
       # Its own server without the user's tmux.conf: the settings below can't touch other sessions,
       # and theirs (base-index, key bindings) can't break the view.
       ui="$(printf '%q ' python3 -B "$UI_PY" "$state" "$SELF" "$REPO" "$v")"
@@ -1178,8 +1178,14 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
         \; set -g automatic-rename off \; set -g status-interval 15 \; set -g 'status-format[0]' "$top" \; set -g @agents "${IDS[*]}" \
         \; set -g @rate '' \; set -g @adv '' \
         \; set -g @layout "$me __ui $(printf '%q' "$REPO") $v layout"
-      # Older tmux has no allow-set-title; a failed option would abort the chain above, so set it apart.
-      if tmux -L "$v" show-options -gw allow-set-title >/dev/null 2>&1; then tmux -L "$v" set -gw allow-set-title off; fi
+      # Older tmux has no allow-set-title; a failed option would abort the chain above, so set it apart
+      # at whichever scope (session, window or pane) this tmux knows the option at.
+      for scope in -g -gw -gp; do
+        if tmux -L "$v" show-options "$scope" allow-set-title >/dev/null 2>&1; then
+          tmux -L "$v" set "$scope" allow-set-title off
+          break
+        fi
+      done
       # Ctrl-a then: o overview, g grid, ? help, + - t tiles per page, n p pages. d detaches (tmux's own).
       for k in "o overview" "g grid" "? help"; do tmux -L "$v" bind "${k%% *}" run-shell "$(ui_cmd "${k#* }")"; done
       for k in "+ size more" "= size more" "- size less"; do tmux -L "$v" bind "${k%% *}" run-shell "$(ui_cmd "${k#* }")"; done

@@ -637,6 +637,15 @@ class UI:
             if aid in ids:
                 self.sel, self.last_idx = aid, ids.index(aid)
 
+    def read_key(self, scr):
+        """The next key, -1 for a timeout, or None when the terminal has gone away."""
+        try:
+            return scr.getch()
+        except OSError:
+            return None
+        except curses.error:
+            return -1
+
     def run(self, scr):
         try:
             curses.curs_set(0)
@@ -656,7 +665,10 @@ class UI:
                 self.poll()
             except Exception as ex:  # never let one bad update end the long-lived view
                 self.message = "error: %s" % clean("%s: %s" % (type(ex).__name__, ex))
-            h, w = scr.getmaxyx()
+            try:
+                h, w = scr.getmaxyx()
+            except OSError:
+                break
             now = time.time()
             s = (self.gen, h, w, self.sel, self.message, self.mode, force, time_sig(self.state, now))
             if s != sig:
@@ -677,12 +689,13 @@ class UI:
                             x += dw(text)
                     scr.noutrefresh()
                     curses.doupdate()
+                except OSError:
+                    break
                 except curses.error:
                     pass
-            try:
-                k = scr.getch()
-            except (curses.error, OSError):
-                k = -1
+            k = self.read_key(scr)
+            if k is None:
+                break
             if k == -1:
                 continue
             if k == 12:

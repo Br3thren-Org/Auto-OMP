@@ -79,7 +79,7 @@ def alive(server):
 class Session:
     """An agent's newest session, read incrementally: each update parses only what was appended."""
     FIRST = 32 << 20  # read at most this much of a session that's new to us
-    SIGB = 4096  # bytes hashed at each end of the consumed prefix to spot a rewritten file
+    SIGB = 4096  # bytes hashed at the head, middle and tail of the consumed prefix
     MAXREST = 8 << 20  # a single torn line bigger than this is dropped rather than held forever
 
     def __init__(self, project):
@@ -103,8 +103,10 @@ class Session:
         """Hash the consumed prefix, so a truncate-and-rewrite between polls is noticed."""
         if offset <= 0:
             return ""
+        mid = max(0, offset // 2 - self.SIGB // 2)
         h = hashlib.sha1()
-        for pos, n in ((0, min(offset, self.SIGB)), (max(0, offset - self.SIGB), min(offset, self.SIGB))):
+        for pos, n in ((0, min(offset, self.SIGB)), (mid, min(offset - mid, self.SIGB)),
+                       (max(0, offset - self.SIGB), min(offset, self.SIGB))):
             f.seek(pos)
             h.update(f.read(n))
             h.update(b"|")
@@ -124,7 +126,7 @@ class Session:
             fst = os.stat(self.path)
         except OSError:
             return
-        fid = (fst.st_ino, fst.st_mtime_ns, fst.st_size)
+        fid = (fst.st_ino, fst.st_mtime_ns, fst.st_ctime_ns, fst.st_size)
         if self.file_id == fid and self.offset == fst.st_size:
             return
         try:
@@ -132,6 +134,8 @@ class Session:
                 size = f.seek(0, os.SEEK_END)
                 if size < self.offset:
                     self.reset()
+                elif self.file_id is not None and size == self.offset and self.file_id != fid:
+                    self.reset()  # same size but a new inode/time: rewritten or touched
                 elif self.offset > 0 and self.fingerprint(f, self.offset) != self.sig:
                     self.reset()
                 skipped = False
@@ -143,7 +147,7 @@ class Session:
                 self.offset = f.tell()
                 self.sig = self.fingerprint(f, self.offset)
                 st = os.fstat(f.fileno())
-                self.file_id = (st.st_ino, st.st_mtime_ns, st.st_size)
+                self.file_id = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
         except OSError:
             return
         lines = data.split(b"\n")
@@ -525,6 +529,7 @@ def write_json(path, data):
 
 RATE_WINDOW = 300  # the same window as the view's one-line monitors
 RATE_EVERY = 5  # seconds between rate refreshes in the long-lived updater
+RENAME_EVERY = 10  # seconds between window-name renames for one agent (changes are coalesced)
 
 
 def _note(last, ex, now):
@@ -538,8 +543,9 @@ def _note(last, ex, now):
 def watch(team, view, out):
     """Refresh the snapshot, the grid's tile titles and colours, the agents' window names and
     (when the view's status bar asks for them) the one-line token rates."""
-    shown, titles, grid, before, wrote, on_page = {}, {}, None, None, 0, ()
+    shown, titles, renamed, grid, before, wrote, on_page = {}, {}, {}, None, None, 0, ()
     rate_cache, rate_at, rate_text, rates_on = {}, 0.0, None, None
+    grid_ok, win, first = True, ".", 0
     last_error = [None, 0.0]
     control = Control(view)
     try:
@@ -555,19 +561,23 @@ def watch(team, view, out):
                     return
                 time.sleep(1)
                 control = Control(view)
-                grid, shown, titles, rate_text = None, {}, {}, None
+                grid, grid_ok, shown, titles, renamed, rate_text = None, True, {}, {}, {}, None
                 continue
             if rates_on is None:
-                rates_on = control.cmd("show-options", "-g", "@rate") is not None
+                opts = control.cmd("show-options", "-g")
                 if control.dead:
                     continue
+                if opts is not None:
+                    rates_on = any(l.startswith("status-format[") and "@rate" in l for l in opts)
             now = time.time()
             if rates_on and now - rate_at >= RATE_EVERY:
                 rate_at = now
                 try:
                     specs = [(ag["name"], omp.session_dir(ag["dir"])) for ag in team.agents]
                     w, adv, agents, active = rate.gather(
-                        specs, lambda p, s: rate.usage_mem(rate_cache, p, s, now), now, RATE_WINDOW)
+                        specs, lambda p, s: rate.usage_mem(
+                            rate_cache, p, s, now, rate.mem_keep(RATE_WINDOW), rate.MEM_ROWS),
+                        now, RATE_WINDOW)
                     for p in list(rate_cache):
                         if p not in active:
                             del rate_cache[p]
@@ -576,20 +586,25 @@ def watch(team, view, out):
                     text = None
                     _note(last_error, ex, now)
                 if text is not None and text != rate_text:
-                    rate_text = text
+                    sent = True
                     for key, value in (("@rate", text[0]), ("@adv", text[1])):
-                        value = omp.clean(value, 200).replace("#", "♯")
-                        if control.cmd("set", "-g", key, value) is None and control.dead:
+                        value = omp.clean(value, 300).replace("#", "♯")
+                        if control.cmd("set", "-g", key, value) is None:
+                            sent = False
                             break
                     if control.dead:
                         continue
+                    if sent:
+                        rate_text = text
             wins = {}
             for line in lines:
                 name, _, wid = line.partition(" ")
                 if name and "." in wid:
                     wins[name] = wid
             if wins.get("grid") != grid:
-                grid, shown = wins.get("grid"), {}
+                grid, shown, on_page = wins.get("grid"), {}, ()
+                grid_ok = grid is None
+            if not grid_ok:
                 # The grid may show one page of the agents: its tile 0 is agent `first`.
                 win, _, first = (grid or ".").partition(".")
                 if not win:
@@ -598,15 +613,18 @@ def watch(team, view, out):
                     first = int(first or 0)
                 except ValueError:
                     first = 0
-                got = control.cmd("display-message", "-p", "-t", win, "#{window_panes}") if win != "." else []
-                if got is None and control.dead:
-                    continue
-                tiles = got[0].strip() if got else ""
-                try:
-                    count = int(tiles or 0)
-                except ValueError:
-                    count = 0
-                on_page = range(first, first + count)
+                got = control.cmd("display-message", "-p", "-t", win, "#{window_panes}")
+                if got is None:
+                    if control.dead:
+                        continue
+                else:
+                    tiles = got[0].strip() if got else ""
+                    try:
+                        count = int(tiles or 0)
+                    except ValueError:
+                        count = 0
+                    on_page = range(first, first + count)
+                    grid_ok = True
             try:
                 snap = team.snapshot()
             except Exception as ex:  # e.g. the board archived mid-read: the next pass sees it whole
@@ -636,9 +654,11 @@ def watch(team, view, out):
                             break
                 if a["state"] not in ("off",):
                     title = f"{a['name']}: {text[:40]}" if text else a["name"]
-                    if titles.get(ag["run"]) != title and alive("auto-" + ag["run"]):
-                        titles[ag["run"]] = title
-                        tmux("auto-" + ag["run"], "rename-window", "-t", ag["run"], title)
+                    if titles.get(ag["run"]) != title and now - renamed.get(ag["run"], 0) >= RENAME_EVERY:
+                        renamed[ag["run"]] = now
+                        if alive("auto-" + ag["run"]):
+                            if tmux("auto-" + ag["run"], "rename-window", "-t", ag["run"], title).returncode == 0:
+                                titles[ag["run"]] = title
             if control.dead:
                 continue
             time.sleep(3)

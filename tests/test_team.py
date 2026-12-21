@@ -441,6 +441,50 @@ class View(unittest.TestCase):
 
 
 
+class FakeWatchControl:
+    def __init__(self, server, show=(), display=(), loops=3):
+        self.server, self.loops_left = server, loops
+        self.show, self.display = list(show), list(display)
+        self.set_calls, self.closed = [], False
+        self.dead, self.loop_calls = False, 0
+        self.show_calls = self.display_calls = 0
+
+    def cmd(self, *args):
+        op = args[0]
+        if op == "list-windows":
+            self.loop_calls += 1
+            if self.loop_calls > self.loops_left:
+                raise KeyboardInterrupt
+            return ["grid @1.0"]
+        if op == "show-options":
+            self.show_calls += 1
+            return self.show.pop(0) if self.show else []
+        if op == "display-message":
+            self.display_calls += 1
+            return self.display.pop(0) if self.display else ["4"]
+        if op == "set":
+            self.set_calls.append(args)
+            return ["ok"]
+        return []
+
+    def close(self):
+        self.closed = True
+
+
+class FakeWatchTeam:
+    agents = [{"name": "a0", "dir": "/no/app", "run": "omp-x"}]
+
+    def __init__(self):
+        self.n = 0
+
+    def snapshot(self):
+        self.n += 1
+        return {"agents": [{"index": 0, "id": "a0", "name": "a0", "kind": "builder", "state": "build",
+                            "item": "i", "doing": f"work {self.n}", "since": 0, "problem": None, "can": []}],
+                "team_started": 0}
+
+
+
 class StateFiles(unittest.TestCase):
     def session(self, d):
         import importlib
@@ -612,6 +656,71 @@ class StateFiles(unittest.TestCase):
             self.assertNotIn("#(", fmt)
             self.assertNotIn("\x1b", e.tmux(VIEW, "show", "-gv", "@rate").stdout)
             e.team("stop", e.repo)
+
+    def test_session_detects_a_same_size_middle_rewrite(self):
+        import tempfile
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            s = self.session(d)
+            p = os.path.join(d, "a.jsonl")
+            old = "".join(self.record(now - 50 + 10 * i, i) for i in range(1, 6))
+            new = "".join(self.record(now - 50 + 10 * i, 9 if i == 2 else i + 1) for i in range(5))
+            self.assertEqual(len(old), len(new))
+            with open(p, "w") as f:
+                f.write(old)
+            s.update()
+            self.assertEqual((s.n["output"], s.n["requests"]), (15, 5))
+            with open(p, "w") as f:  # only the middle record changes, same size
+                f.write(new)
+            s.update()
+            self.assertEqual((s.n["output"], s.n["requests"]), (21, 5))
+
+    def run_watch(self, ctrl, team):
+        import importlib
+        import tempfile
+        import types
+        state = importlib.import_module("team-state")
+        calls = []
+        old = state.Control, state.alive, state.tmux, state.time.sleep
+
+        def make(server):
+            ctrl.server = server
+            return ctrl
+
+        def tmux(server, *args):
+            calls.append((server,) + args)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "state.json")
+            state.Control, state.alive, state.tmux, state.time.sleep = make, lambda v: True, tmux, lambda s: None
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    state.watch(team, "view", out)
+            finally:
+                state.Control, state.alive, state.tmux, state.time.sleep = old
+            return calls, os.path.exists(out)
+
+    def test_watch_retries_transient_commands_and_coalesces_names(self):
+        ctrl = FakeWatchControl("view", show=[None, ['status-format[0] "#[fg=colour220]#{@rate}"']],
+                                display=[None, ["4"]], loops=3)
+        calls, wrote = self.run_watch(ctrl, FakeWatchTeam())
+        self.assertEqual((ctrl.show_calls, ctrl.display_calls), (2, 2))
+        self.assertTrue(any(c[:3] == ("set", "-g", "@rate") for c in ctrl.set_calls))
+        self.assertTrue(any(c[:3] == ("set", "-g", "@adv") for c in ctrl.set_calls))
+        self.assertTrue(any(c[:2] == ("set", "-p") and "@doing" in c for c in ctrl.set_calls))
+        self.assertEqual(len(calls), 1)  # three title changes inside the cooldown: one rename
+        self.assertTrue(ctrl.closed)
+        self.assertTrue(wrote)
+
+    def test_watch_only_computes_rates_when_the_status_bar_uses_them(self):
+        ctrl = FakeWatchControl("view", show=[['status-format[0] "no rates here"']], loops=2)
+        calls, wrote = self.run_watch(ctrl, FakeWatchTeam())
+        self.assertEqual(ctrl.show_calls, 1)
+        self.assertFalse(any(c[:3] == ("set", "-g", "@rate") for c in ctrl.set_calls))
+        self.assertTrue(any(c[:2] == ("set", "-p") and "@doing" in c for c in ctrl.set_calls))
+        self.assertTrue(wrote)
+
 
 
 class LeakedKey(unittest.TestCase):
