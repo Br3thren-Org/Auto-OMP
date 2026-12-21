@@ -50,7 +50,21 @@ def session_dir(project):
     home = os.environ.get("HOME", "")
     rel = project[len(home):] if home and project.startswith(home + "/") else project
     agent = os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(home, ".omp/agent")
-    return os.path.join(agent, "sessions", rel.replace("/", "-"))
+    root = os.path.join(agent, "sessions")
+    exact = os.path.join(root, rel.replace("/", "-"))
+    if os.path.isdir(exact):
+        return exact
+    # omp encodes the project path as '/'->'-' but some versions wrap it in extra
+    # leading/trailing dashes (e.g. '--work-src-BrowserScope--'); match on the
+    # dash-stripped key so the reader works across those encodings.
+    key = rel.replace("/", "-").strip("-")
+    try:
+        for name in os.listdir(root):
+            if name.strip("-") == key:
+                return os.path.join(root, name)
+    except OSError:
+        pass
+    return exact
 
 
 def sessions(project):
