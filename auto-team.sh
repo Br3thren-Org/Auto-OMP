@@ -1156,28 +1156,36 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       # An updater from before (it may be an older version) would take the new view for its own.
       pkill -f "__names $(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$REPO") $v\$" 2>/dev/null || true
       state="$TEAM_HOME/$(basename "$REPO")/state.json"
-      state_py show >"$state.tmp" && mv "$state.tmp" "$state"
+      rm -f "$state"  # the long-lived updater writes the first snapshot; don't show an old one or take two
       # Its own server without the user's tmux.conf: the settings below can't touch other sessions,
       # and theirs (base-index, key bindings) can't break the view.
       ui="$(printf '%q ' python3 -B "$UI_PY" "$state" "$SELF" "$REPO" "$v")"
       tmux -L "$v" -f /dev/null new-session -d -s view -n overview -x "$(tput cols 2>/dev/null || echo 120)" -y "$(tput lines 2>/dev/null || echo 40)" \
-        "while :; do $ui; sleep 1; done"
+        "$ui"
       ui_cmd() { esc "$me __ui $(printf '%q' "$REPO") $v $1"; }
-      rate_cmd="$(esc "$(printf '%q ' "$SELF" rate "$REPO" --short)")"; adv_cmd="$(esc "$(printf '%q ' "$SELF" rate "$REPO" --short-advisors)")"
       base="#[bg=colour236 fg=colour250]"
       button() { printf '#[range=user|%s]#[bg=%s fg=colour231] %s #[norange]%s ' "$1" "$2" "$3" "$base"; }
       top="#[align=left]${base} $(esc "$(basename "$REPO")")  #{?#{==:#{window_name},overview},,$(button overview colour28 '◀ Overview')}"
       top+="#{?#{==:#{window_name},grid},#{?window_zoomed_flag,$(button grid colour28 '◀ All agents'),},$(button grid colour25 '▦ Grid')}"
       tiles="$(button less colour25 '−')#{@grid_per} per page $(button more colour25 '+')#{?#{==:#{@grid_pages},1},$(button prev colour25 '◀')#{@grid_at} $(button next colour25 '▶'),}"
       top+="#{?#{&&:#{==:#{window_name},grid},#{!=:#{window_zoomed_flag},1}},${tiles},}$(button help colour240 '? Help')"
-      top+="#{?#{e|>=:#{client_width},#{?#{==:#{window_name},grid},220,170}},#[fg=colour220]#($rate_cmd)${base}  #[fg=colour213]#($adv_cmd)${base},}"
+      top+="#{?#{e|>=:#{client_width},#{?#{==:#{window_name},grid},220,170}},#[fg=colour220]#{@rate}${base}  #[fg=colour213]#{@adv}${base},}"
       top+="#[align=right]$(button close colour88 '✕ Close view')"
       tmux -L "$v" set -g prefix C-a \; unbind C-b \; bind C-a send-prefix \; set -g mouse on \; set -s escape-time 10 \
         \; set -g status on \; set -g status-position top \; set -g status-style "bg=colour236 fg=colour250" \
         \; set -g pane-border-format ' #[bold]#{pane_title}#[nobold] #[fg=#{?#{@col},#{@col},colour250}]#{@doing}#[default] ' \
         \; set -g pane-active-border-style fg=green \; set -g allow-rename off \
         \; set -g automatic-rename off \; set -g status-interval 15 \; set -g 'status-format[0]' "$top" \; set -g @agents "${IDS[*]}" \
+        \; set -g @rate '' \; set -g @adv '' \
         \; set -g @layout "$me __ui $(printf '%q' "$REPO") $v layout"
+      # Older tmux has no allow-set-title; a failed option would abort the chain above, so set it apart
+      # at whichever scope (session, window or pane) this tmux knows the option at.
+      for scope in -g -gw -gp; do
+        if tmux -L "$v" show-options "$scope" allow-set-title >/dev/null 2>&1; then
+          tmux -L "$v" set "$scope" allow-set-title off
+          break
+        fi
+      done
       # Ctrl-a then: o overview, g grid, ? help, + - t tiles per page, n p pages. d detaches (tmux's own).
       for k in "o overview" "g grid" "? help"; do tmux -L "$v" bind "${k%% *}" run-shell "$(ui_cmd "${k#* }")"; done
       for k in "+ size more" "= size more" "- size less"; do tmux -L "$v" bind "${k%% *}" run-shell "$(ui_cmd "${k#* }")"; done
@@ -1289,7 +1297,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       open) find_agent "$arg"; window "${NAMES[WHO]}" "$(mirror "$WHO")" ;;
       logs) find_agent "$arg"; window "logs-${NAMES[WHO]}" "$(printf '%q ' "$SELF" logs "$REPO" "${IDS[WHO]}" --follow)" ;;
       detach)
-        [[ -n $client ]] || client="$(vt list-clients -F '#{client_activity} #{client_name}' | sort -n | tail -1 | cut -d' ' -f2-)"
+        [[ -n $client ]] || client="$(vt list-clients -F '#{client_activity} #{client_tty} #{client_name}' | awk '$2 != "" {print $1, $3}' | sort -n | tail -1 | cut -d' ' -f2-)"
         [[ -z $client ]] || vt detach-client -t "$client" ;;
       grid) vt select-window -t view:=grid 2>/dev/null || show_page 0 ;;
       size)  # + | - | a number: tiles per page
@@ -1386,9 +1394,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     mapfile -t ra < <(rate_args "$repo")
     if [[ $mode == --short ]]; then exec python3 "$RATE_PY" --short --window "$win" "${ra[@]}"; fi
     if [[ $mode == --short-advisors ]]; then exec python3 "$RATE_PY" --short --part advisors --window "$win" "${ra[@]}"; fi
-    if [[ $mode == --watch ]]; then
-      while :; do clear; python3 "$RATE_PY" --window "$win" "${ra[@]}"; echo; echo "(every 10 s; Ctrl-C to quit)"; sleep 10; done
-    fi
+    if [[ $mode == --watch ]]; then exec python3 "$RATE_PY" --watch --window "$win" "${ra[@]}"; fi
     exec python3 "$RATE_PY" --window "$win" "${ra[@]}"
     ;;
   advisors)

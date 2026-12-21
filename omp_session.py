@@ -32,17 +32,19 @@ def clean(text, limit=200):
 
 
 def classify(message):
-    if re.match(r"\s*(429|5\d\d)\b", message or ""):
+    message = message if isinstance(message, str) else str(message or "")
+    if re.match(r"\s*(429|5\d\d)\b", message):
         return "transient"  # whatever the text says: the provider is busy or down
     for kind, pat in FATAL:
-        if re.search(pat, message or "", re.I):
+        if re.search(pat, message, re.I):
             return kind
     return "transient"
 
 
 def brief(message):
     """The human part of a provider error, without the JSON around it."""
-    m = re.search(r'"message"\s*:\s*"((?:[^"\\]|\\.)*)"', message or "")
+    message = message if isinstance(message, str) else str(message or "")
+    m = re.search(r'"message"\s*:\s*"((?:[^"\\]|\\.)*)"', message)
     return clean(m[1] if m else message, 160).rstrip(".")
 
 
@@ -87,9 +89,18 @@ def records(path, want, size=1 << 20):
     with open(path, "rb") as f:
         end = f.seek(0, os.SEEK_END)
         start = max(0, end - size) if size else 0
+        partial = False
+        if start:
+            # Start a little earlier to see whether the window begins mid-record. Dropping a
+            # complete first line loses the record right at the boundary.
+            f.seek(start - 1)
+            partial = f.read(1) != b"\n"
         f.seek(start)
         data = f.read()
-    for raw in data.split(b"\n")[1 if start else 0:]:
+    lines = data.split(b"\n")
+    if partial and lines:
+        lines = lines[1:]
+    for raw in lines:
         if any(w in raw for w in want):
             try:
                 r = json.loads(raw)
@@ -104,7 +115,10 @@ def goal_of(recs):
     for d in recs:
         if d.get("type") != "mode_change":
             continue
-        goal = (d.get("data") or {}).get("goal") or {}
+        data = d.get("data")
+        goal = data.get("goal") if isinstance(data, dict) else None
+        if not isinstance(goal, dict):
+            goal = {}
         if d.get("mode") == "goal" and goal.get("status") == "active":
             state = "active"
         elif d.get("mode") == "goal_paused" or goal.get("status") == "paused":

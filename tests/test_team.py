@@ -191,6 +191,12 @@ class Team(unittest.TestCase):
         s = state.Session("/nowhere")
         s.add({"type": "message", "message": {"role": "assistant", "stopReason": "error", "errorMessage": {"a": 1}}})
         self.assertEqual(state.omp.classify(s.errors[0][1]), "transient")
+        s.add({"type": "message", "message": {"role": "assistant", "stopReason": "toolUse", "content": [
+            {"type": "toolCall", "name": "bash", "arguments": {"i": "ok"}},
+            {"type": "toolCall", "name": "edit", "arguments": "not a dict"}]}})
+        self.assertEqual(s.intent, "not a dict")
+        s.add({"type": "message", "message": {"role": "assistant", "stopReason": "toolUse", "content": "odd"}})
+        self.assertEqual(s.intent, "not a dict")
 
     def test_cancel_and_retry(self):
         with Env(FAKE_OMP_IDLE="1") as e:
@@ -432,6 +438,288 @@ class View(unittest.TestCase):
             self.assertNotIn("\x1b", get())
             self.assertFalse(os.path.exists(e.tmp + "/owned"))
             self.assertFalse(c.ended())
+
+
+
+class FakeWatchControl:
+    def __init__(self, server, show=(), display=(), loops=3):
+        self.server, self.loops_left = server, loops
+        self.show, self.display = list(show), list(display)
+        self.set_calls, self.closed = [], False
+        self.dead, self.loop_calls = False, 0
+        self.show_calls = self.display_calls = 0
+
+    def cmd(self, *args):
+        op = args[0]
+        if op == "list-windows":
+            self.loop_calls += 1
+            if self.loop_calls > self.loops_left:
+                raise KeyboardInterrupt
+            return ["grid @1.0"]
+        if op == "show-options":
+            self.show_calls += 1
+            return self.show.pop(0) if self.show else []
+        if op == "display-message":
+            self.display_calls += 1
+            return self.display.pop(0) if self.display else ["4"]
+        if op == "set":
+            self.set_calls.append(args)
+            return ["ok"]
+        return []
+
+    def close(self):
+        self.closed = True
+
+
+class FakeWatchTeam:
+    agents = [{"name": "a0", "dir": "/no/app", "run": "omp-x"}]
+
+    def __init__(self):
+        self.n = 0
+
+    def snapshot(self):
+        self.n += 1
+        return {"agents": [{"index": 0, "id": "a0", "name": "a0", "kind": "builder", "state": "build",
+                            "item": "i", "doing": f"work {self.n}", "since": 0, "problem": None, "can": []}],
+                "team_started": 0}
+
+
+
+class StateFiles(unittest.TestCase):
+    def session(self, d):
+        import importlib
+        state = importlib.import_module("team-state")
+        s = state.Session.__new__(state.Session)
+        s.dir, s.path, s.seen = d, None, None
+        s.reset()
+        return s
+
+    @staticmethod
+    def record(t, out, content=None):
+        m = {"role": "assistant", "provider": "p", "model": "m", "stopReason": "toolUse",
+             "completedAt": int(t * 1000), "usage": {"input": 1, "output": out, "cacheRead": 2}}
+        if content is not None:
+            m["content"] = content
+        return json.dumps({"type": "message", "message": m}, separators=(",", ":")) + "\n"
+
+    def test_session_handles_torn_truncated_rewritten_and_rotated_files(self):
+        import tempfile
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            s = self.session(d)
+            p = os.path.join(d, "a.jsonl")
+            last = self.record(now - 1, 3)
+            with open(p, "w") as f:
+                f.write(self.record(now - 10, 1) + self.record(now - 5, 2) + last[:20])
+            s.update()  # a record still being written
+            self.assertEqual((s.n["output"], s.n["requests"]), (3, 2))
+            with open(p, "a") as f:
+                f.write(last[20:])
+            s.update()
+            self.assertEqual((s.n["output"], s.n["requests"]), (6, 3))
+            with open(p, "w") as f:  # truncated shorter
+                f.write(self.record(now, 7))
+            s.update()
+            self.assertEqual((s.n["output"], s.n["requests"]), (7, 1))
+            old = self.record(now, 10) + self.record(now, 11) + self.record(now, 12)
+            with open(p, "w") as f:
+                f.write(old)
+            s.update()
+            new = self.record(now, 20) + self.record(now, 21) + self.record(now, 22)
+            self.assertEqual(len(new), len(old))
+            with open(p, "w") as f:  # rewritten in place, same size
+                f.write(new)
+            s.update()
+            self.assertEqual((s.n["output"], s.n["requests"]), (63, 3))
+            q = os.path.join(d, "new.jsonl")
+            with open(q, "w") as f:  # rotated to a new file in the same directory
+                f.write(self.record(now + 1, 99))
+            os.utime(q, (now + 2, now + 2))
+            s.update()
+            self.assertEqual((s.n["output"], s.n["requests"]), (99, 1))
+
+    def test_session_first_read_skips_a_huge_head_and_a_torn_boundary(self):
+        import tempfile
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            s = self.session(d)
+            p = os.path.join(d, "a.jsonl")
+            one = len(self.record(now, 1))
+            with open(p, "w") as f:
+                f.write("".join(self.record(now, i) for i in range(1, 7)))
+            s.FIRST = one * 2
+            s.update()
+            self.assertEqual((s.n["output"], s.n["requests"], s.partial), (11, 2, True))
+            s.reset()
+            s.FIRST = one * 2 - 5  # the window starts in the middle of a record
+            s.update()
+            self.assertEqual((s.n["output"], s.n["requests"], s.partial), (6, 1, True))
+
+    def test_session_add_survives_odd_values_and_content(self):
+        s = self.session("/nowhere")
+        s.add({"type": "message", "message": {
+            "role": "assistant", "stopReason": "toolUse", "usage": {"input": "x", "output": True},
+            "providerRetries": "bad", "cost": [], "content": 5}})
+        self.assertEqual(s.n["output"], 0)
+        self.assertEqual(s.n["retries"], 0)
+        self.assertEqual(s.intent, "")
+        s.add({"type": "message", "message": {
+            "role": "assistant", "stopReason": "toolUse",
+            "content": [{"type": "toolCall", "name": "edit", "arguments": "odd"}]}})
+        self.assertEqual(s.intent, "odd")
+
+    def test_control_handles_a_missing_or_dying_tmux_server(self):
+        import importlib
+        state = importlib.import_module("team-state")
+        with Env() as e:
+            old = os.environ.get("TMUX_TMPDIR")
+            os.environ["TMUX_TMPDIR"] = os.path.join(e.tmp, "t")
+            try:
+                c = state.Control("no-such-view-server")
+                self.assertIsNone(c.cmd("list-windows"))
+                self.assertTrue(c.dead)
+                e.tmux("ctl", "new-session", "-d", "-s", "view", "sleep", "999")
+                e.tmux("ctl", "new-window", "-d", "-t", "view", "sleep", "999")
+                c = state.Control("ctl")
+                try:
+                    self.assertIsNotNone(c.cmd("list-windows", "-t", "view"))
+                    e.tmux("ctl", "kill-server")
+                    self.assertIsNone(c.cmd("list-windows", "-t", "view"))
+                    self.assertTrue(c.dead)
+                finally:
+                    c.close()
+            finally:
+                if old is None:
+                    os.environ.pop("TMUX_TMPDIR", None)
+                else:
+                    os.environ["TMUX_TMPDIR"] = old
+
+    def test_write_json_preserves_the_old_file_and_cleans_up_on_failure(self):
+        import importlib
+        import tempfile
+        state = importlib.import_module("team-state")
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "s.json")
+            state.write_json(p, {"a": 1})
+            with self.assertRaises(TypeError):
+                state.write_json(p, {"bad": object()})
+            with open(p) as f:
+                self.assertEqual(json.load(f), {"a": 1})
+            self.assertEqual([x for x in os.listdir(d) if x.endswith(".tmp")], [])
+
+    def test_tmux_helper_reports_a_missing_binary_instead_of_crashing(self):
+        import importlib
+        state = importlib.import_module("team-state")
+        old = os.environ.get("PATH")
+        os.environ["PATH"] = "/nonexistent"
+        try:
+            r = state.tmux("x", "list-windows")
+            self.assertEqual(r.returncode, 127)
+        finally:
+            if old is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old
+
+
+    def test_view_overview_pane_runs_the_ui_directly(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(ITEMS)
+            e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+            Client(e, 100, 30, e.scripts + "/auto-team.sh", "view", e.repo)
+            pane = lambda f: e.tmux(VIEW, "list-panes", "-t", "view:=overview", "-F", f, check=False).stdout.strip()
+            e.until(lambda: pane("#{pane_current_command}") == "python3", 15, "the UI process")
+            pid = pane("#{pane_pid}")
+            time.sleep(1.2)
+            self.assertEqual(pane("#{pane_pid}"), pid)
+            e.team("stop", e.repo)
+
+    def test_status_bar_rates_update_without_per_redraw_shells(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(ITEMS)
+            e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+            d = os.path.join(e.home, ".omp/agent/sessions/-app")
+            os.makedirs(d, exist_ok=True)
+            now = time.time()
+            p = os.path.join(d, f"{int(now * 1000)}_rate.jsonl")
+            with open(p, "w") as f:
+                f.write(json.dumps({"type": "message", "message": {
+                    "role": "assistant", "provider": "fake", "model": "m", "stopReason": "stop",
+                    "completedAt": int(now * 1000),
+                    "usage": {"output": 50, "input": 1, "cacheRead": 2}}}, separators=(",", ":")) + "\n")
+            os.utime(p, (now + 10, now + 10))
+            Client(e, 180, 40, e.scripts + "/auto-team.sh", "view", e.repo)
+            e.until(lambda: "⚡" in e.tmux(VIEW, "show", "-gv", "@rate", check=False).stdout, 15, "rates in the status bar")
+            fmt = e.tmux(VIEW, "show", "-g", "status-format[0]").stdout
+            self.assertIn("#{@rate}", fmt)
+            self.assertIn("#{@adv}", fmt)
+            self.assertNotIn("#(", fmt)
+            self.assertNotIn("\x1b", e.tmux(VIEW, "show", "-gv", "@rate").stdout)
+            e.team("stop", e.repo)
+
+    def test_session_detects_a_same_size_middle_rewrite(self):
+        import tempfile
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            s = self.session(d)
+            p = os.path.join(d, "a.jsonl")
+            old = "".join(self.record(now - 50 + 10 * i, i) for i in range(1, 6))
+            new = "".join(self.record(now - 50 + 10 * i, 9 if i == 2 else i + 1) for i in range(5))
+            self.assertEqual(len(old), len(new))
+            with open(p, "w") as f:
+                f.write(old)
+            s.update()
+            self.assertEqual((s.n["output"], s.n["requests"]), (15, 5))
+            with open(p, "w") as f:  # only the middle record changes, same size
+                f.write(new)
+            s.update()
+            self.assertEqual((s.n["output"], s.n["requests"]), (21, 5))
+
+    def run_watch(self, ctrl, team):
+        import importlib
+        import tempfile
+        import types
+        state = importlib.import_module("team-state")
+        calls = []
+        old = state.Control, state.alive, state.tmux, state.time.sleep
+
+        def make(server):
+            ctrl.server = server
+            return ctrl
+
+        def tmux(server, *args):
+            calls.append((server,) + args)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "state.json")
+            state.Control, state.alive, state.tmux, state.time.sleep = make, lambda v: True, tmux, lambda s: None
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    state.watch(team, "view", out)
+            finally:
+                state.Control, state.alive, state.tmux, state.time.sleep = old
+            return calls, os.path.exists(out)
+
+    def test_watch_retries_transient_commands_and_coalesces_names(self):
+        ctrl = FakeWatchControl("view", show=[None, ['status-format[0] "#[fg=colour220]#{@rate}"']],
+                                display=[None, ["4"]], loops=3)
+        calls, wrote = self.run_watch(ctrl, FakeWatchTeam())
+        self.assertEqual((ctrl.show_calls, ctrl.display_calls), (2, 2))
+        self.assertTrue(any(c[:3] == ("set", "-g", "@rate") for c in ctrl.set_calls))
+        self.assertTrue(any(c[:3] == ("set", "-g", "@adv") for c in ctrl.set_calls))
+        self.assertTrue(any(c[:2] == ("set", "-p") and "@doing" in c for c in ctrl.set_calls))
+        self.assertEqual(len(calls), 1)  # three title changes inside the cooldown: one rename
+        self.assertTrue(ctrl.closed)
+        self.assertTrue(wrote)
+
+    def test_watch_only_computes_rates_when_the_status_bar_uses_them(self):
+        ctrl = FakeWatchControl("view", show=[['status-format[0] "no rates here"']], loops=2)
+        calls, wrote = self.run_watch(ctrl, FakeWatchTeam())
+        self.assertEqual(ctrl.show_calls, 1)
+        self.assertFalse(any(c[:3] == ("set", "-g", "@rate") for c in ctrl.set_calls))
+        self.assertTrue(any(c[:2] == ("set", "-p") and "@doing" in c for c in ctrl.set_calls))
+        self.assertTrue(wrote)
 
 
 

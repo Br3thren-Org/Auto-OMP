@@ -176,6 +176,59 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(ui.dw("e\u0301"), 1)
 
 
+class TimeSigTests(unittest.TestCase):
+    def test_clock_ticks_only_change_the_signature_at_display_resolution(self):
+        st = snap()
+        # team_started is 3700s old, agents are 90s old: both render the same a second later.
+        self.assertEqual(ui.time_sig(st, NOW), ui.time_sig(st, NOW + 1))
+        # written is only a liveness stamp while the snapshot is fresh.
+        self.assertEqual(ui.time_sig(snap(written=NOW - 5), NOW), ui.time_sig(snap(written=NOW - 4), NOW + 1))
+        # Once stale, the header shows the seconds and must be redrawn as they tick.
+        self.assertIn(42, ui.time_sig(snap(written=NOW - 42), NOW))
+        self.assertIn(43, ui.time_sig(snap(written=NOW - 42), NOW + 1))
+
+    def test_refresh_keeps_the_generation_when_only_the_stamp_changed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "s.json")
+            with open(p, "w") as f:
+                json.dump(snap(written=NOW), f)
+            u = ui.UI(p, "/no/auto-team", "/no/repo", "srv")
+            u.refresh()
+            gen = u.gen
+            self.assertEqual(gen, 1)
+            with open(p, "w") as f:
+                json.dump(snap(written=NOW + 5), f)
+            u.refresh()
+            self.assertEqual(u.gen, gen)
+            self.assertEqual(u.state["written"], NOW + 5)
+            changed = snap(written=NOW + 9)
+            changed["agents"][0]["state"] = "review"
+            with open(p, "w") as f:
+                json.dump(changed, f)
+            u.refresh()
+            self.assertEqual(u.gen, gen + 1)
+
+    def test_terminal_loss_stops_the_view_but_a_resize_does_not(self):
+        u = ui.UI("/nowhere", "/no/auto-team", "/no/repo", "srv")
+
+        class Lost:
+            def getch(self):
+                raise OSError("terminal gone")
+
+        class Resize:
+            def getch(self):
+                raise ui.curses.error("resize")
+
+        class Key:
+            def getch(self):
+                return 65
+
+        self.assertIsNone(u.read_key(Lost()))
+        self.assertEqual(u.read_key(Resize()), -1)
+        self.assertEqual(u.read_key(Key()), 65)
+
+
+
 class OnceTests(unittest.TestCase):
     def test_once(self):
         with tempfile.TemporaryDirectory() as d:

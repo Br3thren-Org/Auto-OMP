@@ -144,8 +144,379 @@ class Check(unittest.TestCase):
                            ("429 rate limit", "transient"), ("529 Overloaded", "transient"), ("Couldn't reach api (getaddrinfo ENOTFOUND)", "transient"), ("500 at line 401", "transient"), ("503 The model is not available", "transient")):
             self.assertEqual(omp_session.classify(text), kind, text)
 
+    def test_goal_records_survive_odd_shapes(self):
+        self.assertEqual(omp_session.goal_of([{"type": "mode_change", "mode": "goal", "data": 5}]), "none")
+        self.assertEqual(omp_session.goal_of([{"type": "mode_change", "mode": "goal", "data": {"goal": "x"}}]), "none")
+        self.assertEqual(omp_session.goal_of([{"type": "mode_change", "mode": "goal", "data": {"goal": {"status": "active"}}}]), "active")
+
     def test_clean_removes_control_text(self):
         self.assertEqual(omp_session.clean("a\x1b[2J\nb\u202ec"), "a [2J b c")
+
+    def test_odd_error_values_are_classified(self):
+        self.assertEqual(omp_session.classify({"type": "authentication_error"}), "auth")
+        self.assertEqual(omp_session.classify(None), "transient")
+        self.assertEqual(omp_session.brief({"message": "x"}), str({"message": "x"}))
+
+    def test_rate_cache_matches_a_full_scan(self):
+        import importlib
+        import tempfile
+        rate = importlib.import_module("team-rate")
+        old = rate.CACHE
+        with tempfile.TemporaryDirectory() as d:
+            rate.CACHE = os.path.join(d, "cache")
+            try:
+                p = os.path.join(d, "s.jsonl")
+                now = time.time()
+
+                def line(t, out):
+                    return json.dumps({"type": "message", "message": {
+                        "role": "assistant", "provider": "fake", "completedAt": int(t * 1000),
+                        "usage": {"output": out, "input": 1, "cacheRead": 2}}}, separators=(",", ":")) + "\n"
+
+                def same(since, at):
+                    self.assertEqual(rate.usage_cached(p, since, at, 60), list(rate.usage(p, since)))
+
+                with open(p, "w") as f:
+                    f.write(line(now - 10, 1))
+                    f.write(line(now - 5, 2))
+                same(now - 60, now)
+                with open(p, "a") as f:
+                    f.write(line(now + 1, 3)[:25])  # a record still being written
+                same(now - 60, now + 2)
+                with open(p, "a") as f:
+                    f.write(line(now + 1, 3)[25:])
+                    f.write(json.dumps([1, 2]) + "\n")  # not a session record
+                same(now - 60, now + 3)
+                self.assertEqual(rate.usage_cached(p, now - 60, now + 3, 60), list(rate.usage(p, now - 60)))
+                with open(p, "w") as f:
+                    f.write(line(now + 4, 4))  # truncated and rewritten
+                same(now - 60, now + 5)
+            finally:
+                rate.CACHE = old
+
+    def test_records_keep_the_first_line_at_a_size_boundary(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "s.jsonl")
+            lines = [json.dumps({"type": "mode_change", "n": i}).encode() + b"\n" for i in range(20)]
+            with open(p, "wb") as f:
+                f.write(b"".join(lines))
+            total = sum(map(len, lines))
+            for size in (total - len(lines[0]), total - len(lines[0]) - 10):
+                got = [r["n"] for r in omp_session.records(p, (b'"mode_change"',), size)]
+                self.assertEqual(got[0] >= 1 and got[-1] == 19, True)
+                if size == total - len(lines[0]):
+                    self.assertEqual(got[0], 1)
+                else:
+                    self.assertEqual(got[0], 2)
+
+
+    def test_rate_keeps_the_first_line_at_the_scan_boundary(self):
+        import importlib
+        import tempfile
+        rate = importlib.import_module("team-rate")
+        old_tail, old_cache = rate.TAIL, rate.CACHE
+        with tempfile.TemporaryDirectory() as d:
+            rate.CACHE = os.path.join(d, "cache")
+            try:
+                now = time.time()
+
+                def line(t, out):
+                    return json.dumps({"type": "message", "message": {
+                        "role": "assistant", "provider": "fake", "completedAt": int(t * 1000),
+                        "usage": {"output": out, "input": 1, "cacheRead": 2}}},
+                        separators=(",", ":")) + "\n"
+
+                l0, l1, l2 = line(now - 30, 1), line(now - 20, 2), line(now - 10, 3)
+                p = os.path.join(d, "s.jsonl")
+                with open(p, "w") as f:
+                    f.write(l0 + l1 + l2)
+                rate.TAIL = len(l1) + len(l2)
+                self.assertEqual([r[1] for r in rate.usage(p, now - 60)], [2, 3])
+                self.assertEqual([r[1] for r in rate.usage_cached(p, now - 60, now, 60)], [2, 3])
+                rate.TAIL = len(l1) + len(l2) - 5
+                self.assertEqual([r[1] for r in rate.usage(p, now - 60)], [3])
+            finally:
+                rate.TAIL, rate.CACHE = old_tail, old_cache
+
+    def test_rate_cache_handles_rewrite_truncation_rotation_and_append(self):
+        import importlib
+        import tempfile
+        rate = importlib.import_module("team-rate")
+        old_cache = rate.CACHE
+        with tempfile.TemporaryDirectory() as d:
+            rate.CACHE = os.path.join(d, "cache")
+            try:
+                now = time.time()
+
+                def line(t, out, prov="p"):
+                    return json.dumps({"type": "message", "message": {
+                        "role": "assistant", "provider": prov, "completedAt": int(t * 1000),
+                        "usage": {"output": out, "input": 1, "cacheRead": 2}}},
+                        separators=(",", ":")) + "\n"
+
+                def vals(path):
+                    return [r[1] for r in rate.usage_cached(path, now - 60, now, 60)]
+
+                p = os.path.join(d, "s.jsonl")
+                old = line(now - 30, 1) + line(now - 20, 2) + line(now - 10, 3)
+                with open(p, "w") as f:
+                    f.write(old)
+                self.assertEqual(vals(p), [1, 2, 3])
+                self.assertEqual(vals(p), [1, 2, 3])  # unchanged file: cache hit
+                new = line(now - 30, 4) + line(now - 20, 5) + line(now - 10, 6)
+                self.assertEqual(len(new), len(old))
+                with open(p, "w") as f:  # same path and size, rewritten in place
+                    f.write(new)
+                self.assertEqual(vals(p), [4, 5, 6])
+                with open(p, "a") as f:
+                    f.write(line(now - 5, 7))
+                self.assertEqual(vals(p), [4, 5, 6, 7])
+                with open(p, "w") as f:  # truncated and rewritten shorter
+                    f.write(line(now, 8))
+                self.assertEqual(vals(p), [8])
+                q = os.path.join(d, "new.jsonl")
+                with open(q, "w") as f:
+                    f.write(line(now, 9) + line(now, 10))
+                os.replace(q, p)  # rotated: a new inode
+                self.assertEqual(vals(p), [9, 10])
+            finally:
+                rate.CACHE = old_cache
+
+    def test_rate_memory_tracker_matches_and_handles_partial_lines(self):
+        import importlib
+        import tempfile
+        rate = importlib.import_module("team-rate")
+        with tempfile.TemporaryDirectory() as d:
+            now = time.time()
+
+            def line(t, out):
+                return json.dumps({"type": "message", "message": {
+                    "role": "assistant", "provider": "p", "completedAt": int(t * 1000),
+                    "usage": {"output": out}}}, separators=(",", ":")) + "\n"
+
+            p = os.path.join(d, "s.jsonl")
+            text = line(now - 10, 1) + line(now - 5, 2)
+            with open(p, "w") as f:
+                f.write(text[:10])
+            cache = {}
+            self.assertEqual(rate.usage_mem(cache, p, now - 60, now), [])
+            with open(p, "w") as f:
+                f.write(text)
+            self.assertEqual([r[1] for r in rate.usage_mem(cache, p, now - 60, now)], [1, 2])
+            with open(p, "a") as f:
+                f.write(line(now - 1, 3)[:15])
+            self.assertEqual([r[1] for r in rate.usage_mem(cache, p, now - 60, now)], [1, 2])
+            with open(p, "a") as f:
+                f.write(line(now - 1, 3)[15:])
+            self.assertEqual([r[1] for r in rate.usage_mem(cache, p, now - 60, now)], [1, 2, 3])
+
+    def test_rate_sanitizes_provider_and_odd_usage_values(self):
+        import importlib
+        rate = importlib.import_module("team-rate")
+        raw = json.dumps({"type": "message", "message": {
+            "role": "assistant", "provider": "evil\x1b[2J\n#(touch x)",
+            "completedAt": 1000000, "usage": {"output": "5", "input": True, "cacheRead": 7}}}).encode()
+        r = rate.row(raw)
+        self.assertEqual(r[1:5], (0, 0, 7, 0))
+        self.assertNotIn("\x1b", r[5])
+        self.assertNotIn("\n", r[5])
+        self.assertEqual(rate.num(float("nan")), 0)
+        self.assertEqual(rate.num(True), 0)
+        self.assertIsNone(rate.row(b'{"x": 1}'))
+        self.assertIsNone(rate.row(b"[1, 2]"))
+
+    def test_rate_watch_prints_from_one_process(self):
+        import subprocess
+        import tempfile
+        rate = os.path.join(ROOT, "team-rate.py")
+        with tempfile.TemporaryDirectory() as d:
+            now = time.time()
+            with open(os.path.join(d, "s.jsonl"), "w") as f:
+                f.write(json.dumps({"type": "message", "message": {
+                    "role": "assistant", "provider": "fake", "completedAt": int(now * 1000),
+                    "usage": {"output": 50, "input": 1}}}, separators=(",", ":")) + "\n")
+            p = subprocess.Popen([sys.executable, "-B", rate, "--watch", "--short", "--window", "60", f"a={d}"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                line = p.stdout.readline()
+                self.assertIn("⚡ fake out", line)
+                self.assertIsNone(p.poll())
+            finally:
+                p.terminate()
+                p.wait(timeout=5)
+                p.stdout.close()
+                p.stderr.close()
+
+    def test_rate_same_size_middle_rewrite_is_detected(self):
+        import importlib
+        import tempfile
+        rate = importlib.import_module("team-rate")
+        old_cache = rate.CACHE
+        with tempfile.TemporaryDirectory() as d:
+            rate.CACHE = os.path.join(d, "cache")
+            try:
+                now = time.time()
+
+                def line(t, out):
+                    return json.dumps({"type": "message", "message": {
+                        "role": "assistant", "provider": "p", "completedAt": int(t * 1000),
+                        "usage": {"output": out}}}, separators=(",", ":")) + "\n"
+
+                old = "".join(line(now - 50 + 10 * i, i) for i in range(1, 6))
+                new = "".join(line(now - 50 + 10 * i, 9 if i == 2 else i + 1) for i in range(5))
+                self.assertEqual(len(old), len(new))
+                p = os.path.join(d, "s.jsonl")
+                with open(p, "w") as f:
+                    f.write(old)
+                self.assertEqual([r[1] for r in rate.usage_cached(p, now - 60, now, 60)], [1, 2, 3, 4, 5])
+                with open(p, "w") as f:  # only the middle record changes, same size
+                    f.write(new)
+                self.assertEqual([r[1] for r in rate.usage_cached(p, now - 60, now, 60)], [1, 2, 9, 4, 5])
+                cache = {}
+                self.assertEqual([r[1] for r in rate.usage_mem(cache, p, now - 60, now)], [1, 2, 9, 4, 5])
+            finally:
+                rate.CACHE = old_cache
+
+    def test_rate_memory_tracker_bounds_retention_and_rows(self):
+        import importlib
+        import tempfile
+        rate = importlib.import_module("team-rate")
+        old_mem = rate.MEM_KEEP
+        with tempfile.TemporaryDirectory() as d:
+            now = time.time()
+
+            def line(t, out):
+                return json.dumps({"type": "message", "message": {
+                    "role": "assistant", "provider": "p", "completedAt": int(t * 1000),
+                    "usage": {"output": out}}}, separators=(",", ":")) + "\n"
+
+            try:
+                rate.MEM_KEEP = 3600
+                self.assertEqual(rate.mem_keep(60), 3600)
+                self.assertEqual(rate.mem_keep(5000), min(rate.KEEP, 10000))
+                p = os.path.join(d, "s.jsonl")
+                with open(p, "w") as f:
+                    f.write(line(now - 5000, 1) + line(now - 500, 2) + line(now - 100, 3) + line(now - 10, 4))
+                cache = {}
+                got = [r[1] for r in rate.usage_mem(cache, p, now - 200, now, 1000, 0)]
+                self.assertEqual(got, [3, 4])
+                self.assertEqual([r[1] for r in cache[p]["rows"]], [2, 3, 4])
+                # The current window is always kept, even when it alone is over the row cap;
+                # older records are capped.
+                with open(p, "w") as f:
+                    f.write("".join(line(now - 1000 + i, i) for i in range(20)))
+                    f.write(line(now - 20, 50) + line(now - 10, 51))
+                cache = {}
+                got = rate.usage_mem(cache, p, now - 25, now, 100000, 3)
+                self.assertEqual([r[1] for r in got], [50, 51])
+                self.assertEqual(len(cache[p]["rows"]), 3)
+            finally:
+                rate.MEM_KEEP = old_mem
+
+    def test_rate_cache_writes_are_throttled(self):
+        import importlib
+        import tempfile
+        rate = importlib.import_module("team-rate")
+        old_cache, old_every = rate.CACHE, rate.SAVE_EVERY
+        with tempfile.TemporaryDirectory() as d:
+            rate.CACHE, rate.SAVE_EVERY = os.path.join(d, "cache"), 5
+            try:
+                now = time.time()
+
+                def line(t, out):
+                    return json.dumps({"type": "message", "message": {
+                        "role": "assistant", "provider": "p", "completedAt": int(t * 1000),
+                        "usage": {"output": out}}}, separators=(",", ":")) + "\n"
+
+                p = os.path.join(d, "s.jsonl")
+                with open(p, "w") as f:
+                    f.write(line(now - 10, 1) + line(now - 5, 2))
+                self.assertEqual([r[1] for r in rate.usage_cached(p, now - 60, now, 60)], [1, 2])
+                cpath = rate._cache_path(p)
+                with open(cpath) as f:
+                    saved = json.load(f)
+                self.assertEqual((saved["saved"], len(saved["rows"])), (now, 2))
+                with open(p, "a") as f:
+                    f.write(line(now - 1, 3))
+                self.assertEqual([r[1] for r in rate.usage_cached(p, now - 60, now + 1, 60)], [1, 2, 3])
+                with open(cpath) as f:
+                    still = json.load(f)
+                self.assertEqual((still["saved"], len(still["rows"])), (now, 2))  # throttled
+                self.assertEqual([r[1] for r in rate.usage_cached(p, now - 60, now + 6, 60)], [1, 2, 3])
+                with open(cpath) as f:
+                    later = json.load(f)
+                self.assertEqual((later["saved"], len(later["rows"])), (now + 6, 3))
+            finally:
+                rate.CACHE, rate.SAVE_EVERY = old_cache, old_every
+
+    def test_bench_metric_counts_only_successful_execve(self):
+        import importlib.util
+        import tempfile
+        spec = importlib.util.spec_from_file_location("bench_metric", os.path.join(TESTS, "bench.py"))
+        bench = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench)
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "trace")
+            with open(log, "w") as f:
+                f.write('1 execve("/usr/bin/tmux", ["tmux"], 0x7f) = 0\n')
+                f.write('2 execve("/nope", ["nope"], 0x7f) = -1 ENOENT (No such file)\n')
+                f.write('3 execve("/usr/bin/git", ["git"], 0x7f) = 0\n')
+            self.assertEqual(bench.execs(log, 2), 1.0)
+            self.assertIsNone(bench.execs(os.path.join(d, "missing"), 2))
+
+
+    def test_rate_reports_each_llm_in_out_cached_per_second(self):
+        import importlib
+        rate = importlib.import_module("team-rate")
+        w = rate.blank()
+        rate.add(w, 600, 1200, 2400, 300, "openscale")
+        rate.add(w, 300, 300, 300, 0, "openai")
+        self.assertEqual(w["providers"]["openscale"],
+                         {"out": 600, "in": 1200, "cread": 2400, "cwrite": 300})
+        self.assertEqual(w["providers"]["openai"],
+                         {"out": 300, "in": 300, "cread": 300, "cwrite": 0})
+        line = rate.short_workers(w, [("a", 600), ("b", 300)], 300)
+        self.assertTrue(line.startswith("⚡ openai out 1/s · in 1/s · cached 1/s · hit 50% | "))
+        self.assertIn("openscale out 2/s · in 4/s · cached 8/s · hit 62% · cache write 1/s", line)
+        self.assertIn("2/2 busy", line)
+        adv = rate.blank()
+        rate.add(adv, 60, 30, 90, 0, "other")
+        self.assertEqual(rate.short_advisors(adv, 30),
+                         "👁 other out 2/s · in 1/s · cached 3/s · hit 75%")
+        detailed = "\n".join(rate.lines(w, adv, [("a", 600), ("b", 300)], 300))
+        self.assertIn("openscale: in 4/s · out 2/s · cached 8/s · cache write 1/s · hit 62%", detailed)
+        self.assertIn("openai: in 1/s · out 1/s · cached 1/s · cache write 0/s · hit 50%", detailed)
+        self.assertIn("other: in 0/s · out 0/s · cached 0/s · cache write 0/s · hit 75%", detailed)
+        self.assertIn("  each llm:\n    openai: in 1/s · out 1/s · cached 1/s", detailed)
+        self.assertIn("  each llm:", detailed)
+        self.assertEqual(detailed.count("openscale: in 4/s · out 2/s · cached 8/s"), 2)
+
+    def test_rate_gather_keeps_each_llm_provider_apart(self):
+        import importlib
+        rate = importlib.import_module("team-rate")
+        now = time.time()
+        recs = {
+            "a": [(now - 10, 60, 120, 240, 30, "openscale")],
+            "b": [(now - 10, 30, 30, 30, 0, "openai")],
+            "c": [(now - 10, 15, 15, 45, 0, "openscale")],
+        }
+        old = rate.newest
+        rate.newest = lambda d: d
+        try:
+            w, adv, agents, active = rate.gather(
+                [("a", "a"), ("b", "b"), ("c", "c")], lambda p, s: recs[p], now, 60)
+        finally:
+            rate.newest = old
+        # openscale is the workers' provider; the openai call is kept apart as an advisor call.
+        self.assertEqual(w["providers"]["openscale"],
+                         {"out": 75, "in": 135, "cread": 285, "cwrite": 30})
+        self.assertNotIn("openai", w["providers"])
+        self.assertEqual(adv["providers"]["openai"],
+                         {"out": 30, "in": 30, "cread": 30, "cwrite": 0})
+        self.assertEqual(agents, [("a", 60), ("b", 0), ("c", 15)])
+        self.assertEqual(active, ["a", "b", "c"])
+
 
 
 if __name__ == "__main__":

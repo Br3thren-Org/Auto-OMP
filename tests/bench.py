@@ -6,13 +6,15 @@
 --scripts points at the checkout to measure, e.g. `git worktree add /tmp/base <rev>`.
   team  a 4-agent team lands 4 items, one rejected once: wall time, launches, calls, restart gaps
   auth  one run whose key is refused: calls made in M minutes (default 6), and whether it's reported
-  ui    CPU used to keep the view's state current for 15 agents with 2 MB sessions
+  ui    CPU used to keep the view's state current for 15 agents with 2 MB sessions, and the
+        updater's steady-state process starts (traced separately with strace when available)
 """
 import argparse
 import datetime
 import json
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -73,6 +75,35 @@ def auth(scripts, minutes):
         return {"minutes": minutes, "refused calls": len(e.calls()), "status shows the cause after s": seen}
 
 
+def execs(path, secs):
+    """Successful execve calls traced from the updater, per second (None without a trace)."""
+    try:
+        with open(path, errors="replace") as f:
+            n = sum(1 for l in f if "execve(" in l and l.rstrip().endswith("= 0"))
+    except OSError:
+        return None
+    return round(n / secs, 1)
+
+
+def trace_count(path):
+    """Successful execve calls traced from the updater so far."""
+    try:
+        with open(path, errors="replace") as f:
+            return sum(1 for l in f if "execve(" in l and l.rstrip().endswith("= 0"))
+    except OSError:
+        return 0
+
+
+def execs(path, secs):
+    """Successful execve calls traced from the updater, per second (None without a trace)."""
+    try:
+        with open(path, errors="replace") as f:
+            n = sum(1 for l in f if "execve(" in l and l.rstrip().endswith("= 0"))
+    except OSError:
+        return None
+    return round(n / secs, 1)
+
+
 def ui(scripts, _, n=15, secs=45):
     with Env(scripts) as e:
         e.git_repo(ITEMS)
@@ -88,12 +119,16 @@ def ui(scripts, _, n=15, secs=45):
                             "content": [{"type": "toolCall", "name": "bash", "arguments": {"i": "Running tests", "command": "x" * 1500}}],
                             "usage": {"input": 10, "output": 10, "cacheRead": 10}, "completedAt": int((now - 1000 + k) * 1000)}}, separators=(",", ":")) + "\n")
         v = "auto-team-view-app"
-        e.tmux(v, "new-session", "-d", "-s", "view", "sleep 999")
-        for i in range(1, n):  # the tiles the updater labels
-            e.tmux(v, "split-window", "-d", "-t", "view:0", "sleep 999")
-            e.tmux(v, "select-layout", "-t", "view:0", "tiled")
-        p = subprocess.Popen([os.path.join(scripts, "auto-team.sh"), "__names", e.repo, v], env=e.env, cwd=e.repo,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cmd = [os.path.join(scripts, "auto-team.sh"), "__names", e.repo, v]
+
+        def view_server():
+            e.tmux(v, "new-session", "-d", "-s", "view", "sleep", "999")
+            for i in range(1, n):  # the tiles the updater labels
+                e.tmux(v, "split-window", "-d", "-t", "view:0", "sleep", "999")
+                e.tmux(v, "select-layout", "-t", "view:0", "tiled")
+
+        view_server()
+        p = subprocess.Popen(cmd, env=e.env, cwd=e.repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         forks = lambda: int(re.search(r"^processes (\d+)", open("/proc/stat").read(), re.M)[1])
         f0 = forks()
         time.sleep(secs)
@@ -102,7 +137,28 @@ def ui(scripts, _, n=15, secs=45):
         e.tmux(v, "kill-server")  # the updater ends with its view, so its children are reaped and counted
         _, _, ru = os.wait4(p.pid, 0)
         cpu = ru.ru_utime + ru.ru_stime
+        # Trace the updater apart from the CPU run, after it has settled, so neither distorts the other.
+        spawn = None
+        trace = os.path.join(e.tmp, "execve.trace") if shutil.which("strace") else None
+        if trace:
+            view_server()
+            run = [shutil.which("strace"), "-f", "--seccomp-bpf", "-e", "trace=execve", "-o", trace] + cmd
+            p = subprocess.Popen(run, env=e.env, cwd=e.repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.2)
+            if p.poll() is not None:  # this host doesn't allow ptrace: no trace
+                trace = None
+            else:
+                time.sleep(4)  # first snapshot and one-time renames
+                n0 = trace_count(trace)
+                spawn_secs = 15
+                time.sleep(spawn_secs)
+                n1 = trace_count(trace)
+                if p.poll() is None:
+                    e.tmux(v, "kill-server", check=False)
+                    os.wait4(p.pid, 0)
+                    spawn = round((n1 - n0) / spawn_secs, 1)
         return {"agents": n, "updater CPU % of one core": round(100 * cpu / secs, 1),
+                "processes started per s (updater)": spawn,
                 "processes started per s (whole machine)": round((f1 - f0) / secs, 1)}
 
 
