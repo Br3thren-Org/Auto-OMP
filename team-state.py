@@ -18,7 +18,9 @@ import datetime
 import glob
 import json
 import os
+import hashlib
 import re
+import select
 import socket
 import statistics
 import subprocess
@@ -32,10 +34,18 @@ import importlib  # noqa: E402
 
 route = importlib.import_module("team-route")
 backlog = route.backlog
+rate = importlib.import_module("team-rate")
 COLOUR = {"advise": "colour163", "build": "colour25", "review": "colour91", "gate": "colour130", "wait": "colour240",
           "off": "colour88", "blocked": "colour160", "failed": "colour160", "retrying": "colour136", "done": "colour22"}
 FIX = {"auth": "fix the key, then retry", "billing": "top up or switch provider, then retry",
        "config": "fix the model in the roster or omp's config, then retry"}
+
+
+def number(v):
+    """A finite number, or 0 for anything a session file might contain instead."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or abs(v) > 1e18:
+        return 0
+    return v
 
 
 def mtime(*parts):
@@ -69,15 +79,36 @@ def alive(server):
 class Session:
     """An agent's newest session, read incrementally: each update parses only what was appended."""
     FIRST = 32 << 20  # read at most this much of a session that's new to us
+    SIGB = 4096  # bytes hashed at each end of the consumed prefix to spot a rewritten file
+    MAXREST = 8 << 20  # a single torn line bigger than this is dropped rather than held forever
 
     def __init__(self, project):
         self.dir, self.path, self.seen = omp.session_dir(project), None, None
         self.reset()
 
     def reset(self):
-        self.offset, self.partial, self.rest = 0, False, b""
+        self.offset, self.partial, self.rest, self.sig = 0, False, b"", ""
+        self.file_id = None
         self.n = collections.Counter()
         self.cost, self.model, self.intent, self.errors, self.last, self.fallback = None, None, "", [], 0, False
+
+    def midline(self, f, offset):
+        """Does a read starting at `offset` begin in the middle of the previous line?"""
+        if offset <= 0:
+            return False
+        f.seek(offset - 1)
+        return f.read(1) != b"\n"
+
+    def fingerprint(self, f, offset):
+        """Hash the consumed prefix, so a truncate-and-rewrite between polls is noticed."""
+        if offset <= 0:
+            return ""
+        h = hashlib.sha1()
+        for pos, n in ((0, min(offset, self.SIGB)), (max(0, offset - self.SIGB), min(offset, self.SIGB))):
+            f.seek(pos)
+            h.update(f.read(n))
+            h.update(b"|")
+        return h.hexdigest()
 
     def update(self):
         stat = mtime(self.dir)
@@ -90,41 +121,67 @@ class Session:
         if not self.path:
             return
         try:
+            fst = os.stat(self.path)
+        except OSError:
+            return
+        fid = (fst.st_ino, fst.st_mtime_ns, fst.st_size)
+        if self.file_id == fid and self.offset == fst.st_size:
+            return
+        try:
             with open(self.path, "rb") as f:
                 size = f.seek(0, os.SEEK_END)
                 if size < self.offset:
                     self.reset()
+                elif self.offset > 0 and self.fingerprint(f, self.offset) != self.sig:
+                    self.reset()
+                skipped = False
                 if self.offset == 0 and size > self.FIRST:
                     self.offset, self.partial = size - self.FIRST, True
+                    skipped = self.midline(f, self.offset)
                 f.seek(self.offset)
                 data = self.rest + f.read()
                 self.offset = f.tell()
+                self.sig = self.fingerprint(f, self.offset)
+                st = os.fstat(f.fileno())
+                self.file_id = (st.st_ino, st.st_mtime_ns, st.st_size)
         except OSError:
             return
         lines = data.split(b"\n")
         self.rest = lines.pop()
+        if skipped and lines:
+            lines = lines[1:]
+        if len(self.rest) > self.MAXREST:
+            self.rest = b""
         for raw in lines:
             if b'"stopReason"' in raw or b'"model_change"' in raw:
                 try:
-                    self.add(json.loads(raw))
-                except (ValueError, AttributeError, TypeError):
+                    r = json.loads(raw)
+                    if isinstance(r, dict):
+                        self.add(r)
+                except (ValueError, AttributeError, TypeError, UnicodeDecodeError):
                     continue
 
     def add(self, r):
+        if not isinstance(r, dict):
+            return
         if r.get("type") == "model_change":
             self.model, self.fallback = r.get("model"), bool(r.get("resolvedModelIsFallback"))
             return
         m = r.get("message") if r.get("type") == "message" else r if r.get("type") == "model_usage" else None
-        if not m:
+        if not isinstance(m, dict):
             return
-        u = m.get("usage") or {}
+        u = m.get("usage")
+        if not isinstance(u, dict):
+            u = {}
         self.n["requests"] += 1
-        self.n["retries"] += len(m.get("providerRetries") or [])
+        retries = m.get("providerRetries")
+        if isinstance(retries, list):
+            self.n["retries"] += len(retries)
         for k in ("input", "cacheRead", "output"):
-            self.n[k] += u.get(k) or 0
-        cost = (u.get("cost") or {}).get("total")
+            self.n[k] += number(u.get(k))
+        cost = (u.get("cost") or {}).get("total") if isinstance(u.get("cost"), dict) else None
         if cost is not None:
-            self.cost = (self.cost or 0) + cost
+            self.cost = (self.cost or 0) + number(cost)
         if m.get("role") != "assistant":
             return
         self.last = omp.stamp(m)
@@ -135,9 +192,15 @@ class Session:
         elif m.get("stopReason") != "aborted":
             self.errors = []
             self.model = f"{m.get('provider')}/{m.get('model')}"
-        for b in m.get("content") or []:
-            if isinstance(b, dict) and b.get("type") == "toolCall":
-                self.intent = omp.clean((b.get("arguments") or {}).get("i") or b.get("name"), 80)
+        content = m.get("content")
+        if isinstance(content, list):
+            for b in reversed(content):
+                if isinstance(b, dict) and b.get("type") == "toolCall":
+                    args = b.get("arguments")
+                    v = args.get("i") if isinstance(args, dict) else args
+                    v = v or b.get("name")
+                    self.intent = v if isinstance(v, str) else str(v or "")
+                    break
 
 
 class Team:
@@ -150,19 +213,37 @@ class Team:
         for ag in self.roster["agents"]:
             d = a.repo if ag["id"] == "tester" else f"{a.repo}-{ag['id']}"
             self.agents.append({**ag, "dir": d, "run": "omp-" + safe(os.path.basename(d)), "session": Session(d)})
-        self.slow_at, self.slow = 0, (None, None)
+        self.slow_at, self.slow, self.slow_sig = 0, (None, None), None
+
+    def refs_sig(self):
+        """Cheap change test for the branches git_state reads; None means it can't be trusted."""
+        gitdir = os.path.dirname(self.dir)
+        sig = []
+        for rel in ("refs/heads/main", "refs/heads/team/batch", "packed-refs"):
+            try:
+                st = os.stat(os.path.join(gitdir, rel))
+                sig.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig.append(None)
+        return tuple(sig) if any(sig) else None
 
     def git_state(self):
-        """Backlog counts and the live batch. These start processes, so at most every 15 s."""
+        """Backlog counts and the live batch. These start processes, so at most every 15 s, and
+        only when main or team/batch may have moved."""
         if time.time() - self.slow_at < 15:
             return self.slow
         self.slow_at = time.time()
+        sig = self.refs_sig()
+        if self.slow_sig is not None and sig == self.slow_sig:
+            return self.slow
+        self.slow_sig = sig
         cycles = [l for l in git(self.repo, "ls-tree", "-d", "--name-only", "main", "docs/goals/").split() if re.search(r"/cycle-\d+$", l)]
         items = backlog.parse(git(self.repo, "show", f"main:{max(cycles, key=lambda c: int(c.rsplit('-', 1)[1]))}/BACKLOG.md")) if cycles else []
         merges = git(self.repo, "log", "--merges", "--format=%ct", "--invert-grep", "--grep=^Merge main", "main..team/batch").split()
         tasks = {"total": len(items), "done": sum(i["done"] for i in items), "open": sum(not i["done"] for i in items),
                  "blocked": sum(i["blocked"] and not i["done"] for i in items)} if items else None
         self.slow = (tasks, {"items": len(merges), "first": int(merges[-1])} if merges else None)
+        self.slow_sig = self.refs_sig() if sig is not None and tasks is not None else None
         return self.slow
 
     def landing(self):
@@ -192,7 +273,7 @@ class Team:
         used, tier, why, wanted = (route.read(run + ".route").split("\t") + [""] * 4)[:4]
         launched = mtime(run + ".launched") or 0
         errs = [e for e in s.errors if e[0] >= launched]
-        item, since, problem, doing = None, s.last or None, None, s.intent if s.last >= launched else ""
+        item, since, problem, doing = None, s.last or None, None, omp.clean(s.intent, 80) if s.last >= launched else ""
         st = "wait" if "wait" in doing.lower() else "busy"
         if ag["id"] in reviewing:
             st, (item, since) = "review", reviewing[ag["id"]]
@@ -235,7 +316,9 @@ class Team:
     def advising(s):
         """Is an advisor waiting for its model? omp writes the review to its session before the call
         and the answer after, so a fresh file that doesn't end in an answer is a call in flight."""
-        for f in glob.glob(os.path.join(glob.escape((s.path or "x")[:-6]), "__advisor.*.jsonl")):
+        if not s.path:
+            return False
+        for f in glob.glob(os.path.join(glob.escape(s.path[:-6]), "__advisor.*.jsonl")):
             if time.time() - (mtime(f) or 0) > 120:
                 continue
             try:
@@ -298,54 +381,269 @@ def label(a):
 
 
 def tmux(server, *args):
-    return subprocess.run(["tmux", "-L", server, *args], capture_output=True, text=True, errors="replace")
+    try:
+        return subprocess.run(["tmux", "-L", server, *args], capture_output=True, text=True, errors="replace")
+    except OSError as ex:
+        return subprocess.CompletedProcess(["tmux", "-L", server, *args], 127, "", str(ex))
+
+
+def quote(s):
+    if s and all(c.isalnum() or c in "_-./:@%+=," for c in s):
+        return s
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+class Control:
+    """One control-mode client attached to the view, so polling tmux doesn't start a process
+    every few seconds. Commands are sent over stdin and their %begin/%end blocks read back."""
+
+    TIMEOUT = 5  # a server that stops answering is treated as gone, not blocked on forever
+
+    def __init__(self, server):
+        self.server, self.proc, self.dead, self.buf = server, None, False, b""
+
+    def readline(self, timeout):
+        """The next line, "" on EOF, or None when the server doesn't answer in time."""
+        fd = self.proc.stdout.fileno()
+        end = time.time() + timeout
+        while True:
+            i = self.buf.find(b"\n")
+            if i >= 0:
+                line, self.buf = self.buf[:i], self.buf[i + 1:]
+                return line.decode("utf-8", "replace").rstrip("\r")
+            left = end - time.time()
+            if left <= 0:
+                return None
+            try:
+                ready, _, _ = select.select([fd], [], [], left)
+            except (OSError, ValueError):
+                return ""
+            if not ready:
+                continue
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                return ""
+            if not data:
+                return ""
+            self.buf += data
+
+    def start(self):
+        try:
+            self.proc = subprocess.Popen(
+                ["tmux", "-L", self.server, "-C", "attach-session", "-t", "view"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        except OSError:
+            self.dead = True
+            return False
+        self.buf = b""
+        # The attach itself reports a throw-away %begin/%end pair and %session-changed first.
+        end = time.time() + self.TIMEOUT
+        while True:
+            line = self.readline(max(0.1, end - time.time()))
+            if not line or line.startswith("%exit"):
+                self.close()
+                self.dead = True
+                return False
+            if line.startswith("%session-changed"):
+                break
+        return self.cmd("refresh-client", "-f", "no-output,ignore-size") is not None
+
+    def cmd(self, *args):
+        if self.dead:
+            return None
+        if self.proc is None and not self.start():
+            self.dead = True
+            return None
+        try:
+            self.proc.stdin.write((" ".join(quote(str(a)) for a in args) + "\n").encode())
+            self.proc.stdin.flush()
+        except OSError:
+            self.close()
+            self.dead = True
+            return None
+        started, content, error = False, [], False
+        end = time.time() + self.TIMEOUT
+        while True:
+            line = self.readline(max(0.1, end - time.time()))
+            if line is None:
+                self.close()
+                self.dead = True
+                return None
+            if not line or line.startswith("%exit"):
+                self.close()
+                self.dead = True
+                return None
+            if line.startswith("%begin "):
+                started, content, error = True, [], False
+            elif line.startswith("%end "):
+                if started:
+                    return None if error else content
+            elif line.startswith("%error"):
+                error = True
+            elif line.startswith("%"):
+                continue
+            elif started:
+                content.append(line)
+
+    def close(self):
+        p, self.proc = self.proc, None
+        self.buf = b""
+        if p is None:
+            return
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            try:
+                p.kill()
+                p.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        try:
+            p.stdout.close()
+        except OSError:
+            pass
 
 
 def write_json(path, data):
     tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+RATE_WINDOW = 300  # the same window as the view's one-line monitors
+RATE_EVERY = 5  # seconds between rate refreshes in the long-lived updater
+
+
+def _note(last, ex, now):
+    """Print an error once (and again at most every minute) instead of on every poll."""
+    msg = f"{type(ex).__name__}: {ex}"
+    if last[0] != msg or now - last[1] > 60:
+        print(f"team-state: {msg}", file=sys.stderr, flush=True)
+        last[0], last[1] = msg, now
 
 
 def watch(team, view, out):
-    """Refresh the snapshot, the grid's tile titles and colours, and the agents' window names."""
-    shown, grid, before, wrote, on_page = {}, None, None, 0, ()
-    while True:
-        r = tmux(view, "list-windows", "-t", "view", "-F", "#{window_name} #{window_id}.#{@first}")
-        if r.returncode:
-            return
-        wins = dict(l.rsplit(" ", 1) for l in r.stdout.splitlines())
-        if wins.get("grid") != grid:
-            grid, shown = wins.get("grid"), {}
-            # The grid may show one page of the agents: its tile 0 is agent `first`.
-            win, first = (grid or ".").split(".")
-            first = int(first or 0)
-            tiles = tmux(view, "display", "-p", "-t", win, "#{window_panes}").stdout.strip() if win else ""
-            on_page = range(first, first + int(tiles or 0))
-        try:
-            snap = team.snapshot()
-        except Exception as ex:  # e.g. the board archived mid-read: the next pass sees it whole
-            print(f"team-state: {type(ex).__name__}: {ex}", file=sys.stderr)
-            time.sleep(3)
-            continue
-        content = {**snap, "written": 0}
-        if content != before or time.time() - wrote > 5:
-            write_json(out, snap)
-            before, wrote = content, time.time()
-        for a, ag in zip(snap["agents"], team.agents):
-            text, i = label(a), a["index"]
-            if shown.get(i) == (a["state"], text):
+    """Refresh the snapshot, the grid's tile titles and colours, the agents' window names and
+    (when the view's status bar asks for them) the one-line token rates."""
+    shown, titles, grid, before, wrote, on_page = {}, {}, None, None, 0, ()
+    rate_cache, rate_at, rate_text, rates_on = {}, 0.0, None, None
+    last_error = [None, 0.0]
+    control = Control(view)
+    try:
+        while True:
+            if not alive(view):
+                return
+            lines = control.cmd("list-windows", "-t", "view", "-F", "#{window_name} #{window_id}.#{@first}")
+            if lines is None:
+                if not control.dead:
+                    return  # the view session is gone
+                control.close()
+                if not alive(view):
+                    return
+                time.sleep(1)
+                control = Control(view)
+                grid, shown, titles, rate_text = None, {}, {}, None
                 continue
-            shown[i] = (a["state"], text)
-            c = COLOUR.get(a["state"], "colour31")
-            tmux(view, "set", "-g", f"@st{i}", c)
-            if i in on_page:
-                tile = f"{win}.{i - first}"
-                tmux(view, "set", "-p", "-t", tile, "@doing", text, ";", "set", "-p", "-t", tile, "@col", c)
-            if a["state"] not in ("off",):
-                tmux("auto-" + ag["run"], "rename-window", "-t", ag["run"], f"{a['name']}: {text[:40]}" if text else a["name"])
-        time.sleep(3)
+            if rates_on is None:
+                rates_on = control.cmd("show-options", "-g", "@rate") is not None
+                if control.dead:
+                    continue
+            now = time.time()
+            if rates_on and now - rate_at >= RATE_EVERY:
+                rate_at = now
+                try:
+                    specs = [(ag["name"], omp.session_dir(ag["dir"])) for ag in team.agents]
+                    w, adv, agents, active = rate.gather(
+                        specs, lambda p, s: rate.usage_mem(rate_cache, p, s, now), now, RATE_WINDOW)
+                    for p in list(rate_cache):
+                        if p not in active:
+                            del rate_cache[p]
+                    text = (rate.short_workers(w, agents, RATE_WINDOW), rate.short_advisors(adv, RATE_WINDOW))
+                except Exception as ex:
+                    text = None
+                    _note(last_error, ex, now)
+                if text is not None and text != rate_text:
+                    rate_text = text
+                    for key, value in (("@rate", text[0]), ("@adv", text[1])):
+                        value = omp.clean(value, 200).replace("#", "♯")
+                        if control.cmd("set", "-g", key, value) is None and control.dead:
+                            break
+                    if control.dead:
+                        continue
+            wins = {}
+            for line in lines:
+                name, _, wid = line.partition(" ")
+                if name and "." in wid:
+                    wins[name] = wid
+            if wins.get("grid") != grid:
+                grid, shown = wins.get("grid"), {}
+                # The grid may show one page of the agents: its tile 0 is agent `first`.
+                win, _, first = (grid or ".").partition(".")
+                if not win:
+                    win, first = ".", ""
+                try:
+                    first = int(first or 0)
+                except ValueError:
+                    first = 0
+                got = control.cmd("display-message", "-p", "-t", win, "#{window_panes}") if win != "." else []
+                if got is None and control.dead:
+                    continue
+                tiles = got[0].strip() if got else ""
+                try:
+                    count = int(tiles or 0)
+                except ValueError:
+                    count = 0
+                on_page = range(first, first + count)
+            try:
+                snap = team.snapshot()
+            except Exception as ex:  # e.g. the board archived mid-read: the next pass sees it whole
+                _note(last_error, ex, time.time())
+                time.sleep(3)
+                continue
+            content = {**snap, "written": 0}
+            if content != before or time.time() - wrote > 5:
+                try:
+                    write_json(out, snap)
+                    wrote = time.time()
+                except OSError as ex:
+                    _note(last_error, ex, time.time())
+                before = content
+            for a, ag in zip(snap["agents"], team.agents):
+                text, i = label(a), a["index"]
+                if shown.get(i) != (a["state"], text):
+                    shown[i] = (a["state"], text)
+                    c = COLOUR.get(a["state"], "colour31")
+                    if control.cmd("set", "-g", f"@st{i}", c) is None and control.dead:
+                        break
+                    if i in on_page:
+                        tile = f"{win}.{i - first}"
+                        if control.cmd("set", "-p", "-t", tile, "@doing", text) is None and control.dead:
+                            break
+                        if control.cmd("set", "-p", "-t", tile, "@col", c) is None and control.dead:
+                            break
+                if a["state"] not in ("off",):
+                    title = f"{a['name']}: {text[:40]}" if text else a["name"]
+                    if titles.get(ag["run"]) != title and alive("auto-" + ag["run"]):
+                        titles[ag["run"]] = title
+                        tmux("auto-" + ag["run"], "rename-window", "-t", ag["run"], title)
+            if control.dead:
+                continue
+            time.sleep(3)
+    finally:
+        control.close()
 
 
 def entries(raw):

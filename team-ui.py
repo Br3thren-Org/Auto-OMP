@@ -9,6 +9,7 @@ operator actions as argv lists through auto-team.sh. It never computes workflow 
 panes or calls tmux. Every string in the snapshot is untrusted and is sanitized before display.
 """
 import curses
+import functools
 import json
 import os
 import re
@@ -30,14 +31,10 @@ HEAD = {"name": "agent", "state": "state", "item": "item", "since": "for", "mode
 
 # ---- text safety and width -------------------------------------------------------------------
 
-def clean(v):
-    """Printable, single-line text from any untrusted value."""
-    if v is None:
-        return ""
-    if not isinstance(v, str):
-        v = str(v)
+@functools.lru_cache(maxsize=4096)
+def _clean(s):
     out = []
-    for ch in v:
+    for ch in s:
         if ch in "\t\n\r\v\f\x85\u2028\u2029":
             out.append(" ")
         elif unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Cn") or "\ufe00" <= ch <= "\ufe0f":
@@ -47,16 +44,29 @@ def clean(v):
     return "".join(out)
 
 
+def clean(v):
+    """Printable, single-line text from any untrusted value."""
+    if v is None:
+        return ""
+    return _clean(v if isinstance(v, str) else str(v))
+
+
 def cw(ch):
     if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me"):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
 
 
-def dw(s):
+@functools.lru_cache(maxsize=4096)
+def _dw(s):
     return sum(cw(c) for c in s)
 
 
+def dw(s):
+    return _dw(s)
+
+
+@functools.lru_cache(maxsize=4096)
 def cut(s, w):
     n = 0
     for i, ch in enumerate(s):
@@ -72,6 +82,7 @@ def fit(s, w):
     return s if dw(s) <= w else cut(s, w - 1) + "…"
 
 
+@functools.lru_cache(maxsize=4096)
 def pad(s, w):
     return s + " " * max(0, w - dw(s))
 
@@ -140,6 +151,23 @@ def get(d, k, default=None):
 def agents_of(st):
     a = get(st, "agents", [])
     return [x for x in a if isinstance(x, dict) and isinstance(x.get("id"), str)] if isinstance(a, list) else []
+
+
+def time_sig(st, now):
+    """The parts of the snapshot that change as the clock ticks, at display resolution."""
+    if not isinstance(st, dict):
+        return ()
+    vals = [st.get("team_started")] + [a.get("since") for a in agents_of(st)]
+    written = st.get("written")
+    stale = int(now - written) if isnum(written) and now - written > STALE_S else None
+    return tuple(dur(now - x) if isnum(x) else "" for x in vals) + (stale,)
+
+
+def content_of(st):
+    """The snapshot without the liveness stamp the updater rewrites every few seconds."""
+    if not isinstance(st, dict):
+        return st
+    return {k: v for k, v in st.items() if k != "written"}
 
 
 def can_of(a):
@@ -473,8 +501,10 @@ class UI:
         new = load(self.path) if s else None
         if new is None and self.state is not None and s:
             return  # torn or corrupt write: keep showing the last good snapshot
+        old = content_of(self.state)
         self.state = new
-        self.gen += 1
+        if content_of(new) != old:
+            self.gen += 1
         ids = [a["id"] for a in self.agents()]
         if ids and self.sel not in ids:
             self.sel = ids[min(self.last_idx, len(ids) - 1)]
@@ -621,26 +651,38 @@ class UI:
             pass
         sig, rows, force = None, [], False
         while True:
-            self.refresh()
-            self.poll()
+            try:
+                self.refresh()
+                self.poll()
+            except Exception as ex:  # never let one bad update end the long-lived view
+                self.message = "error: %s" % clean("%s: %s" % (type(ex).__name__, ex))
             h, w = scr.getmaxyx()
             now = time.time()
-            s = (self.gen, h, w, self.sel, self.message, self.mode, int(now), force)
+            s = (self.gen, h, w, self.sel, self.message, self.mode, force, time_sig(self.state, now))
             if s != sig:
                 sig, force = s, False
-                rows = render(self.state, w, h, self.sel, now, self.message, self.mode)
-                scr.erase()
-                for y, row in enumerate(rows[:h]):
-                    x = 0
-                    for text, style in (rowfit(row, w - 1) if y == h - 1 else row):
-                        try:
-                            scr.addstr(y, x, text, attrs.get(style.split("@")[0], 0))
-                        except curses.error:
-                            pass
-                        x += dw(text)
-                scr.noutrefresh()
-                curses.doupdate()
-            k = scr.getch()
+                try:
+                    rows = render(self.state, w, h, self.sel, now, self.message, self.mode)
+                except Exception as ex:
+                    rows = [[(clean("render error: %s: %s" % (type(ex).__name__, ex)), "bad")]]
+                try:
+                    scr.erase()
+                    for y, row in enumerate(rows[:h]):
+                        x = 0
+                        for text, style in (rowfit(row, w - 1) if y == h - 1 else row):
+                            try:
+                                scr.addstr(y, x, text, attrs.get(style.split("@")[0], 0))
+                            except curses.error:
+                                pass
+                            x += dw(text)
+                    scr.noutrefresh()
+                    curses.doupdate()
+                except curses.error:
+                    pass
+            try:
+                k = scr.getch()
+            except (curses.error, OSError):
+                k = -1
             if k == -1:
                 continue
             if k == 12:
@@ -652,7 +694,10 @@ class UI:
                 except curses.error:
                     pass
             else:
-                self.key(k, h)
+                try:
+                    self.key(k, h)
+                except Exception as ex:
+                    self.message = "error: %s" % clean("%s: %s" % (type(ex).__name__, ex))
 
 
 def styles():
@@ -704,6 +749,9 @@ def main(argv):
         curses.wrapper(ui.run)
     except KeyboardInterrupt:
         pass
+    except curses.error as ex:
+        print("team-ui.py: cannot start the curses view: %s" % clean(str(ex) or "terminal error"), file=sys.stderr)
+        return 1
     return 0
 
 
