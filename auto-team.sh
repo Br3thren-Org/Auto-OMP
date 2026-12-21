@@ -1175,7 +1175,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       tmux -L "$v" set -g prefix C-a \; unbind C-b \; bind C-a send-prefix \; set -g mouse on \; set -s escape-time 10 \
         \; set -g status on \; set -g status-position top \; set -g status-style "bg=colour236 fg=colour250" \
         \; set -g pane-border-format ' #[bold]#{pane_title}#[nobold] #[fg=#{?#{@col},#{@col},colour250}]#{@doing}#[default] ' \
-        \; set -g pane-active-border-style fg=green \; set -g allow-set-title off \; set -g allow-rename off \
+        \; set -g pane-active-border-style fg=green \; set -g allow-rename off \
         \; set -g automatic-rename off \; set -g status-interval 15 \; set -g 'status-format[0]' "$top" \; set -g @agents "${IDS[*]}" \
         \; set -g @layout "$me __ui $(printf '%q' "$REPO") $v layout"
       # Ctrl-a then: o overview, g grid, ? help, + - t tiles per page, n p pages. d detaches (tmux's own).
