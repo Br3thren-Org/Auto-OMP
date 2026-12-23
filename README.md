@@ -15,6 +15,7 @@ crashes, logouts and reboots.
 | `team-state.py` | Helper: the team's state from its files, for `status`, `view`, `logs` and `report` |
 | `team-ui.py` | Helper: the overview screen `view` opens |
 | `team-grid.py` | Helper: even layouts for the view's grid, 1 to 32 tiles |
+| `team-sys.py` | Helper: the host's CPU, memory, GPUs, disk, network and busiest processes, for the overview's system panel |
 | `omp_session.py` | Helper: reads omp's session files (goal state, failing calls) |
 
 They are bash scripts (plus small Python helpers, standard library only) with no install step: clone the repo and run them from its directory.
@@ -397,6 +398,8 @@ Token counts are measured, for each agent's current session. Cost is omp's own e
 | l | follow its logs (Ctrl-c closes them) |
 | c / r | cancel / retry it, after y. Offered only when the runner can do it |
 | g | the grid: every agent's live screen at once |
+| s | the system panel on / off |
+| m | order its processes by memory, and back to CPU |
 | ? | all keys and what the states mean |
 | q | detach; the agents keep running, and `view` comes back to the same place |
 | Ctrl-a o, Ctrl-a g, Ctrl-a ? | the overview, the grid, the help, from any window |
@@ -415,6 +418,28 @@ the runner gave up starting it. `retrying` is a temporary provider error; the ru
   agents at once in even tiles, laid out for the terminal's size; `view --grid 4` (or any number from 1 to
   32) shows that many per page, with ◀ ▶ to page through the rest. Mirroring every agent's live screen
   costs CPU (fewer tiles cost less), so close the window (Ctrl-a &) when you aren't using it.
+- **The system panel** (the overview only, never the grid) shows the host under the agents, on a terminal
+  with rows to spare:
+
+  ```text
+  cpu  26%        █████░░░░░░░░░░░░░░░  load 3.7 2.4 2.1 · 32 cores  ▄▃▃▂▂▃▃▂▂▂▁▃▂▂▁▁▃▅▃▇▂▁▁▃▂▁▁▂▃▁▂▁
+  mem  15.6/125G  ██░░░░░░░░░░░░░░░░░░  avail 110G · swap 46.5M/8.0G
+  gpu  3%         █░░░░░░░░░░░░░░░░░░░  amd · vram 17.3/31.9G · 25°C
+  disk 30.8G/1.8T ░░░░░░░░░░░░░░░░░░░░  /work · net ↓14.8K/s ↑129K/s
+      pid  cpu%    mem  agent command
+  3263139    44   225M  gate  node node_modules/.bin/astro build
+  3263311    29   279M  br3_c omp --goal # ROLE: br3_c — builder
+   100834     6   4.6M  -     btop
+  ```
+
+  `cpu` is the whole machine, with the load averages and a bar per core; a process's `cpu%` is of one
+  core, so it can pass 100. `disk` is the filesystem holding the repo, and `net` counts the physical
+  network cards. `agent` names the agent whose worktree the process runs in (the integrator for the
+  main checkout). A GPU line appears for each AMD, Intel and Nvidia card: AMD and Intel are read from
+  `/sys` (Intel's figure is the time it was not idle), Nvidia through `nvidia-smi`. Agents come first:
+  a shorter terminal shows fewer processes, then only the meters, and a full team at 80x24 leaves the
+  panel no room. It is read every 2 seconds on Linux only and costs under 1% of one core while it is
+  on, also when another window is showing, so `s` turns it off.
 - **⚡ and 👁 monitors** (top bar, on terminals at least 170 columns wide, or 220 in the grid): the workers' and the advisors'
   input, output and cached tokens/s and cache hit rate over 5 minutes, for each LLM provider
   (for example `openscale` and `openai`), kept apart because an advisor sends the agent's whole
