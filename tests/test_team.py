@@ -217,6 +217,18 @@ class Team(unittest.TestCase):
                 self.assertEqual(self.agent(e, "keeper")["can"], [])
             e.team("cancel", e.repo, "keeper")
 
+    def test_an_option_is_not_an_item(self):
+        with Env() as e:
+            e.git_repo(ITEMS)
+            e.team("claim", "c1-001")
+            for cmd, note in (("claim", ()), ("release", ()), ("submit", ("note",))):
+                for bad in ("--help", "-h", ".x"):
+                    r = e.team(cmd, bad, *note, check=False)
+                    self.assertEqual(r.returncode, 1, (cmd, bad))
+                    self.assertIn(f"bad item id: {bad}", r.stderr)
+            self.assertEqual(os.listdir(e.repo + "/.git/auto-team/claims"), ["c1-001"])
+            self.assertNotIn("--help", e.read(e.repo, ".git/auto-team/log"))
+
     def test_rejections_count_towards_escalation_but_conflicts_dont(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.start(e, ROSTER + FAKE + "@route builder fast\n")
