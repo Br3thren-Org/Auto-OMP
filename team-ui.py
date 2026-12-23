@@ -7,9 +7,13 @@
 The snapshot is written atomically by another process; this program only displays it and runs
 operator actions as argv lists through auto-team.sh. It never computes workflow state, parses
 panes or calls tmux. Every string in the snapshot is untrusted and is sanitized before display.
+
+The system panel under the agents is the one thing it measures itself: the host's CPU, memory,
+GPUs, disk, network and busiest processes, read through team-sys.py while the panel is on.
 """
 import curses
 import functools
+import importlib.util
 import json
 import os
 import re
@@ -21,6 +25,8 @@ import unicodedata
 
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 STALE_S = 15
+SYS_S = 2.0     # seconds between readings of the host's statistics
+SPARK = "▁▂▃▄▅▆▇█"
 LABEL = {"wait": "waiting", "blocked": "BLOCKED", "failed": "FAILED"}
 STATE_STYLE = {"build": "ok", "review": "ok", "gate": "ok", "busy": "ok", "advise": "ok",
                "retrying": "warn", "blocked": "bad", "failed": "bad"}
@@ -355,6 +361,112 @@ def detail_rows(a, width):
     return rows
 
 
+def hbytes(n):
+    """A byte count in binary units and at most three digits: 0, 512B, 1.5M, 125G."""
+    if not isnum(n) or n != n or n < 0:
+        return "?"
+    if n < 1:
+        return "0"
+    for unit in "BKMGT":
+        if n < 1000 or unit == "T":
+            return ("%d%s" if n >= 100 or unit == "B" else "%.1f%s") % (min(n, 1e9), unit)
+        n /= 1024.0
+
+
+def pair(used, total):
+    a, b = hbytes(used), hbytes(total)
+    return (a[:-1] if a[-1] == b[-1] and a[-1].isalpha() else a) + "/" + b
+
+
+def pct_of(v, total=100.0):
+    """`v` as a share of `total` in percent, 0 to 100, or None when either is not a usable number."""
+    if not isnum(v) or not isnum(total) or v != v or total != total or total <= 0:
+        return None
+    return max(0.0, min(100.0, 100.0 * v / total))
+
+
+def whole(v):
+    return "%d" % round(v) if isnum(v) and abs(v) < 1e7 else "?"
+
+
+def meter(label, value, p, width, tail):
+    """One "name value bar notes" row of the system panel; narrow terminals lose the bar."""
+    bw = 20 if width >= 100 else 10 if width >= 60 else 0
+    style = "dim" if p is None else "bad" if p >= 90 else "warn" if p >= 75 else "ok"
+    row = [(pad(label, 5), "dim"), (pad(value, 10) + " ", style)]
+    if bw:
+        n = int(round((p or 0) * bw / 100.0))
+        row += [("█" * n, style), ("░" * (bw - n) + "  ", "dim")]
+    return row + [(" · ".join(t for t in tail if t), "")]
+
+
+def agent_of(cwd, repo, ags):
+    """The agent whose checkout a directory is in: the repo is the integrator's, <repo>-<id> a worker's."""
+    if not isinstance(cwd, str) or not isinstance(repo, str) or not repo.rstrip("/"):
+        return "-"
+    repo = repo.rstrip("/")
+    if cwd == repo or cwd.startswith(repo + "/"):
+        aid = "tester"
+    elif cwd.startswith(repo + "-"):
+        aid = cwd[len(repo) + 1:].split("/", 1)[0]
+    else:
+        return "-"
+    return next((clean(a.get("name") or aid) for a in ags if a["id"] == aid), "-")
+
+
+def sys_rows(si, width, room, sort, repo, ags):
+    """The system panel in at most `room` rows: a meter for each resource, then the busiest processes."""
+    cpu = get(si, "cpu", None)
+    p = pct_of(get(cpu, "pct", None))
+    if p is None or room < 2:
+        return []       # the first reading has no rates yet
+    cores, load = get(cpu, "cores", []), get(cpu, "load", [])
+    cores = [pct_of(c) or 0.0 for c in cores] if isinstance(cores, list) else []
+    load = load if isinstance(load, list) and load and all(isnum(x) and abs(x) < 1e7 for x in load) else []
+    row = meter("cpu", "%d%%" % round(p), p, width, ["load " + " ".join("%.1f" % x for x in load[:3]) if load else "",
+                                                     "%d cores" % len(cores) if cores else ""])
+    rows = [row + [("  " + "".join(SPARK[min(7, int(c / 12.5))] for c in cores), "dim")]]
+
+    m = get(si, "mem", None)
+    p = pct_of(get(m, "used", None), get(m, "total", None))
+    if p is not None:
+        swap = pct_of(get(m, "swap_used", None), get(m, "swap_total", None))
+        rows.append(meter("mem", pair(m["used"], m["total"]), p, width, [
+            "avail " + hbytes(m["avail"]) if isnum(m.get("avail")) else "",
+            "swap " + pair(m["swap_used"], m["swap_total"]) if swap is not None else ""]))
+
+    gpus = get(si, "gpus", [])
+    gpus = [g for g in gpus if isinstance(g, dict)] if isinstance(gpus, list) else []
+    for i, g in enumerate(gpus):
+        p = pct_of(g.get("util"))
+        rows.append(meter("gpu%d" % i if len(gpus) > 1 else "gpu", "n/a" if p is None else "%d%%" % round(p), p, width, [
+            clean(g.get("name")) or clean(g.get("kind")) or "gpu",
+            "vram " + pair(g["mem_used"], g["mem_total"]) if pct_of(g.get("mem_used"), g.get("mem_total")) is not None else "",
+            whole(g["temp"]) + "°C" if isnum(g.get("temp")) else ""]))
+
+    d, n = get(si, "disk", None), get(si, "net", None)
+    net = "net ↓%s/s ↑%s/s" % (hbytes(n["rx"]), hbytes(n["tx"])) if isnum(get(n, "rx", None)) and isnum(get(n, "tx", None)) else ""
+    p = pct_of(get(d, "used", None), get(d, "total", None))
+    if p is not None:
+        rows.append(meter("disk", pair(d["used"], d["total"]), p, width, [clean(d.get("path")), net]))
+    elif net:
+        rows.append([(pad("net", 5), "dim"), (net[4:], "")])
+    rows = rows[:room]
+
+    key = "mem" if sort == "mem" else "cpu"
+    procs = get(get(si, "procs", None), key, [])
+    procs = [x for x in procs if isinstance(x, dict)][:max(0, room - len(rows) - 1)] if isinstance(procs, list) else []
+    if procs:
+        who = [agent_of(x.get("cwd"), repo, ags) for x in procs]
+        aw = min(12, max([dw(w) for w in who] + [5]))
+        rows.append([("%7s " % "pid", "dim"), ("%5s " % "cpu%", "hi" if key == "cpu" else "dim"),
+                     ("%6s  " % "mem", "hi" if key == "mem" else "dim"), (pad("agent", aw) + " command", "dim")])
+        for x, w in zip(procs, who):
+            rows.append([("%7s %5s %6s  " % (clean(x.get("pid"))[:7], whole(x.get("cpu")), hbytes(x.get("rss"))), ""),
+                         (pad(fit(w, aw), aw) + " ", "dim" if w == "-" else "hi"), (clean(x.get("cmd")), "")])
+    return rows
+
+
 def footer_row(a, width, mode):
     name = clean(a.get("name") or a.get("id")) if a else "?"
     if mode.startswith("confirm"):
@@ -370,7 +482,7 @@ def footer_row(a, width, mode):
         items.append(("c cancel", 1))
     if "retry" in can:
         items.append(("r retry", 1))
-    items += [("g grid", 5), ("? help", 0), ("q detach", 0)]
+    items += [("g grid", 5), ("s system", 6), ("? help", 0), ("q detach", 0)]
     while len(items) > 1 and dw("  ".join(t for t, _ in items)) > width:
         worst = max(range(len(items)), key=lambda i: (items[i][1], -i))
         del items[worst]
@@ -382,6 +494,7 @@ HELP = [
     ("↑↓ j k  select    Home End  first/last    PgUp PgDn  page", ""),
     ("Enter   open the agent's window      l  its logs      g  grid", ""),
     ("c       cancel the agent (asks y/n)  r  retry it (asks y/n)", ""),
+    ("s       system panel on/off          m  its processes by memory or CPU", ""),
     ("Ctrl-L  redraw    ? or h  this help    q  detach", ""),
     ("tmux", "title"),
     ("Ctrl-a o  back to this overview", ""),
@@ -407,7 +520,7 @@ def help_rows(width, height):
     return rows + [[]] * (height - 1 - len(rows)) + [[("press any key to close", "dim")]]
 
 
-def render(state, width, height, sel, now, message="", mode="list"):
+def render(state, width, height, sel, now, message="", mode="list", sysinfo=None, sort="cpu"):
     if width < 1 or height < 1:
         return []
     if mode == "help":
@@ -451,6 +564,9 @@ def render(state, width, height, sel, now, message="", mode="list"):
             if end < len(ags):
                 trows.append([("  ↓%d more" % (len(ags) - end), "dim")])
         body += trows + det[:d]
+        if sysinfo is not None and avail - len(body) >= 3:      # only rows the agents leave free
+            panel = sys_rows(sysinfo, width, avail - len(body) - 1, sort, get(st, "repo", ""), ags)
+            body += [[]] + panel if panel else []
     out = [rowfit(r, width) for r in body[:avail]]
     out += [[]] * (avail - len(out))
     out += [rowfit(r, width) for r in msg] + [rowfit(foot, width)]
@@ -480,6 +596,20 @@ def stamp(path):
         return None
 
 
+def make_sampler(repo):
+    """(the host statistics reader, None), or (None, why) where there are none to read."""
+    if not os.path.exists("/proc/stat"):
+        return None, "no system statistics on this host (it has no /proc)"
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "team_sys", os.path.join(os.path.dirname(os.path.abspath(__file__)), "team-sys.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.Sampler(repo), None
+    except Exception as ex:
+        return None, "no system statistics: %s" % clean("%s: %s" % (type(ex).__name__, ex))
+
+
 class UI:
     def __init__(self, path, auto_team, repo, view):
         self.path, self.auto_team, self.repo, self.view = path, auto_team, repo, view
@@ -489,6 +619,22 @@ class UI:
         self.proc = self.out = self.verb = None
         self.started = 0.0
         self.gen = 0
+        self.sampler, self.sys_why = make_sampler(repo)
+        self.sys_on, self.sysinfo, self.sort = True, None, "cpu"
+        self.sys_at, self.sys_gen = None, 0
+
+    def sys_tick(self, mono):
+        """Read the host's statistics every SYS_S seconds while the panel is on."""
+        if not self.sys_on or self.sampler is None or (self.sys_at is not None and mono - self.sys_at < SYS_S):
+            return
+        first, self.sys_at = self.sys_at is None, mono
+        try:
+            si = self.sampler.sample()
+        except Exception as ex:
+            si, self.message = None, "system statistics: %s" % clean("%s: %s" % (type(ex).__name__, ex))
+        if not first:       # rates need two readings: the first only starts the clock
+            self.sysinfo = si
+            self.sys_gen += 1
 
     def agents(self):
         return agents_of(self.state) if self.state else []
@@ -625,6 +771,15 @@ class UI:
             self.ask("cancel")
         elif ch == "r":
             self.ask("retry")
+        elif ch == "s":
+            if self.sampler is None:
+                self.message = self.sys_why or "no system statistics on this host"
+            else:
+                self.sys_on = not self.sys_on
+                self.sysinfo, self.sys_at = None, None
+                self.sys_gen += 1
+        elif ch == "m":
+            self.sort = "mem" if self.sort == "cpu" else "cpu"
         elif ch in ("?", "h"):
             self.mode = "help"
         elif ch == "q":
@@ -663,6 +818,7 @@ class UI:
             try:
                 self.refresh()
                 self.poll()
+                self.sys_tick(time.monotonic())
             except Exception as ex:  # never let one bad update end the long-lived view
                 self.message = "error: %s" % clean("%s: %s" % (type(ex).__name__, ex))
             try:
@@ -670,11 +826,12 @@ class UI:
             except OSError:
                 break
             now = time.time()
-            s = (self.gen, h, w, self.sel, self.message, self.mode, force, time_sig(self.state, now))
+            s = (self.gen, h, w, self.sel, self.message, self.mode, force, time_sig(self.state, now),
+                 self.sys_gen, self.sort)
             if s != sig:
                 sig, force = s, False
                 try:
-                    rows = render(self.state, w, h, self.sel, now, self.message, self.mode)
+                    rows = render(self.state, w, h, self.sel, now, self.message, self.mode, self.sysinfo, self.sort)
                 except Exception as ex:
                     rows = [[(clean("render error: %s: %s" % (type(ex).__name__, ex)), "bad")]]
                 try:
@@ -765,6 +922,9 @@ def main(argv):
     except curses.error as ex:
         print("team-ui.py: cannot start the curses view: %s" % clean(str(ex) or "terminal error"), file=sys.stderr)
         return 1
+    finally:
+        if ui.sampler is not None:
+            ui.sampler.close()
     return 0
 
 

@@ -176,6 +176,176 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(ui.dw("e\u0301"), 1)
 
 
+G = 1 << 30
+
+
+def sysinfo(**kw):
+    node = {"pid": 40309, "cpu": 182.0, "rss": int(1.2 * G), "cmd": "node tsc -p tsconfig.json", "cwd": "/r/app-a1/sites"}
+    dockerd = {"pid": 1203, "cpu": 9.0, "rss": int(2.1 * G), "cmd": "dockerd", "cwd": None}
+    s = {"cpu": {"pct": 37.4, "cores": [10.0, 95.0, 0.0, 50.0], "load": [1.5, 2.3, 3.0]},
+         "mem": {"total": 125 * G, "used": 13 * G, "avail": 112 * G, "swap_total": 8 * G, "swap_used": 0},
+         "disk": {"path": "/work", "total": 1800 * G, "used": 31 * G},
+         "net": {"rx": 1.5 * (1 << 20), "tx": 300.0 * 1024},
+         "gpus": [{"kind": "amd", "name": "", "util": 3, "mem_used": 17 * G, "mem_total": 32 * G, "temp": 25}],
+         "procs": {"cpu": [node, dockerd], "mem": [dockerd, node]}}
+    s.update(kw)
+    return s
+
+
+def agent_rows(rows):
+    return [r for r in rows if r and "@" in r[0][1]]
+
+
+class SystemPanelTests(unittest.TestCase):
+    def test_panel_shows_the_host_below_the_agents(self):
+        rows = ui.render(snap(4), 120, 40, "a0", NOW, sysinfo=sysinfo())
+        out = text(rows)
+        for s in ("cpu", "37%", "load 1.5 2.3 3.0", "4 cores", "▁█▁▅",
+                  "mem", "13.0/125G", "avail 112G", "swap 0/8.0G",
+                  "gpu", "3%", "amd", "vram 17.0/32.0G", "25°C",
+                  "disk", "31.0G/1.8T", "/work", "net ↓1.5M/s ↑300K/s",
+                  "pid", "40309", "182", "1.2G", "node tsc -p tsconfig.json", "1203", "2.1G", "dockerd"):
+            self.assertIn(s, out)
+        lines = out.splitlines()
+        last_agent = max(i for i, r in enumerate(rows) if r and "@" in r[0][1])
+        self.assertGreater(next(i for i, x in enumerate(lines) if x.startswith("cpu")), last_agent)
+
+    def test_a_process_is_named_after_the_agent_whose_worktree_it_runs_in(self):
+        out = text(ui.render(snap(4), 120, 40, "a0", NOW, sysinfo=sysinfo())).splitlines()
+        self.assertRegex(next(x for x in out if "40309" in x), r"\bagent1\b")
+        self.assertRegex(next(x for x in out if "dockerd" in x), r" - +dockerd")
+        ags = [{"id": "tester", "name": "lead"}, {"id": "plat_a", "name": "plat_a"}, {"id": "plat", "name": "plat"}]
+        for cwd, who in (("/r/app", "lead"), ("/r/app/sites/x", "lead"), ("/r/app-plat_a", "plat_a"),
+                         ("/r/app-plat_a/sites", "plat_a"), ("/r/app-plat", "plat"), ("/r/app-plat_b", "-"),
+                         ("/r/application", "-"), ("/", "-"), (None, "-"), (7, "-")):
+            self.assertEqual(ui.agent_of(cwd, "/r/app", ags), who, cwd)
+
+    def test_memory_order(self):
+        out = text(ui.render(snap(4), 120, 40, "a0", NOW, sysinfo=sysinfo(), sort="mem"))
+        self.assertLess(out.index("dockerd"), out.index("node tsc"))
+        out = text(ui.render(snap(4), 120, 40, "a0", NOW, sysinfo=sysinfo()))
+        self.assertLess(out.index("node tsc"), out.index("dockerd"))
+
+    def test_agents_never_lose_rows_to_the_panel(self):
+        for n in (4, 24):
+            for w in (200, 120, 80, 50):
+                for h in (50, 40, 34, 30, 24, 12, 5):
+                    plain = ui.render(snap(n), w, h, "a3", NOW)
+                    rows = ui.render(snap(n), w, h, "a3", NOW, sysinfo=sysinfo())
+                    self.assertEqual(len(rows), len(plain))
+                    self.assertEqual(agent_rows(rows), agent_rows(plain), (n, w, h))
+                    self.assertEqual(rows[-1], plain[-1])
+        self.assertEqual(ui.render(snap(24), 80, 24, "a3", NOW, sysinfo=sysinfo()), ui.render(snap(24), 80, 24, "a3", NOW))
+
+    def test_a_short_terminal_keeps_the_bars_and_drops_the_processes(self):
+        tall = text(ui.render(snap(4), 120, 40, "a0", NOW, sysinfo=sysinfo()))
+        short = text(ui.render(snap(4), 120, 21, "a0", NOW, sysinfo=sysinfo()))
+        self.assertIn("40309", tall)
+        self.assertIn("load 1.5", short)
+        self.assertIn("avail 112G", short)
+        self.assertNotIn("40309", short)
+        self.assertNotIn("pid", short)
+
+    def test_no_panel_before_the_first_rates(self):
+        plain = ui.render(snap(4), 120, 40, "a0", NOW)
+        first = sysinfo(cpu={"pct": None, "cores": [], "load": [1.5, 2.3, 3.0]})
+        for si in (None, first):
+            self.assertEqual(ui.render(snap(4), 120, 40, "a0", NOW, sysinfo=si), plain)
+
+    def test_untrusted_and_broken_samples_stay_in_bounds(self):
+        evil = sysinfo()
+        for p in evil["procs"]["cpu"]:
+            p.update(cmd=EVIL, cwd=EVIL)
+        evil["gpus"][0].update(name=EVIL, kind=EVIL)
+        evil["disk"]["path"] = EVIL
+        odd = [evil, {}, {"cpu": "x"}, {"cpu": {"pct": 50}}, {"cpu": {"pct": 1e9, "cores": ["x", None, -5, 1e9], "load": "no"}},
+               sysinfo(mem=None, disk=None, net=None, gpus=None, procs=None),
+               sysinfo(mem={"total": "x"}, disk={"total": 0, "used": 5}, net={"rx": None}, gpus=[None, 3, {}],
+                       procs={"cpu": [None, {}, {"pid": "x", "cpu": "y", "rss": None, "cmd": None}], "mem": 5})]
+        for si in odd:
+            for w in (200, 80, 50, 20):
+                for h in (50, 24, 8):
+                    for sort in ("cpu", "mem"):
+                        rows = ui.render(snap(4), w, h, "a3", NOW, sysinfo=si, sort=sort)
+                        self.assertEqual(len(rows), h)
+                        for r in rows:
+                            line = "".join(t for t, _ in r)
+                            self.assertLessEqual(width_of(line), w, (w, h))
+                            for bad in ("\x1b", "\u202e", "\n", "\t", "\u200b", "\x7f"):
+                                self.assertNotIn(bad, line)
+
+    def test_help_and_footer_name_the_keys(self):
+        out = text(ui.render(snap(), 80, 30, "a0", NOW, "", "help"))
+        self.assertIn("system panel on/off", out)
+        self.assertIn("m  its processes by memory or CPU", out)
+        self.assertIn("s system", "".join(t for t, _ in ui.render(snap(), 120, 30, "a0", NOW)[-1]))
+
+
+class FakeSampler:
+    def __init__(self):
+        self.calls = 0
+
+    def sample(self):
+        self.calls += 1
+        return sysinfo(n=self.calls)
+
+
+class SystemKeyTests(unittest.TestCase):
+    def ui(self):
+        u = ui.UI("/nowhere", "/no/auto-team", "/no/repo", "srv")
+        u.sampler = FakeSampler()
+        return u
+
+    def test_samples_are_taken_every_few_seconds_not_every_tick(self):
+        u = self.ui()
+        u.sys_tick(10.0)                   # the baseline: rates need two readings
+        self.assertIsNone(u.sysinfo)
+        u.sys_tick(10.5)
+        self.assertEqual(u.sampler.calls, 1)
+        gen = u.sys_gen
+        u.sys_tick(10.0 + ui.SYS_S)
+        self.assertEqual((u.sampler.calls, u.sysinfo["n"]), (2, 2))
+        self.assertNotEqual(u.sys_gen, gen)
+
+    def test_s_hides_the_panel_and_stops_sampling(self):
+        u = self.ui()
+        u.sys_tick(10.0)
+        u.sys_tick(13.0)
+        u.key(ord("s"), 40)
+        self.assertIsNone(u.sysinfo)
+        u.sys_tick(20.0)
+        self.assertEqual(u.sampler.calls, 2)
+        u.key(ord("s"), 40)
+        u.sys_tick(30.0)                   # a fresh baseline, so no stale average is shown
+        self.assertIsNone(u.sysinfo)
+        u.sys_tick(33.0)
+        self.assertEqual(u.sysinfo["n"], 4)
+
+    def test_m_switches_the_process_order(self):
+        u = self.ui()
+        self.assertEqual(u.sort, "cpu")
+        u.key(ord("m"), 40)
+        self.assertEqual(u.sort, "mem")
+        u.key(ord("m"), 40)
+        self.assertEqual(u.sort, "cpu")
+
+    def test_a_failing_sampler_never_ends_the_view(self):
+        u = self.ui()
+
+        class Broken:
+            def sample(self):
+                raise OSError("no /proc")
+
+        u.sampler = Broken()
+        u.sys_tick(10.0)
+        u.sys_tick(13.0)
+        self.assertIsNone(u.sysinfo)
+        u.sampler = None                   # a host without /proc
+        u.key(ord("s"), 40)
+        u.key(ord("s"), 40)
+        self.assertIn("no system statistics", u.message)
+
+
 class TimeSigTests(unittest.TestCase):
     def test_clock_ticks_only_change_the_signature_at_display_resolution(self):
         st = snap()
@@ -263,6 +433,18 @@ class PtyTests(unittest.TestCase):
                 except OSError:
                     return
 
+    def collect(self, fd, secs, until):
+        """What the program drew in the next `secs` seconds, or up to the first `until`."""
+        end, got = time.time() + secs, b""
+        while time.time() < end and until not in got:
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if r:
+                try:
+                    got += os.read(fd, 65536)
+                except OSError:
+                    break
+        return got
+
     def wait_log(self, fd, log, n, secs=10):
         end = time.time() + secs
         while time.time() < end:
@@ -308,6 +490,10 @@ class PtyTests(unittest.TestCase):
                 fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 5, 20, 0, 0))
                 p.send_signal(signal.SIGWINCH)
                 self.pump(master, 1.0)
+                if os.path.exists("/proc/stat"):
+                    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+                    p.send_signal(signal.SIGWINCH)
+                    self.assertIn(b"cores", self.collect(master, 2 * ui.SYS_S + 2, b"cores"))
                 self.assertIsNone(p.poll())
                 os.write(master, b"q")
                 calls = self.wait_log(master, log, 2)
