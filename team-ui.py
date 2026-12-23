@@ -26,6 +26,7 @@ import unicodedata
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 STALE_S = 15
 SYS_S = 2.0     # seconds between readings of the host's statistics
+SIDE_MIN, SIDE_MAX, SIDE_GAP = 70, 90, 3    # columns the meters need beside the header, use at most, and keep clear
 SPARK = "▁▂▃▄▅▆▇█"
 LABEL = {"wait": "waiting", "blocked": "BLOCKED", "failed": "FAILED"}
 STATE_STYLE = {"build": "ok", "review": "ok", "gate": "ok", "busy": "ok", "advise": "ok",
@@ -389,9 +390,8 @@ def whole(v):
     return "%d" % round(v) if isnum(v) and abs(v) < 1e7 else "?"
 
 
-def meter(label, value, p, width, tail):
-    """One "name value bar notes" row of the system panel; narrow terminals lose the bar."""
-    bw = 20 if width >= 100 else 10 if width >= 60 else 0
+def meter(label, value, p, bw, tail):
+    """One "name value bar notes" row of the system panel, with a bar `bw` columns wide."""
     style = "dim" if p is None else "bad" if p >= 90 else "warn" if p >= 75 else "ok"
     row = [(pad(label, 5), "dim"), (pad(value, 10) + " ", style)]
     if bw:
@@ -414,56 +414,100 @@ def agent_of(cwd, repo, ags):
     return next((clean(a.get("name") or aid) for a in ags if a["id"] == aid), "-")
 
 
-def sys_rows(si, width, room, sort, repo, ags):
-    """The system panel in at most `room` rows: a meter for each resource, then the busiest processes."""
+def cpu_heat(cpu):
+    """The CPU's temperature and that of its parts: "46°C", "ccd 38° 34°" (or "cores 48-61°" for many)."""
+    t, parts, part = get(cpu, "temp", None), get(cpu, "parts", []), clean(get(cpu, "part", ""))
+    parts = [x for x in parts if isnum(x)] if isinstance(parts, list) else []
+    if not parts:
+        sub = ""
+    elif len(parts) <= 4:
+        sub = "%s %s" % (part, " ".join(whole(x) + "°" for x in parts))
+    else:
+        sub = "%ss %s-%s°" % (part, whole(min(parts)), whole(max(parts)))
+    return [whole(t) + "°C" if isnum(t) else "", sub.strip()]
+
+
+def sys_meters(si, bw):
+    """The system panel's meters, as (what, row) in display order: the CPU, the strip with a bar for each
+    of its threads, memory, each GPU and the disk. Empty before the first rates."""
     cpu = get(si, "cpu", None)
     p = pct_of(get(cpu, "pct", None))
-    if p is None or room < 2:
-        return []       # the first reading has no rates yet
+    if p is None:
+        return []
     cores, load = get(cpu, "cores", []), get(cpu, "load", [])
     cores = [pct_of(c) or 0.0 for c in cores] if isinstance(cores, list) else []
     load = load if isinstance(load, list) and load and all(isnum(x) and abs(x) < 1e7 for x in load) else []
-    row = meter("cpu", "%d%%" % round(p), p, width, ["load " + " ".join("%.1f" % x for x in load[:3]) if load else "",
-                                                     "%d cores" % len(cores) if cores else ""])
-    rows = [row + [("  " + "".join(SPARK[min(7, int(c / 12.5))] for c in cores), "dim")]]
+    out = [("cpu", meter("cpu", "%d%%" % round(p), p, bw, ["load " + " ".join("%.1f" % x for x in load[:3]) if load else "",
+                                                           "%d cores" % len(cores) if cores else ""] + cpu_heat(cpu)))]
+    if cores:
+        out.append(("thr", [(pad("thr", 5), "dim"), ("".join(SPARK[min(7, int(c / 12.5))] for c in cores), "")]))
 
     m = get(si, "mem", None)
     p = pct_of(get(m, "used", None), get(m, "total", None))
     if p is not None:
         swap = pct_of(get(m, "swap_used", None), get(m, "swap_total", None))
-        rows.append(meter("mem", pair(m["used"], m["total"]), p, width, [
+        out.append(("mem", meter("mem", pair(m["used"], m["total"]), p, bw, [
             "avail " + hbytes(m["avail"]) if isnum(m.get("avail")) else "",
-            "swap " + pair(m["swap_used"], m["swap_total"]) if swap is not None else ""]))
+            "swap " + pair(m["swap_used"], m["swap_total"]) if swap is not None else ""])))
 
     gpus = get(si, "gpus", [])
     gpus = [g for g in gpus if isinstance(g, dict)] if isinstance(gpus, list) else []
     for i, g in enumerate(gpus):
         p = pct_of(g.get("util"))
-        rows.append(meter("gpu%d" % i if len(gpus) > 1 else "gpu", "n/a" if p is None else "%d%%" % round(p), p, width, [
+        out.append(("gpu", meter("gpu%d" % i if len(gpus) > 1 else "gpu", "n/a" if p is None else "%d%%" % round(p), p, bw, [
             clean(g.get("name")) or clean(g.get("kind")) or "gpu",
             "vram " + pair(g["mem_used"], g["mem_total"]) if pct_of(g.get("mem_used"), g.get("mem_total")) is not None else "",
-            whole(g["temp"]) + "°C" if isnum(g.get("temp")) else ""]))
+            whole(g["temp"]) + "°C" if isnum(g.get("temp")) else ""])))
 
     d, n = get(si, "disk", None), get(si, "net", None)
     net = "net ↓%s/s ↑%s/s" % (hbytes(n["rx"]), hbytes(n["tx"])) if isnum(get(n, "rx", None)) and isnum(get(n, "tx", None)) else ""
     p = pct_of(get(d, "used", None), get(d, "total", None))
     if p is not None:
-        rows.append(meter("disk", pair(d["used"], d["total"]), p, width, [clean(d.get("path")), net]))
+        out.append(("disk", meter("disk", pair(d["used"], d["total"]), p, bw, [clean(d.get("path")), net])))
     elif net:
-        rows.append([(pad("net", 5), "dim"), (net[4:], "")])
-    rows = rows[:room]
+        out.append(("net", [(pad("net", 5), "dim"), (net[4:], "")]))
+    return out
 
+
+def shed(meters, room):
+    """The meters that fit in `room` rows: the thread strip goes first, then the last ones."""
+    if len(meters) > room:
+        meters = [m for m in meters if m[0] != "thr"]
+    return meters[:max(0, room)]
+
+
+def beside(rows, si, width):
+    """The header rows with the system meters to their right, or None when that needs more columns
+    than the terminal has. A row too long to share (a long alert) keeps its whole line."""
+    widths = [sum(dw(t) for t, _ in r) for r in rows]
+    free = [i for i, w in enumerate(widths) if width - w - SIDE_GAP >= SIDE_MIN]
+    if not free:
+        return None
+    # Against the right edge, so it does not move each time a header line grows by a character.
+    room = min(SIDE_MAX, width - SIDE_GAP - max(widths[i] for i in free))
+    meters = sys_meters(si, 20 if room >= 80 else 10)
+    if not meters or len([m for m in meters if m[0] != "thr"]) > len(free):
+        return None
+    out = list(rows)
+    for i, (_, m) in zip(free, shed(meters, len(free))):
+        out[i] = rows[i] + [(" " * (width - room - widths[i]), "")] + rowfit(m, room)
+    return out
+
+
+def sys_procs(si, room, sort, repo, ags):
+    """The busiest processes in at most `room` rows, heading included."""
     key = "mem" if sort == "mem" else "cpu"
     procs = get(get(si, "procs", None), key, [])
-    procs = [x for x in procs if isinstance(x, dict)][:max(0, room - len(rows) - 1)] if isinstance(procs, list) else []
-    if procs:
-        who = [agent_of(x.get("cwd"), repo, ags) for x in procs]
-        aw = min(12, max([dw(w) for w in who] + [5]))
-        rows.append([("%7s " % "pid", "dim"), ("%5s " % "cpu%", "hi" if key == "cpu" else "dim"),
-                     ("%6s  " % "mem", "hi" if key == "mem" else "dim"), (pad("agent", aw) + " command", "dim")])
-        for x, w in zip(procs, who):
-            rows.append([("%7s %5s %6s  " % (clean(x.get("pid"))[:7], whole(x.get("cpu")), hbytes(x.get("rss"))), ""),
-                         (pad(fit(w, aw), aw) + " ", "dim" if w == "-" else "hi"), (clean(x.get("cmd")), "")])
+    procs = [x for x in procs if isinstance(x, dict)][:max(0, room - 1)] if isinstance(procs, list) else []
+    if not procs:
+        return []
+    who = [agent_of(x.get("cwd"), repo, ags) for x in procs]
+    aw = min(12, max([dw(w) for w in who] + [5]))
+    rows = [[("%7s " % "pid", "dim"), ("%5s " % "cpu%", "hi" if key == "cpu" else "dim"),
+             ("%6s  " % "mem", "hi" if key == "mem" else "dim"), (pad("agent", aw) + " name", "dim")]]
+    for x, w in zip(procs, who):
+        rows.append([("%7s %5s %6s  " % (clean(x.get("pid"))[:7], whole(x.get("cpu")), hbytes(x.get("rss"))), ""),
+                     (pad(fit(w, aw), aw) + " ", "dim" if w == "-" else "hi"), (clean(x.get("name")), "")])
     return rows
 
 
@@ -542,6 +586,8 @@ def render(state, width, height, sel, now, message="", mode="list", sysinfo=None
         k = min(len(hdr), max(1, avail - min(want, 4)))
         keep = sorted(sorted(hdr, key=lambda x: x[0])[:k], key=lambda x: x[0])
         body = [r for _, r in keep]
+        side = beside(body, sysinfo, width) if sysinfo is not None else None
+        body = side or body
         rem = avail - len(body)
         det = detail_rows(cur, width) if cur and height >= 20 else []
         d = min(len(det), max(0, rem - min(want, 6)))
@@ -565,7 +611,12 @@ def render(state, width, height, sel, now, message="", mode="list", sysinfo=None
                 trows.append([("  ↓%d more" % (len(ags) - end), "dim")])
         body += trows + det[:d]
         if sysinfo is not None and avail - len(body) >= 3:      # only rows the agents leave free
-            panel = sys_rows(sysinfo, width, avail - len(body) - 1, sort, get(st, "repo", ""), ags)
+            room = avail - len(body) - 1
+            # A terminal too narrow for the meters beside the header has them here, above the processes.
+            bw = 20 if width >= 100 else 10 if width >= 60 else 0
+            panel = [] if side else [m for _, m in shed(sys_meters(sysinfo, bw), room)]
+            if side or panel:
+                panel += sys_procs(sysinfo, room - len(panel), sort, get(st, "repo", ""), ags)
             body += [[]] + panel if panel else []
     out = [rowfit(r, width) for r in body[:avail]]
     out += [[]] * (avail - len(out))
