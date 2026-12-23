@@ -180,9 +180,10 @@ G = 1 << 30
 
 
 def sysinfo(**kw):
-    node = {"pid": 40309, "cpu": 182.0, "rss": int(1.2 * G), "cmd": "node tsc -p tsconfig.json", "cwd": "/r/app-a1/sites"}
-    dockerd = {"pid": 1203, "cpu": 9.0, "rss": int(2.1 * G), "cmd": "dockerd", "cwd": None}
-    s = {"cpu": {"pct": 37.4, "cores": [10.0, 95.0, 0.0, 50.0], "load": [1.5, 2.3, 3.0]},
+    node = {"pid": 40309, "cpu": 182.0, "rss": int(1.2 * G), "name": "node", "cwd": "/r/app-a1/sites"}
+    dockerd = {"pid": 1203, "cpu": 9.0, "rss": int(2.1 * G), "name": "dockerd", "cwd": None}
+    s = {"cpu": {"pct": 37.4, "cores": [10.0, 95.0, 0.0, 50.0], "load": [1.5, 2.3, 3.0],
+                 "temp": 45.875, "parts": [37.5, 34.0], "part": "ccd"},
          "mem": {"total": 125 * G, "used": 13 * G, "avail": 112 * G, "swap_total": 8 * G, "swap_used": 0},
          "disk": {"path": "/work", "total": 1800 * G, "used": 31 * G},
          "net": {"rx": 1.5 * (1 << 20), "tx": 300.0 * 1024},
@@ -196,24 +197,70 @@ def agent_rows(rows):
     return [r for r in rows if r and "@" in r[0][1]]
 
 
-class SystemPanelTests(unittest.TestCase):
-    def test_panel_shows_the_host_below_the_agents(self):
-        rows = ui.render(snap(4), 120, 40, "a0", NOW, sysinfo=sysinfo())
-        out = text(rows)
-        for s in ("cpu", "37%", "load 1.5 2.3 3.0", "4 cores", "▁█▁▅",
-                  "mem", "13.0/125G", "avail 112G", "swap 0/8.0G",
-                  "gpu", "3%", "amd", "vram 17.0/32.0G", "25°C",
-                  "disk", "31.0G/1.8T", "/work", "net ↓1.5M/s ↑300K/s",
-                  "pid", "40309", "182", "1.2G", "node tsc -p tsconfig.json", "1203", "2.1G", "dockerd"):
-            self.assertIn(s, out)
-        lines = out.splitlines()
-        last_agent = max(i for i, r in enumerate(rows) if r and "@" in r[0][1])
-        self.assertGreater(next(i for i, x in enumerate(lines) if x.startswith("cpu")), last_agent)
+def line_of(rows, s):
+    """The index of the first row that shows `s`."""
+    return next(i for i, r in enumerate(rows) if s in "".join(t for t, _ in r))
 
-    def test_a_process_is_named_after_the_agent_whose_worktree_it_runs_in(self):
-        out = text(ui.render(snap(4), 120, 40, "a0", NOW, sysinfo=sysinfo())).splitlines()
-        self.assertRegex(next(x for x in out if "40309" in x), r"\bagent1\b")
-        self.assertRegex(next(x for x in out if "dockerd" in x), r" - +dockerd")
+
+METERS = ("cpu  ", "thr  ", "mem  ", "gpu  ", "disk ")
+
+
+class SystemPanelTests(unittest.TestCase):
+    def test_a_wide_terminal_has_the_meters_beside_the_header_and_the_processes_at_the_bottom(self):
+        rows = ui.render(snap(4), 200, 40, "a0", NOW, sysinfo=sysinfo())
+        plain = ui.render(snap(4), 200, 40, "a0", NOW)
+        out = text(rows)
+        for s in ("37%", "load 1.5 2.3 3.0", "4 cores", "46°C", "ccd 38° 34°", "thr  ▁█▁▅",
+                  "13.0/125G", "avail 112G", "swap 0/8.0G", "3%", "amd", "vram 17.0/32.0G", "25°C",
+                  "31.0G/1.8T", "/work", "net ↓1.5M/s ↑300K/s",
+                  "pid", "40309", "182", "1.2G", "node", "1203", "2.1G", "dockerd"):
+            self.assertIn(s, out)
+        agents = [i for i, r in enumerate(rows) if r and "@" in r[0][1]]
+        at = [line_of(rows, m) for m in METERS]
+        self.assertEqual(at, sorted(at))
+        self.assertEqual(len(set(at)), len(METERS))
+        for i in at:
+            self.assertLess(i, agents[0] - 1)                                 # above the table and its heading
+            self.assertTrue(text([rows[i]]).startswith(text([plain[i]])))     # the header row keeps its own text
+        self.assertEqual(len({text([rows[i]]).index(m) for i, m in zip(at, METERS)}), 1)   # in one column
+        self.assertGreater(line_of(rows, "40309"), agents[-1])
+
+    def test_a_narrow_terminal_has_the_meters_under_the_agents(self):
+        rows = ui.render(snap(4), 120, 40, "a0", NOW, sysinfo=sysinfo())
+        plain = ui.render(snap(4), 120, 40, "a0", NOW)
+        last = max(i for i, r in enumerate(rows) if r and "@" in r[0][1])
+        at = [line_of(rows, m) for m in METERS]
+        self.assertEqual(at, list(range(at[0], at[0] + len(METERS))))
+        self.assertGreater(at[0], last)
+        self.assertGreater(line_of(rows, "40309"), at[-1])
+        self.assertEqual(rows[:last + 1], plain[:last + 1])
+
+    def test_a_wide_terminal_with_no_spare_rows_still_shows_the_meters(self):
+        rows = ui.render(snap(24), 200, 24, "a3", NOW, sysinfo=sysinfo())
+        out = text(rows)
+        self.assertIn("load 1.5", out)
+        self.assertIn("avail 112G", out)
+        self.assertNotIn("40309", out)
+        self.assertEqual(agent_rows(rows), agent_rows(ui.render(snap(24), 200, 24, "a3", NOW)))
+
+    def test_a_long_alert_keeps_its_whole_row(self):
+        st = snap(4, alert={"name": "coder1", "text": "auth " * 60, "action": "fix the key"})
+        rows = ui.render(st, 200, 40, "a0", NOW, sysinfo=sysinfo())
+        self.assertEqual(rows[1], ui.render(st, 200, 40, "a0", NOW)[1])
+        self.assertLess(line_of(rows, "avail 112G"), line_of(rows, "agent0"))
+
+    def test_too_few_header_rows_drop_the_thread_strip_first(self):
+        st = snap(4)
+        del st["batch"], st["tokens"]
+        out = text(ui.render(st, 200, 40, "a0", NOW, sysinfo=sysinfo()))
+        self.assertNotIn("thr  ", out)
+        for s in ("load 1.5", "avail 112G", "vram 17.0/32.0G", "/work"):
+            self.assertIn(s, out)
+
+    def test_a_process_shows_its_name_and_the_agent_whose_worktree_it_runs_in(self):
+        out = text(ui.render(snap(4), 200, 40, "a0", NOW, sysinfo=sysinfo())).splitlines()
+        self.assertRegex(next(x for x in out if "40309" in x), r"\bagent1 +node$")
+        self.assertRegex(next(x for x in out if "1203" in x), r" - +dockerd$")
         ags = [{"id": "tester", "name": "lead"}, {"id": "plat_a", "name": "plat_a"}, {"id": "plat", "name": "plat"}]
         for cwd, who in (("/r/app", "lead"), ("/r/app/sites/x", "lead"), ("/r/app-plat_a", "plat_a"),
                          ("/r/app-plat_a/sites", "plat_a"), ("/r/app-plat", "plat"), ("/r/app-plat_b", "-"),
@@ -221,10 +268,11 @@ class SystemPanelTests(unittest.TestCase):
             self.assertEqual(ui.agent_of(cwd, "/r/app", ags), who, cwd)
 
     def test_memory_order(self):
-        out = text(ui.render(snap(4), 120, 40, "a0", NOW, sysinfo=sysinfo(), sort="mem"))
-        self.assertLess(out.index("dockerd"), out.index("node tsc"))
-        out = text(ui.render(snap(4), 120, 40, "a0", NOW, sysinfo=sysinfo()))
-        self.assertLess(out.index("node tsc"), out.index("dockerd"))
+        for w in (200, 120):
+            rows = ui.render(snap(4), w, 40, "a0", NOW, sysinfo=sysinfo(), sort="mem")
+            self.assertLess(line_of(rows, "1203"), line_of(rows, "40309"))
+            rows = ui.render(snap(4), w, 40, "a0", NOW, sysinfo=sysinfo())
+            self.assertLess(line_of(rows, "40309"), line_of(rows, "1203"))
 
     def test_agents_never_lose_rows_to_the_panel(self):
         for n in (4, 24):
@@ -247,21 +295,24 @@ class SystemPanelTests(unittest.TestCase):
         self.assertNotIn("pid", short)
 
     def test_no_panel_before_the_first_rates(self):
-        plain = ui.render(snap(4), 120, 40, "a0", NOW)
         first = sysinfo(cpu={"pct": None, "cores": [], "load": [1.5, 2.3, 3.0]})
-        for si in (None, first):
-            self.assertEqual(ui.render(snap(4), 120, 40, "a0", NOW, sysinfo=si), plain)
+        for w in (200, 120):
+            plain = ui.render(snap(4), w, 40, "a0", NOW)
+            for si in (None, first):
+                self.assertEqual(ui.render(snap(4), w, 40, "a0", NOW, sysinfo=si), plain)
 
     def test_untrusted_and_broken_samples_stay_in_bounds(self):
         evil = sysinfo()
         for p in evil["procs"]["cpu"]:
-            p.update(cmd=EVIL, cwd=EVIL)
+            p.update(name=EVIL, cwd=EVIL)
         evil["gpus"][0].update(name=EVIL, kind=EVIL)
         evil["disk"]["path"] = EVIL
-        odd = [evil, {}, {"cpu": "x"}, {"cpu": {"pct": 50}}, {"cpu": {"pct": 1e9, "cores": ["x", None, -5, 1e9], "load": "no"}},
+        evil["cpu"]["part"] = EVIL
+        odd = [evil, {}, {"cpu": "x"}, {"cpu": {"pct": 50}},
+               {"cpu": {"pct": 1e9, "cores": ["x", None, -5, 1e9], "load": "no", "temp": "hot", "parts": [None, "x", 1e9], "part": 5}},
                sysinfo(mem=None, disk=None, net=None, gpus=None, procs=None),
                sysinfo(mem={"total": "x"}, disk={"total": 0, "used": 5}, net={"rx": None}, gpus=[None, 3, {}],
-                       procs={"cpu": [None, {}, {"pid": "x", "cpu": "y", "rss": None, "cmd": None}], "mem": 5})]
+                       procs={"cpu": [None, {}, {"pid": "x", "cpu": "y", "rss": None, "name": None}], "mem": 5})]
         for si in odd:
             for w in (200, 80, 50, 20):
                 for h in (50, 24, 8):

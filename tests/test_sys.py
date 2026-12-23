@@ -48,11 +48,11 @@ class Host:
         self.put("proc/meminfo", "MemTotal: %d kB\nMemFree: 1 kB\nMemAvailable: %d kB\nSwapTotal: %d kB\n"
                                  "SwapFree: %d kB\n" % (total, avail, swap_total, swap_free))
 
-    def proc(self, pid, ticks, pages, cmd, cwd=None, started=1, comm=None):
+    def proc(self, pid, ticks, pages, cmd, cwd=None, started=1, comm=None, raw=None):
         comm = comm or os.path.basename(cmd.split(" ")[0])
         rest = ["S"] + ["0"] * 10 + [str(int(ticks)), "0"] + ["0"] * 6 + [str(started), "0", str(pages)] + ["0"] * 20
         self.put("proc/%d/stat" % pid, "%d (%s) %s\n" % (pid, comm, " ".join(rest)))
-        self.put("proc/%d/cmdline" % pid, cmd.replace(" ", "\0") + "\0" if cmd else "")
+        self.put("proc/%d/cmdline" % pid, raw if raw is not None else cmd.replace(" ", "\0") + "\0" if cmd else "")
         link = self.path("proc/%d/cwd" % pid)
         if os.path.islink(link):
             os.unlink(link)
@@ -98,6 +98,36 @@ class CpuAndMemory(unittest.TestCase):
         h.put("proc/stat", "cpu  0 0 0 50 50 0 0 0 0 0\ncpu0 0 0 0 50 50 0 0 0 0 0\n")
         self.assertEqual(h.after(s)["cpu"]["pct"], 0.0)
 
+    def test_amd_reports_the_package_and_each_chiplet(self):
+        h = Host(self)
+        chip = "sys/class/hwmon/hwmon4/"
+        h.put(chip + "name", "k10temp\n")
+        for n, label, milli in ((1, "Tctl", 45875), (3, "Tccd1", 37500), (4, "Tccd2", 34000)):
+            h.put(chip + "temp%d_label" % n, label + "\n")
+            h.put(chip + "temp%d_input" % n, "%d\n" % milli)
+        h.put("sys/class/hwmon/hwmon0/name", "nvme\n")
+        h.put("sys/class/hwmon/hwmon0/temp1_label", "Composite\n")
+        h.put("sys/class/hwmon/hwmon0/temp1_input", "99000\n")
+        cpu = h.sampler().sample()["cpu"]
+        self.assertEqual((cpu["temp"], cpu["parts"], cpu["part"]), (45.875, [37.5, 34.0], "ccd"))
+        h.put(chip + "temp2_label", "Tdie\n")       # where the chip has both, Tctl carries an offset
+        h.put(chip + "temp2_input", "40000\n")
+        self.assertEqual(h.sampler().sample()["cpu"]["temp"], 40.0)
+
+    def test_intel_reports_the_package_and_each_core_in_order(self):
+        h = Host(self)
+        chip = "sys/class/hwmon/hwmon1/"
+        h.put(chip + "name", "coretemp\n")
+        for n, label, milli in ((1, "Package id 0", 62000), (12, "Core 10", 61000), (3, "Core 2", 55000), (2, "Core 0", 48000)):
+            h.put(chip + "temp%d_label" % n, label + "\n")
+            h.put(chip + "temp%d_input" % n, "%d\n" % milli)
+        cpu = h.sampler().sample()["cpu"]
+        self.assertEqual((cpu["temp"], cpu["parts"], cpu["part"]), (62.0, [48.0, 55.0, 61.0], "core"))
+
+    def test_a_host_without_a_cpu_sensor_has_no_temperature(self):
+        cpu = Host(self).sampler().sample()["cpu"]
+        self.assertEqual((cpu["temp"], cpu["parts"], cpu["part"]), (None, [], ""))
+
     def test_memory_used_is_total_minus_available(self):
         h = Host(self)
         h.mem(8_000_000, 6_000_000, 1_000_000, 750_000)
@@ -123,7 +153,7 @@ class Processes(unittest.TestCase):
         h.proc(11, TICK // 5, 5000, "postgres")
         got = h.after(s)["procs"]
         top = got["cpu"][0]
-        self.assertEqual((top["pid"], top["rss"], top["cmd"], top["cwd"]), (10, 100 * PAGE, "node build.js", "/r/app-plat_a/sites"))
+        self.assertEqual((top["pid"], top["rss"], top["name"], top["cwd"]), (10, 100 * PAGE, "node", "/r/app-plat_a/sites"))
         self.assertAlmostEqual(top["cpu"], 150.0)
         self.assertEqual([p["pid"] for p in got["cpu"]], [10, 11, 12])
         self.assertAlmostEqual(got["cpu"][1]["cpu"], 10.0)
@@ -143,8 +173,18 @@ class Processes(unittest.TestCase):
         h.proc(2, 0, 0, "", comm="kworker/0:1-events")
         h.proc(3, 0, 7, "", comm="tmux: server (1) x")
         got = {p["pid"]: p for p in h.sampler().sample()["procs"]["mem"]}
-        self.assertEqual(got[2]["cmd"], "[kworker/0:1-events]")
-        self.assertEqual((got[3]["cmd"], got[3]["rss"]), ("[tmux: server (1) x]", 7 * PAGE))
+        self.assertEqual(got[2]["name"], "[kworker/0:1-events]")
+        self.assertEqual((got[3]["name"], got[3]["rss"]), ("[tmux: server (1) x]", 7 * PAGE))
+
+    def test_a_process_is_named_by_its_program_not_its_arguments(self):
+        h = Host(self)
+        h.proc(1, 0, 1, "/usr/lib/systemd/systemd --user")
+        h.proc(2, 0, 1, "omp --goal x")
+        h.proc(3, 0, 1, "x", raw="postgres: checkpointer \0")              # a title the program wrote itself
+        h.proc(4, 0, 1, "x", raw="/opt/My App/bin/app\0--flag=/a/b\0")
+        h.proc(5, 0, 1, "x", raw="node\0/work/site/node_modules/.bin/astro\0build\0")
+        got = {p["pid"]: p["name"] for p in h.sampler().sample()["procs"]["mem"]}
+        self.assertEqual(got, {1: "systemd", 2: "omp", 3: "postgres", 4: "app", 5: "node"})
 
     def test_a_new_process_counts_only_its_own_time(self):
         h = Host(self)

@@ -25,6 +25,9 @@ VENDOR = {"0x1002": "amd", "0x10de": "nvidia", "0x8086": "intel"}
 IDLE_MS = ("gt/gt*/rc6_residency_ms", "power/rc6_residency_ms", "device/tile*/gt*/gtidle/idle_residency_ms")
 NVIDIA_QUERY = ("--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
                 "--format=csv,noheader,nounits")
+CPU_CHIPS = ("k10temp", "zenpower", "coretemp")
+# A sensor label's prefix and what it measures: AMD reports each chiplet (CCD), Intel each core.
+CPU_PARTS = (("Tccd", "ccd"), ("Core ", "core"))
 
 
 def read(path, limit=1 << 16):
@@ -79,6 +82,7 @@ class Sampler:
         self.smi = shutil.which("nvidia-smi") if nvidia_smi is None else nvidia_smi
         self.mount = mount_of(repo) if repo else None
         self.cards = self.find_cards()
+        self.temp, self.temp_parts, self.temp_part = self.find_cpu_temps()
         self.at = None                                   # when the previous sample was taken
         self.cpu0, self.procs0, self.net0 = {}, {}, None
         self.nv, self.nv_run, self.nv_at = [], None, None
@@ -123,10 +127,33 @@ class Sampler:
             load = [float(x) for x in read(os.path.join(self.proc, "loadavg"), 64).split()[:3]]
         except ValueError:
             load = []
-        if dt <= 0 or "cpu" not in cur:
-            return {"pct": None, "cores": [], "load": load}
-        cores = sorted((k for k in cur if k[3:].isdigit()), key=lambda k: int(k[3:]))
-        return {"pct": pct("cpu"), "cores": [pct(k) for k in cores], "load": load}
+        milli = [num(p) for p in self.temp_parts]
+        out = {"pct": None, "cores": [], "load": load, "temp": num(self.temp) if self.temp else None,
+               "parts": [m / 1000.0 for m in milli if m is not None], "part": self.temp_part}
+        if out["temp"] is not None:
+            out["temp"] /= 1000.0
+        if dt > 0 and "cpu" in cur:
+            cores = sorted((k for k in cur if k[3:].isdigit()), key=lambda k: int(k[3:]))
+            out.update(pct=pct("cpu"), cores=[pct(k) for k in cores])
+        return out
+
+    def find_cpu_temps(self):
+        """(the file with the package's temperature, the files for its parts, what a part is)."""
+        for chip in sorted(glob.glob(os.path.join(self.sys, "class/hwmon/hwmon*"))):
+            if read(os.path.join(chip, "name"), 32).strip() not in CPU_CHIPS:
+                continue
+            labels = {read(f, 64).strip(): f[:-len("label")] + "input" for f in glob.glob(os.path.join(chip, "temp*_label"))}
+            # Tctl can carry an offset for fan control; Tdie, where the chip has it, is the real figure.
+            whole = labels.get("Tdie") or labels.get("Tctl") or next(
+                (labels[k] for k in sorted(labels) if k.startswith("Package id")), None)
+            for prefix, part in CPU_PARTS:
+                parts = sorted((int(k[len(prefix):]), f) for k, f in labels.items()
+                               if k.startswith(prefix) and k[len(prefix):].isdigit())
+                if parts:
+                    return whole, [f for _, f in parts], part
+            if whole:
+                return whole, [], ""
+        return None, [], ""
 
     def mem(self):
         v = {}
@@ -203,18 +230,19 @@ class Sampler:
 
         def detail(p):
             if p[0] not in full:
-                full[p[0]] = {"pid": p[0], "cpu": p[1], "rss": p[2], "cmd": self.cmd(p[0], p[3]), "cwd": self.cwd(p[0])}
+                full[p[0]] = {"pid": p[0], "cpu": p[1], "rss": p[2], "name": self.name(p[0], p[3]), "cwd": self.cwd(p[0])}
             return full[p[0]]
         return {"cpu": [detail(p) for p in sorted(rows, key=lambda p: (-(p[1] or 0), p[0]))[:TOP]],
                 "mem": [detail(p) for p in sorted(rows, key=lambda p: (-p[2], p[0]))[:TOP]]}
 
-    def cmd(self, pid, comm):
-        args = [a for a in read(os.path.join(self.proc, str(pid), "cmdline"), 512).split("\0") if a]
-        if not args:
+    def name(self, pid, comm):
+        """The program a process runs: the file it was started as, without its arguments."""
+        arg0 = read(os.path.join(self.proc, str(pid), "cmdline"), 256).split("\0")[0]
+        if not arg0:
             return "[%s]" % comm.decode("utf-8", "replace")     # a kernel thread
-        head, sep, tail = args[0].partition(" ")
-        args[0] = (os.path.basename(head) or head) + sep + tail
-        return " ".join(args)
+        if arg0.startswith("/"):
+            return os.path.basename(arg0) or arg0
+        return arg0.split(" ")[0].rstrip(":") or arg0           # "postgres: checkpointer" is a title, not a path
 
     def cwd(self, pid):
         try:
