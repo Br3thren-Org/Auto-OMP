@@ -3,6 +3,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import re
 import select
 import signal
 import struct
@@ -183,7 +184,7 @@ def sysinfo(**kw):
     node = {"pid": 40309, "cpu": 182.0, "rss": int(1.2 * G), "name": "node", "cwd": "/r/app-a1/sites"}
     dockerd = {"pid": 1203, "cpu": 9.0, "rss": int(2.1 * G), "name": "dockerd", "cwd": None}
     s = {"cpu": {"pct": 37.4, "cores": [10.0, 95.0, 0.0, 50.0], "load": [1.5, 2.3, 3.0],
-                 "temp": 45.875, "parts": [37.5, 34.0], "part": "ccd"},
+                 "temp": 45.875, "parts": [37.5, 34.0], "part": "ccd", "thread_temps": []},
          "mem": {"total": 125 * G, "used": 13 * G, "avail": 112 * G, "swap_total": 8 * G, "swap_used": 0},
          "disk": {"path": "/work", "total": 1800 * G, "used": 31 * G},
          "net": {"rx": 1.5 * (1 << 20), "tx": 300.0 * 1024},
@@ -206,24 +207,54 @@ METERS = ("cpu  ", "thr  ", "mem  ", "gpu  ", "disk ")
 
 
 class SystemPanelTests(unittest.TestCase):
-    def test_a_wide_terminal_has_the_meters_beside_the_header_and_the_processes_at_the_bottom(self):
+    def test_a_wide_terminal_has_the_processes_bottom_left_and_the_meters_to_their_right(self):
         rows = ui.render(snap(4), 200, 40, "a0", NOW, sysinfo=sysinfo())
         plain = ui.render(snap(4), 200, 40, "a0", NOW)
         out = text(rows)
-        for s in ("37%", "load 1.5 2.3 3.0", "4 cores", "46°C", "ccd 38° 34°", "thr  ▁█▁▅",
+        for s in ("37%", "load 1.5 2.3 3.0", "4 cores", "46°C", "ccd 38° 34°",
                   "13.0/125G", "avail 112G", "swap 0/8.0G", "3%", "amd", "vram 17.0/32.0G", "25°C",
                   "31.0G/1.8T", "/work", "net ↓1.5M/s ↑300K/s",
                   "pid", "40309", "182", "1.2G", "node", "1203", "2.1G", "dockerd"):
             self.assertIn(s, out)
-        agents = [i for i, r in enumerate(rows) if r and "@" in r[0][1]]
-        at = [line_of(rows, m) for m in METERS]
-        self.assertEqual(at, sorted(at))
-        self.assertEqual(len(set(at)), len(METERS))
-        for i in at:
-            self.assertLess(i, agents[0] - 1)                                 # above the table and its heading
-            self.assertTrue(text([rows[i]]).startswith(text([plain[i]])))     # the header row keeps its own text
-        self.assertEqual(len({text([rows[i]]).index(m) for i, m in zip(at, METERS)}), 1)   # in one column
-        self.assertGreater(line_of(rows, "40309"), agents[-1])
+        last = max(i for i, r in enumerate(rows) if r and "@" in r[0][1])
+        self.assertEqual(rows[:last + 1], plain[:last + 1])                    # nothing above the panel moves
+        top = line_of(rows, "pid")
+        self.assertGreater(top, last)
+        self.assertEqual(line_of(rows, "40309"), top + 1)
+        at = [line_of(rows, s) for s in ("load 1.5", "avail 112G", "vram 17.0", "/work")]
+        self.assertEqual(at, list(range(top, top + 4)))                        # beside the list, from its first row
+        cols = {text([rows[i]]).index(m) for i, m in zip(at, ("cpu  ", "mem  ", "gpu  ", "disk "))}
+        self.assertEqual(len(cols), 1)                                         # in one column
+        self.assertGreater(cols.pop(), text([rows[top]]).index("name") + 4)    # to the right of the process columns
+
+    def test_each_thread_has_a_cell_with_its_load_under_the_meters(self):
+        rows = ui.render(snap(4), 200, 40, "a0", NOW, sysinfo=sysinfo())
+        disk = line_of(rows, "/work")
+        cells = [text([r]) for r in rows[disk + 1:disk + 5]]
+        for i, pct in enumerate(("10%", "95%", "0%", "50%")):
+            self.assertRegex(cells[i], r"\b%d [█░]+ +%s" % (i, pct))
+        self.assertNotIn("thr  ", text(rows))
+        many = sysinfo()
+        many["cpu"]["cores"] = [float(i % 100) for i in range(32)]
+        rows = ui.render(snap(4), 200, 40, "a0", NOW, sysinfo=many)
+        grid = [text([r]) for r in rows if re.search(r"\b0 [█░]+ +0%", text([r]))]
+        self.assertEqual(len(grid), 1)
+        self.assertRegex(grid[0], r"\b0 [█░]+ +0% .*\b8 [█░]+ +8% .*\b16 [█░]+ +16% .*\b24 [█░]+ +24%")   # threads run down each column
+
+    def test_a_thread_cell_shows_its_core_temperature_where_the_host_reports_one(self):
+        si = sysinfo()
+        si["cpu"]["thread_temps"] = [48.0, 61.4, None, 48.0]
+        out = [text([r]) for r in ui.render(snap(4), 200, 40, "a0", NOW, sysinfo=si)]
+        self.assertTrue(any(re.search(r"\b0 [█░]+ +10% 48°", x) for x in out))
+        self.assertTrue(any(re.search(r"\b1 [█░]+ +95% 61°", x) for x in out))
+        self.assertFalse(next(x for x in out if re.search(r"\b2 [█░]+ +0%", x)).rstrip().endswith("°"))
+
+    def test_more_threads_than_fit_as_cells_become_one_strip(self):
+        many = sysinfo()
+        many["cpu"]["cores"] = [50.0] * 512
+        out = text(ui.render(snap(4), 200, 40, "a0", NOW, sysinfo=many))
+        self.assertIn("thr  ▅▅▅▅", out)
+        self.assertIn("512 cores", out)
 
     def test_a_narrow_terminal_has_the_meters_under_the_agents(self):
         rows = ui.render(snap(4), 120, 40, "a0", NOW, sysinfo=sysinfo())
@@ -235,32 +266,14 @@ class SystemPanelTests(unittest.TestCase):
         self.assertGreater(line_of(rows, "40309"), at[-1])
         self.assertEqual(rows[:last + 1], plain[:last + 1])
 
-    def test_a_wide_terminal_with_no_spare_rows_still_shows_the_meters(self):
-        rows = ui.render(snap(24), 200, 24, "a3", NOW, sysinfo=sysinfo())
-        out = text(rows)
-        self.assertIn("load 1.5", out)
-        self.assertIn("avail 112G", out)
-        self.assertNotIn("40309", out)
-        self.assertEqual(agent_rows(rows), agent_rows(ui.render(snap(24), 200, 24, "a3", NOW)))
-
-    def test_a_long_alert_keeps_its_whole_row(self):
-        st = snap(4, alert={"name": "coder1", "text": "auth " * 60, "action": "fix the key"})
-        rows = ui.render(st, 200, 40, "a0", NOW, sysinfo=sysinfo())
-        self.assertEqual(rows[1], ui.render(st, 200, 40, "a0", NOW)[1])
-        self.assertLess(line_of(rows, "avail 112G"), line_of(rows, "agent0"))
-
-    def test_too_few_header_rows_drop_the_thread_strip_first(self):
-        st = snap(4)
-        del st["batch"], st["tokens"]
-        out = text(ui.render(st, 200, 40, "a0", NOW, sysinfo=sysinfo()))
-        self.assertNotIn("thr  ", out)
-        for s in ("load 1.5", "avail 112G", "vram 17.0/32.0G", "/work"):
-            self.assertIn(s, out)
+    def test_a_wide_terminal_with_no_spare_rows_has_no_panel(self):
+        self.assertEqual(ui.render(snap(24), 200, 24, "a3", NOW, sysinfo=sysinfo()),
+                         ui.render(snap(24), 200, 24, "a3", NOW))
 
     def test_a_process_shows_its_name_and_the_agent_whose_worktree_it_runs_in(self):
         out = text(ui.render(snap(4), 200, 40, "a0", NOW, sysinfo=sysinfo())).splitlines()
-        self.assertRegex(next(x for x in out if "40309" in x), r"\bagent1 +node$")
-        self.assertRegex(next(x for x in out if "1203" in x), r" - +dockerd$")
+        self.assertRegex(next(x for x in out if "40309" in x), r"\bagent1 +node\b")
+        self.assertRegex(next(x for x in out if "1203" in x), r" - +dockerd\b")
         ags = [{"id": "tester", "name": "lead"}, {"id": "plat_a", "name": "plat_a"}, {"id": "plat", "name": "plat"}]
         for cwd, who in (("/r/app", "lead"), ("/r/app/sites/x", "lead"), ("/r/app-plat_a", "plat_a"),
                          ("/r/app-plat_a/sites", "plat_a"), ("/r/app-plat", "plat"), ("/r/app-plat_b", "-"),
@@ -309,7 +322,9 @@ class SystemPanelTests(unittest.TestCase):
         evil["disk"]["path"] = EVIL
         evil["cpu"]["part"] = EVIL
         odd = [evil, {}, {"cpu": "x"}, {"cpu": {"pct": 50}},
-               {"cpu": {"pct": 1e9, "cores": ["x", None, -5, 1e9], "load": "no", "temp": "hot", "parts": [None, "x", 1e9], "part": 5}},
+               {"cpu": {"pct": 1e9, "cores": ["x", None, -5, 1e9], "load": "no", "temp": "hot", "parts": [None, "x", 1e9], "part": 5,
+                        "thread_temps": ["x", 1e9, None]}},
+               sysinfo(cpu={"pct": 5, "cores": [1.0] * 700, "load": [], "thread_temps": "no"}),
                sysinfo(mem=None, disk=None, net=None, gpus=None, procs=None),
                sysinfo(mem={"total": "x"}, disk={"total": 0, "used": 5}, net={"rx": None}, gpus=[None, 3, {}],
                        procs={"cpu": [None, {}, {"pid": "x", "cpu": "y", "rss": None, "name": None}], "mem": 5})]

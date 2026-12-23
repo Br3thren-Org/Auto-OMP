@@ -128,6 +128,50 @@ class CpuAndMemory(unittest.TestCase):
         cpu = Host(self).sampler().sample()["cpu"]
         self.assertEqual((cpu["temp"], cpu["parts"], cpu["part"]), (None, [], ""))
 
+    def threads(self, h, cores, package=lambda cpu: 0):
+        """Four logical CPUs whose core ids are `cores`, then the second sample's CPU figures."""
+        for cpu, core in enumerate(cores):
+            h.put("sys/devices/system/cpu/cpu%d/topology/core_id" % cpu, "%d\n" % core)
+            h.put("sys/devices/system/cpu/cpu%d/topology/physical_package_id" % cpu, "%d\n" % package(cpu))
+        h.cpu(*[(0, 0)] * len(cores))
+        s = h.sampler()
+        self.assertEqual(s.sample()["cpu"]["thread_temps"], [])
+        h.cpu(*[(1, 1)] * len(cores))
+        return h.after(s)["cpu"]
+
+    def coretemp(self, h):
+        chip = "sys/class/hwmon/hwmon1/"
+        h.put(chip + "name", "coretemp\n")
+        for n, label, milli in ((1, "Package id 0", 62000), (2, "Core 0", 48000), (3, "Core 4", 61000)):
+            h.put(chip + "temp%d_label" % n, label + "\n")
+            h.put(chip + "temp%d_input" % n, "%d\n" % milli)
+
+    def test_intel_gives_each_thread_the_temperature_of_its_core(self):
+        h = Host(self)
+        self.coretemp(h)
+        self.assertEqual(self.threads(h, (0, 4, 0, 4))["thread_temps"], [48.0, 61.0, 48.0, 61.0])
+        h = Host(self)
+        self.coretemp(h)
+        self.assertEqual(self.threads(h, (0, 4, 0, 9))["thread_temps"], [48.0, 61.0, 48.0, None])   # core 9 has no sensor
+
+    def test_threads_have_no_temperature_without_a_sensor_for_each_core(self):
+        h = Host(self)       # AMD: a sensor for each chiplet, none for a core
+        h.put("sys/class/hwmon/hwmon4/name", "k10temp\n")
+        for n, label in ((1, "Tctl"), (3, "Tccd1")):
+            h.put("sys/class/hwmon/hwmon4/temp%d_label" % n, label + "\n")
+            h.put("sys/class/hwmon/hwmon4/temp%d_input" % n, "40000\n")
+        self.assertEqual(self.threads(h, (0, 1, 0, 1))["thread_temps"], [])
+        h = Host(self)       # two packages: the first chip's cores cannot be told from the second's
+        self.coretemp(h)
+        self.assertEqual(self.threads(h, (0, 4, 0, 4), package=lambda cpu: cpu % 2)["thread_temps"], [])
+        h = Host(self)       # no topology to map with
+        self.coretemp(h)
+        h.cpu((0, 0), (0, 0))
+        s = h.sampler()
+        s.sample()
+        h.cpu((1, 1), (1, 1))
+        self.assertEqual(h.after(s)["cpu"]["thread_temps"], [])
+
     def test_memory_used_is_total_minus_available(self):
         h = Host(self)
         h.mem(8_000_000, 6_000_000, 1_000_000, 750_000)
