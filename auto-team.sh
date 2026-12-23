@@ -310,7 +310,11 @@ whoami_team() {  # sets ME, MY_KIND, MY_LANES, AREA_CAP for the calling agent
 }
 is_integ() { [[ $MY_KIND == integrator ]] && echo 1 || echo 0; }
 locked() { local t; t="$(team_dir)"; mkdir -p "$t"; flock "$t/.lock" "$@"; }
-valid_item() { [[ $1 =~ ^[A-Za-z0-9._-]+$ ]] || die "bad item id: $1"; }
+# An id names a claim directory and the branch team/<id>, so it never starts with '-' or '.':
+# "claim --help" is a mistyped command, not an item.
+valid_item() {
+  [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad item id: $1 (an id looks like c1-012: 'todo' lists them, 'help' lists the commands)"
+}
 # The newest cycle backlog on main, as a git object name (empty if there is none).
 backlog_ref() {
   local b; b="$(git ls-tree -d --name-only main docs/goals/ 2>/dev/null | grep '/cycle-[0-9]*$' | sort -V | tail -1)" || true
