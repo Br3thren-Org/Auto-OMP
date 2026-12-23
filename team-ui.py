@@ -26,7 +26,8 @@ import unicodedata
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 STALE_S = 15
 SYS_S = 2.0     # seconds between readings of the host's statistics
-SIDE_MIN, SIDE_MAX, SIDE_GAP = 70, 90, 3    # columns the meters need beside the header, use at most, and keep clear
+PROC_W, SIDE_GAP, SIDE_MIN = 52, 3, 76      # the process list's columns, the gap, and the least the meters need beside it
+GRID_ROWS, GRID_GAP = 8, 3                  # rows the thread cells aim to fill, and the gap between their columns
 SPARK = "▁▂▃▄▅▆▇█"
 LABEL = {"wait": "waiting", "blocked": "BLOCKED", "failed": "FAILED"}
 STATE_STYLE = {"build": "ok", "review": "ok", "gate": "ok", "busy": "ok", "advise": "ok",
@@ -390,9 +391,14 @@ def whole(v):
     return "%d" % round(v) if isnum(v) and abs(v) < 1e7 else "?"
 
 
+def level(p):
+    """The style for a share of capacity: it warns from 75% and is bad from 90%."""
+    return "dim" if p is None else "bad" if p >= 90 else "warn" if p >= 75 else "ok"
+
+
 def meter(label, value, p, bw, tail):
     """One "name value bar notes" row of the system panel, with a bar `bw` columns wide."""
-    style = "dim" if p is None else "bad" if p >= 90 else "warn" if p >= 75 else "ok"
+    style = level(p)
     row = [(pad(label, 5), "dim"), (pad(value, 10) + " ", style)]
     if bw:
         n = int(round((p or 0) * bw / 100.0))
@@ -476,26 +482,65 @@ def shed(meters, room):
     return meters[:max(0, room)]
 
 
-def beside(rows, si, width):
-    """The header rows with the system meters to their right, or None when that needs more columns
-    than the terminal has. A row too long to share (a long alert) keeps its whole line."""
-    widths = [sum(dw(t) for t, _ in r) for r in rows]
-    free = [i for i, w in enumerate(widths) if width - w - SIDE_GAP >= SIDE_MIN]
-    if not free:
-        return None
-    # Against the right edge, so it does not move each time a header line grows by a character.
-    room = min(SIDE_MAX, width - SIDE_GAP - max(widths[i] for i in free))
-    meters = sys_meters(si, 20 if room >= 80 else 10)
-    if not meters or len([m for m in meters if m[0] != "thr"]) > len(free):
-        return None
-    out = list(rows)
-    for i, (_, m) in zip(free, shed(meters, len(free))):
-        out[i] = rows[i] + [(" " * (width - room - widths[i]), "")] + rowfit(m, room)
+def thread_grid(cpu, width, rows):
+    """A cell for each CPU thread (its number, a bar, its load and, where the host reports one, its
+    core's temperature), numbered down each column, in at most `rows` rows of `width` columns.
+    Empty when the cells would not fit: the one-row strip serves then."""
+    cores, temps = get(cpu, "cores", []), get(cpu, "thread_temps", [])
+    cores = [pct_of(c) or 0.0 for c in cores] if isinstance(cores, list) else []
+    if not cores or rows < 1:
+        return []
+    temps = temps if isinstance(temps, list) and len(temps) == len(cores) and any(isnum(t) for t in temps) else []
+    cols = -(-len(cores) // rows)
+    rows = -(-len(cores) // cols)
+    iw = len(str(len(cores) - 1))
+    bar = min(20, (width + GRID_GAP) // cols - GRID_GAP - iw - 6 - (4 if temps else 0))
+    if bar < 3:
+        return []
+    out = []
+    for r in range(rows):
+        row = []
+        for i in range(r, len(cores), rows):
+            n = int(round(cores[i] * bar / 100.0))
+            row += [("%*d " % (iw, i), "dim"), ("█" * n, level(cores[i])), ("░" * (bar - n) + " ", "dim"),
+                    ("%3d%%" % round(cores[i]), level(cores[i]))]
+            if temps:
+                row.append((" %2s°" % whole(temps[i]) if isnum(temps[i]) else "    ", "dim"))
+            row.append((" " * GRID_GAP, ""))
+        out.append(row[:-1])
     return out
 
 
-def sys_procs(si, room, sort, repo, ags):
-    """The busiest processes in at most `room` rows, heading included."""
+def sys_panel(si, width, room, sort, repo, ags):
+    """The system panel in at most `room` rows: the busiest processes on the left and, to their right,
+    the meters over a cell for each thread. A terminal too narrow for both has the meters above the
+    processes. Empty before the first rates."""
+    cpu = get(si, "cpu", None)
+    if pct_of(get(cpu, "pct", None)) is None:
+        return []
+    side = width - PROC_W - SIDE_GAP
+    procs = sys_procs(si, room, sort, repo, ags, PROC_W)
+    if side < SIDE_MIN or not procs:
+        stack = [m for _, m in shed(sys_meters(si, 20 if width >= 100 else 10 if width >= 60 else 0), room)]
+        return stack + sys_procs(si, room - len(stack), sort, repo, ags)
+    meters = sys_meters(si, 20 if side >= 84 else 10)
+    bars = [m for m in meters if m[0] != "thr"]
+    # As tall as the process list, or tall enough for the thread cells to have GRID_ROWS rows.
+    height = min(room, max(len(procs), len(bars) + GRID_ROWS))
+    grid = thread_grid(cpu, side, height - len(bars))
+    right = [m for _, m in shed(bars if grid else meters, height)] + grid
+    out = []
+    for i in range(max(len(procs), len(right))):
+        row = list(procs[i]) if i < len(procs) else []
+        if i < len(right):
+            row += [(" " * (PROC_W + SIDE_GAP - sum(dw(t) for t, _ in row)), "")] + rowfit(right[i], side)
+        out.append(row)
+    return out
+
+
+def sys_procs(si, room, sort, repo, ags, width=0):
+    """The busiest processes in at most `room` rows, heading included. With a `width`, names are cut to
+    keep every row inside it."""
     key = "mem" if sort == "mem" else "cpu"
     procs = get(get(si, "procs", None), key, [])
     procs = [x for x in procs if isinstance(x, dict)][:max(0, room - 1)] if isinstance(procs, list) else []
@@ -508,7 +553,7 @@ def sys_procs(si, room, sort, repo, ags):
     for x, w in zip(procs, who):
         rows.append([("%7s %5s %6s  " % (clean(x.get("pid"))[:7], whole(x.get("cpu")), hbytes(x.get("rss"))), ""),
                      (pad(fit(w, aw), aw) + " ", "dim" if w == "-" else "hi"), (clean(x.get("name")), "")])
-    return rows
+    return [rowfit(r, width) for r in rows] if width else rows
 
 
 def footer_row(a, width, mode):
@@ -586,8 +631,6 @@ def render(state, width, height, sel, now, message="", mode="list", sysinfo=None
         k = min(len(hdr), max(1, avail - min(want, 4)))
         keep = sorted(sorted(hdr, key=lambda x: x[0])[:k], key=lambda x: x[0])
         body = [r for _, r in keep]
-        side = beside(body, sysinfo, width) if sysinfo is not None else None
-        body = side or body
         rem = avail - len(body)
         det = detail_rows(cur, width) if cur and height >= 20 else []
         d = min(len(det), max(0, rem - min(want, 6)))
@@ -611,12 +654,7 @@ def render(state, width, height, sel, now, message="", mode="list", sysinfo=None
                 trows.append([("  ↓%d more" % (len(ags) - end), "dim")])
         body += trows + det[:d]
         if sysinfo is not None and avail - len(body) >= 3:      # only rows the agents leave free
-            room = avail - len(body) - 1
-            # A terminal too narrow for the meters beside the header has them here, above the processes.
-            bw = 20 if width >= 100 else 10 if width >= 60 else 0
-            panel = [] if side else [m for _, m in shed(sys_meters(sysinfo, bw), room)]
-            if side or panel:
-                panel += sys_procs(sysinfo, room - len(panel), sort, get(st, "repo", ""), ags)
+            panel = sys_panel(sysinfo, width, avail - len(body) - 1, sort, get(st, "repo", ""), ags)
             body += [[]] + panel if panel else []
     out = [rowfit(r, width) for r in body[:avail]]
     out += [[]] * (avail - len(out))

@@ -83,6 +83,7 @@ class Sampler:
         self.mount = mount_of(repo) if repo else None
         self.cards = self.find_cards()
         self.temp, self.temp_parts, self.temp_part = self.find_cpu_temps()
+        self.thread_core = self.find_thread_cores()
         self.at = None                                   # when the previous sample was taken
         self.cpu0, self.procs0, self.net0 = {}, {}, None
         self.nv, self.nv_run, self.nv_at = [], None, None
@@ -127,18 +128,31 @@ class Sampler:
             load = [float(x) for x in read(os.path.join(self.proc, "loadavg"), 64).split()[:3]]
         except ValueError:
             load = []
-        milli = [num(p) for p in self.temp_parts]
+        part = {n: m / 1000.0 for n, m in ((n, num(f)) for n, f in self.temp_parts) if m is not None}
         out = {"pct": None, "cores": [], "load": load, "temp": num(self.temp) if self.temp else None,
-               "parts": [m / 1000.0 for m in milli if m is not None], "part": self.temp_part}
+               "parts": [part[n] for n in sorted(part)], "part": self.temp_part, "thread_temps": []}
         if out["temp"] is not None:
             out["temp"] /= 1000.0
         if dt > 0 and "cpu" in cur:
             cores = sorted((k for k in cur if k[3:].isdigit()), key=lambda k: int(k[3:]))
             out.update(pct=pct("cpu"), cores=[pct(k) for k in cores])
+            if self.temp_part == "core" and self.thread_core:
+                # A "Core N" sensor is numbered by core id, which the threads of that core share.
+                out["thread_temps"] = [part.get(self.thread_core.get(int(k[3:]))) for k in cores]
         return out
 
+    def find_thread_cores(self):
+        """{logical CPU: its core id} on a host with one CPU package, else {}: core ids repeat in each package."""
+        cores, packages = {}, set()
+        for d in glob.glob(os.path.join(self.sys, "devices/system/cpu/cpu[0-9]*")):
+            n, core = os.path.basename(d)[3:], num(os.path.join(d, "topology/core_id"))
+            if n.isdigit() and core is not None:
+                cores[int(n)] = core
+                packages.add(num(os.path.join(d, "topology/physical_package_id")))
+        return cores if len(packages) == 1 else {}
+
     def find_cpu_temps(self):
-        """(the file with the package's temperature, the files for its parts, what a part is)."""
+        """(the file with the package's temperature, its parts as (number, file), what a part is)."""
         for chip in sorted(glob.glob(os.path.join(self.sys, "class/hwmon/hwmon*"))):
             if read(os.path.join(chip, "name"), 32).strip() not in CPU_CHIPS:
                 continue
@@ -150,7 +164,7 @@ class Sampler:
                 parts = sorted((int(k[len(prefix):]), f) for k, f in labels.items()
                                if k.startswith(prefix) and k[len(prefix):].isdigit())
                 if parts:
-                    return whole, [f for _, f in parts], part
+                    return whole, parts, part
             if whole:
                 return whole, [], ""
         return None, [], ""

@@ -418,35 +418,33 @@ the runner gave up starting it. `retrying` is a temporary provider error; the ru
   agents at once in even tiles, laid out for the terminal's size; `view --grid 4` (or any number from 1 to
   32) shows that many per page, with ◀ ▶ to page through the rest. Mirroring every agent's live screen
   costs CPU (fewer tiles cost less), so close the window (Ctrl-a &) when you aren't using it.
-- **The system panel** (the overview only, never the grid) shows the host: meters to the right of the
-  header lines, and the busiest processes under the agents on a terminal with rows to spare.
+- **The system panel** (the overview only, never the grid) shows the host under the agents, in the
+  rows they leave free: the busiest processes on the left and, to their right, the meters over a cell
+  for each CPU thread.
 
   ```text
-  app  BUILDING  up 2h28m  cycle 0  autopilot on         cpu  5%         █░░░░░░░░░░░░░░░░░░░  load 1.1 1.3 1.8 · 32 cores · 49°C · ccd 44° 39°
-  no errors                                              thr  ▁▃▁▃▁▁▁▁▁▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
-  workers 2 running 18 waiting 0 BLOCKED 0 FAILED        mem  13.8/125G  ██░░░░░░░░░░░░░░░░░░  avail 111G · swap 46.5M/8.0G
-  tasks 52/53 done · 1 in progress · 0 queued            gpu  3%         █░░░░░░░░░░░░░░░░░░░  amd · vram 17.3/31.9G · 25°C
-  tokens (current sessions) in 3.8M out 169.5k           disk 30.8G/1.8T ░░░░░░░░░░░░░░░░░░░░  /work · net ↓4.9K/s ↑85.1K/s
-    agent    state    item   for   model   doing
-    (the agents)
-      pid  cpu%    mem  agent  name
-  2721148    60   545M  lead   omp
-   100834     5   4.7M  -      btop
-  2551020     1   461M  rec_b  omp
+      pid  cpu%    mem  agent   name       cpu  17%        ███░░░░░░░░░░░░░░░░░  load 2.8 4.0 6.7 · 32 cores · 64°C · ccd 64° 40°
+  2818263    53   260M  pure_b  node       mem  16.1/125G  ███░░░░░░░░░░░░░░░░░  avail 109G · swap 46.5M/8.0G
+  2692371     8   432M  hap_b   omp        gpu  3%         █░░░░░░░░░░░░░░░░░░░  amd · vram 17.3/31.9G · 24°C
+  2725691     8   491M  flex_b  omp        disk 31.2G/1.8T ░░░░░░░░░░░░░░░░░░░░  /work · net ↓28.9K/s ↑143K/s
+   100834     6   4.7M  -       btop        0 ███████████░░░░░░░░░  53%    8 ██░░░░░░░░░░░░░░░░░░   8%   16 ███░░░░░░░░░░░░░░░░░  17%
+  2818486     5  70.2M  pure_b  npm         1 █████████████░░░░░░░  65%    9 ██░░░░░░░░░░░░░░░░░░   9%   17 ███░░░░░░░░░░░░░░░░░  15%
   ```
 
-  `cpu` is the whole machine, with the load averages and its temperature; `thr` has a bar for each
-  thread. The temperature is the package's, followed by what the sensor reports beneath it: each
-  chiplet (`ccd`) on AMD, the range over the cores on Intel, since AMD has no sensor per core. A
-  process's `cpu%` is of one core, so it can pass 100, and `agent` names the agent whose worktree it
-  runs in (the integrator for the main checkout). `disk` is the filesystem holding the repo, and `net`
-  counts the physical network cards. A GPU line appears for each AMD, Intel and Nvidia card: AMD and
-  Intel are read from `/sys` (Intel's figure is the time it was not idle), Nvidia through `nvidia-smi`.
-  The meters need about 70 free columns beside the header: a terminal about 140 wide, or 160 for the
-  thread strip as well. On a narrower one they sit under the agents, above the processes. Agents come first there: a shorter terminal shows
-  fewer processes, then only the meters, and a full team at 80x24 leaves the panel no room. It is read
-  every 2 seconds on Linux only and costs under 1% of one core while it is on, also when another
-  window is showing, so `s` turns it off.
+  `cpu` is the whole machine, with the load averages and its temperature. The temperature is the
+  package's, followed by what the sensor reports beneath it: each chiplet (`ccd`) on AMD, the range
+  over the cores on Intel. The thread cells are numbered down each column, and on an Intel host with
+  one CPU each cell ends with its core's temperature; AMD has no sensor per core. A process's `cpu%`
+  is of one core, so it can pass 100, and `agent` names the agent whose worktree it runs in (the
+  integrator for the main checkout). `disk` is the filesystem holding the repo, and `net` counts the
+  physical network cards. A GPU line appears for each AMD, Intel and Nvidia card: AMD and Intel are
+  read from `/sys` (Intel's figure is the time it was not idle), Nvidia through `nvidia-smi`.
+  The two halves need a terminal 131 columns wide; a narrower one has the meters above the processes,
+  with the threads as a one-row strip (`thr`), which is also what a host with more threads than fit as
+  cells gets. Agents come first: a shorter terminal shows fewer processes and thread rows, then only
+  the meters, and a full team at 80x24 leaves the panel no room. It is read every 2 seconds on Linux
+  only and costs under 1% of one core while it is on, also when another window is showing, so `s`
+  turns it off.
 - **⚡ and 👁 monitors** (top bar, on terminals at least 170 columns wide, or 220 in the grid): the workers' and the advisors'
   input, output and cached tokens/s and cache hit rate over 5 minutes, for each LLM provider
   (for example `openscale` and `openai`), kept apart because an advisor sends the agent's whole
