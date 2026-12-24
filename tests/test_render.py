@@ -4,6 +4,7 @@ import http.server
 import importlib
 import os
 import random
+import shlex
 import shutil
 import signal
 import socket
@@ -104,6 +105,28 @@ def colour(picture, x, y):
     """The colour of one pixel of what read_png gave."""
     _, _, channels, rows = picture
     return tuple(rows[y][x * channels:x * channels + 3])
+
+
+def renamed(path):
+    """A TrueType or OpenType font with the first letter of its names made a Q, so that it is a family no machine has:
+    (the font, its family), or None if the file is not one this can read."""
+    with open(path, "rb") as f:
+        font = bytearray(f.read())
+    if font[:4] not in (b"\0\1\0\0", b"OTTO"):
+        return None
+    tables = {bytes(font[at:at + 4]): struct.unpack(">L", font[at + 8:at + 12])[0] for at in range(12, 12 + 16 * struct.unpack(">H", font[4:6])[0], 16)}
+    names, family = tables.get(b"name"), None
+    if names is None:
+        return None
+    count, strings = struct.unpack(">HH", font[names + 2:names + 6])
+    for at in range(names + 6, names + 6 + 12 * count, 12):
+        platform, _, _, which, length, start = struct.unpack(">6H", font[at:at + 12])
+        if which in (1, 4, 6, 16, 21) and length:  # its family, full name, PostScript name, and the two other families
+            start += names + strings
+            font[start + (platform != 1)] = ord("Q")  # two bytes a letter, but one on a Macintosh
+            if (platform, which) == (3, 1):
+                family = font[start:start + length].decode("utf-16-be")
+    return family and (bytes(font), family)
 
 
 class Check(unittest.TestCase):
@@ -383,15 +406,20 @@ class Check(unittest.TestCase):
 
     @browser
     def test_a_page_that_sends_the_browser_on_is_measured_itself(self):
-        # As a static site's redirect pages do. Each is looked at as it stood, or not at all if it left before it
-        # had loaded (the second); where it leads is a page of its own, and is not looked at in its place.
-        d, name = self.site(FIXED, **{"new/index.html": page(NARROW),
-                                      "old/index.html": page("<meta http-equiv=refresh content='0; url=/new/'><p>This page has moved."),
-                                      "script.html": page("<script>location.replace('/new/')</script><p>This page has moved."),
-                                      "loaded.html": page("<body onload=\"location.href = '/new/'\"><p>This page has moved.")})
+        # As a static site's redirect pages do. Each has a narrow column of its own and leads to a page that is fine.
+        # One that had loaded is looked at as it stood. One that left before that is not looked at (the script: the
+        # browser stops reading a page there, and how far it got is chance). Where they lead is not looked at in
+        # their place: there would be a line for the fine page, and one for the script's.
+        # The last keeps the page busy once it has asked for the other, so that the other is heard of before this
+        # page's load is: it had loaded all the same.
+        d, name = self.site(FIXED, **{"new/index.html": FIXED,
+                                      "old/index.html": page("<meta http-equiv=refresh content='0; url=/new/'>" + NARROW),
+                                      "script.html": page("<script>location.replace('/new/')</script>" + NARROW),
+                                      "loaded.html": page("<body onload=\"location.href = '/new/'\">" + NARROW),
+                                      "busy.html": page("<body onload=\"location.href = '/new/'; for (const t = Date.now(); Date.now() - t < 500;);\">" + NARROW)})
         status, out, err = self.check("--site", d, "--widths", "1440", "--schemes", "light")
         self.assertEqual((status, err), (1, ""))
-        self.assertEqual(out, [f"{name} /new/ 1440 light: squeezed text: {SQUEEZED} 40 px wide: div.col {FIRST}"])
+        self.assertEqual(out, [f"{name} {p} 1440 light: squeezed text: {SQUEEZED} 40 px wide: div.col {FIRST}" for p in ("/busy.html", "/loaded.html", "/old/")])
 
     @browser
     def test_every_page_and_width_is_checked(self):
@@ -764,6 +792,37 @@ class Check(unittest.TestCase):
                 self.assertEqual(over("serif", AUTO_TEAM_CHROME=build), over("monospace", AUTO_TEAM_CHROME=build))
 
     @browser
+    def test_the_users_own_fonts_are_drawn_and_not_read_again_each_run(self):
+        # A font in the home directory, of a family that is nowhere else. What is learnt of a directory of fonts is
+        # kept under the directory's name: shown to the browser under a name that changes, it would be read again
+        # at every run and leave one more file in ~/.cache each time.
+        font = next(filter(None, map(renamed, sorted(glob.glob("/usr/share/fonts/**/*.[ot]tf", recursive=True)))), None)
+        if not font:
+            self.skipTest("no TrueType font under /usr/share/fonts to stand for one of the user's own")
+        fonts, text = os.path.join(self.env.home, ".local/share/fonts"), "Sphinx of black quartz, judge my vow 0123456789"
+        self.addCleanup(shutil.rmtree, fonts, True)
+        # Without the font the text is drawn in the family named after it: in one of the two, that is another font.
+        d, _ = self.site(**{f"{g}.html": page(f"<p style=\"font:40px '{font[1]}', {g};white-space:nowrap;margin:0\">{text}</p>") for g in ("serif", "monospace")})
+
+        def drawn(build):
+            out = tempfile.mkdtemp(dir=self.env.tmp)
+            self.assertEqual(self.check("--site", d, "--widths", "320", "--schemes", "light", "--out", out, AUTO_TEAM_CHROME=build)[0], 1)
+            return [self.read(out, f) for f in sorted(os.listdir(out))]
+
+        for build in BUILDS:
+            with self.subTest(build):
+                shutil.rmtree(fonts, True)
+                without = drawn(build)
+                os.makedirs(fonts)
+                self.write(font[0], fonts, "own.ttf")
+                with_it = drawn(build)
+                self.assertEqual(len(with_it), 2)
+                self.assertNotEqual(with_it, without)
+                home = self.files(self.env.home)
+                self.assertEqual(drawn(build), with_it)
+                self.assertEqual(self.files(self.env.home) - home, set())
+
+    @browser
     def test_a_page_that_never_loads_is_reported(self):
         never = {"picture": f"<img src='{self.hang()[0]}'>", "script": "<script>for (;;) {}</script>"}
         for what, body in never.items():
@@ -789,6 +848,53 @@ class Check(unittest.TestCase):
                 self.assertEqual(self.check("--site", never, change=SHORT, AUTO_TEAM_CHROME=build)[0], 2)
                 self.gone()
                 self.assertEqual(self.files(self.env.home) - home, set())
+
+    def test_what_has_ended_and_nothing_collects_is_not_waited_for(self):
+        # A "browser" that ends at once and leaves in its group of processes one that will end with the group but
+        # that its parent, which has left the group, never collects: as it is for every process the browser starts
+        # where nothing collects the orphaned (a container without an init). It stays in the table for good.
+        d = tempfile.mkdtemp(dir=self.env.tmp)
+        ready, fake = os.path.join(d, "ready"), os.path.join(d, "browser")
+        parent = (f"import os, time\nos.closerange(3, 64)\nif os.fork():\n    os.setsid()\n    open({ready!r}, 'w').close()\n"
+                  "time.sleep(300)")
+        with open(fake, "w") as f:
+            f.write(f"#!/bin/bash\n{shlex.quote(sys.executable)} -c {shlex.quote(parent)} >/dev/null 2>&1 &\n"
+                    f"until [ -e {shlex.quote(ready)} ]; do sleep 0.05; done\n")
+        os.chmod(fake, 0o755)
+        t0 = time.time()
+        status, out, err = self.check("--site", self.site(FIXED)[0], change="r.SWEEP_S = 60", AUTO_TEAM_CHROME=fake)
+        took, parents = time.time() - t0, self.left()
+        ended = []
+        for stat in glob.glob("/proc/[0-9]*/stat"):
+            try:
+                with open(stat) as f:
+                    state, of = f.read().rpartition(")")[2].split()[:2]
+                ended += [int(of)] if state == "Z" else []
+            except OSError:
+                pass
+        for pid in parents:
+            os.kill(pid, signal.SIGKILL)
+        self.assertEqual((status, out), (2, []), err)
+        self.assertIn("ended as it started", err)
+        self.assertEqual([ended.count(pid) for pid in parents], [1], parents)  # it was as described
+        self.assertLess(took, 30)
+
+    def test_only_a_proc_that_is_this_ones_own_is_read(self):
+        self.assertIn(os.getpid(), dict(render.processes("cmdline")))
+        with mock.patch.object(render.os, "readlink", return_value="1"):  # as in a container that was given its host's
+            self.assertEqual(render.processes("cmdline"), [])
+
+    @browser
+    def test_a_reader_that_has_gone_ends_the_check_quietly(self):
+        # As with `| head -1`: the first finding is read, and then there is nobody for the second.
+        d, name = self.site(**{"a.html": page(NARROW), "b.html": page(f"<img src='{self.late(1.5)}'>")})
+        p = self.start("--site", d, "--widths", "390", "--schemes", "light")
+        first = p.stdout.readline()
+        p.stdout.close()
+        err = p.stderr.read()
+        self.assertEqual((p.wait(timeout=60), first), (2, f"{name} /a.html 390 light: squeezed text: {SQUEEZED} 40 px wide: div.col {FIRST}\n"), err)
+        self.assertRegex(err, r"^team-render: \S+ /b\.html 390 light: the findings could not be printed \(Broken pipe\), so the check stopped there\. [^\n]*\n$")
+        self.gone()
 
     @browser
     def test_a_browser_that_dies_is_reported(self):

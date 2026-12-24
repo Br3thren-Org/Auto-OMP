@@ -60,6 +60,7 @@ import threading
 import time
 import traceback
 import urllib.parse
+import xml.sax.saxutils
 import zlib
 from array import array
 
@@ -74,6 +75,16 @@ PNG = b"\x89PNG\r\n\x1a\n"
 DIFFERS = "differs from its approved picture"
 FINDING = "{site} {page} {width} {scheme}: {check}: {what}: {where} \"{text}\""
 GET_ONE = "Get one with `npx playwright install chromium`, or name one with AUTO_TEAM_CHROME=<path to a Chromium or Chrome>."
+# The browser's own font settings: the user's settings, and the user's fonts, each by the name it really has. What
+# is learnt of a directory of fonts is kept in ~/.cache under the directory's name, so a name that changed with
+# every run would have the fonts read again each time and leave one more file there.
+FONTS = """<?xml version="1.0"?>
+<fontconfig>
+  <include ignore_missing="yes">{settings}/conf.d</include>
+  <include ignore_missing="yes">{settings}/fonts.conf</include>
+  <dir>{fonts}</dir>
+</fontconfig>
+"""
 # No first-run page, update check or other request of the browser's own: nothing is asked for but the pages.
 FLAGS = ("--headless", "--no-sandbox", "--hide-scrollbars", "--force-color-profile=srgb", "--remote-debugging-pipe",
          "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update")
@@ -219,14 +230,14 @@ class Browser:
             self.mark = f"={self.dir}/".encode()  # in the command line of everything the browser starts
             self.said = os.path.join(self.dir, "said")
             # The user's fonts and font settings are looked for in the same two places, and decide how text is
-            # drawn: those are linked into the browser's own.
-            own = {}
-            for home, usual, fonts in (("XDG_CONFIG_HOME", "~/.config", "fontconfig"), ("XDG_DATA_HOME", "~/.local/share", "fonts")):
-                own[home] = os.path.join(self.dir, home)
-                os.mkdir(own[home])
-                users = os.path.join(os.environ.get(home) or os.path.expanduser(usual), fonts)
-                if os.path.isdir(users):
-                    os.symlink(users, os.path.join(own[home], fonts))
+            # drawn: the browser's own settings name them.
+            own = {home: os.path.join(self.dir, home) for home in ("XDG_CONFIG_HOME", "XDG_DATA_HOME")}
+            settings, fonts = (xml.sax.saxutils.escape(os.path.join(os.environ.get(home) or os.path.expanduser(usual), what))
+                               for home, usual, what in (("XDG_CONFIG_HOME", "~/.config", "fontconfig"), ("XDG_DATA_HOME", "~/.local/share", "fonts")))
+            os.makedirs(os.path.join(own["XDG_CONFIG_HOME"], "fontconfig"))
+            os.mkdir(own["XDG_DATA_HOME"])
+            with open(os.path.join(own["XDG_CONFIG_HOME"], "fontconfig", "fonts.conf"), "w") as f:
+                f.write(FONTS.format(settings=settings, fonts=fonts))
             r1, self.w = os.pipe()
             self.fds = (r1, self.w)
             self.r, w2 = os.pipe()
@@ -281,17 +292,19 @@ class Browser:
         try:
             if group:
                 os.killpg(group, 0)  # only asks: the number may be another's once the group is empty
-                left = True
+                # What has ended and nothing has collected is still of the group, and where nothing ever collects
+                # (a container without an init) it stays so: only what is still running is waited for.
+                states = [stat.rpartition(b")")[2].split()[:3:2] for _, stat in processes("stat")]  # state, group
+                left = not states or any(int(of) == group and state != b"Z" for state, of in states)
         except OSError:
             pass
-        for cmdline in glob.glob("/proc/[0-9]*/cmdline"):
-            try:
-                with open(cmdline, "rb") as f:
-                    if self.mark in f.read():
-                        left = True
-                        os.kill(int(cmdline.split("/")[2]), signal.SIGKILL)
-            except OSError:
-                pass  # it ended meanwhile
+        for pid, cmdline in processes("cmdline"):
+            if self.mark in cmdline:
+                left = True
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass  # it ended meanwhile
         shutil.rmtree(self.dir, ignore_errors=True)
         return not left and not os.path.exists(self.dir)
 
@@ -336,7 +349,9 @@ class Browser:
             # The tab's first, empty page has a load of its own: the one waited for is this page's.
             while went.get("loaderId") not in self.loaded and not self.away:
                 self._read()
-            drawn = went.get("loaderId") in self.loaded
+            # A page that leaves as it loads (onload) tells of its load and asks for the other page at once, and
+            # which is heard of first is not certain: the page itself is asked whether it had loaded.
+            drawn = went.get("loaderId") in self.loaded or bool(self._eval("performance.getEntriesByType('navigation')[0].loadEventStart > 0", s))
             if drawn:
                 step = "waiting for its fonts"
                 self._eval("document.fonts.ready.then(() => 1)", s)
@@ -424,6 +439,24 @@ class Browser:
             return CannotRun(f"the browser {self.path} ended as it started.{said} Run `{self.path} --version` to see whether it runs here, or use another. {GET_ONE}")
         return CannotRun(f"the browser ended before it answered ({self.path}).{said} Nothing after this was checked. "
                          "Run the check again; if it ends on the same page again, look at what that page does.")
+
+
+def processes(name):
+    """What /proc/<pid>/<name> holds for every process there is: [(pid, bytes)]. Nothing where /proc is not this
+    process's own: where there is none, or in a container that was given another's, whose numbers are not ours."""
+    try:
+        if os.readlink("/proc/self") != str(os.getpid()):
+            return []
+    except OSError:
+        return []
+    found = []
+    for path in glob.glob(f"/proc/[0-9]*/{name}"):
+        try:
+            with open(path, "rb") as f:
+                found.append((int(path.split("/")[2]), f.read()))
+        except OSError:
+            pass  # it ended meanwhile
+    return found
 
 
 class Quiet(http.server.ThreadingHTTPServer):
@@ -663,7 +696,12 @@ def say(text):
     try:
         print(text.encode(coding, "backslashreplace").decode(coding), flush=True)
     except OSError as e:
-        raise CannotRun(f"the findings could not be printed ({e.strerror or e}). Run the check again with its output going somewhere that takes it.") from None
+        # Whoever read the output has gone (| head). What could not be written is written again as this ends, and
+        # would be complained of again: it goes nowhere instead.
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nowhere, sys.stdout.fileno())
+        os.close(nowhere)
+        raise CannotRun(f"the findings could not be printed ({e.strerror or e}), so the check stopped there. Run it again with its output going somewhere that takes all of it.") from None
 
 
 def keep(out, name, data, option="--out"):
