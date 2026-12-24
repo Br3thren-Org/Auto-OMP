@@ -609,7 +609,8 @@ def look(control, team, lines, looked):
     theirs. Give it to the one in front: the mirror in an agent's own window attaches with no say in
     the size (auto-team.sh, mirror), and has the say, the tile losing it, while that window is current.
     `looked` is the agent this was last done for (False: not known, so every agent is put right).
-    Returns the agent whose window is in front now, or None."""
+    Returns the agent whose window is in front now (or None), and whether its mirror took the
+    setting: a window that has just been opened has no mirror attached yet for a moment."""
     viewed, first = None, 0
     for line in lines:
         name, wid, active = (line.split(" ") + ["", ""])[:3]
@@ -621,11 +622,12 @@ def look(control, team, lines, looked):
             except ValueError:
                 first = 0
     if viewed is None and looked is None:
-        return None
+        return None, True
     panes = control.cmd("list-panes", "-s", "-t", "view", "-F", "#{window_name} #{pane_index} #{pane_tty}")
     if panes is None:
-        return looked  # the next pass tries again
+        return looked, True  # the next pass tries again
     tty = {tuple(p.split(" ")[:2]): p.split(" ")[2] for p in panes if p.count(" ") == 2}
+    taken = True
     for i, ag in enumerate(team.agents):
         if looked is not False and ag["name"] not in (viewed, looked):
             continue
@@ -633,15 +635,16 @@ def look(control, team, lines, looked):
         # A mirror that attached again has its first setting back, so the one in front is set on every pass.
         for client, says in ((tty.get((ag["name"], "0")), own), (tty.get(("grid", str(i - first))), not own)):
             if client and alive("auto-" + ag["run"]):
-                tmux("auto-" + ag["run"], "refresh-client", "-t", client, "-f", "!ignore-size" if says else "ignore-size")
-    return viewed
+                r = tmux("auto-" + ag["run"], "refresh-client", "-t", client, "-f", "!ignore-size" if says else "ignore-size")
+                taken = taken and not (own and says and r.returncode)
+    return viewed, taken
 
 
 def watch(team, view, out):
     """Refresh the snapshot, the grid's tile titles and colours, the agents' window names, whose
     window sets each agent's screen size and (when the view's status bar asks for them) the one-line
     token rates."""
-    shown, titles, renamed, grid, before, wrote, on_page, looked = {}, {}, {}, None, None, 0, (), False
+    shown, titles, renamed, grid, before, wrote, on_page, looked, soon = {}, {}, {}, None, None, 0, (), False, 0
     rate_cache, rate_at, rate_text, rates_on = {}, 0.0, None, None
     grid_ok, win, first = True, ".", 0
     last_error = [None, 0.0]
@@ -661,7 +664,10 @@ def watch(team, view, out):
                 control = Control(view)
                 grid, grid_ok, shown, titles, renamed, rate_text = None, True, {}, {}, {}, None
                 continue
-            looked = look(control, team, lines, looked)  # first: the operator is waiting for this one
+            was = looked
+            looked, taken = look(control, team, lines, looked)  # first: the operator is waiting for this one
+            # Until the mirror in a window just opened has attached, look again soon (for 6 s at most).
+            soon = 0 if taken else 20 if looked != was else soon - 1
             keep_overview(control, lines)
             if control.dead:
                 continue
@@ -763,7 +769,7 @@ def watch(team, view, out):
                                 titles[ag["run"]] = title
             if control.dead:
                 continue
-            control.wait(3)
+            control.wait(0.3 if soon > 0 else 3)
     finally:
         control.close()
 
