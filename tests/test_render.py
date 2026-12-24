@@ -1,4 +1,5 @@
 """team-render.py check: small sites written by each test, measured as a browser draws them."""
+import glob
 import http.server
 import importlib
 import os
@@ -24,9 +25,13 @@ render = importlib.import_module("team-render")
 SCRIPT = os.path.join(ROOT, "team-render.py")
 BROWSER = render.find_browser()
 browser = unittest.skipUnless(BROWSER, "no Chromium or Chrome found: npx playwright install chromium, or set AUTO_TEAM_CHROME")
-# The same command with the limit for a page set first, as a test may: the module is loaded and its constant changed.
-LIMITED = (f"import importlib, sys; sys.path.insert(0, {ROOT!r}); r = importlib.import_module('team-render'); "
-           "r.LOAD_S = float(sys.argv.pop(1)); sys.exit(r.main(sys.argv[1:]))")
+# Every kind of browser on this machine: the one found, and a full Chrome and a headless shell that Playwright keeps.
+KEPT = os.path.expanduser("~/.cache/ms-playwright/chromium*/*/")
+BUILDS = sorted({b for b in (BROWSER, *(max(glob.glob(KEPT + kind), default=None) for kind in ("chrome", "chrome-headless-shell"))) if b})
+# The same command with the module changed first, as a test may: it is loaded as r, the change made, then it is run.
+CHANGED = (f"import importlib, sys; sys.path.insert(0, {ROOT!r}); r = importlib.import_module('team-render'); "
+           "exec(sys.argv.pop(1)); sys.exit(r.main(sys.argv[1:]))")
+SHORT = "r.LOAD_S = 2"  # seconds for a page, where a test waits for the limit
 HOW = ("npx playwright install chromium", "AUTO_TEAM_CHROME=")
 USAGE = "team-render.py check --site DIR[=NAME]"
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -59,13 +64,13 @@ class Check(unittest.TestCase):
         d = tempfile.mkdtemp(prefix="site", dir=self.env.tmp)
         for name, text in {**({"index.html": index} if index else {}), **files}.items():
             os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
-            with open(os.path.join(d, name), "w") as f:
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
                 f.write(text)
         return d, os.path.basename(d)
 
-    def check(self, *args, limit=None, **env):
+    def check(self, *args, change=None, **env):
         """Runs `team-render.py check`: its status, the lines it printed, what it wrote to stderr."""
-        argv = [SCRIPT] if limit is None else ["-c", LIMITED, str(limit)]
+        argv = [SCRIPT] if change is None else ["-c", CHANGED, change]
         r = self.env.sh(sys.executable, "-B", *argv, "check", *args, check=False, **env)
         self.assertNotIn("Traceback", r.stderr)
         return r.returncode, r.stdout.splitlines(), r.stderr
@@ -127,8 +132,12 @@ class Check(unittest.TestCase):
         return found
 
     def gone(self):
-        # A full Chrome's crash reporter is no child of the browser's and takes a moment to see that it has ended.
-        self.env.until(lambda: not self.left(), 5, f"everything a run started to be gone: {self.left()}")
+        """Nothing a run started is still there, at once, and nothing of what its browser wrote."""
+        self.assertEqual(self.left(), {})
+        self.assertEqual(glob.glob(os.path.join(self.env.tmp, "team-render-*")), [])
+
+    def files(self, top):
+        return {os.path.join(at, f) for at, dirs, files in os.walk(top) for f in dirs + files}
 
     # --- squeezed text
 
@@ -176,7 +185,57 @@ class Check(unittest.TestCase):
         d, _ = self.site(page(text, "p{font:16px/1.5 serif} code{font:11px monospace}"))
         self.assertEqual(self.check("--site", d, "--widths", "1440", "--schemes", "light"), (0, [], ""))
 
+    @browser
+    def test_a_large_figure_and_its_small_label_are_one_line(self):
+        # Four lines of two words. The label sits on the figure's baseline, well below the figure's middle.
+        figures = "<br>".join(f"<b style='font-size:48px'>{n}</b> {of}" for n, of in ((12, "years"), (30, "people"), (4, "offices"), (9, "awards")))
+        d, _ = self.site(page(f"<p>{figures}</p>"))
+        self.assertEqual(self.check("--site", d, "--widths", "1440", "--schemes", "light"), (0, [], ""))
+
+    @browser
+    def test_lines_the_author_broke_are_not_squeezed(self):
+        d, name = self.site(**{"days.html": page("<p>Monday<br>Tuesday<br>Wednesday<br>Thursday</p>"),
+                               "pre.html": page("<pre>alpha\nbeta\ngamma\ndelta</pre>"),
+                               "kept.html": page("<p style='white-space:pre-line'>alpha\nbeta\ngamma\ndelta</p>"),
+                               # Eight lines, three of them the author's: the other five are the column's doing.
+                               "narrow.html": page("<div class=col>Monday morning<br>Tuesday noon<br>Wednesday night<br>Thursday dawn</div>")})
+        status, out, _ = self.check("--site", d, "--widths", "1440", "--schemes", "light")
+        self.assertEqual((status, out), (1, [f"{name} /narrow.html 1440 light: squeezed text: 8 words on 8 lines in a column 40 px wide: "
+                                             'div.col "Monday morning Tuesday noon Wednesday night T..."']))
+
+    @browser
+    def test_five_words_on_four_lines_are_squeezed(self):
+        # 1.25 words a line, which is the limit: at 320 px each long word has a line and the two short ones share one.
+        d, name = self.site(page("<h1>On to engineering maintenance measurement</h1>", "h1{font:40px monospace;margin:0}"))
+        status, out, _ = self.check("--site", d, "--widths", "320", "--schemes", "light")
+        self.assertEqual((status, out), (1, [f"{name} / 320 light: squeezed text: 5 words on 4 lines in a column 320 px wide: "
+                                             'h1 "On to engineering maintenance measurement"']))
+
+    @browser
+    def test_what_a_page_holds_cannot_stop_its_findings_being_printed(self):
+        smile, cut = "\U0001F600", WORDS[:44]
+        half = "<p id=half class=col></p><script>document.getElementById('half').textContent = 'one two three four \\ud83d five'</script>"
+        d, name = self.site(**{"cut.html": page(f"<div class=col>{cut}{smile} is the forty-fifth character of these</div>"), "half.html": page(half)})
+        status, out, _ = self.check("--site", d, "--widths", "1440", "--schemes", "light")
+        self.assertEqual((status, len(out)), (1, 2), out)
+        self.assertTrue(out[0].endswith(f': div.col "{cut}{smile}..."'), out[0])  # the character is whole, not half of it
+        self.assertTrue(out[1].endswith(': p#half "one two three four \\ud83d five"'), out[1])  # half of one, as the page has it
+        # And where the output cannot hold a character, it is written out rather than the run ending.
+        status, out, _ = self.check("--site", d, "--widths", "1440", "--schemes", "light", PYTHONIOENCODING="ascii")
+        self.assertEqual((status, len(out)), (1, 2), out)
+        self.assertTrue(out[0].endswith(f': div.col "{cut}\\U0001f600..."'), out[0])
+
     # --- wider than the window
+
+    @browser
+    def test_a_page_that_cuts_off_what_sticks_out_cannot_be_scrolled(self):
+        d, name = self.site(**{"html.html": page(WIDE, "html{overflow-x:hidden}"),
+                               "body.html": page(WIDE, "body{overflow-x:hidden}"),
+                               "clip.html": page(WIDE, "html{overflow-x:clip}"),
+                               # An ordinary block that cuts off what is in it, but is itself too wide.
+                               "block.html": page(f"<div id=wrap style='overflow-x:hidden;width:1000px'>{WIDE}</div>")})
+        status, out, _ = self.check("--site", d, "--widths", "390", "--schemes", "light")
+        self.assertEqual((status, out), (1, [f"{name} /block.html 390 light: wider than the window: the page is 610 px wider than the window: div#wrap"]))
 
     @browser
     def test_a_block_wider_than_the_window_is_found(self):
@@ -218,6 +277,25 @@ class Check(unittest.TestCase):
         self.assertEqual([l.split(": ")[:2] for l in out], [[f"{name} / 390 dark", "wider than the window"]])
 
     # --- what is checked, and how it is named
+
+    @browser
+    def test_a_page_that_asks_something_is_checked_like_any_other(self):
+        asks = "<script>alert('hello'); if (confirm('sure?')) prompt('your name?')</script>"
+        d, name = self.site(page(asks + NARROW))
+        self.assertEqual(self.check("--site", d, "--widths", "1440", "--schemes", "light", change=SHORT)[:2],
+                         (1, [f"{name} / 1440 light: squeezed text: {SQUEEZED} 40 px wide: div.col {FIRST}"]))
+
+    @browser
+    def test_a_page_that_sends_the_browser_on_is_measured_itself(self):
+        # As a static site's redirect pages do. Each is looked at as it stood, or not at all if it left before it
+        # had loaded (the second); where it leads is a page of its own, and is not looked at in its place.
+        d, name = self.site(FIXED, **{"new/index.html": page(NARROW),
+                                      "old/index.html": page("<meta http-equiv=refresh content='0; url=/new/'><p>This page has moved."),
+                                      "script.html": page("<script>location.replace('/new/')</script><p>This page has moved."),
+                                      "loaded.html": page("<body onload=\"location.href = '/new/'\"><p>This page has moved.")})
+        status, out, err = self.check("--site", d, "--widths", "1440", "--schemes", "light")
+        self.assertEqual((status, err), (1, ""))
+        self.assertEqual(out, [f"{name} /new/ 1440 light: squeezed text: {SQUEEZED} 40 px wide: div.col {FIRST}"])
 
     @browser
     def test_every_page_and_width_is_checked(self):
@@ -308,6 +386,41 @@ class Check(unittest.TestCase):
             for words in (named, *HOW):
                 self.assertIn(words, err)
 
+    def test_what_the_machine_refuses_is_reported(self):
+        full, busy = OSError(28, "No space left on device"), OSError(98, "Address already in use")
+        kept = set(glob.glob(os.path.join(tempfile.gettempdir(), "team-render-*")))
+        for where, what in ((render.tempfile, "mkdtemp"), (render.os, "pipe"), (render.subprocess, "Popen")):
+            with self.subTest(what), mock.patch.object(where, what, side_effect=full), self.assertRaises(render.CannotRun) as e:
+                render.Browser(shutil.which("true"))
+            self.assertRegex(str(e.exception), r"could not be started \(No space left on device\)\. .*TMPDIR")
+        self.assertEqual(set(glob.glob(os.path.join(tempfile.gettempdir(), "team-render-*"))) - kept, set())
+        with mock.patch.object(render, "Quiet", side_effect=busy), self.assertRaises(render.CannotRun) as e:
+            render.serve(self.site(FIXED)[0])
+        self.assertRegex(str(e.exception), r"could not be served .*\(Address already in use\)\. .*run the check again")
+
+    def test_a_fault_in_the_check_is_one_line_and_blames_no_page(self):
+        status, out, err = self.check("--site", self.site(BROKEN)[0], change="r.pages = lambda d: {}['pages']")
+        self.assertEqual((status, out), (2, []))
+        self.assertRegex(err, r"^team-render: the check itself failed \(KeyError: 'pages', team-render\.py:\d+\); this is a fault in the check, "
+                              r"not in the pages: run it again, and report it if it repeats\n$")
+
+    @browser
+    def test_a_page_the_browser_cannot_get_is_reported(self):
+        # The site's server is gone before its first page is asked for.
+        gone = "served = r.serve\ndef serve(d):\n    base, server = served(d)\n    server.shutdown()\n    server.server_close()\n    return base, server\nr.serve = serve"
+        d, name = self.site(BROKEN)
+        status, out, err = self.check("--site", d, "--widths", "390", "--schemes", "light", change=gone)
+        self.assertEqual((status, out), (2, []), err)
+        self.assertIn(f"{name} / 390 light: the page could not be loaded (net::ERR_CONNECTION_REFUSED)", err)
+        self.gone()
+
+    @browser
+    def test_a_picture_that_cannot_be_kept_does_not_lose_the_findings(self):
+        d, name = self.site(BROKEN)
+        status, out, err = self.check("--site", d, "--widths", "1440", "--schemes", "light", "--out", os.path.join(d, "index.html"))
+        self.assertEqual((status, out), (2, [f"{name} / 1440 light: squeezed text: {SQUEEZED} 0 px wide: li.net > div.body > p {FIRST}"]), err)
+        self.assertIn(f"{name}--index--1440--light.png could not be written", err)
+
     def test_a_program_that_is_no_browser_is_reported(self):
         true = shutil.which("true")
         status, out, err = self.check("--site", self.site(BROKEN)[0], AUTO_TEAM_CHROME=true)
@@ -317,13 +430,35 @@ class Check(unittest.TestCase):
         self.gone()
 
     @browser
+    def test_the_users_font_settings_still_decide_how_text_is_drawn(self):
+        # The browser is given a place of its own for what it would keep in the home directory, which is also where
+        # font settings are read from. With every typeface set to the monospaced one, a line of narrow letters grows.
+        def over(family, **env):
+            d, _ = self.site(page(f"<p style='font:40px {family};white-space:nowrap;margin:0'>{'i' * 60}</p>"))
+            status, out, err = self.check("--site", d, "--widths", "320", "--schemes", "light", **env)
+            self.assertEqual((status, len(out)), (1, 1), err)
+            return int(out[0].split("the page is ")[1].split(" px")[0])
+
+        if over("serif") == over("monospace"):
+            self.skipTest("this machine draws serif and monospace alike")
+        settings = os.path.join(self.env.home, ".config/fontconfig")
+        self.addCleanup(shutil.rmtree, settings)
+        os.makedirs(settings)
+        with open(os.path.join(settings, "fonts.conf"), "w") as f:
+            f.write('<?xml version="1.0"?><fontconfig><match target="pattern"><edit name="family" mode="assign" binding="strong">'
+                    "<string>monospace</string></edit></match></fontconfig>")
+        for build in BUILDS:
+            with self.subTest(build):
+                self.assertEqual(over("serif", AUTO_TEAM_CHROME=build), over("monospace", AUTO_TEAM_CHROME=build))
+
+    @browser
     def test_a_page_that_never_loads_is_reported(self):
         never = {"picture": f"<img src='{self.hang()[0]}'>", "script": "<script>for (;;) {}</script>"}
         for what, body in never.items():
             with self.subTest(what):
                 d, name = self.site(FIXED, **{"slow.html": page(body)})
                 t0 = time.time()
-                status, out, err = self.check("--site", d, "--widths", "390", "--schemes", "light", limit=2)
+                status, out, err = self.check("--site", d, "--widths", "390", "--schemes", "light", change=SHORT)
                 self.assertEqual((status, out), (2, []), err)
                 self.assertIn(f"{name} /slow.html 390 light: the page did not finish loading in 2 seconds", err)
                 self.assertLess(time.time() - t0, 20)
@@ -331,11 +466,17 @@ class Check(unittest.TestCase):
 
     @browser
     def test_the_browser_is_gone_when_check_ends(self):
-        self.assertEqual(self.check("--site", self.site(BROKEN)[0], "--out", os.path.join(self.env.tmp, "kept"))[0], 1)
-        self.gone()
-        d, _ = self.site(page(f"<img src='{self.hang()[0]}'>"))
-        self.assertEqual(self.check("--site", d, limit=1)[0], 2)
-        self.gone()
+        # With each kind of browser there is here: a full Chrome starts a crash reporter outside its own group of
+        # processes and would keep its reports in the home directory.
+        found, never = self.site(BROKEN, **{"fine.html": FIXED})[0], self.site(page(f"<img src='{self.hang()[0]}'>"))[0]
+        for build in BUILDS:
+            with self.subTest(build):
+                home = self.files(self.env.home)
+                self.assertEqual(self.check("--site", found, "--out", os.path.join(self.env.tmp, "kept"), AUTO_TEAM_CHROME=build)[0], 1)
+                self.gone()
+                self.assertEqual(self.check("--site", never, change=SHORT, AUTO_TEAM_CHROME=build)[0], 2)
+                self.gone()
+                self.assertEqual(self.files(self.env.home) - home, set())
 
     @browser
     def test_a_browser_that_dies_is_reported(self):
@@ -354,14 +495,19 @@ class Check(unittest.TestCase):
 
     @browser
     def test_a_check_that_is_ended_takes_its_browser_with_it(self):
-        url, asked = self.hang()
-        p = self.start("--site", self.site(page(f"<img src='{url}'>"))[0])
-        asked()
-        self.assertTrue(self.left())
-        p.send_signal(signal.SIGTERM)  # as the time limit of a landing would
-        out, err = p.communicate(timeout=30)
-        self.assertEqual((p.returncode, out, err), (128 + signal.SIGTERM, "", ""))
-        self.gone()
+        # As the time limit of a landing would end it, a terminal that closes, or Ctrl-C.
+        for how in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            if signal.getsignal(how) == signal.SIG_IGN:
+                continue  # ignored by whoever started the tests, and so by what they start
+            with self.subTest(how.name):
+                url, asked = self.hang()
+                p = self.start("--site", self.site(page(f"<img src='{url}'>"))[0])
+                asked()
+                self.assertTrue(self.left())
+                p.send_signal(how)
+                out, err = p.communicate(timeout=30)
+                self.assertEqual((p.returncode, out, err), (128 + how, "", ""))
+                self.gone()
 
     def test_bad_arguments(self):
         d = self.site(FIXED)[0]
