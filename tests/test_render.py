@@ -1,0 +1,404 @@
+"""team-render.py check: small sites written by each test, measured as a browser draws them."""
+import http.server
+import importlib
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from harness import ROOT, Env  # noqa: E402
+
+sys.path.insert(0, ROOT)
+render = importlib.import_module("team-render")
+SCRIPT = os.path.join(ROOT, "team-render.py")
+BROWSER = render.find_browser()
+browser = unittest.skipUnless(BROWSER, "no Chromium or Chrome found: npx playwright install chromium, or set AUTO_TEAM_CHROME")
+# The same command with the limit for a page set first, as a test may: the module is loaded and its constant changed.
+LIMITED = (f"import importlib, sys; sys.path.insert(0, {ROOT!r}); r = importlib.import_module('team-render'); "
+           "r.LOAD_S = float(sys.argv.pop(1)); sys.exit(r.main(sys.argv[1:]))")
+HOW = ("npx playwright install chromium", "AUTO_TEAM_CHROME=")
+USAGE = "team-render.py check --site DIR[=NAME]"
+PNG = b"\x89PNG\r\n\x1a\n"
+
+WORDS = "Static and dynamic analysis of binaries, including file formats and tooling."
+FIRST = '"Static and dynamic analysis of binaries, incl..."'
+# The collapsed column this check exists for: the paragraph's box is 0 px wide and its words spill out, one a line.
+BROKEN = """<!doctype html><meta charset=utf-8><style>
+.net{display:grid;grid-template-columns:200px min-content} .net p{margin:0;min-width:0;width:0}
+</style><ul><li class=net><h2>Binaries</h2><div class=body><p>Static and dynamic analysis of binaries, including file formats and tooling.</p></div></li></ul>"""
+FIXED = BROKEN.replace("min-content", "1fr").replace(";width:0", "")
+NARROW = f"<div class=col>{WORDS}</div>"    # squeezed where .col is 40 px wide
+WIDE = "<div id=wide></div>"
+SQUEEZED = "11 words on 11 lines in a column"
+
+
+def page(body, css=""):
+    return f"<!doctype html><meta charset=utf-8><style>body{{margin:0}} .col{{width:40px}} #wide{{width:2000px;height:10px}} {css}</style>{body}"
+
+
+class Check(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.env = Env(**({"AUTO_TEAM_CHROME": BROWSER} if BROWSER else {}))
+        cls.addClassCleanup(cls.env.__exit__)
+        cls.env.env["TMPDIR"] = cls.env.tmp  # a run keeps its browser's profile here
+
+    def site(self, index=None, **files):
+        """A directory with these pages in it: index is its index.html, the others are named by their path."""
+        d = tempfile.mkdtemp(prefix="site", dir=self.env.tmp)
+        for name, text in {**({"index.html": index} if index else {}), **files}.items():
+            os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
+            with open(os.path.join(d, name), "w") as f:
+                f.write(text)
+        return d, os.path.basename(d)
+
+    def check(self, *args, limit=None, **env):
+        """Runs `team-render.py check`: its status, the lines it printed, what it wrote to stderr."""
+        argv = [SCRIPT] if limit is None else ["-c", LIMITED, str(limit)]
+        r = self.env.sh(sys.executable, "-B", *argv, "check", *args, check=False, **env)
+        self.assertNotIn("Traceback", r.stderr)
+        return r.returncode, r.stdout.splitlines(), r.stderr
+
+    def start(self, *args):
+        """`team-render.py check` left running."""
+        p = subprocess.Popen([sys.executable, "-B", SCRIPT, "check", *args], cwd=self.env.repo, env=self.env.env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        return p
+
+    def hang(self):
+        """An address on this machine that takes a request and never answers it, and a wait for that request."""
+        s = socket.socket()
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", 0))
+        s.listen(8)
+        s.settimeout(60)
+
+        def asked():  # the request is held, not hung up on: that would be an answer
+            self.addCleanup(s.accept()[0].close)
+        return f"http://127.0.0.1:{s.getsockname()[1]}/hang", asked
+
+    def late(self, after=0.7):
+        """An address on this machine that answers with a picture 2000 px wide, but not at once."""
+        picture = b'<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="10"/>'
+
+        class Late(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                time.sleep(after)
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Content-Length", str(len(picture)))
+                self.end_headers()
+                self.wfile.write(picture)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Late)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}/late.svg"
+
+    def left(self):
+        """What this class's runs started and is still there: {pid: command line}. A run and all it starts work in
+        the environment's repository (a browser writes over its own environment, so that cannot tell them)."""
+        found = {}
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                if int(pid) == os.getpid() or os.readlink(f"/proc/{pid}/cwd") != self.env.repo:
+                    continue
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    found[int(pid)] = f.read().replace(b"\0", b" ").decode(errors="replace")
+            except OSError:
+                pass
+        return found
+
+    def gone(self):
+        # A full Chrome's crash reporter is no child of the browser's and takes a moment to see that it has ended.
+        self.env.until(lambda: not self.left(), 5, f"everything a run started to be gone: {self.left()}")
+
+    # --- squeezed text
+
+    @browser
+    def test_a_column_collapsed_to_one_word_is_found(self):
+        d, name = self.site(BROKEN)
+        status, out, err = self.check("--site", d, "--widths", "1440", "--schemes", "light")
+        self.assertEqual((status, err), (1, ""))
+        self.assertEqual(out, [f"{name} / 1440 light: squeezed text: {SQUEEZED} 0 px wide: li.net > div.body > p {FIRST}"])
+
+    @browser
+    def test_the_same_page_with_room_is_clean(self):
+        self.assertEqual(self.check("--site", self.site(FIXED)[0]), (0, [], ""))
+
+    @browser
+    def test_a_box_of_no_width_with_its_text_spilling_is_still_found(self):
+        d, name = self.site(page(f"<p id=none>{WORDS}</p>", "p{width:0;margin:0}"))
+        status, out, _ = self.check("--site", d, "--widths", "390", "--schemes", "dark")
+        self.assertEqual((status, out), (1, [f"{name} / 390 dark: squeezed text: {SQUEEZED} 0 px wide: p#none {FIRST}"]))
+
+    @browser
+    def test_a_narrow_table_cell_is_a_choice(self):
+        d, _ = self.site(page(f"<table><tr><td>{NARROW}</td></tr></table>"))
+        self.assertEqual(self.check("--site", d, "--widths", "1440"), (0, [], ""))
+        d, name = self.site(page(NARROW))  # the same words in the same 40 px outside a table are squeezed
+        self.assertEqual(self.check("--site", d, "--widths", "1440", "--schemes", "light")[:2],
+                         (1, [f"{name} / 1440 light: squeezed text: {SQUEEZED} 40 px wide: div.col {FIRST}"]))
+
+    @browser
+    def test_text_that_is_not_shown_is_not_measured(self):
+        hidden = {"none": f"<div style='display:none'>{NARROW}</div>",
+                  "hidden": f"<div style='visibility:hidden'>{NARROW}</div>",
+                  "clear": f"<div style='opacity:0'>{NARROW}</div>",
+                  "cut": f"<div style='height:0;overflow:hidden'>{NARROW}</div>",
+                  "away": f"<div style='position:absolute;left:-9999px'>{NARROW}</div>",
+                  # for screen readers only, as many sites have it
+                  "readers": f"<a style='position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)'>{WORDS}</a>"}
+        d, _ = self.site(**{f"{k}.html": page(v) for k, v in hidden.items()})
+        self.assertEqual(self.check("--site", d, "--widths", "1440", "--schemes", "light"), (0, [], ""))
+
+    @browser
+    def test_words_in_two_typefaces_on_a_line_are_one_line(self):
+        # Eight words on four lines. Each line's two typefaces start at heights of their own, which are not lines.
+        text = "<p>Now <code>one</code><br>set <code>two</code><br>to <code>three</code><br>first <code>four</code></p>"
+        d, _ = self.site(page(text, "p{font:16px/1.5 serif} code{font:11px monospace}"))
+        self.assertEqual(self.check("--site", d, "--widths", "1440", "--schemes", "light"), (0, [], ""))
+
+    # --- wider than the window
+
+    @browser
+    def test_a_block_wider_than_the_window_is_found(self):
+        d, name = self.site(page(WIDE))
+        status, out, err = self.check("--site", d, "--widths", "390", "--schemes", "light")
+        self.assertEqual((status, err), (1, ""))
+        self.assertEqual(out, [f"{name} / 390 light: wider than the window: the page is 1610 px wider than the window: div#wide"])
+
+    @browser
+    def test_a_wide_block_inside_something_that_scrolls_is_fine(self):
+        d, _ = self.site(page(f"<div style='overflow-x:auto'>{WIDE}</div>"))
+        self.assertEqual(self.check("--site", d, "--widths", "390"), (0, [], ""))
+
+    @browser
+    def test_the_block_named_is_the_one_that_widens_the_page(self):
+        # Further right still, but not what widens the page: what a parent cuts off, and what is fixed to the window.
+        others = "<div style='overflow:hidden'><div style='width:5000px;height:10px'></div></div>" \
+                 "<div style='position:fixed;left:6000px;width:100px;height:10px'></div>"
+        d, name = self.site(**{"block.html": page(others + "<div class=card><div id=chart style='width:500px;height:10px'></div></div>"),
+                               "word.html": page(others + "<p id=long style='width:100px'>Pneumonoultramicroscopicsilicovolcanoconiosis</p>",
+                                                 "p{font:40px monospace;margin:0}")})
+        status, out, _ = self.check("--site", d, "--widths", "390", "--schemes", "light")
+        self.assertEqual(status, 1)
+        self.assertEqual([l.split(": ", 3)[3] for l in out], ["div.card > div#chart", 'p#long "Pneumonoultramicroscopicsilicovolcanoconiosis"'], out)
+        self.assertEqual(out[0], f"{name} /block.html 390 light: wider than the window: the page is 110 px wider than the window: div.card > div#chart")
+
+    @browser
+    def test_a_page_is_measured_once_all_it_asks_for_is_there(self):
+        # A picture that takes its time and has no size until it comes: measured before that, the page looks fine.
+        d, name = self.site(page(f"<img id=chart src='{self.late()}'>"))
+        self.assertEqual(self.check("--site", d, "--widths", "390", "--schemes", "light")[:2],
+                         (1, [f"{name} / 390 light: wider than the window: the page is 1610 px wider than the window: img#chart"]))
+
+    @browser
+    def test_only_the_scheme_that_overflows_is_named(self):
+        d, name = self.site(page(WIDE, "#wide{width:auto} @media (prefers-color-scheme: dark){#wide{width:2000px}}"))
+        status, out, _ = self.check("--site", d, "--widths", "390", "--schemes", "light,dark")
+        self.assertEqual(status, 1)
+        self.assertEqual([l.split(": ")[:2] for l in out], [[f"{name} / 390 dark", "wider than the window"]])
+
+    # --- what is checked, and how it is named
+
+    @browser
+    def test_every_page_and_width_is_checked(self):
+        narrow = page(NARROW, ".col{width:auto} @media (max-width:500px){.col{width:40px}}")  # squeezed on a phone only
+        d, name = self.site(FIXED, **{"a/index.html": narrow, "b.html": FIXED})
+        self.assertEqual(render.pages(d), ["/", "/a/", "/b.html"])
+        status, out, _ = self.check("--site", d, "--widths", "1440,390")
+        self.assertEqual(status, 1)
+        self.assertEqual([l.split(": ")[:2] for l in out], [[f"{name} /a/ 390 {scheme}", "squeezed text"] for scheme in ("light", "dark")])
+
+    def test_sites_are_named_after_their_directory(self):
+        self.assertEqual(render.label("x/sites/recreation/dist"), "recreation")
+        self.assertEqual(render.label("x/out"), "out")
+        self.assertEqual(render.label("x/out/"), "out")
+        # Two sites of one name could not be told apart in a finding, nor their pictures kept apart.
+        root = tempfile.mkdtemp(dir=self.env.tmp)
+        for site in ("shop", "blog"):
+            os.makedirs(os.path.join(root, site, "dist"))
+            shutil.copy(os.path.join(self.site(FIXED)[0], "index.html"), os.path.join(root, site, "dist"))
+        shop, blog = os.path.join(root, "shop/dist"), os.path.join(root, "blog/dist")
+        status, out, err = self.check("--site", shop, "--site", f"{blog}=shop")
+        self.assertEqual((status, out), (2, []))
+        self.assertIn("shop", err)
+        self.assertIn("--site DIR=NAME", err)
+
+    @browser
+    def test_a_site_can_be_given_its_name(self):
+        d, _ = self.site(BROKEN)
+        status, out, _ = self.check("--site", f"{d}=shop", "--widths", "1440", "--schemes", "light")
+        self.assertEqual((status, [l.split(": ")[0] for l in out]), (1, ["shop / 1440 light"]))
+
+    @browser
+    def test_pictures_of_pages_with_a_finding(self):
+        self.assertEqual([render.slug(p) for p in ("/", "/capabilities/", "/a/b.html")], ["index", "capabilities", "a-b"])
+        d, name = self.site(BROKEN, **{"fine.html": FIXED})
+        out = os.path.join(self.env.tmp, "pictures")
+        self.assertEqual(self.check("--site", d, "--widths", "1440", "--schemes", "light", "--out", out)[0], 1)
+        self.assertEqual(os.listdir(out), [f"{name}--index--1440--light.png"])
+        with open(os.path.join(out, os.listdir(out)[0]), "rb") as f:
+            self.assertEqual(f.read(8), PNG)
+        clean = tempfile.mkdtemp(dir=self.env.tmp)
+        self.assertEqual(self.check("--site", self.site(FIXED)[0], "--out", clean), (0, [], ""))
+        self.assertEqual(os.listdir(clean), [])
+
+    @browser
+    def test_a_picture_is_of_the_whole_page(self):
+        d, _ = self.site(page("<div style='height:3000px'></div>"))
+        base, server = render.serve(d)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.env.repo)
+        with mock.patch.dict(os.environ, self.env.env, clear=True), render.Browser(BROWSER) as b:
+            self.assertTrue(self.left())
+            self.assertRegex(b.version(), r"Chrom\w*/\d+\.")
+            self.assertEqual(b.measure(base + "/", 390, "light"), [])
+            png = b.shot(base + "/", 390, "light")
+        self.assertEqual((png[:8], struct.unpack(">II", png[16:24])), (PNG, (390, 3000)))
+        self.gone()
+
+    def test_a_missing_file_is_answered_with_the_sites_own_404(self):
+        for files, body in (({"404.html": "<p>not here"}, b"<p>not here"), ({}, None)):
+            base, server = render.serve(self.site(FIXED, **files)[0])
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            with self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(base + "/nothing/here", timeout=30)
+            self.assertEqual(e.exception.code, 404)
+            if body:
+                self.assertEqual(e.exception.read(), body)
+            self.assertIn(b"<h2>Binaries</h2>", urllib.request.urlopen(base + "/", timeout=30).read())
+
+    # --- when it cannot run
+
+    def test_a_site_with_no_page_cannot_be_checked(self):
+        empty, missing = tempfile.mkdtemp(dir=self.env.tmp), os.path.join(self.env.tmp, "not-built")
+        os.makedirs(os.path.join(empty, "assets"))
+        for d in (empty, missing, f"{missing}=shop"):
+            status, out, err = self.check("--site", self.site(FIXED)[0], "--site", d)
+            self.assertEqual((status, out), (2, []), err)
+            self.assertIn(d.split("=")[0], err)
+
+    def test_no_browser_says_how_to_get_one(self):
+        d, nothing = self.site(BROKEN)[0], tempfile.mkdtemp(dir=self.env.tmp)
+        for named, env in (("/nonexistent", {"AUTO_TEAM_CHROME": "/nonexistent"}), ("", {"AUTO_TEAM_CHROME": "", "PATH": nothing})):
+            status, out, err = self.check("--site", d, **env)
+            self.assertEqual((status, out), (2, []), err)
+            for words in (named, *HOW):
+                self.assertIn(words, err)
+
+    def test_a_program_that_is_no_browser_is_reported(self):
+        true = shutil.which("true")
+        status, out, err = self.check("--site", self.site(BROKEN)[0], AUTO_TEAM_CHROME=true)
+        self.assertEqual((status, out), (2, []), err)
+        for words in (true, "ended as it started", *HOW):
+            self.assertIn(words, err)
+        self.gone()
+
+    @browser
+    def test_a_page_that_never_loads_is_reported(self):
+        never = {"picture": f"<img src='{self.hang()[0]}'>", "script": "<script>for (;;) {}</script>"}
+        for what, body in never.items():
+            with self.subTest(what):
+                d, name = self.site(FIXED, **{"slow.html": page(body)})
+                t0 = time.time()
+                status, out, err = self.check("--site", d, "--widths", "390", "--schemes", "light", limit=2)
+                self.assertEqual((status, out), (2, []), err)
+                self.assertIn(f"{name} /slow.html 390 light: the page did not finish loading in 2 seconds", err)
+                self.assertLess(time.time() - t0, 20)
+                self.gone()
+
+    @browser
+    def test_the_browser_is_gone_when_check_ends(self):
+        self.assertEqual(self.check("--site", self.site(BROKEN)[0], "--out", os.path.join(self.env.tmp, "kept"))[0], 1)
+        self.gone()
+        d, _ = self.site(page(f"<img src='{self.hang()[0]}'>"))
+        self.assertEqual(self.check("--site", d, limit=1)[0], 2)
+        self.gone()
+
+    @browser
+    def test_a_browser_that_dies_is_reported(self):
+        url, asked = self.hang()
+        d, name = self.site(page(f"<img src='{url}'>"))
+        p = self.start("--site", d, "--widths", "390", "--schemes", "light")
+        asked()  # the page is being loaded
+        main = [pid for pid, cmd in self.left().items() if "--remote-debugging-pipe" in cmd and "--type=" not in cmd]
+        self.assertEqual(len(main), 1, self.left())
+        os.kill(main[0], signal.SIGKILL)
+        out, err = p.communicate(timeout=30)
+        self.assertEqual((p.returncode, out), (2, ""), err)
+        self.assertIn(f"{name} / 390 light: the browser ended", err)
+        self.assertNotIn("Traceback", err)
+        self.gone()
+
+    @browser
+    def test_a_check_that_is_ended_takes_its_browser_with_it(self):
+        url, asked = self.hang()
+        p = self.start("--site", self.site(page(f"<img src='{url}'>"))[0])
+        asked()
+        self.assertTrue(self.left())
+        p.send_signal(signal.SIGTERM)  # as the time limit of a landing would
+        out, err = p.communicate(timeout=30)
+        self.assertEqual((p.returncode, out, err), (128 + signal.SIGTERM, "", ""))
+        self.gone()
+
+    def test_bad_arguments(self):
+        d = self.site(FIXED)[0]
+        for args in (["--site", d, "--widths", "wide"], ["--site", d, "--widths", "0"], ["--site", d, "--schemes", "pink"],
+                     ["--site", d, "--colour", "red"], []):
+            status, out, err = self.check(*args)
+            self.assertEqual((status, out), (2, []), args)
+            self.assertIn(USAGE, err)
+        r = self.env.sh(sys.executable, "-B", SCRIPT, "measure", "--site", d, check=False)
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn(USAGE, r.stderr)
+
+    def test_the_browser_is_looked_for_in_order(self):
+        home, on_path = tempfile.mkdtemp(dir=self.env.tmp), tempfile.mkdtemp(dir=self.env.tmp)
+
+        def program(*parts):
+            path = os.path.join(*parts)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(path, 0o755)
+            return path
+
+        kept = os.path.join(home, ".cache/ms-playwright")
+        program(kept, "chromium-999/chrome-linux/chrome")
+        newest = program(kept, "chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell")
+        with mock.patch.dict(os.environ, {"HOME": home, "PATH": on_path}):
+            os.environ.pop("AUTO_TEAM_CHROME", None)
+            self.assertEqual(render.find_browser(), newest)
+            for name in ("google-chrome", "chromium"):  # the second comes before the first in the order
+                found = program(on_path, name)
+                self.assertEqual(render.find_browser(), found)
+            os.environ["AUTO_TEAM_CHROME"] = "/not/there/chrome"
+            self.assertEqual(render.find_browser(), "/not/there/chrome")
+            os.environ.update(AUTO_TEAM_CHROME="", HOME=on_path, PATH=home)
+            self.assertIsNone(render.find_browser())
+
+
+if __name__ == "__main__":
+    unittest.main()
