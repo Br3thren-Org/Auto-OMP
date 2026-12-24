@@ -16,7 +16,8 @@
 - `team-render.py check` exit status: 0 no finding, 1 findings, 2 it could not run. Findings go to stdout, one per line; why it could not run goes to stderr and says what to do.
 - A finding line is written for the agent who must fix it: `<site> <page> <width> <scheme>: <check>: <what>: <where> "<first words>"`.
 - Check names, verbatim: `wider than the window`, `squeezed text`, `differs from its approved picture`.
-- Squeezed text: an element's own text of four words or more drawn on four lines or more with 1.25 words a line or fewer. Tables are left out.
+- Squeezed text: an element's own text of four words or more drawn on four lines or more that the browser wrapped (line breaks the author wrote, `<br>` or kept newlines, are not counted towards the four) with 1.25 words a line or fewer. Tables are left out. Text that is clipped, off the page or transparent is not measured.
+- Wider than the window: only when a user could scroll the page sideways; a page whose root cuts off what sticks out (`overflow-x: hidden` or `clip` on `html` or `body`) is not a finding.
 - At a landing: exit 1 from `@render` is a gate failure (narrowed down, the item at fault named); any other non-zero exit or the time limit is "could not run" (nothing lands from `@render-paths`, no item blamed, recorded in `<git-common-dir>/auto-team/render-failed`).
 - A roster without `@render` and `@protect` behaves exactly as before.
 - Every message to the operator or an agent says what happened and what to do next, in plain words. `ok` / `warn` / `FAIL` lines name the check first.
