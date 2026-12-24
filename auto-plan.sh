@@ -127,8 +127,6 @@ run_planner() {  # <prompt>: one planning run; status 0 if a model answered and 
 run_planner "$prompt" || die "planner ($harness) failed$([[ $harness == omp ]] && echo " with every model")"
 
 [[ -f $dir/GOAL.md && -f $dir/BACKLOG.md ]] || die "planner did not write $rel/GOAL.md and BACKLOG.md"
-items="$(grep -c '^- \[ \]' "$dir/BACKLOG.md" || true)"
-(( items >= 10 )) || die "$rel/BACKLOG.md has only $items open items"
 # Commit the plan ourselves if the planner forgot (only these two paths).
 if ! git ls-files --error-unmatch "$rel/GOAL.md" "$rel/BACKLOG.md" >/dev/null 2>&1; then
   git add "$rel/GOAL.md" "$rel/BACKLOG.md"
@@ -169,4 +167,7 @@ $fails" || true
   fi
 fi
 grep '^warn' <<<"$problems" >&2 || true
+# Counted after the repair: an item the team could not see at first counts once it is fixed.
+items="$(grep -c '^- \[ \]' "$dir/BACKLOG.md" || true)"
+(( items >= 10 )) || die "$rel/BACKLOG.md has only $items open items"
 echo "$dir/GOAL.md"

@@ -67,6 +67,21 @@ class Plan(unittest.TestCase):
             self.assertEqual((rc, len(prompts)), (3, 2))
             self.assertTrue(out.strip().endswith("docs/goals/cycle-2/GOAL.md"), out)
 
+    NINE = 'for i in 1 2 3 4 5 6 7 8 9; do echo "- [ ] c2-00$i (core, S, P0): Item $i — it does what item $i says"; done >$d/BACKLOG.md'
+    THREE = 'for i in 10 11 12; do echo "- [ ] c2-0$i (core, S, P0): Item $i — it does what item $i says"; done >>$d/BACKLOG.md'
+
+    def test_items_the_team_could_not_see_are_counted_after_the_repair(self):
+        with Env() as e:
+            hidden = self.THREE.replace('echo "- [ ]', 'echo "  - [ ]')
+            rc, out, prompts = self.planner(e, f'if [[ $n == 1 ]]; then {self.NINE}; {hidden}; else {self.NINE}; {self.THREE}; fi')
+            self.assertEqual((rc, len(prompts)), (0, 2), out)
+            self.assertEqual(e.sh("git", "show", "HEAD:docs/goals/cycle-2/BACKLOG.md").stdout.count("\n- [ ] c2-0"), 11)  # 12 lines at the first column
+
+    def test_a_repair_that_leaves_too_few_items_is_not_a_plan(self):
+        with Env() as e:
+            rc, out, prompts = self.planner(e, f'if [[ $n == 1 ]]; then {self.BAD}; else {self.NINE}; fi')
+            self.assertEqual((rc, len(prompts), out), (1, 2, ""))
+
     def test_the_prompt_says_lanes_are_an_order(self):
         with Env() as e:
             p = self.plan(e, ROSTER.replace("coder1 | builder | *", "coder1 | builder | core,*"))
