@@ -135,7 +135,8 @@ repo_root() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || die "not a gi
 run_name() { echo "omp-$(safe "$(basename "$1")")"; }
 team_file() { echo "$TEAM_HOME/$(basename "$1").team"; }
 agent_dir() { if [[ $2 == tester ]]; then echo "$1"; else echo "$1-$2"; fi; }  # <repo> <agent id>
-trim() { local x="$1"; x="${x#"${x%%[![:space:]]*}"}"; printf '%s' "${x%"${x##*[![:space:]]}"}"; }
+# Sets TRIM to $1 without the white space around it. No subshell: every command reads the whole roster first.
+trim() { TRIM="${1#"${1%%[![:space:]]*}"}"; TRIM="${TRIM%"${TRIM##*[![:space:]]}"}"; }
 
 # ---- roster ----
 # Prints "id|kind|lanes|name|role" per agent, the integrator first. The integrator's id is always
@@ -146,7 +147,7 @@ roster_agents() {
     line="${line%%#*}"
     [[ $line =~ ^[[:space:]]*$ || $line =~ ^[[:space:]]*@ ]] && continue
     IFS='|' read -r name kind lanes role <<<"$line"
-    name="$(trim "$name")"; kind="$(trim "$kind")"; lanes="$(trim "${lanes:-*}")"; role="$(trim "${role:-}")"
+    trim "$name"; name="$TRIM"; trim "$kind"; kind="$TRIM"; trim "${lanes:-*}"; lanes="$TRIM"; trim "${role:-}"; role="$TRIM"
     [[ -n $lanes ]] || lanes='*'
     if [[ $kind == integrator ]]; then first="tester|$kind|*|$name|$role"
     else rest+="$name|$kind|$lanes|$name|$role"$'\n'; fi
@@ -156,6 +157,18 @@ roster_agents() {
 }
 roster_setting() { sed -n "s/^[[:space:]]*@$2[[:space:]]\{1,\}\([0-9]\{1,\}\).*/\1/p" "$1" | tail -1; }
 roster_value() { sed -n "s/^[[:space:]]*@$2[[:space:]]\{1,\}\(.*[^[:space:]]\)[[:space:]]*$/\1/p" "$1" | tail -1; }
+# Both for every key at once, read in one pass with no other process: RVAL[key] is what roster_value
+# prints and RNUM[key] what roster_setting prints.
+declare -A RVAL=() RNUM=()
+roster_settings() {  # <file>
+  local line key
+  RVAL=(); RNUM=()
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*@([^[:space:]]+)[[:space:]]+(.*[^[:space:]])[[:space:]]*$ ]] || continue
+    key="${BASH_REMATCH[1]}"; RVAL[$key]="${BASH_REMATCH[2]}"
+    if [[ ${RVAL[$key]} =~ ^[0-9]+ ]]; then RNUM[$key]="${BASH_REMATCH[0]}"; fi
+  done <"$1"
+}
 roster_check() {  # <file>: die unless the roster is valid
   local f="$1" n=0 integ=0 line name kind lanes seen=" "
   [[ -f $f ]] || die "no roster file: $f"
@@ -163,7 +176,7 @@ roster_check() {  # <file>: die unless the roster is valid
     line="${line%%#*}"
     [[ $line =~ ^[[:space:]]*$ || $line =~ ^[[:space:]]*@ ]] && continue
     IFS='|' read -r name kind lanes _ <<<"$line"
-    name="$(trim "$name")"; kind="$(trim "$kind")"; lanes="$(trim "${lanes:-*}")"
+    trim "$name"; name="$TRIM"; trim "$kind"; kind="$TRIM"; trim "${lanes:-*}"; lanes="$TRIM"
     [[ $name =~ ^[a-z][a-z0-9_]{0,15}$ ]] || die "roster: bad name '$name' (lowercase letters, digits, _; at most 16)"
     [[ $seen == *" $name "* ]] && die "roster: duplicate name '$name'"
     seen+="$name "
@@ -203,15 +216,15 @@ load_team() {
     ROSTER="$TEAM_HOME/$(basename "$REPO")/roster"
     [[ -f $ROSTER ]] || { mkdir -p "$(dirname "$ROSTER")"; gen_roster "${CODERS:-3}" "$ROSTER"; }
   fi
-  load_roster "$ROSTER"
-  AREA_CAP="$(roster_setting "$ROSTER" area-cap)"; AREA_CAP="${AREA_CAP:-0}"
-  FAST_GATE="$(roster_value "$ROSTER" fast-gate)"; FAST_GATE="${FAST_GATE:-make test}"
-  BATCH_CAP="$(roster_value "$ROSTER" batch-cap)"; [[ $BATCH_CAP =~ ^[0-9]+$ ]] || BATCH_CAP=60
-  GATE_RETRIES="$(roster_value "$ROSTER" gate-retries)"; [[ $GATE_RETRIES =~ ^[0-9]+$ ]] || GATE_RETRIES=1
-  LAND_MAX="$(roster_value "$ROSTER" land-max)"; [[ $LAND_MAX =~ ^[1-9][0-9]*$ ]] || LAND_MAX=6
-  GATE_TIMEOUT="$(roster_setting "$ROSTER" gate-timeout)"; GATE_TIMEOUT="${GATE_TIMEOUT:-0}"
-  CONTEXT_CAP="$(roster_setting "$ROSTER" context-cap)"; CONTEXT_CAP="${CONTEXT_CAP:-150000}"
-  FRESH="$(roster_value "$ROSTER" fresh)"; FRESH="${FRESH:-on}"
+  load_roster "$ROSTER"; roster_settings "$ROSTER"
+  AREA_CAP="${RNUM[area-cap]:-0}"
+  FAST_GATE="${RVAL[fast-gate]:-make test}"
+  BATCH_CAP="${RVAL[batch-cap]:-}"; [[ $BATCH_CAP =~ ^[0-9]+$ ]] || BATCH_CAP=60
+  GATE_RETRIES="${RVAL[gate-retries]:-}"; [[ $GATE_RETRIES =~ ^[0-9]+$ ]] || GATE_RETRIES=1
+  LAND_MAX="${RVAL[land-max]:-}"; [[ $LAND_MAX =~ ^[1-9][0-9]*$ ]] || LAND_MAX=6
+  GATE_TIMEOUT="${RNUM[gate-timeout]:-0}"
+  CONTEXT_CAP="${RNUM[context-cap]:-150000}"
+  FRESH="${RVAL[fresh]:-on}"
   GATEKEEPER=""
   local k; for k in "${!KINDS[@]}"; do [[ ${KINDS[k]} == gatekeeper && -z $GATEKEEPER ]] && GATEKEEPER="${NAMES[k]}"; done
   return 0
@@ -1191,7 +1204,11 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
         fi
       done
       # Ctrl-a then: o overview, g grid, ? help, + - t tiles per page, n p pages. d detaches (tmux's own).
-      for k in "o overview" "g grid" "? help"; do tmux -L "$v" bind "${k%% *}" run-shell "$(ui_cmd "${k#* }")"; done
+      # Going to a window that is open is tmux's own work: starting us for it would hold the key up
+      # while we read the roster. Only a grid that isn't built yet needs us.
+      tmux -L "$v" bind o select-window -t view:=overview
+      tmux -L "$v" bind '?' select-window -t view:=overview '\;' send-keys -t view:=overview '?'
+      tmux -L "$v" bind g if -F '#{W:#{?#{==:#{window_name},grid},1,}}' 'select-window -t view:=grid' "run-shell \"$(ui_cmd grid)\""
       for k in "+ size more" "= size more" "- size less"; do tmux -L "$v" bind "${k%% *}" run-shell "$(ui_cmd "${k#* }")"; done
       tmux -L "$v" bind t command-prompt -N -p "Tiles per page (1-$GRID_MAX):" "run-shell \"$(ui_cmd "size '%%'")\""
       for k in "n next" "p prev"; do
@@ -1199,9 +1216,14 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       done
       # Click a tile in the grid: enlarge it. Anywhere else the click goes to the program in the pane.
       tmux -L "$v" bind -n MouseDown1Pane if -F '#{||:#{==:#{window_panes},1},#{||:#{window_zoomed_flag},#{!=:#{window_name},grid}}}' 'select-pane -t = ; send-keys -M' 'select-pane -t = ; resize-pane -Z'
-      tmux -L "$v" bind -n MouseDown1Status run-shell "$(ui_cmd click) '#{mouse_status_range}' '#{client_name}'"
-      # The grid's agent buttons need more status rows, laid out for the terminal as it is now.
-      for h in session-window-changed client-resized client-attached; do tmux -L "$v" set-hook -g "$h" 'run-shell "#{@layout}"'; done
+      tmux -L "$v" bind -n MouseDown1Status if -F '#{==:#{mouse_status_range},overview}' 'select-window -t view:=overview' \
+        "run-shell \"$(ui_cmd click) '#{mouse_status_range}' '#{client_name}'\""
+      # The grid's agent buttons need more status rows. A window change sets the rows at once, as fit
+      # last laid them out (@grid_rows), so nothing moves afterwards and no other window starts us. The
+      # grid then has its tiles evened for the terminal as it is now, as a resize or an attach does.
+      tmux -L "$v" set-hook -g session-window-changed \
+        "if -F '#{==:#{window_name},grid}' 'set -gF status \"#{?@grid_rows,#{@grid_rows},on}\" ; run-shell \"#{@layout}\"' 'set -g status on'"
+      for h in client-resized client-attached; do tmux -L "$v" set-hook -g "$h" 'run-shell "#{@layout}"'; done
       tmux -L "$v" run-shell -b "$(esc "$(printf '%q ' "$SELF" __names "$REPO" "$v")") >/dev/null 2>&1"
     fi
     if [[ ${2:-} == --grid ]]; then "$SELF" __ui "$REPO" "$v" ${3:+size} "${3:-grid}"; fi
@@ -1268,7 +1290,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       rows+=("$cur")
       (( ${#rows[@]} <= 4 )) || { rows=("${rows[@]:0:4}"); rows[3]="more agents than fit here: $(printf '#[range=user|overview]#[bg=colour28 fg=colour231] open the overview #[norange]')"; }
       for j in "${!rows[@]}"; do vt set -g "status-format[$((j + 1))]" "#[align=left]${base} ${rows[j]}"; done
-      vt set -g status "$(( 1 + ${#rows[@]} ))"
+      vt set -g status "$(( 1 + ${#rows[@]} ))" \; set -g @grid_rows "$(( 1 + ${#rows[@]} ))"
       read -r cols w j got < <(vt display -p -t view:=grid '#{window_width} #{window_height} #{window_panes} #{window_zoomed_flag}')
       # A new layout would shrink an enlarged tile again; the button that does that calls us after.
       if [[ $got == 0 ]] && shape="$(python3 -B "$GRID_PY" "$cols" "$w" "$j")"; then vt select-layout -t view:=grid "$shape" || true; fi
