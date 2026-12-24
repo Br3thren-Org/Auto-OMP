@@ -50,11 +50,14 @@
 #   (or the line is taken out of the roster).
 #   "@render-paths <pathspec>..." runs it only for landings that change one of these paths.
 #   "@protect <pathspec>..." names what only you change (approved pictures, deploy scripts): T submit
-#   refuses a branch that adds, changes or removes a file there, T land leaves such an item out
-#   (PROTECTED) and T land-batch refuses such a batch, each naming the files, and every agent's goal
-#   says so. land-commit is yours and lands them. The paths are git's pathspecs from the top of the
-#   repository, with spaces between them: a directory, a file or a pattern (docs/*.png). A space
-#   ends a path, so a name that has one is written as a pattern: docs/my?dir/*
+#   and T reviewed refuse a branch that adds, changes or removes a file there, T land leaves out an
+#   item whose merge onto main does (PROTECTED) and T land-batch refuses such a batch, each naming
+#   the files, and every agent's goal says so. land-commit is yours and lands them. The paths are
+#   git's pathspecs from the top of the repository, with spaces between them: a directory, a file
+#   or a pattern (docs/*.png). A space ends a path, so a name that has one is written as a pattern:
+#   docs/my?dir/*
+#   Several "@render-paths" lines, and several "@protect" lines, add up; of every other setting the
+#   last line counts.
 #   "@model", "@route", "@fallback" and "@escalate-after" choose models per role or item: see team-route.py.
 #   "@context-cap N" makes omp compact an agent's context above N tokens (default 150000; 0: omp's own).
 #   "@fresh off" keeps one long session per agent instead of a fresh session per item.
@@ -256,11 +259,14 @@ roster_value() { sed -n "s/^[[:space:]]*@$2[[:space:]]\{1,\}\(.*[^[:space:]]\)[[
 # prints and RNUM[key] what roster_setting prints.
 declare -A RVAL=() RNUM=()
 roster_settings() {  # <file>
-  local line key
+  local line key val
   RVAL=(); RNUM=()
   while IFS= read -r line || [[ -n $line ]]; do
     [[ $line =~ ^[[:space:]]*@([^[:space:]]+)[[:space:]]+(.*[^[:space:]])[[:space:]]*$ ]] || continue
-    key="${BASH_REMATCH[1]}"; RVAL[$key]="${BASH_REMATCH[2]}"
+    key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
+    # Paths add up over the lines that name them; of every other setting the last line counts.
+    [[ $key != protect && $key != render-paths ]] || val="${RVAL[$key]:+${RVAL[$key]} }$val"
+    RVAL[$key]="$val"
     if [[ ${RVAL[$key]} =~ ^[0-9]+ ]]; then RNUM[$key]="${BASH_REMATCH[0]}"; fi
   done <"$1"
 }
@@ -558,36 +564,44 @@ render_wanted() {  # <base> <head>
   ! git diff --quiet "$1" "$2" -- "${paths[@]}"
 }
 # The files under a path of the roster's @protect line that <head> changed since it left <base>
-# (added, changed, removed or moved away), one per line; nothing, and no git call, for a roster
-# without the line. Called at the top of a checkout, where the roster's paths mean what they say.
+# (added, changed, removed or moved away, or only its mode), one per line as it is named, whatever
+# is in the name; nothing, and no git call, for a roster without the line. Called at the top of a
+# checkout, where the roster's paths mean what they say.
 # git's status: it fails on a line it does not take (a path outside the repository), and then
 # nothing says the files are as the operator left them, so the caller ends with protect_unread.
 protected_in() {  # <base> <head> [<git diff option>...]
   [[ -n ${PROTECT:-} ]] || return 0
   local paths; read -ra paths <<<"$PROTECT"
-  git -c core.quotepath=off diff --name-only --no-renames "${@:3}" "$1...$2" -- "${paths[@]}"
+  git diff --name-only --no-renames -z "${@:3}" "$1...$2" -- "${paths[@]}" | tr '\0' '\n'
+}
+protect_list() {  # <range> [<git diff option>]: the command that prints every one of them
+  local paths; read -ra paths <<<"$PROTECT"
+  printf 'git diff --name-only --no-renames%s %s --%s' "${2:+ $2}" "$1" "$(printf ' %q' "${paths[@]}")"
 }
 protect_unread() {  # <what does not happen now>: after git's error; needs whoami_team
   local ask="T tell ${NAMES[0]} this line"; [[ $MY_KIND != integrator ]] || ask="put this line at the top of the blockers file"
   die "git does not take the roster's @protect line ($PROTECT): its error is above. Nothing says which files of it are changed, so $1 until the operator has corrected that line: $ask."
 }
-some_of() {  # <name>...: up to five of them, "a, b and 3 more"
-  local s; printf -v s '%s, ' "${@:1:5}"; s="${s%, }"
-  (( $# <= 5 )) || s+=" and $(( $# - 5 )) more"
+# Up to five of the names: "a, b and 3 more", and with a command, "(<command> lists them all)".
+some_of() {  # <the command that lists them all, or ""> <name>...
+  local all="$1" s; shift
+  printf -v s '%s, ' "${@:1:5}"; s="${s%, }"
+  (( $# <= 5 )) || s+=" and $(( $# - 5 )) more${all:+ ($all lists them all)}"
   printf '%s' "$s"
 }
-# Whether <head>, which has all of main, changed such a file. Then PFILES names them and PUNDO is
-# how they are taken out of it: a file main has is put back as it is there, one it added goes.
+# Whether HEAD (<head>), which has all of main (<base>), changed such a file. Then PFILES names them
+# for the one at this checkout, PSHORT for a message to another agent, and PUNDO is how they are
+# taken out: a file main has is put back as it is there, one the branch added goes.
 protected_found() {  # <base> <head> <what does not happen if git cannot tell>
   [[ -n ${PROTECT:-} ]] || return 1
   local out touched added
   out="$(protected_in "$1" "$2")" || protect_unread "$3"
   [[ -n $out ]] || return 1
   mapfile -t touched <<<"$out"; mapfile -t added < <(protected_in "$1" "$2" --diff-filter=A)
-  PFILES="$(some_of "${touched[@]}")"
+  PFILES="$(some_of "$(protect_list main...HEAD)" "${touched[@]}")"; PSHORT="$(some_of "" "${touched[@]}")"
   if (( ${#added[@]} == 0 )); then PUNDO="git checkout main -- <file>, then commit"
   elif (( ${#added[@]} == ${#touched[@]} )); then PUNDO="git rm <file>, then commit"
-  else PUNDO="git checkout main -- <file>; git rm <file> for one main does not have ($(some_of "${added[@]}")); then commit"; fi
+  else PUNDO="git checkout main -- <file>; git rm <file> for those main does not have: $(some_of "$(protect_list main...HEAD --diff-filter=A)" "${added[@]}"); then commit"; fi
 }
 # A record of a check that could not run ends with the roster's @render line: nothing waits for the
 # check then. The three commands that land call this once they hold the landing lock.
@@ -608,9 +622,9 @@ unlocked() { ( exec {lk}>&-; "$@" ); }  # <command...>
 # It needs RENDER, GATE_TIMEOUT and a checkout of the repository to stand in, no more, so doctor
 # can call it too.
 render_check() {  # <log> <name> [<runner...>]
-  local limit=() t f st from rc=0 own="" last how since=""
-  t="$(team_dir)"; f="$t/render-failed"; st="$t/render-status.$$"; RENDER_WHY=""
-  RENDER_SHOTS="$t/shots/$(date +%s)-${2:0:120}"; [[ ! -e $RENDER_SHOTS ]] || RENDER_SHOTS+=".$$"
+  local limit=() t f st from rc=0 own="" last how since="" began
+  t="$(team_dir)"; f="$t/render-failed"; st="$t/render-status.$$"; RENDER_WHY=""; began="$(date +%s)"
+  RENDER_SHOTS="$t/shots/$began-${2:0:120}"; [[ ! -e $RENDER_SHOTS ]] || RENDER_SHOTS+=".$$"
   (( GATE_TIMEOUT > 0 )) && limit=(timeout --kill-after=30 "${GATE_TIMEOUT}m")
   mkdir -p "$RENDER_SHOTS"; rm -f "$st"; from="$(( $(stat -c %s "$1" 2>/dev/null || echo 0) + 1 ))"
   # The shell around the command says nothing itself (bash's "Killed" for a command that died of a
@@ -620,7 +634,7 @@ render_check() {  # <log> <name> [<runner...>]
   # run the limit ended, however the command took the TERM (one that then exits 0 has not passed).
   # shellcheck disable=SC2016
   AUTO_TEAM_SHOTS="$RENDER_SHOTS" "${@:3}" "$SELF" heavy "${limit[@]}" \
-    bash -c 'trap "t=1" TERM; exec 3>&2 2>/dev/null; bash -c "$1" 2>&3 3>&-; s=$?; [ -n "$t" ] || echo "$s" >"$2"; exit "$s"' _ "$RENDER" "$st" >>"$1" 2>&1 || rc=$?
+    bash -c 't=; trap "t=1" TERM; exec 3>&2 2>/dev/null; bash -c "$1" 2>&3 3>&-; s=$?; [ -n "$t" ] || echo "$s" >"$2"; exit "$s"' _ "$RENDER" "$st" >>"$1" 2>&1 || rc=$?
   { read -r own <"$st"; } 2>/dev/null || true  # no file: the command did not end by itself
   rm -f "$st"
   if [[ $own != 1 ]]; then rm -rf "${RENDER_SHOTS:?}"; RENDER_SHOTS=""
@@ -628,15 +642,20 @@ render_check() {  # <log> <name> [<runner...>]
   rmdir "$t/shots" 2>/dev/null || true
   if [[ $own == [01] ]]; then rm -f "$f"; return "$own"; fi
   # A run the limit ended has no status of its own: timeout reports 124, or dies of its own KILL
-  # (137) with a command that outlived TERM by 30 s.
-  if [[ -z $own ]] && (( GATE_TIMEOUT > 0 )) && (( rc == 124 || rc == 137 )); then
+  # (137) with a command that outlived TERM by 30 s. A 137 before the limit was reached is not the
+  # limit's: something else ended them all (the kernel or systemd, out of memory, most likely), and
+  # the operator is told that, with the command's last line.
+  if [[ -z $own ]] && (( GATE_TIMEOUT > 0 )) && (( rc == 124 || (rc == 137 && $(date +%s) - began >= GATE_TIMEOUT * 60) )); then
     RENDER_WHY="it ran longer than $GATE_TIMEOUT minute$( (( GATE_TIMEOUT == 1 )) || echo s)"
   else
     # The last line printed that says something, as one line of plain text (not heavy's own line
-    # about waiting for a slot), and how it ended: the command's status if it has one, else the wrapper's.
+    # about waiting for a slot, nor this shell's notice that what it ran through unlocked or
+    # gate_apart was killed, which ends with their own text), and how it ended: the command's
+    # status if it has one, else the wrapper's.
     [[ ! $own =~ ^[0-9]+$ ]] || rc="$own"
     last="$(tail -c "+$from" "$1" | awk '{ gsub(/\033\[[0-9;]*[A-Za-z]/, ""); gsub(/[[:cntrl:][:space:]]+/, " "); sub(/^ /, ""); sub(/ $/, "") }
                                          /^auto-team: all [0-9]+ heavy-command slots are busy; waiting for one$/ { next }
+                                         /(\( exec \{lk\}>&-; "\$@" \)|setsid "\$@" \{lk\}>&-( &)?)$/ { next }
                                          $0 != "" { last = $0 } END { print substr(last, 1, 300) }')"
     how="status $rc"; (( rc <= 128 )) || how="ended by signal $((rc - 128))"
     RENDER_WHY="${last:-it printed nothing} ($how)"
@@ -791,7 +810,7 @@ protect_text() {  # worker | gatekeeper | integrator
   case "$1" in
     worker) cat <<EOF
 
-- Never change $PROTECT: \`T submit\` refuses a branch that does. The operator changes them.
+- Never change $PROTECT: \`T submit\` and \`T reviewed\` refuse a branch that does. The operator changes them.
 EOF
     ;;
     gatekeeper) cat <<EOF
@@ -802,10 +821,10 @@ EOF
     *) cat <<EOF
 
 
-Never change $PROTECT, and let no work that does onto main: \`T submit\` refuses a branch that does,
-\`T land\` leaves such an item out (PROTECTED: run the \`T reject\` line it gives) and \`T land-batch\`
-refuses a batch that does. The operator changes them: put what an item needs of them at the top of the
-blockers file.
+Never change $PROTECT, and let no work that does onto main: \`T submit\` and \`T reviewed\` refuse a
+branch that does, \`T land\` leaves such an item out (PROTECTED: run the \`T reject\` line it gives) and
+\`T land-batch\` refuses a batch that does. The operator changes them: put what an item needs of them at
+the top of the blockers file.
 EOF
     ;;
   esac
@@ -2630,9 +2649,11 @@ EOF
     # every later single would fail too), leaving the rest queued. With @render, a group the page
     # check is for must pass it after the gate: its findings count as the gate failing, and when it
     # cannot run the items it is for stay queued, nobody is blamed and the rest land without it.
-    # With @protect, an item that changes a file under one of its paths is left out before anything
-    # is merged (PROTECTED) and stays queued for the rejection: what counts is the branch that would
-    # land, so a reviewer's commit on review/<item> counts too.
+    # With @protect, an item whose merge changes a file under one of its paths is left out
+    # (PROTECTED) and stays queued for the rejection. What counts is that merge, onto main as it is
+    # now and of the branch as it is now: the diff of the branch does not show an edit that git
+    # carries over to a file main has since moved under such a path, and a check made before the
+    # merge does not see a commit made on review/<item> while an earlier group's gate ran.
     t="$(team_dir)"; whoami_team
     [[ $MY_KIND == gatekeeper || $MY_KIND == integrator ]] || die "only the gatekeeper or the integrator lands items"
     only=0; [[ ${1:-} == --only ]] && { only=1; shift; }
@@ -2670,27 +2691,24 @@ EOF
     flock -n "$lk" || { echo "waiting for the landing lock (another landing is in progress)..."; flock "$lk"; }
     render_forget "$t"
     protected=(); declare -A PROT=()
-    if [[ -n ${PROTECT:-} ]]; then
-      free=()
-      for item in "${keep[@]}"; do
-        # What git fails on is the roster's line, or else the branch: that one is a CONFLICT below.
-        out="$(protected_in main "${BR[$item]}")" || protected_in main main >/dev/null 2>&1 || protect_unread "nothing lands"
-        if [[ -n $out ]]; then mapfile -t touched <<<"$out"; protected+=("$item"); PROT[$item]="$(some_of "${touched[@]}")"; else free+=("$item"); fi
-      done
-      keep=("${free[@]}")
-    fi
     back="$(git symbolic-ref -q --short HEAD || git rev-parse HEAD)"
     without() { local x="$1" i; shift; for i in "$@"; do [[ $i == "$x" ]] || printf '%s\n' "$i"; done; }
     # attempt <item>...: 0 landed, 1 the gate or the page check failed (FAILLOG, FAILWHAT, and FAILSHOTS
-    # if the check kept pictures), 2 a merge conflict (CONFLICT), 3 the page check could not run (RENDER_WHY)
+    # if the check kept pictures), 2 a merge conflict (CONFLICT), 3 the page check could not run
+    # (RENDER_WHY), 4 an item's merge changes a file the team may not change (PROTECTED, its files in PROT)
     attempt() {
-      local base item log merge check=0
+      local base item log merge check=0 at="" hit
       base="$(git rev-parse main)"
       git switch -q --detach "$base"
       for item in "$@"; do
+        [[ -z ${PROTECT:-} ]] || at="$(git rev-parse HEAD)"
         if ! git merge -q --no-ff --no-edit -m "merge $item (fast lane)" "${BR[$item]}" >/dev/null 2>&1; then
           git merge --abort 2>/dev/null || true; git switch -q --detach "$base"
           CONFLICT="$item"; return 2
+        fi
+        if [[ -n ${PROTECT:-} ]]; then
+          hit="$(protected_in "$at" HEAD)" || { git switch -q --detach "$base"; protect_unread "nothing lands"; }
+          if [[ -n $hit ]]; then git switch -q --detach "$base"; PROTECTED="$item"; PROT[$item]="$hit"; return 4; fi
         fi
       done
       log="$t/land-$(date +%s).log"
@@ -2738,6 +2756,12 @@ EOF
           fi
           echo "$CONFLICT conflicts with main or an item merged before it: trying the group without it"
           mapfile -t try < <(without "$CONFLICT" "${try[@]}")
+        elif (( rc == 4 )); then
+          # Nothing of it lands, with the others or alone: it leaves the landing for good.
+          protected+=("$PROTECTED"); mapfile -t pending < <(without "$PROTECTED" "${pending[@]}")
+          (( ${#try[@]} > 1 )) || break
+          echo "$PROTECTED changes a file the team may not change: trying the group without it"
+          mapfile -t try < <(without "$PROTECTED" "${try[@]}")
         elif (( rc == 3 )); then
           # The page check could not run, so nobody is at fault. Every item whose own change needs
           # the check waits for it; the rest need none and are tried again without them.
@@ -2772,8 +2796,11 @@ EOF
     for item in "${conflicted[@]}"; do
       echo "CONFLICT: $item conflicts with main: T reject $item \"conflicts with main at $(git rev-parse --short main); rebase onto main and resubmit\""
     done
+    # The reason is quoted for the shell: it holds file names, and the line is run as it is printed.
     for item in "${protected[@]}"; do
-      echo "PROTECTED: $item changes ${PROT[$item]}: T reject $item \"it changes ${PROT[$item]}, which only the operator may change; take them out\""
+      mapfile -t pnames <<<"${PROT[$item]}"
+      reason="it changes $(some_of "" "${pnames[@]}"), which only the operator may change; take them out"
+      echo "PROTECTED: $item changes $(some_of "$(protect_list "main...${BR[$item]}")" "${pnames[@]}"): T reject $item ${reason@Q}"
     done
     if [[ -n $failed ]]; then
       tail -n 40 "$failed_log"
@@ -2818,22 +2845,37 @@ EOF
     old="$(git rev-parse main)"; head="$(git rev-parse HEAD)"; undo=""
     render_forget "$t"
     if protected_found "$old" "$head" "main is not moved"; then
-      die "$branch changes files the team may not change: $PFILES, so main is not moved. Take them out of the batch ($PUNDO), or reject the item that brought one in (git log --oneline main..$branch -- <file> shows its commit; T reject <item> \"it changes <file>, which only the operator may change; take it out\") and take that item out of the batch (git revert -m 1 <its merge>), then T land-batch again."
+      # Past its time cap the batch takes no commit but a revert (the batch guard), so one way out is left.
+      how="Take them out of the batch ($PUNDO), or reject"; revert="git revert -m 1 <its merge>"; a=""
+      [[ $branch != team/batch ]] || a="$(batch_age)"
+      if [[ -n $a ]] && (( a > BATCH_CAP )); then
+        how="The batch is past its ${BATCH_CAP}-minute cap and takes no commit but a revert: reject"; revert+="; a commit of your own: git revert <commit>"
+      fi
+      die "$branch changes files the team may not change: $PFILES, so main is not moved. $how the item that brought one in (git log --oneline main..$branch -- <file> shows its commit; T reject <item> \"it changes <file>, which only the operator may change; take it out\") and take that item out of the batch ($revert), then T land-batch again."
     fi
     if render_wanted "$old" "$head"; then
       log="$t/land-batch-$(date +%s).log"; name="$(IFS=+; echo "$*")"; rc=0
       echo "running the page check on $branch: $RENDER"
       render_check "$log" "${name:-batch}" unlocked || rc=$?
       # The checkout is the integrator's own, so what the check leaves in it stays. It was on the
-      # commit that was checked, with no change to a tracked file, when this began: a commit or a
-      # change that is there now is the command's, and in the way.
-      mapfile -t dirty < <(git diff --name-only HEAD)
-      n="$(git rev-list --count "$head..HEAD")"
-      if (( n > 0 )); then
-        undo=" The page check made $n commit(s) on $branch: take that out first (git reset --hard ${head:0:12}, which also undoes its changes to tracked files), or it lands with the batch."
+      # batch, at the commit that was checked, with no change to a tracked file, when this began:
+      # another branch, a commit or a change that is there now is the command's, and in the way.
+      # The ways out are safe to run as printed (file names are quoted for the shell), and they
+      # delete no file that is not tracked: the integrator's own notes may be among those, and in a
+      # commit the command made of everything it found.
+      mapfile -d '' -t dirty < <(git diff --name-only -z HEAD)
+      now="$(git symbolic-ref -q --short HEAD)" || now="no branch"
+      n="$(git rev-list --count "$head..refs/heads/$branch")"
+      out="git reset -q ${head:0:12} && git checkout HEAD -- ."
+      if [[ $now != "$branch" ]]; then
+        undo=" The page check left this checkout on $now: go back first (git switch $(printf '%q' "$branch"))"
+        (( n == 0 )) || undo+=", then take out the $n commit(s) it made on $branch ($out, at the top of this checkout)"
+        undo+=", or T land-batch lands from $now next time."
+      elif (( n > 0 )); then
+        undo=" The page check made $n commit(s) on $branch: take that out first ($out, at the top of this checkout: it also undoes its changes to tracked files, and keeps every file that is not tracked), or it lands with the batch."
       elif (( ${#dirty[@]} > 0 )); then
         if (( ${#dirty[@]} > 8 )); then dirty=(.); fi
-        undo=" The page check changed tracked files in this checkout: undo that first (git checkout HEAD -- ${dirty[*]}), or T land-batch is refused for it and a commit would put its output on the batch."
+        undo=" The page check changed tracked files in this checkout: undo that first (git checkout HEAD --$(printf ' %q' "${dirty[@]}")), or T land-batch is refused for it and a commit would put its output on the batch."
       fi
       if (( rc == 1 )); then
         tail -n 15 "$log" >&2
@@ -2954,13 +2996,21 @@ EOF
     ;;
   reviewed)
     [[ $# -ge 2 ]] || die "usage: $0 reviewed <item> \"<notes>\""
-    valid_item "$1"; t="$(team_dir)"; who="$(me)"
+    valid_item "$1"; t="$(team_dir)"; whoami_team; who="$ME"
     f="$(find "$t/ready" -type f -name "*-$1" 2>/dev/null | sort | head -1)"
     [[ -n $f ]] || die "$1 is not in the review queue"
     branch="$(git symbolic-ref --short HEAD 2>/dev/null)" || die "not on a branch"
     [[ $branch == "review/$1" ]] || die "run this on branch review/$1 (you are on $branch)"
     [[ -z $(git status --porcelain --untracked-files=no) ]] || die "commit your changes first"
     git merge-base --is-ancestor main HEAD || die "rebase on main first: git rebase main"
+    # Before the entry is touched: a refusal leaves it, and the review, as they were.
+    if [[ -n ${PROTECT:-} ]]; then
+      cd "$(git rev-parse --show-toplevel)"  # the roster's paths are the repository's, wherever this is run
+      if protected_found main HEAD "$1 is not marked reviewed"; then
+        reason="it changes $PSHORT, which only the operator may change; take them out"
+        die "$branch changes files the team may not change: $PFILES. If a commit of yours brought them in, take them out ($PUNDO) and run T reviewed again. If the item's own work did, or it cannot be done without them: T reject $1 ${reason@Q}"
+      fi
+    fi
     sed -i -e "1,4s|^branch: .*|branch: review/$1|" -e "1,4s|^commit: .*|commit: $(git rev-parse --short HEAD)|" "$f"
     printf '\nreviewed-by: %s\n%s\n' "$who" "$2" >>"$f"
     rm -rf "${t:?}/reviewing/$1"

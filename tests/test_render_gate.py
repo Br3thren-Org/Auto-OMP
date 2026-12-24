@@ -27,9 +27,13 @@ FINDING = 'app /bad.html 390 light: squeezed text: 4 words on 4 lines: main > p 
 # print), render-exit (its status, default 0), render-bad (files: status 1 when the checkout has
 # every one of them), render-shot (leave a picture), render-leaves (leave files in the checkout:
 # one untracked, one ignored, and a change to every tracked page), render-sleep (seconds it takes),
-# render-commits (commit a file in the checkout), render-sleeper (leave a process behind),
+# render-commits (commit a file in the checkout; "all": everything it finds there), render-switches
+# (leave the checkout on another branch), render-sleeper (leave a process behind),
 # render-missing (run a program that is not there), render-kill (die of a KILL), render-graceful
-# (exit 0 when told to end), render-stubborn (ignore being told to end).
+# (exit 0 when told to end), render-stubborn (ignore being told to end), render-clock (seconds the
+# clock has moved on by the time it ends, for a test whose `date` reads $HOME/clock-ahead),
+# render-oom (die of a KILL together with the shell that keeps its status, as when the kernel or
+# systemd ends them all).
 SCRIPT = r"""
 echo "$PWD $(git rev-parse HEAD) $AUTO_TEAM_SHOTS $(date +%s%N)" >>"$HOME/render-calls"
 [[ ! -e $HOME/render-shot ]] || echo picture >"$AUTO_TEAM_SHOTS/page.png"
@@ -39,8 +43,12 @@ if [[ -e $HOME/render-leaves ]]; then
   for f in site/*.html; do echo "<!-- drawn -->" >>"$f"; done
 fi
 if [[ -e $HOME/render-commits ]]; then
-  mkdir -p site; echo extra >site/extra.txt; git add site/extra.txt; git commit -qm "the check's own commit"
+  mkdir -p site; echo extra >site/extra.txt; git add site/extra.txt
+  [[ ! -s $HOME/render-commits ]] || git add -A
+  git commit -qm "the check's own commit"
 fi
+[[ ! -e $HOME/render-switches ]] || git switch -q -C check-branch
+[[ ! -e $HOME/render-clock ]] || cp "$HOME/render-clock" "$HOME/clock-ahead"
 [[ ! -e $HOME/render-says ]] || cat "$HOME/render-says"
 [[ ! -e $HOME/render-sleep ]] || sleep "$(cat "$HOME/render-sleep")"
 if [[ -e $HOME/render-graceful ]]; then trap "exit 0" TERM; sleep 61 & echo $! >>"$HOME/sleepers"; wait; fi
@@ -48,6 +56,11 @@ if [[ -e $HOME/render-stubborn ]]; then trap "" TERM; echo $$ >>"$HOME/sleepers"
 if [[ -e $HOME/render-sleeper ]]; then sleep 300 & echo $! >>"$HOME/sleepers"; fi
 if [[ -e $HOME/render-missing ]]; then no-such-page-checker --site site; exit $?; fi
 [[ ! -e $HOME/render-kill ]] || kill -KILL $$
+if [[ -e $HOME/render-oom ]]; then
+  p=$$
+  while q="$(ps -o ppid= -p "$p" | tr -d " ")"; [[ $q -gt 1 && $(ps -o comm= -p "$q") != timeout ]]; do p="$q"; done
+  kill -KILL "$p" $$
+fi
 if [[ -e $HOME/render-bad ]]; then
   all=1
   for f in $(cat "$HOME/render-bad"); do [[ -e $f ]] || all=0; done
@@ -436,8 +449,12 @@ class RenderGate(Case):
             os.makedirs(shim)
             e.write("bin/timeout", '#!/bin/bash\na=(); for x; do [[ $x =~ ^[0-9]+m$ ]] && x="${x%m}s"; [[ $x == --kill-after=* ]] && x=--kill-after=2; a+=("$x"); done\n'
                                    'exec /usr/bin/timeout "${a[@]}"\n')
-            os.chmod(shim + "/timeout", 0o755)
+            # And the clock, which a command can move on (render-clock): the two minutes are over.
+            e.write("bin/date", '#!/bin/bash\nexec /usr/bin/date -d "@$(( $(/usr/bin/date +%s) + $(cat "$HOME/clock-ahead" 2>/dev/null || echo 0) ))" "$@"\n')
+            for f in ("timeout", "date"):
+                os.chmod(f"{shim}/{f}", 0o755)
             limit, longer = {"PATH": f"{shim}:{e.env['PATH']}"}, "it ran longer than 2 minutes"
+            killed = "page 1 of 40 (ended by signal 9)"
 
             def left():
                 """What is still running of the commands' own sleeps."""
@@ -446,23 +463,31 @@ class RenderGate(Case):
                 # Ended by the limit: a command that just takes too long, one that takes the TERM and
                 # exits 0 (it has not passed), and one that ignores the TERM (the KILL must reach it).
                 # And a command that ends by itself with the status the limit reports: not the limit.
-                for how, env, why in (("render-sleep", limit, longer), ("render-graceful", limit, longer),
-                                      ("render-stubborn", limit, longer), ("render-exit", {}, "page 1 of 40 (status 124)")):
-                    with self.subTest(how=how):
+                # Nor is a KILL that takes the command and its shell before the limit is reached
+                # (out of memory, most likely): the same death as the limit's KILL, at another time.
+                for how, env, clock, why in (("render-sleep", limit, None, longer), ("render-graceful", limit, None, longer),
+                                             ("render-stubborn", limit, "200\n", longer), ("render-stubborn", limit, None, killed),
+                                             ("render-oom", limit, None, killed), ("render-exit", {}, None, "page 1 of 40 (status 124)")):
+                    with self.subTest(how=how, clock=clock):
                         self.set(e, how, "124\n")
+                        if clock:
+                            self.set(e, "render-clock", clock)
                         t0 = time.time()
-                        r = e.sh(e.scripts + "/auto-team.sh", "land", cwd=e.repo + "-keeper", check=False, **env)
-                        self.assertLess(time.time() - t0, 30)
-                        self.assertEqual(r.returncode, 1)
-                        self.assertIn(f"PAGE CHECK COULD NOT RUN: {why}. Held back: c1-001.", r.stdout)
-                        self.assertNotIn("FAILED:", r.stdout)
-                        self.assertEqual(self.tip(e), before)
-                        self.assertEqual(self.record(e)[2], why)
-                        self.assertEqual(list(self.queued(e)), ["c1-001"])
-                        e.until(lambda: not left(), 5, "the command to be gone when the landing has ended")
-                        self.assertEqual([f for f in os.listdir(e.repo + "/.git/auto-team") if f.startswith("render-status")], [])
-                        self.set(e, how, None)
-                        os.remove(e.repo + "/.git/auto-team/render-failed")
+                        try:
+                            r = e.sh(e.scripts + "/auto-team.sh", "land", cwd=e.repo + "-keeper", check=False, **env)
+                            self.assertLess(time.time() - t0, 30)
+                            self.assertEqual(r.returncode, 1)
+                            self.assertIn(f"PAGE CHECK COULD NOT RUN: {why}. Held back: c1-001.", r.stdout)
+                            self.assertNotIn("FAILED:", r.stdout)
+                            self.assertEqual(self.tip(e), before)
+                            self.assertEqual(self.record(e)[2], why)
+                            self.assertEqual(list(self.queued(e)), ["c1-001"])
+                            e.until(lambda: not left(), 5, "the command to be gone when the landing has ended")
+                            self.assertEqual([f for f in os.listdir(e.repo + "/.git/auto-team") if f.startswith("render-status")], [])
+                        finally:  # the next case is of its own setting, whatever this one did
+                            for f in (how, "render-clock", "clock-ahead", "app/.git/auto-team/render-failed"):
+                                if os.path.exists(os.path.join(e.home, f)):
+                                    self.set(e, f, None)
             finally:
                 for pid in left():
                     os.kill(int(pid), signal.SIGKILL)
@@ -564,9 +589,12 @@ class RenderGate(Case):
             self.assertEqual(r.returncode, 1)
             self.assertEqual(self.tip(e), before)
             self.assertNotEqual(self.git(e, "rev-parse", "team/batch"), batch)
-            self.assertIn(f"The page check made 1 commit(s) on team/batch: take that out first (git reset --hard {batch[:12]}", r.stderr)
+            way = f"git reset -q {batch[:12]} && git checkout HEAD -- ."
+            self.assertIn(f"The page check made 1 commit(s) on team/batch: take that out first ({way}, at the top of this checkout", r.stderr)
             self.set(e, "render-commits", None)
-            e.sh("git", "reset", "-q", "--hard", batch[:12])
+            e.sh("bash", "-c", way)
+            self.assertEqual(self.git(e, "rev-parse", "team/batch"), batch)
+            self.assertEqual(self.git(e, "status", "--porcelain", "--untracked-files=no"), "")
             self.set(e, "render-exit", "3\n")
             self.set(e, "render-says", "no browser was found: install one\n")
             r = e.sh(T, "land-batch", cwd=e.repo, check=False)
@@ -582,6 +610,81 @@ class RenderGate(Case):
             self.assertNotIn("The page check", r.stdout + r.stderr)
             self.assertEqual(self.record(e), [])
             self.assertEqual(len(self.shots(e)), 2)  # the two findings'; none for the runs that passed or could not run
+
+    def test_what_land_batch_says_to_undo_is_safe_to_run_and_keeps_what_is_not_tracked(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e)
+            T, odd = e.scripts + "/auto-team.sh", 'site/$(touch pwned) `touch pwned` "b".html'
+            with open(e.repo + "/notes.txt", "w") as f:  # the integrator's own, never committed
+                f.write("mine\n")
+
+            def batch(name):
+                """A new commit on the batch that the check is for, landed; what T land-batch said after 'main is now'."""
+                e.sh("git", "switch", "-q", "team/batch")
+                self.commit(e, e.repo, {name: "a page\n"}, name)
+                head = self.git(e, "rev-parse", "HEAD")
+                r = e.sh(T, "land-batch", cwd=e.repo)
+                self.assertEqual(self.tip(e), head)
+                return head, r.stdout.split("T fresh.", 1)[1].strip()
+
+            def way(said, before, after):
+                return said.split(before, 1)[1].split(after, 1)[0]
+
+            def clean(head):
+                self.assertEqual(self.git(e, "symbolic-ref", "--short", "HEAD"), "team/batch")
+                self.assertEqual(self.git(e, "rev-parse", "HEAD"), head)
+                self.assertEqual(self.git(e, "status", "--porcelain", "--untracked-files=no"), "")
+                self.assertEqual(e.read(e.repo, "notes.txt"), "mine\n")
+                self.assertFalse(os.path.exists(e.repo + "/pwned"))
+            # A file it changed, named so that an unquoted name would run a command.
+            self.set(e, "render-leaves")
+            head, said = batch(odd)
+            command = way(said, "undo that first (", "), or T land-batch is refused")
+            self.assertTrue(command.startswith("git checkout HEAD -- site/"), said)
+            e.sh("bash", "-c", command)
+            self.assertEqual(e.read(e.repo, odd), "a page\n")
+            clean(head)
+            self.set(e, "render-leaves", None)
+            # A commit of everything it found, the integrator's notes among it: they are not deleted.
+            self.set(e, "render-commits", "all\n")
+            head, said = batch("site/c.html")
+            self.assertIn("notes.txt", self.git(e, "show", "--name-only", "--format=", "team/batch"))
+            self.assertTrue(said.startswith("The page check made 1 commit(s) on team/batch: take that out first (git reset -q "), said)
+            e.sh("bash", "-c", way(said, "take that out first (", ", at the top of this checkout"))
+            clean(head)
+            # The checkout left on another branch, with that commit on the batch or without one.
+            self.set(e, "render-switches")
+            head, said = batch("site/d.html")
+            self.assertEqual(said, "The page check left this checkout on check-branch: go back first (git switch team/batch), then take out "
+                                   f"the 1 commit(s) it made on team/batch (git reset -q {head[:12]} && git checkout HEAD -- ., at the top of "
+                                   "this checkout), or T land-batch lands from check-branch next time.")
+            e.sh("bash", "-c", "git switch -q team/batch && " + way(said, "made on team/batch (", ", at the top of this checkout"))
+            clean(head)
+            self.set(e, "render-commits", None)
+            head, said = batch("site/e.html")
+            self.assertEqual(said, "The page check left this checkout on check-branch: go back first (git switch team/batch), "
+                                   "or T land-batch lands from check-branch next time.")
+            e.sh("git", "switch", "-q", "team/batch")
+            clean(head)
+
+    def test_render_paths_lines_add_up(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e, GATED + '@render bash "$HOME/render.sh"\n@render-paths packages/shared/\n@render-paths site/ docs/pages/\n')
+            self.assertIn("page check (when the change touches packages/shared/ site/ docs/pages/)", e.read(e.home, ".omp/auto-team/app/keeper.md"))
+            self.set(e, "render-exit", "3\n")
+            self.queue(e, "c1-001", {"packages/shared/a.css": "a\n"})  # a path of the first line
+            self.queue(e, "c1-002", {"docs/x.md": "x\n"}, "coder2")
+            r = self.land(e)
+            self.assertIn("Held back: c1-001.", r.stdout)
+            self.assertIn("LANDED: c1-002", r.stdout)
+            self.assertEqual(len(self.calls(e)), 1)
+            # The status says the same of the paths as the landing does.
+            self.assertIn("nothing that touches packages/shared/ site/ docs/pages/ lands", e.team("status", e.repo).stdout)
+            self.set(e, "render-exit", "0\n")
+            self.queue(e, "c1-003", {"site/a.html": "a\n"}, "coder2")  # and one of the second
+            r = self.land(e)
+            self.assertIn("LANDED: c1-001 c1-003", r.stdout)
+            self.assertEqual(len(self.calls(e)), 2)
 
     def test_land_commit_is_checked_unless_told_not_to(self):
         with Env(FAKE_OMP_IDLE="1") as e:
@@ -674,9 +777,10 @@ class RenderGate(Case):
 class Protect(Case):
     """@protect: paths that only the operator changes. main has two pictures under one."""
 
-    def start(self, e, roster=PROTECT):
+    def start(self, e, roster=PROTECT, more=None):
         e.git_repo(ITEMS)
-        self.commit(e, e.repo, {APPROVED + "home.png": "home\n", APPROVED + "about.png": "about\n"}, "the approved pictures")
+        e.write("h/render.sh", SCRIPT)
+        self.commit(e, e.repo, {APPROVED + "home.png": "home\n", APPROVED + "about.png": "about\n", **(more or {})}, "the approved pictures")
         e.sh("git", "branch", "-f", "main", "team/batch")
         e.team("start", e.repo, "Build it", "@" + e.write("roster", roster))
 
@@ -687,6 +791,16 @@ class Protect(Case):
         """What T submit says of a branch it refuses."""
         return (f"auto-team: team/{item} changes files the team may not change: {files}. Take them out ({undo}, then commit) "
                 "and submit again. If the item cannot be done without them, T tell lead what is needed: the operator changes those files.\n")
+
+    def reject_line(self, item, files, more=""):
+        """What T land prints for an item it leaves out; <more> is what follows the names it gives."""
+        return (f"PROTECTED: {item} changes {files}{more}: T reject {item} "
+                f"'it changes {files}, which only the operator may change; take them out'")
+
+    def run_printed(self, e, command, cwd):
+        """Run a command a message printed as the agent would: in a shell, T being the team tool."""
+        self.assertTrue(command.startswith("T "), command)
+        return e.sh("bash", "-c", shlex.quote(e.scripts + "/auto-team.sh") + command[1:], cwd=cwd)
 
     def test_submit_refuses_a_protected_file_and_names_it(self):
         with Env(FAKE_OMP_IDLE="1") as e:
@@ -722,6 +836,15 @@ class Protect(Case):
             e.sh("git", "checkout", "main", "--", APPROVED + "about.png", cwd=w)
             e.sh("git", "commit", "-qm", "the other back", cwd=w)
             self.assertEqual(self.submit(e, "c1-001").returncode, 0)
+            # Its mode alone is a change too, and the same command puts it back.
+            os.chmod(os.path.join(w, APPROVED + "home.png"), 0o755)
+            e.sh("git", "commit", "-qam", "a picture to run", cwd=w)
+            self.assertEqual(self.git(e, "diff", "--numstat", "main", "HEAD", "--", APPROVED, cwd=w), f"0\t0\t{APPROVED}home.png")
+            r = self.submit(e, "c1-001")
+            self.assertEqual((r.returncode, r.stderr), (1, self.refusal("c1-001", APPROVED + "home.png", "git checkout main -- <file>")))
+            e.sh("git", "checkout", "main", "--", APPROVED + "home.png", cwd=w)
+            e.sh("git", "commit", "-qm", "as it was", cwd=w)
+            self.assertEqual(self.submit(e, "c1-001").returncode, 0)
 
     def test_one_the_branch_adds_is_taken_out_with_git_rm(self):
         with Env(FAKE_OMP_IDLE="1") as e:
@@ -736,9 +859,15 @@ class Protect(Case):
             new = [f"{APPROVED}n{i}.png" for i in range(1, 7)]
             self.commit(e, w, {APPROVED + "home.png": "redrawn\n", APPROVED + "about.png": None, **{n: "new\n" for n in new}}, "eight of them")
             r = self.submit(e, "c1-001")
-            named = ", ".join([APPROVED + "about.png", APPROVED + "home.png"] + new[:3])
-            undo = f"git checkout main -- <file>; git rm <file> for one main does not have ({', '.join(new[:5])} and 1 more)"
-            self.assertEqual((r.returncode, r.stderr), (1, self.refusal("c1-001", named + " and 3 more", undo).replace(", then commit", "; then commit")))
+            # With more than five, the command that lists them all: every one, and the added ones.
+            listed = "git diff --name-only --no-renames{} main...HEAD -- " + APPROVED
+            named = ", ".join([APPROVED + "about.png", APPROVED + "home.png"] + new[:3]) + f" and 3 more ({listed.format('')} lists them all)"
+            undo = ("git checkout main -- <file>; git rm <file> for those main does not have: "
+                    f"{', '.join(new[:5])} and 1 more ({listed.format(' --diff-filter=A')} lists them all)")
+            self.assertEqual((r.returncode, r.stderr), (1, self.refusal("c1-001", named, undo).replace(", then commit", "; then commit")))
+            every = [APPROVED + "about.png", APPROVED + "home.png"] + new
+            self.assertEqual(e.sh("bash", "-c", listed.format(""), cwd=w).stdout.split(), every)
+            self.assertEqual(e.sh("bash", "-c", listed.format(" --diff-filter=A"), cwd=w).stdout.split(), new)
             e.sh("git", "checkout", "main", "--", APPROVED + "home.png", APPROVED + "about.png", cwd=w)
             e.sh("git", "rm", "-q", "--", *new, cwd=w)
             e.sh("git", "commit", "-qm", "all eight out", cwd=w)
@@ -748,14 +877,34 @@ class Protect(Case):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.start(e)
             T, k = e.scripts + "/auto-team.sh", e.repo + "-keeper"
-            self.queue(e, "c1-001", {"src/a.txt": "a\n"}, fix={APPROVED + "home.png": "redrawn in the review\n"})
+            # T reviewed refuses the reviewer's own commit, and leaves the entry and the review as they were.
+            w = self.build(e, "c1-001", {"src/a.txt": "a\n"})
+            e.sh(T, "submit", "c1-001", "n", cwd=w)
+            e.sh(T, "review", cwd=k)
+            e.sh("git", "switch", "-q", "-c", "review/c1-001", "team/c1-001", cwd=k)
+            self.commit(e, k, {APPROVED + "home.png": "redrawn in the review\n"}, "review: the picture")
+            entry = self.queued(e)["c1-001"]
+            r = e.sh(T, "reviewed", "c1-001", "ok", cwd=k + "/src", check=False)
+            self.assertEqual((r.returncode, r.stderr), (1, (
+                f"auto-team: review/c1-001 changes files the team may not change: {APPROVED}home.png. If a commit of yours brought "
+                "them in, take them out (git checkout main -- <file>, then commit) and run T reviewed again. If the item's own work "
+                f"did, or it cannot be done without them: T reject c1-001 'it changes {APPROVED}home.png, which only the operator "
+                "may change; take them out'\n")))
+            self.assertEqual(self.queued(e)["c1-001"], entry)
+            self.assertNotIn("reviewed-by:", entry)
+            self.assertEqual(e.read(e.repo, ".git/auto-team/reviewing/c1-001/owner"), "keeper\n")
+            e.sh("git", "checkout", "main", "--", APPROVED + "home.png", cwd=k)
+            e.sh("git", "commit", "-qm", "the picture as it was", cwd=k)
+            e.sh(T, "reviewed", "c1-001", "ok", cwd=k)
+            self.assertIn("reviewed-by: keeper", self.queued(e)["c1-001"])
+            # A commit made on the review branch after that is found where the branch is merged.
+            self.commit(e, k, {APPROVED + "home.png": "redrawn after the review\n"}, "review: the picture again")
             self.queue(e, "c1-002", {"src/b.txt": "b\n"}, "coder2")
             self.assertEqual(self.git(e, "diff", "--name-only", "main", "team/c1-001"), "src/a.txt")  # as it was submitted
             self.assertIn("branch: review/c1-001", self.queued(e)["c1-001"])  # what T land merges
             r = self.land(e)
             self.assertEqual(r.returncode, 1)
-            line = (f"PROTECTED: c1-001 changes {APPROVED}home.png: T reject c1-001 "
-                    f'"it changes {APPROVED}home.png, which only the operator may change; take them out"')
+            line = self.reject_line("c1-001", APPROVED + "home.png")
             self.assertIn(line, r.stdout.splitlines())
             self.assertIn("LANDED: c1-002", r.stdout)
             self.assertNotIn("FAILED:", r.stdout)
@@ -777,34 +926,171 @@ class Protect(Case):
             self.assertEqual(len(e.read(e.home, "gate-calls").splitlines()), 1)
             self.assertEqual(self.git(e, "status", "--porcelain", cwd=k), "")
             # The command it prints sends the item back to its author with the reason.
-            argv = shlex.split(line.split(": ", 2)[2])
-            self.assertEqual(argv[:3], ["T", "reject", "c1-001"])
-            e.sh(T, *argv[1:], cwd=k)
+            self.run_printed(e, line.split(": ", 2)[2], k)
             self.assertEqual(self.queued(e), {})
             self.assertIn(f"it changes {APPROVED}home.png, which only the operator may change", e.read(e.repo, ".git/auto-team/inbox-coder1.md"))
 
+    def test_a_merge_that_follows_a_rename_cannot_bring_one_in(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            # A draft large enough for git to know it again under another name.
+            draft, lines = "docs/design/drafts/shop.png", [f"row {i} of the shop's picture\n" for i in range(40)]
+            self.start(e, more={draft: "".join(lines)})
+            # The item edits the draft, which it may; it is reviewed; then the operator approves the
+            # draft as it is on main, by moving it.
+            self.queue(e, "c1-001", {draft: "".join(lines[:20] + ["a row of the item's own\n"] + lines[20:]), "src/a.txt": "a\n"})
+            self.queue(e, "c1-002", {"src/b.txt": "b\n"}, "coder2")
+            clone = os.path.join(e.tmp, "operator")
+            e.sh("git", "clone", "-q", e.repo, clone)
+            e.sh("git", "switch", "-q", "-c", "op/approve", "origin/main", cwd=clone)
+            e.sh("git", "mv", draft, APPROVED + "shop.png", cwd=clone)
+            e.sh("git", "commit", "-qm", "operator: the shop's picture is approved", cwd=clone)
+            e.sh("git", "fetch", "-q", clone, "op/approve:op/approve")
+            e.team("land-commit", e.repo, "op/approve")
+            approved = self.git(e, "rev-parse", f"main:{APPROVED}shop.png")
+            self.assertEqual(self.git(e, "diff", "--name-only", "main...review/c1-001", "--", APPROVED), "")  # the branch names no such file
+            r = self.land(e)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(self.reject_line("c1-001", APPROVED + "shop.png"), r.stdout.splitlines())
+            self.assertIn("LANDED: c1-002", r.stdout)
+            self.assertNotIn("FAILED:", r.stdout)
+            self.assertNotIn("CONFLICT:", r.stdout)
+            self.assertEqual(self.git(e, "rev-parse", f"main:{APPROVED}shop.png"), approved)
+            self.assertFalse(self.on_main(e, "src/a.txt"))
+            self.assertTrue(self.on_main(e, "src/b.txt"))
+            self.assertEqual(list(self.queued(e)), ["c1-001"])
+            k = e.repo + "-keeper"
+            self.assertEqual(self.git(e, "rev-parse", "HEAD", cwd=k), self.tip(e))
+            self.assertEqual(self.git(e, "status", "--porcelain", cwd=k), "")
+
+    def test_a_commit_made_while_the_gate_runs_is_checked_too(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            # The gate's first run fails, and while it runs review/c1-002 gains a commit: the group
+            # is narrowed down, and the branch is merged again as it is by then.
+            gate = 'if [[ -e $HOME/late ]]; then git branch -f review/c1-002 "$(cat "$HOME/late")"; rm "$HOME/late"; exit 1; fi'
+            self.start(e, ROSTER.replace("@fast-gate true", "@fast-gate " + gate) + f"@gate-retries 0\n@protect {APPROVED}\n")
+            k = e.repo + "-keeper"
+            self.queue(e, "c1-001", {"src/a.txt": "a\n"})
+            self.queue(e, "c1-002", {"src/b.txt": "b\n"}, "coder2")
+            e.sh("git", "switch", "-q", "-c", "late", "review/c1-002", cwd=k)
+            self.commit(e, k, {APPROVED + "home.png": "redrawn while the gate ran\n"}, "review: one more thing")
+            e.sh("git", "switch", "-q", "--detach", cwd=k)
+            with open(e.home + "/late", "w") as f:
+                f.write(self.git(e, "rev-parse", "late"))
+            r = self.land(e)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(self.git(e, "rev-parse", "review/c1-002"), self.git(e, "rev-parse", "late"))
+            self.assertIn(self.reject_line("c1-002", APPROVED + "home.png"), r.stdout.splitlines())
+            self.assertIn("LANDED: c1-001", r.stdout)
+            self.assertNotIn("FAILED:", r.stdout)
+            self.assertEqual(self.git(e, "show", f"main:{APPROVED}home.png"), "home")
+            self.assertFalse(self.on_main(e, "src/b.txt"))
+            self.assertEqual(list(self.queued(e)), ["c1-002"])
+
+    def test_names_are_printed_as_they_are_and_what_is_printed_is_safe_to_run(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e, GATED + "@protect ops/\n")
+            k = e.repo + "-keeper"
+            names = ["ops/$(touch pwned) x.txt", "ops/`touch pwned`.sh", 'ops/a "b" \'c\'.txt', "ops/größe.sh"]
+            w = self.build(e, "c1-001", {"src/a.txt": "a\n", **{n: "x\n" for n in names}})
+            r = self.submit(e, "c1-001")
+            self.assertEqual((r.returncode, r.stderr), (1, self.refusal("c1-001", ", ".join(sorted(names, key=str.encode)), "git rm <file>")))
+            e.sh("git", "rm", "-q", "--", *names, cwd=w)
+            e.sh("git", "commit", "-qm", "without them", cwd=w)
+            # Through the review branch, after the review, so that T land has them to name.
+            e.sh(e.scripts + "/auto-team.sh", "submit", "c1-001", "n", cwd=w)
+            e.sh(e.scripts + "/auto-team.sh", "review", cwd=k)
+            e.sh("git", "switch", "-q", "-c", "review/c1-001", "team/c1-001", cwd=k)
+            e.sh(e.scripts + "/auto-team.sh", "reviewed", "c1-001", "ok", cwd=k)
+            self.commit(e, k, {n: "x\n" for n in names}, "review: four files")
+            r = self.land(e)
+            line, = [l for l in r.stdout.splitlines() if l.startswith("PROTECTED: ")]
+            files = ", ".join(sorted(names, key=str.encode))
+            self.assertTrue(line.startswith(f"PROTECTED: c1-001 changes {files}: T reject c1-001 '"), line)
+            self.run_printed(e, line.split(": ", 2)[2], k)
+            self.assertEqual(self.queued(e), {})
+            self.assertIn(f"## c1-001 rejected\nit changes {files}, which only the operator may change; take them out\n",
+                          e.read(e.repo, ".git/auto-team/inbox-coder1.md"))
+            for d in (k, w, e.repo, e.home):
+                self.assertFalse(os.path.exists(d + "/pwned"), d)
+            # T reviewed prints the same command.
+            e.sh(e.scripts + "/auto-team.sh", "submit", "c1-001", "n", cwd=w)
+            e.sh(e.scripts + "/auto-team.sh", "review", cwd=k)
+            e.sh("git", "switch", "-q", "review/c1-001", cwd=k)
+            r = e.sh(e.scripts + "/auto-team.sh", "reviewed", "c1-001", "ok", cwd=k, check=False)
+            self.assertEqual(r.returncode, 1)
+            self.run_printed(e, r.stderr.strip().split(": ")[-1], k)
+            self.assertEqual(self.queued(e), {})
+            self.assertEqual(e.read(e.repo, ".git/auto-team/inbox-coder1.md").count(f"it changes {files}, which only"), 2)
+            for d in (k, w, e.repo, e.home):
+                self.assertFalse(os.path.exists(d + "/pwned"), d)
+
+    def test_lines_add_up(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e, GATED + f"@protect {APPROVED}\n@protect ops/ Makefile\n")
+            self.assertIn(f"- Never change {APPROVED} ops/ Makefile: ", e.read(e.home, ".omp/auto-team/app/coder1.md"))
+            w = self.build(e, "c1-001", {"src/a.txt": "a\n"})
+            for path in (APPROVED + "new.png", "ops/x.sh", "Makefile"):
+                with self.subTest(path=path):
+                    e.sh("git", "switch", "-q", "-C", "team/c1-001", "main", cwd=w)
+                    self.commit(e, w, {path: "x\n"}, path)
+                    r = self.submit(e, "c1-001")
+                    self.assertEqual((r.returncode, r.stderr), (1, self.refusal("c1-001", path, "git rm <file>")))
+
     def test_a_batch_with_a_protected_file_is_refused(self):
         with Env(FAKE_OMP_IDLE="1") as e:
-            self.start(e)
+            self.start(e, PROTECT + '@render bash "$HOME/render.sh"\n')
             T = e.scripts + "/auto-team.sh"
             self.commit(e, e.repo, {"src/a.txt": "a\n", APPROVED + "home.png": "redrawn\n", APPROVED + "new.png": "new\n"}, "the batch")
             before = self.tip(e)
             r = e.sh(T, "land-batch", cwd=e.repo, check=False)
             self.assertEqual(r.returncode, 1)
             self.assertEqual(self.tip(e), before)
-            self.assertIn(f"auto-team: team/batch changes files the team may not change: {APPROVED}home.png, {APPROVED}new.png, so main is not moved. "
-                          f"Take them out of the batch (git checkout main -- <file>; git rm <file> for one main does not have ({APPROVED}new.png); then commit)", r.stderr)
-            self.assertIn("then T land-batch again", r.stderr)
-            self.assertEqual(len(e.read(e.home, "gate-calls").splitlines()), 0)
+            self.assertEqual(r.stderr, (
+                f"auto-team: team/batch changes files the team may not change: {APPROVED}home.png, {APPROVED}new.png, so main is not moved. "
+                f"Take them out of the batch (git checkout main -- <file>; git rm <file> for those main does not have: {APPROVED}new.png; then commit), "
+                "or reject the item that brought one in (git log --oneline main..team/batch -- <file> shows its commit; T reject <item> "
+                '"it changes <file>, which only the operator may change; take it out") and take that item out of the batch '
+                "(git revert -m 1 <its merge>), then T land-batch again.\n"))
+            self.assertEqual(self.calls(e), [])  # refused before the page check, which this roster has for every change
             # The way out it names.
             e.sh("git", "checkout", "main", "--", APPROVED + "home.png")
             e.sh("git", "rm", "-q", APPROVED + "new.png")
             e.sh("git", "commit", "-qm", "the batch without them")
             e.sh(T, "land-batch", cwd=e.repo)
+            self.assertEqual(len(self.calls(e)), 1)
             self.assertEqual(self.tip(e), self.git(e, "rev-parse", "team/batch"))
             self.assertTrue(self.on_main(e, "src/a.txt"))
             self.assertEqual(self.git(e, "show", f"main:{APPROVED}home.png"), "home")
             self.assertFalse(self.on_main(e, APPROVED + "new.png"))
+
+    def test_a_batch_past_its_cap_is_told_the_way_out_it_still_has(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e)
+            T = e.scripts + "/auto-team.sh"
+            # An item with a picture, merged into the batch long ago (the line was added to the roster since).
+            w = self.build(e, "c1-001", {"src/a.txt": "a\n", APPROVED + "home.png": "redrawn\n"})
+            e.sh("git", "merge", "-q", "--no-ff", "--no-edit", "team/c1-001", GIT_COMMITTER_DATE="2020-01-01T00:00:00+00:00")
+            merge, before = self.git(e, "rev-parse", "HEAD"), self.tip(e)
+            self.assertIn("OVER the 60-minute cap", e.sh(T, "queue", cwd=e.repo).stdout)
+            r = e.sh(T, "land-batch", cwd=e.repo, check=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(self.tip(e), before)
+            self.assertEqual(r.stderr, (
+                f"auto-team: team/batch changes files the team may not change: {APPROVED}home.png, so main is not moved. "
+                "The batch is past its 60-minute cap and takes no commit but a revert: "
+                "reject the item that brought one in (git log --oneline main..team/batch -- <file> shows its commit; T reject <item> "
+                '"it changes <file>, which only the operator may change; take it out") and take that item out of the batch '
+                "(git revert -m 1 <its merge>; a commit of your own: git revert <commit>), then T land-batch again.\n"))
+            # The other way out is indeed closed there, and this one open.
+            e.sh("git", "checkout", "main", "--", APPROVED + "home.png")
+            r = e.sh("git", "commit", "-qm", "the picture as it was", check=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("past the 60-minute cap", r.stderr)
+            e.sh("git", "reset", "-q", "--hard")
+            e.sh("git", "revert", "--no-edit", "-m", "1", merge)
+            e.sh(T, "land-batch", cwd=e.repo)
+            self.assertEqual(self.tip(e), self.git(e, "rev-parse", "team/batch"))
+            self.assertEqual(self.git(e, "show", f"main:{APPROVED}home.png"), "home")
 
     def test_the_operator_lands_a_change_to_one(self):
         with Env(FAKE_OMP_IDLE="1") as e:
@@ -839,7 +1125,7 @@ class Protect(Case):
                     self.commit(e, e.repo, {APPROVED + "about.png": None}, "the batch")
                     e.sh(e.scripts + "/auto-team.sh", "land-batch", cwd=e.repo)
                     self.assertEqual(self.git(e, "ls-tree", "-r", "--name-only", "main", APPROVED), f"{APPROVED}home.png\n{APPROVED}new.png")
-        rule = f"- Never change {APPROVED}: `T submit` refuses a branch that does. The operator changes them."
+        rule = f"- Never change {APPROVED}: `T submit` and `T reviewed` refuse a branch that does. The operator changes them."
         for a in agents:
             told, plain = goals[PROTECT][a].splitlines(), goals[GATED][a].splitlines()
             self.assertIn("# ROLE:", goals[GATED][a])

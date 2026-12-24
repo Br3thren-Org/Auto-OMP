@@ -221,9 +221,9 @@ class Team:
         self.slow_at, self.slow, self.slow_sig = 0, (None, None, None, None), None
 
     def render_lines(self):
-        """Whether the roster has a page check (@render) and what it is for (@render-paths: the last
-        such line, as auto-team.sh reads it). The operator changes the roster while a view runs, so
-        it is read again when the file has changed."""
+        """Whether the roster has a page check (@render) and what it is for (@render-paths: every
+        such line, as auto-team.sh reads them). The operator changes the roster while a view runs,
+        so it is read again when the file has changed."""
         try:
             st = os.stat(self.roster_path)
             sig = (st.st_mtime_ns, st.st_size, st.st_ino)
@@ -232,7 +232,7 @@ class Team:
         if sig != self.roster_sig:
             self.roster_sig, lines = sig, route.read(self.roster_path)
             self.render = bool(re.search(r"(?m)^[ \t]*@render[ \t]+\S", lines))
-            self.render_paths = (re.findall(r"(?m)^[ \t]*@render-paths[ \t]+(.*\S)", lines) or [""])[-1]
+            self.render_paths = " ".join(re.findall(r"(?m)^[ \t]*@render-paths[ \t]+(.*\S)", lines))
         return self.render, self.render_paths
 
     def refs_sig(self):
