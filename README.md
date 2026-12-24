@@ -123,7 +123,8 @@ critic    | auditor    | *             | Audits merged work against the spec and
   - `integrator`: exactly one. It works in the main checkout on `main`, is the only agent that runs the
     container stack, edits the backlog, progress and blockers files, tags and pushes, and gates the
     others' work in batches. It also does the items tagged `[tester]`, and of the rest it claims
-    only `[stack]` items: everything else is left to the builders (see "Claiming work").
+    only `[stack]` items while builders are running: everything else is left to them (see
+    "Claiming work").
   - `builder`: claims backlog items in the order of its lanes and implements them on `team/<item>`
     branches. When nothing is claimable it pre-reviews queued work.
   - `reviewer`: pre-reviews queued work first and builds only when there is nothing to review.
@@ -257,7 +258,10 @@ The role prompts assume a few conventions. Adapt your repo to them, or edit the 
   claimed.
 - **The integrator claims only `[tester]` and `[stack]` items.** `T claim` refuses it every other
   backlog item and its `T todo` doesn't list them: builders take those, and the integrator's time
-  goes to gating. If the roster has no builder or reviewer, the integrator may claim anything.
+  goes to gating. An untagged item that only the integrator can do has to be tagged `[tester]`
+  first. The rule holds while a builder or reviewer is running. Once none is (the roster has none,
+  or they have all finished, failed or been cancelled), the integrator may claim anything, so an
+  item that turns up late still gets done.
 - Items are marked DONE on main the moment they land (`T land` / `T land-batch` do it), because that
   is what makes their dependants claimable.
 - `T claim` prints the item's backlog line and, if the repo has one, `docs/goals/roles/<area>.md`: a

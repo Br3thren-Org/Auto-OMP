@@ -1,5 +1,6 @@
 """Who may claim which backlog item: lanes in roster order, the integrator's own items, `needs:`, the
-area cap and existing claims. The agents are stopped: each test acts as them from their worktrees."""
+area cap and existing claims. The agents are idle or stopped: each test acts as them from their
+worktrees."""
 import os
 import re
 import sys
@@ -17,17 +18,25 @@ def item(n, area, tags="", rest="works"):
 
 
 class Claims(unittest.TestCase):
-    def team(self, roster, items):
+    def team(self, roster, items, running=False):
         e = Env(FAKE_OMP_IDLE="1")
         self.addCleanup(e.__exit__)
         e.git_repo(items)
         e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + roster))
-        e.team("stop", e.repo)  # claiming needs the roster and the worktrees, not running agents
+        if not running:  # most rules need the roster and the worktrees, not running agents
+            e.team("stop", e.repo)
         return e
 
-    def run_as(self, e, who, *argv):
+    def run_as(self, e, who, *argv, **env):
         cwd = e.repo if who == "lead" else f"{e.repo}-{who}"
-        return e.sh(os.path.join(e.scripts, "auto-team.sh"), *argv, cwd=cwd, check=False)
+        return e.sh(os.path.join(e.scripts, "auto-team.sh"), *argv, cwd=cwd, check=False, **env)
+
+    def count(self, e, who):
+        """How many items `wait` tells the agent it can claim now (0: it finds nothing new)."""
+        out = self.run_as(e, who, "wait", AUTO_TEAM_WAIT="0").stdout
+        m = re.match(r"(\d+) item\(s\) can be claimed: T todo\n", out)
+        self.assertTrue(m or out == "nothing new after 0s; run T wait again\n", out)
+        return int(m[1]) if m else 0
 
     def owner(self, e, iid):
         return e.read(e.repo, ".git/auto-team/claims", iid, "owner").strip()
@@ -52,21 +61,26 @@ class Claims(unittest.TestCase):
         out = self.run_as(e, who, "todo").stdout
         return out, re.findall(r"^  (c1-\d+)", out, re.M)
 
-    def land(self, e, iid):
-        """Mark an item DONE on main, as a landing does."""
+    def backlog(self, e, change):
+        """Rewrite the backlog on main: `change` maps its text to the new text."""
         p = os.path.join(e.repo, BACKLOG)
         with open(p) as f:
             text = f.read()
         with open(p, "w") as f:
-            f.write(text.replace(f"- [ ] {iid} ", f"- [x] {iid} "))
-        e.sh("git", "commit", "-qam", f"done {iid}")
+            f.write(change(text))
+        e.sh("git", "commit", "-qam", "backlog")
         e.sh("git", "update-ref", "refs/heads/main", "HEAD")
+
+    def land(self, e, iid):
+        """Mark an item DONE on main, as a landing does."""
+        self.backlog(e, lambda text: text.replace(f"- [ ] {iid} ", f"- [x] {iid} "))
 
     def test_an_earlier_lane_goes_first(self):
         e = self.team("coder1 | builder | shared,platform | Coder\n",
                       [item(1, "platform"), item(2, "shared"), item(3, "shared")])
         out, rows = self.todo(e, "coder1")
         self.assertEqual(rows, ["c1-002", "c1-003", "c1-001"])
+        self.assertEqual(self.count(e, "coder1"), 2)  # what it may claim now: the platform row is not
         later = out[out.index("\n", out.index("c1-003")):out.index("  c1-001")]
         self.assertIn("T claim refuses", later)  # the platform row is marked as not claimable yet
         why = self.refused(e, "coder1", "c1-001", "take c1-002 first")
@@ -75,6 +89,7 @@ class Claims(unittest.TestCase):
         self.refused(e, "coder1", "c1-001", "take c1-003 first")
         self.granted(e, "coder1", "c1-003")
         self.assertEqual(self.todo(e, "coder1")[1], ["c1-001"])
+        self.assertEqual(self.count(e, "coder1"), 1)
         self.granted(e, "coder1", "c1-001")
 
     def test_another_area_once_the_lanes_have_nothing(self):
@@ -112,6 +127,17 @@ class Claims(unittest.TestCase):
         self.assertEqual(self.todo(e, "coder1")[1], ["c1-005"])
         self.granted(e, "coder1", "c1-005")
 
+    def test_lines_a_claim_would_refuse_do_not_hold_back_a_lane(self):
+        e = self.team("coder1 | builder | shared,platform | Coder\n", [item(2, "platform")])
+        # a stale open line for an item that is DONE further down, and a line whose id is no item id
+        self.backlog(e, lambda text: f"- [ ] {item(1, 'shared')}\n- [ ] .env (shared, S, P0): x — y\n"
+                     f"{text}- [x] {item(1, 'shared')}\n")
+        out, rows = self.todo(e, "coder1")
+        self.assertEqual(rows, ["c1-002"])
+        self.assertNotIn(".env", out)
+        self.assertEqual(self.count(e, "coder1"), 1)
+        self.granted(e, "coder1", "c1-002")
+
     def test_a_builder_cannot_take_a_tester_item(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "shared", " [tester]"), item(2, "shared")])
         self.refused(e, "coder1", "c1-001", "[tester]", "only the integrator")
@@ -119,13 +145,37 @@ class Claims(unittest.TestCase):
 
     def test_the_integrator_takes_only_tester_and_stack_items(self):
         e = self.team("coder1 | builder | * | Coder\n",
-                      [item(1, "shared"), item(2, "shared", " [tester]"), item(3, "platform", " [stack]")])
-        self.assertIn("only items tagged [tester] or [stack]", e.read(e.home, ".omp/auto-team/app/tester.md"))
+                      [item(1, "shared"), item(2, "shared", " [tester]"), item(3, "platform", " [stack]")], running=True)
+        goal = e.read(e.home, ".omp/auto-team/app/tester.md")
+        self.assertIn("only items tagged [tester] or [stack]", goal)
+        self.assertIn("tag it [tester] in the backlog first", goal)
         self.assertEqual(self.todo(e, "lead")[1], ["c1-002", "c1-003"])
         self.refused(e, "lead", "c1-001", "builders take it")
         self.granted(e, "lead", "c1-002")
         self.granted(e, "lead", "c1-003")
         self.granted(e, "coder1", "c1-001")
+
+    def test_the_integrator_takes_anything_once_no_builder_or_reviewer_is_running(self):
+        e = self.team("coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\nrev | reviewer | * | Reviews\n"
+                      "critic | auditor | * | Audits main\n", [item(1, "shared")], running=True)
+        self.refused(e, "lead", "c1-001", "builders take it")
+        e.team("cancel", e.repo, "coder1")
+        open(os.path.join(e.runs, "omp-app-coder2.done"), "w").close()  # its goal is complete
+        self.refused(e, "lead", "c1-001", "builders take it")  # the reviewer builds too
+        e.team("cancel", e.repo, "rev")
+        self.assertEqual(self.todo(e, "lead")[1], ["c1-001"])
+        self.assertEqual(self.count(e, "lead"), 1)
+        self.granted(e, "lead", "c1-001")
+
+    def test_the_integrator_waits_only_for_its_own_items(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "shared")], running=True)
+        out, rows = self.todo(e, "lead")
+        self.assertEqual(rows, [])
+        self.assertIn("T queue", out)
+        self.assertNotIn("T review", out)  # the integrator has no T review
+        self.assertEqual(self.count(e, "lead"), 0)
+        self.backlog(e, lambda text: text + f"- [ ] {item(2, 'shared', ' [tester]')}\n")
+        self.assertEqual(self.count(e, "lead"), 1)
 
     def test_an_integrator_without_builders_takes_anything(self):
         e = self.team("critic | auditor | * | Audits main\n", [item(1, "shared"), item(2, "shared", " [tester]")])

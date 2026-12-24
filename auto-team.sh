@@ -55,8 +55,8 @@
 # Commands the agents use (run inside the repo or a worktree):
 #   todo                          list the items you can claim now, in the order of your lanes
 #   claim <item> | release <item> | claims | mine
-#                                 (only the integrator claims [tester] items; while the roster has
-#                                 a builder or reviewer, it claims only [tester] and [stack] ones)
+#                                 (only the integrator claims [tester] items; while a builder or
+#                                 reviewer is running, it claims only [tester] and [stack] ones)
 #   submit <item> "<note>"        hand the current branch to the integrator
 #   queue | next | accept <item> | reject <item> "<reason>"     integrator: review queue
 #   review | reviewed <item> "<notes>"     pre-review a queued item on review/<item>
@@ -327,11 +327,24 @@ whoami_team() {  # sets ME, MY_KIND, MY_LANES, AREA_CAP for the calling agent
 }
 # Whether the roster has agents whose job is the items the integrator leaves alone.
 has_builders() { local k; for k in "${KINDS[@]}"; do [[ $k == builder || $k == reviewer ]] && return 0; done; return 1; }
+# Whether one of them is still at work: its run has not ended (finished its goal or failed) and its
+# tmux session is up. Once none is, nobody but the integrator can take an item that turns up, so the
+# first live one settles it: usually one tmux call.
+builders_running() {
+  local i run
+  for i in "${!KINDS[@]}"; do
+    [[ ${KINDS[i]} == builder || ${KINDS[i]} == reviewer ]] || continue
+    run="$(run_name "$(agent_dir "$REPO" "${IDS[i]}")")"
+    [[ ! -e $RUNS_DIR/$run.done && ! -e $RUNS_DIR/$run.failed ]] || continue
+    if tmux -L "auto-$run" has-session -t "$run" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
 # What the caller's role lets it claim, for team-backlog.py: a "worker" anything but [tester] items,
 # the "integrator" only [tester] and [stack] items, and an integrator with nobody to leave the rest
 # to ("solo") anything.
 claimer() {
-  if [[ $MY_KIND != integrator ]]; then echo worker; elif has_builders; then echo integrator; else echo solo; fi
+  if [[ $MY_KIND != integrator ]]; then echo worker; elif builders_running; then echo integrator; else echo solo; fi
 }
 locked() { local t; t="$(team_dir)"; mkdir -p "$t"; flock "$t/.lock" "$@"; }
 # An id names a claim directory and the branch team/<id>, so it never starts with '-' or '.':
@@ -480,9 +493,15 @@ EOF
 }
 
 integrator_goal() {
-  local repo="$1" n="${#IDS[@]}" own='`T todo` and claim an item yourself.'
-  has_builders && own='`T todo` lists what you may claim: only items tagged [tester] or [stack]
-   (`T claim` refuses the rest: the builders take them).'
+  local repo="$1" n="${#IDS[@]}" own
+  own="\`T todo\` and claim an item yourself. Items tagged [tester] (and any item that
+   is mainly editing the backlog, progress or blockers files) are yours alone: the others can't do them,
+   so do them before the cycle ends."
+  has_builders && own="\`T todo\` lists what you may claim: only items tagged [tester] or [stack]
+   while a builder or reviewer is still running (\`T claim\` refuses the rest: they take them). Items
+   tagged [tester] are yours alone: the others can't do them, so do them before the cycle ends. For an
+   untagged item that only you can do (one that is mainly editing the backlog, progress or blockers
+   files), tag it [tester] in the backlog first, then claim it."
   cat <<EOF
 # ROLE: integrator (1 of $n agents on this repo; roster name: ${NAMES[0]}${ROLES[0]:+ — ${ROLES[0]}})
 
@@ -535,13 +554,12 @@ $(fast_lane_text)
       a P0 backlog item describing it with the failing output, tagged [stack] if it needs the stack.
       Then land the rest whose gates passed with \`T land-batch\`, and \`T fresh\`. Debugging a live
       failure for hours while a batch waits blocks every dependent item; a builder can fix it instead.
-4. If nothing is queued, $own Items tagged [tester] (and any item that
-   is mainly editing the backlog, progress or blockers files) are yours alone: the others can't do them,
-   so do them before the cycle ends. The others implement [stack] items too and leave the live check to
-   you, so after [tester] items, take only stack work that needs hands-on debugging against the running
-   stack. Check \`T queue\` between steps of long work, and start a batch as soon as a few items are
-   waiting, so nobody is blocked. A [stack] item arrives with the live checks it needs in its note: run
-   them in the batch gate, and reject it with the output if they fail.
+4. If nothing is queued, $own
+   The others implement [stack] items too and leave the live check to you, so after [tester] items,
+   take only stack work that needs hands-on debugging against the running stack. Check \`T queue\`
+   between steps of long work, and start a batch as soon as a few items are waiting, so nobody is
+   blocked. A [stack] item arrives with the live checks it needs in its note: run them in the batch
+   gate, and reject it with the output if they fail.
 5. CI (GitHub Actions) belongs to the other agents: don't debug CI yourself. If a run on main fails, note
    the run id and failing job in the progress file so someone can claim the CI item, and keep gating.
 6. If there is nothing to gate, nothing to claim and your inbox is empty, run \`T wait\` (it returns as

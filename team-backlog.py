@@ -11,7 +11,7 @@ must be DONE ([x]) first.
 
 <caller> says what the caller's role lets it take: a `worker` anything but [tester] items, the
 `integrator` only [tester] and [stack] items (builders take the rest), and `solo`, an integrator
-with no builder or reviewer beside it, anything.
+with no builder or reviewer running beside it, anything.
 <lanes> are the caller's areas in the order it takes them. `*` in the list stands for every area not
 named in it; an area the list doesn't cover comes last. An item can be claimed only while no earlier
 lane has an item the caller could claim.
@@ -22,6 +22,7 @@ import sys
 
 ITEM = re.compile(r"^- \[( |x|X)\] ([A-Za-z0-9._-]+)\s*(\(([^)]*)\))?\s*(.*)$")
 ID = re.compile(r"\b[A-Za-z][A-Za-z0-9]*-\d+[a-z]?\b")
+CLAIMABLE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")  # valid_item in auto-team.sh
 
 
 def parse(text):
@@ -113,7 +114,11 @@ def main():
     open_items = [i for i in items if not i["done"]]
     rows, waiting, blocked, held = [], 0, 0, 0
     for it in open_items:
-        if it["id"] in claims:
+        # A line `check` never accepts must not hold back a later lane: an id listed again further
+        # down (check goes by the last line) or one that `claim` rejects as no item id.
+        if by_id[it["id"]] is not it or not CLAIMABLE_ID.match(it["id"]):
+            pass
+        elif it["id"] in claims:
             held += 1
         elif it["blocked"]:
             blocked += 1
@@ -176,8 +181,10 @@ def main():
     if later:
         print("claimable later, lane by lane (T claim refuses these while an earlier lane has an item for you):")
         show(later)
-    if not rows:
+    if not rows and caller == "worker":
         print("nothing claimable right now: review (T review) or wait (T wait)")
+    elif not rows:
+        print("nothing claimable right now: check the queue (T queue, T next) or wait (T wait)")
     return 0
 
 
