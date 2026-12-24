@@ -157,9 +157,15 @@ EOF
   fi
 }
 
-safe() { printf '%s' "$1" | tr -c 'A-Za-z0-9_-' '_' | sed 's/_*$//'; }
+# Byte for byte what auto-omp.sh's session_name does with tr and sed, without starting them: the
+# view asks for a name per tile. The C locale makes a pattern match bytes, as tr does.
+safe() {
+  local LC_ALL=C
+  local s="${1//[^A-Za-z0-9_-]/_}"
+  printf '%s' "${s%"${s##*[!_]}"}"
+}
 repo_root() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || die "not a git repository: $1"; }
-run_name() { echo "omp-$(safe "$(basename "$1")")"; }
+run_name() { echo "omp-$(safe "${1##*/}")"; }
 team_file() { echo "$TEAM_HOME/$(basename "$1").team"; }
 agent_dir() { if [[ $2 == tester ]]; then echo "$1"; else echo "$1-$2"; fi; }  # <repo> <agent id>
 # Sets TRIM to $1 without the white space around it. No subshell: every command reads the whole roster first.
@@ -1519,8 +1525,42 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       done
       # Click a tile in the grid: enlarge it. Anywhere else the click goes to the program in the pane.
       tmux -L "$v" bind -n MouseDown1Pane if -F '#{||:#{==:#{window_panes},1},#{||:#{window_zoomed_flag},#{!=:#{window_name},grid}}}' 'select-pane -t = ; send-keys -M' 'select-pane -t = ; resize-pane -Z'
-      tmux -L "$v" bind -n MouseDown1Status if -F "#{&&:#{==:#{mouse_status_range},overview},$(has overview)}" 'select-window -t view:=overview' \
-        "run-shell \"$(ui_cmd click) '#{mouse_status_range}' '#{client_name}'\""
+      # A click on a button. As with the keys, what needs nothing built is tmux's own work: the
+      # overview, the help, closing, the grid when it is open, and an agent on the grid's page (its
+      # tile is pane <agent> - @first). Starting us for those held every click up while we read the
+      # roster. tmux reads the binding from a file, because only there can its commands nest, and
+      # they must: the button under the pointer is looked up when a command runs, and by then an
+      # earlier one may have redrawn the bar. So one button is settled on before anything is done.
+      # A press within 0.3 s of the last one is not a MouseDown to tmux but a SecondClick, and the
+      # one after that a TripleClick, wherever they land: unbound, every other quick click was lost.
+      tq() { printf "'%s'" "${1//\'/\'\"\'\"\'}"; }  # one word for tmux, whatever is in it
+      r='#{mouse_status_range}'; i='#{s/^p//:mouse_status_range}'; k="#{e|-:$i,#{@first}}"
+      script="run-shell $(tq "$(ui_cmd click) \"$r\" \"#{client_name}\"")"
+      conf="$(mktemp)"
+      for press in MouseDown1Status SecondClick1Status TripleClick1Status; do
+        cat >"$conf" <<EOF
+bind -n $press {
+  if -F '#{==:$r,overview}' { if -F '$(has overview)' { select-window -t view:=overview } { $script } } {
+  if -F '#{==:$r,help}' { if -F '$(has overview)' { select-window -t view:=overview ; send-keys -t view:=overview ? } { $script } } {
+  if -F '#{==:$r,close}' { detach-client } {
+  if -F '#{==:$r,grid}' {
+    if -F '#{==:#{window_name}#{window_zoomed_flag},grid1}' { resize-pane -Z -t view:=grid ; run-shell "#{@layout}" } {
+      if -F '$(has grid)' { select-window -t view:=grid } { $script }
+    }
+  } {
+  if -F '#{m/r:^p[0-9]+\$,$r}' {
+    if -F '#{&&:#{==:#{window_name},grid},#{&&:#{e|>=:$k,0},#{e|<:$k,#{window_panes}}}}' {
+      set -gF @grid_anchor '$i' ; run-shell -C 'select-pane -t view:=grid.$k' ; if -F '#{!=:#{window_zoomed_flag},1}' { resize-pane -Z }
+    } { $script }
+  } {
+  if -F '#{m/r:^(more|less|prev|next)\$,$r}' { $script }
+  } } } } }
+}
+EOF
+        # A tmux that doesn't know the later presses by these names still gets the first.
+        tmux -L "$v" source-file "$conf" 2>/dev/null || [[ $press != MouseDown1Status ]] || die "tmux did not take the view's buttons: $(tmux -L "$v" source-file "$conf" 2>&1 | head -1)"
+      done
+      rm -f "$conf"
       # The grid's agent buttons need more status rows. A window change sets the rows at once, as fit
       # last laid them out (@grid_rows), so nothing moves afterwards and no other window starts us. The
       # grid then has its tiles evened for the terminal as it is now, as a resize or an attach does.
@@ -1575,28 +1615,28 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       if [[ $(vt show -wqv -t view:=grid @tiles 2>/dev/null) != "$per:$page" ]]; then
         first=$((page * per)); last=$(( first + per < n ? first + per : n ))
         # Build on a big virtual screen so every split fits, then give it back to the client's size.
+        # Every tile in one call to tmux: one call each cost a page of 20 about 0.4 s.
         new="$(vt new-window -dP -F '#{window_id}' -t view: -n grid-next "$(mirror "$first")")"
-        vt set -w -t "$new" pane-border-status top \; set -w -t "$new" @tiles "$per:$page" \; set -w -t "$new" @first "$first" \
-          \; resize-window -t "$new" -x 400 -y 120 \; select-pane -t "$new.0" -T "${NAMES[first]}"
+        build=(set -w -t "$new" pane-border-status top \; set -w -t "$new" @tiles "$per:$page" \; set -w -t "$new" @first "$first"
+          \; resize-window -t "$new" -x 400 -y 120 \; select-pane -t "$new.0" -T "${NAMES[first]}")
         for ((i = first + 1; i < last; i++)); do
-          vt split-window -t "$new" "$(mirror "$i")" \; select-pane -T "${NAMES[i]}" \; select-layout -t "$new" tiled
+          build+=(\; split-window -t "$new" "$(mirror "$i")" \; select-pane -T "${NAMES[i]}" \; select-layout -t "$new" tiled)
         done
-        vt select-pane -t "$new.0" \; set -wu -t "$new" window-size \; select-window -t "$new"
-        vt kill-window -t view:=grid 2>/dev/null || true
-        vt rename-window -t "$new" grid
+        vt "${build[@]}" \; select-pane -t "$new.0" \; set -wu -t "$new" window-size \; select-window -t "$new"
+        vt kill-window -t view:=grid \; rename-window -t "$new" grid 2>/dev/null || vt rename-window -t "$new" grid
       else vt select-window -t view:=grid; fi
       fit
       exec {lock}>&-
     }
     # Lay the grid out for the terminal as it is now: the rows of agent buttons, then even tiles.
     fit() {
-      local cols rows cur w i j label len base first got shape
-      if [[ $(vt display -p -t view: '#{window_name}') != grid ]]; then
+      local cols rows cur w i j label len base first got shape name bar
+      read -r name first cols < <(vt display -p -t view: '#{window_name} #{?@first,#{@first},0} #{window_width}')
+      if [[ $name != grid ]]; then
         [[ $(vt show -gv status) == on ]] || vt set -g status on
         return 0
       fi
-      first="$(vt show -wqv -t view:=grid @first)"; first="${first:-0}"
-      cols="$(vt display -p -t view: '#{window_width}')"; base="#[bg=colour236 fg=colour250]"; rows=(); cur=""; w=0
+      base="#[bg=colour236 fg=colour250]"; rows=(); cur=""; w=0; bar=()
       for i in "${!IDS[@]}"; do
         label=" ${NAMES[i]} "; len=$(( ${#label} + 1 ))
         if (( w > 0 && w + len > cols - 2 )); then rows+=("$cur"); cur=""; w=0; fi
@@ -1605,12 +1645,15 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       done
       rows+=("$cur")
       (( ${#rows[@]} <= 4 )) || { rows=("${rows[@]:0:4}"); rows[3]="more agents than fit here: $(printf '#[range=user|overview]#[bg=colour28 fg=colour231] open the overview #[norange]')"; }
-      for j in "${!rows[@]}"; do vt set -g "status-format[$((j + 1))]" "#[align=left]${base} ${rows[j]}"; done
-      vt set -g status "$(( 1 + ${#rows[@]} ))" \; set -g @grid_rows "$(( 1 + ${#rows[@]} ))"
+      for j in "${!rows[@]}"; do bar+=(set -g "status-format[$((j + 1))]" "#[align=left]${base} ${rows[j]}" \;); done
+      vt "${bar[@]}" set -g status "$(( 1 + ${#rows[@]} ))" \; set -g @grid_rows "$(( 1 + ${#rows[@]} ))" \
+        \; set -g @grid_per "$per" \; set -g @grid_pages "$(( pages > 1 ))" \; set -g @grid_at "$((page + 1))/$pages"
       read -r cols w j got < <(vt display -p -t view:=grid '#{window_width} #{window_height} #{window_panes} #{window_zoomed_flag}')
       # A new layout would shrink an enlarged tile again; the button that does that calls us after.
-      if [[ $got == 0 ]] && shape="$(python3 -B "$GRID_PY" "$cols" "$w" "$j")"; then vt select-layout -t view:=grid "$shape" || true; fi
-      vt set -g @grid_per "$per" \; set -g @grid_pages "$(( pages > 1 ))" \; set -g @grid_at "$((page + 1))/$pages"
+      # tmux looks once more as it lays the tiles out: one may have been enlarged since we looked.
+      if [[ $got == 0 ]] && shape="$(python3 -B "$GRID_PY" "$cols" "$w" "$j")"; then
+        vt if -F -t view:=grid '#{!=:#{window_zoomed_flag},1}' "select-layout -t view:=grid '$shape'" || true
+      fi
     }
     window() {  # <name> <command>: go to that window, opening it if it isn't there
       vt select-window -t "view:=$1" 2>/dev/null || vt new-window -t view: -n "$1" "$2"

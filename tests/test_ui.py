@@ -366,7 +366,7 @@ class SystemKeyTests(unittest.TestCase):
         u = self.ui()
         u.sys_tick(10.0)                   # the baseline: rates need two readings
         self.assertIsNone(u.sysinfo)
-        u.sys_tick(10.5)
+        u.sys_tick(10.0 + ui.SYS_FIRST / 2)
         self.assertEqual(u.sampler.calls, 1)
         gen = u.sys_gen
         u.sys_tick(10.0 + ui.SYS_S)
@@ -386,6 +386,40 @@ class SystemKeyTests(unittest.TestCase):
         self.assertIsNone(u.sysinfo)
         u.sys_tick(33.0)
         self.assertEqual(u.sysinfo["n"], 4)
+
+    def test_the_panel_is_back_soon_after_s(self):
+        # Two seconds of nothing after s reads as "it didn't work", and a second s hides it again.
+        u = self.ui()
+        u.sys_tick(10.0)
+        u.sys_tick(13.0)
+        u.key(ord("s"), 40)
+        self.assertIn("s shows them again", u.message)
+        u.key(ord("s"), 40)
+        self.assertEqual(u.message, "")
+        u.sys_tick(20.0)
+        u.sys_tick(20.01 + ui.SYS_FIRST)
+        self.assertEqual(u.sysinfo["n"], 4)
+        u.sys_tick(21.0 + ui.SYS_FIRST)    # from then on at the usual pace
+        self.assertEqual(u.sampler.calls, 4)
+        u.sys_tick(20.02 + ui.SYS_FIRST + ui.SYS_S)
+        self.assertEqual(u.sampler.calls, 5)
+
+    def test_the_first_panel_comes_as_soon(self):
+        u = self.ui()
+        u.sys_tick(10.0)
+        u.sys_tick(10.01 + ui.SYS_FIRST)
+        self.assertEqual(u.sysinfo["n"], 2)
+
+    def test_keys_work_with_caps_lock_on(self):
+        u = self.ui()
+        u.sys_tick(10.0)
+        u.sys_tick(13.0)
+        u.key(ord("S"), 40)
+        self.assertFalse(u.sys_on)
+        u.key(ord("S"), 40)
+        self.assertTrue(u.sys_on)
+        u.key(ord("M"), 40)
+        self.assertEqual(u.sort, "mem")
 
     def test_m_switches_the_process_order(self):
         u = self.ui()

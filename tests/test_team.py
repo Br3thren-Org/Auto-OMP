@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import pty
+import re
 import shutil
 import signal
 import struct
@@ -185,6 +186,17 @@ class Team(unittest.TestCase):
             e.until(lambda: "submitted c1-001" in e.read(e.repo, ".git/auto-team/log"), 60, "the submission")
             events = e.read(e.runs, "omp-app-coder1.events.jsonl") + e.read(e.runs, "omp-app-coder2.events.jsonl")
             self.assertNotIn('"event":"fresh"', events)
+
+    def test_both_scripts_give_an_oddly_named_repo_the_same_run_names(self):
+        # auto-omp.sh names each agent's tmux server; auto-team.sh must look for it under that name.
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.repo = os.path.join(e.home, "éap.p.")
+            os.makedirs(e.repo)
+            e.git_repo(ITEMS)
+            e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+            self.assertIn(" 4/4 ", e.team("list").stdout)
+            self.assertEqual(e.tmux("auto-omp-__ap_p_-coder1", "has-session", "-t", "omp-__ap_p_-coder1", check=False).returncode, 0)
+            e.team("stop", e.repo)
 
     def test_state_survives_odd_records_and_names(self):
         state = importlib.import_module("team-state")
@@ -430,6 +442,53 @@ class View(unittest.TestCase):
                 c.type(b"\x1b[<0;10;1M\x1b[<0;10;1m"); e.until(lambda: self.window(e) == "overview", 8, "the overview")
                 time.sleep(1)
                 self.assertEqual(set(ui()), {"layout"})
+                e.team("stop", e.repo)
+
+    def test_a_button_that_builds_nothing_starts_no_script(self):
+        # As with the keys: a click that only changes what is shown must not wait for the roster to be read.
+        with tempfile.TemporaryDirectory() as d:
+            scripts = shutil.copytree(ROOT, d + "/s", ignore=shutil.ignore_patterns(".git", "__pycache__", "tests"))
+            with Env(scripts=scripts, FAKE_OMP_IDLE="1") as e:
+                e.git_repo(ITEMS)
+                e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+                T, calls = scripts + "/auto-team.sh", e.tmp + "/starts"
+                tm = lambda *a: e.tmux(VIEW, *a, check=False).stdout.rstrip("\n")
+                at = lambda: tm("display", "-p", "-t", "view:", "#{window_name} #{window_zoomed_flag} #{pane_title}")
+                c = Client(e, 150, 40, T, "view", e.repo, "--grid")
+                e.until(lambda: at().startswith("grid 0") and tm("show", "-gv", "status") == "2", 15, "the grid")
+                tty = [l for l in tm("list-clients", "-F", "#{client_tty}").splitlines() if l.startswith("/dev")][0]
+
+                def click(label, row=0):
+                    text = re.sub(r"#\[[^\]]*\]", "", tm("display", "-p", "-c", tty, "-t", "view:", tm("show", "-gv", f"status-format[{row}]")))
+                    x = 150 - len(label) - 1 if label.startswith("✕") else text.index(label) + 2
+                    c.type(b"\x1b[<0;%d;%dM\x1b[<0;%d;%dm" % (x, row + 1, x, row + 1))
+
+                os.link(T, scripts + "/auto-team-real.sh")
+                with open(T + ".new", "w") as f:
+                    f.write(f'#!/bin/bash\nprintf "%s\\n" "$*" >>{calls}\nexec {scripts}/auto-team-real.sh "$@"\n')
+                os.chmod(T + ".new", 0o755)
+                os.replace(T + ".new", T)
+                click(" coder2 ", 1); e.until(lambda: at() == "grid 1 coder2", 5, "coder2 enlarged")
+                self.assertEqual(tm("show", "-gv", "@grid_anchor"), "2")
+                click(" coder1 ", 1); e.until(lambda: at() == "grid 1 coder1", 5, "coder1 enlarged instead")
+                click(" coder1 ", 1); time.sleep(0.5)
+                self.assertEqual(at(), "grid 1 coder1")  # its own button leaves it enlarged
+                click("◀ All agents"); e.until(lambda: at().startswith("grid 0"), 5, "every tile again")
+                click("? Help"); e.until(lambda: "press any key" in self.screen(e), 5, "the help")
+                c.type(b"x"); time.sleep(0.5)
+                click("▦ Grid"); e.until(lambda: at().startswith("grid 0"), 5, "the grid")
+                click("◀ Overview"); e.until(lambda: at().startswith("overview"), 5, "the overview")
+                click("✕ Close view"); e.until(c.ended, 5, "the view to close")
+                time.sleep(0.5)
+                acts = {l.split()[3] for l in e.read(calls).splitlines() if l.startswith("__ui ")}
+                self.assertEqual(acts, {"layout"})  # evening the grid's tiles after the window changes
+                # What does build something still goes to the script.
+                c = Client(e, 150, 40, T, "view", e.repo)
+                e.until(lambda: len(tm("list-clients").splitlines()) >= 2 and at().startswith("overview"), 8, "the view again")
+                click("▦ Grid"); e.until(lambda: at().startswith("grid 0"), 5, "the grid")
+                # Two quick clicks are two clicks, though tmux has another name for the second press.
+                click("−"); click("−"); e.until(lambda: tm("show", "-wqv", "-t", "view:=grid", "@tiles") == "2:0", 8, "two tiles a page")
+                click(" keeper ", 1); e.until(lambda: at() == "grid 1 keeper", 8, "the keeper, from the second page")
                 e.team("stop", e.repo)
 
     def test_keys_that_arrive_in_one_burst_still_work(self):
