@@ -46,7 +46,8 @@
 #   AUTO_TEAM_SHOTS naming a directory for its pictures (kept in .git/auto-team/shots/ only for a
 #   finding). Exit 0: the landing goes on. Exit 1: it found something and printed it, which counts
 #   as a failed gate. Any other status, or the time limit: it could not run, so nothing that needs
-#   the check lands, no item is blamed, and status shows why until a landing's check runs again.
+#   the check lands, no item is blamed, and status shows why until a landing's check runs again
+#   (or the line is taken out of the roster).
 #   "@render-paths <pathspec>..." runs it only for landings that change one of these paths.
 #   "@model", "@route", "@fallback" and "@escalate-after" choose models per role or item: see team-route.py.
 #   "@context-cap N" makes omp compact an agent's context above N tokens (default 150000; 0: omp's own).
@@ -549,49 +550,73 @@ render_wanted() {  # <base> <head>
   local paths; read -ra paths <<<"$RENDER_PATHS"
   ! git diff --quiet "$1" "$2" -- "${paths[@]}"
 }
+# A record of a check that could not run ends with the roster's @render line: nothing waits for the
+# check then. The three commands that land call this once they hold the landing lock.
+render_forget() { [[ -n ${RENDER:-} || ! -e $1/render-failed ]] || rm -f "$1/render-failed"; }  # <team dir>
+# Run a command without the landing lock: a process it leaves behind (a preview server, a browser)
+# would keep the lock, and every later landing waiting, for as long as it lives. T land and
+# T land-batch run the gate and the page check through this; land-commit's gate_apart does more.
+unlocked() { ( exec {lk}>&-; "$@" ); }  # <command...>
 # Run the page check in the current checkout the way the fast gate is run: in a heavy slot, under
-# @gate-timeout, through <runner> if one is given, its output added to <log>. AUTO_TEAM_SHOTS tells
-# it where its pictures go (<team dir>/shots/<time>-<name>); they are kept only for a finding, and
-# RENDER_SHOTS then names the directory. Status 0: no finding. 1: findings (the command exited 1).
-# 2: it could not run (any other status, or the time limit, which timeout reports as 124, the same
-# as a command that exits 124 itself): RENDER_WHY says why, and render-failed keeps it for status and
-# the view (when that began, the command, why) until a check at a landing runs again.
-render_check() {  # <log> <name> [<runner>]
-  local limit=() t f from rc=0 since="" began=$SECONDS
-  t="$(team_dir)"; f="$t/render-failed"; RENDER_WHY=""
+# @gate-timeout, through <runner...> if one is given, its output added to <log>. AUTO_TEAM_SHOTS
+# tells it where its pictures go (<team dir>/shots/<time>-<name>); they are kept only for a finding,
+# and RENDER_SHOTS then names the directory. Only the command's own status blames anyone: it is
+# written to a file beside the command, where what runs it (heavy, systemd-run, timeout) cannot
+# stand in for it. Status 0: the command exited 0, no finding. 1: it exited 1, findings. 2: it could
+# not run: any other status of its own, its death by a signal, the time limit, or a wrapper that
+# ended before the command did. RENDER_WHY then says why, and render-failed keeps it for status and
+# the view (when that began, the command, why, <name>) until a check runs again and ends with 0 or 1.
+# It needs RENDER, GATE_TIMEOUT and a checkout of the repository to stand in, no more, so doctor
+# can call it too.
+render_check() {  # <log> <name> [<runner...>]
+  local limit=() t f st from rc=0 own="" last how since="" began=$SECONDS
+  t="$(team_dir)"; f="$t/render-failed"; st="$t/render-status.$$"; RENDER_WHY=""
   RENDER_SHOTS="$t/shots/$(date +%s)-${2:0:120}"; [[ ! -e $RENDER_SHOTS ]] || RENDER_SHOTS+=".$$"
   (( GATE_TIMEOUT > 0 )) && limit=(timeout --kill-after=30 "${GATE_TIMEOUT}m")
-  mkdir -p "$RENDER_SHOTS"; from="$(( $(stat -c %s "$1" 2>/dev/null || echo 0) + 1 ))"
-  AUTO_TEAM_SHOTS="$RENDER_SHOTS" "${@:3}" "$SELF" heavy "${limit[@]}" bash -c "$RENDER" >>"$1" 2>&1 || rc=$?
-  if (( rc != 1 )); then rm -rf "${RENDER_SHOTS:?}"; RENDER_SHOTS=""
+  mkdir -p "$RENDER_SHOTS"; rm -f "$st"; from="$(( $(stat -c %s "$1" 2>/dev/null || echo 0) + 1 ))"
+  # The shell around the command says nothing itself (bash's "Killed" for a command that died of a
+  # signal would be taken for the command's last line); the command's own output goes on as it was.
+  # shellcheck disable=SC2016
+  AUTO_TEAM_SHOTS="$RENDER_SHOTS" "${@:3}" "$SELF" heavy "${limit[@]}" \
+    bash -c 'exec 3>&2 2>/dev/null; bash -c "$1" 2>&3 3>&-; s=$?; echo "$s" >"$2"; exit "$s"' _ "$RENDER" "$st" >>"$1" 2>&1 || rc=$?
+  { read -r own <"$st"; } 2>/dev/null || true  # no file: the command did not end by itself
+  rm -f "$st"
+  if [[ $own != 1 ]]; then rm -rf "${RENDER_SHOTS:?}"; RENDER_SHOTS=""
   elif rmdir "$RENDER_SHOTS" 2>/dev/null; then RENDER_SHOTS=""; fi  # a finding without a picture
   rmdir "$t/shots" 2>/dev/null || true
-  if (( rc < 2 )); then rm -f "$f"; return "$rc"; fi
-  # timeout dies of its own KILL (137) when the command outlived TERM by 30 s.
-  if (( GATE_TIMEOUT > 0 )) && (( rc == 124 || (rc == 137 && SECONDS - began >= GATE_TIMEOUT * 60) )); then
+  if [[ $own == [01] ]]; then rm -f "$f"; return "$own"; fi
+  # The limit ends the shell that would have written the status: timeout reports 124, or dies of its
+  # own KILL (137) when the command outlived TERM by 30 s.
+  if [[ -z $own ]] && (( GATE_TIMEOUT > 0 )) && (( rc == 124 || (rc == 137 && SECONDS - began >= GATE_TIMEOUT * 60) )); then
     RENDER_WHY="it ran longer than $GATE_TIMEOUT minute$( (( GATE_TIMEOUT == 1 )) || echo s)"
   else
-    # The last line the command printed that is not empty, as one line of plain text.
-    RENDER_WHY="$(tail -c "+$from" "$1" | awk '{ gsub(/\033\[[0-9;]*[A-Za-z]/, ""); gsub(/[[:cntrl:][:space:]]+/, " "); sub(/^ /, ""); sub(/ $/, "") }
-                                              $0 != "" { last = $0 } END { print substr(last, 1, 300) }')"
-    [[ -n $RENDER_WHY ]] || RENDER_WHY="the command ended with status $rc and printed nothing"
+    # The last line printed that says something, as one line of plain text (not heavy's own line
+    # about waiting for a slot), and how it ended: the command's status if it has one, else the wrapper's.
+    [[ ! $own =~ ^[0-9]+$ ]] || rc="$own"
+    last="$(tail -c "+$from" "$1" | awk '{ gsub(/\033\[[0-9;]*[A-Za-z]/, ""); gsub(/[[:cntrl:][:space:]]+/, " "); sub(/^ /, ""); sub(/ $/, "") }
+                                         /^auto-team: all [0-9]+ heavy-command slots are busy; waiting for one$/ { next }
+                                         $0 != "" { last = $0 } END { print substr(last, 1, 300) }')"
+    how="status $rc"; (( rc <= 128 )) || how="ended by signal $((rc - 128))"
+    RENDER_WHY="${last:-it printed nothing} ($how)"
   fi
   # The time stays that of the first failure, as for a push: how long nothing has landed for it.
   { read -r since <"$f"; } 2>/dev/null || true  # no record yet
   [[ $since =~ ^[0-9]+$ ]] || since="$(date +%s)"
-  printf '%s\n%s\n%s\n' "$since" "$RENDER" "$RENDER_WHY" >"$f"
+  printf '%s\n%s\n%s\n%s\n' "$since" "$RENDER" "$RENDER_WHY" "$2" >"$f"
   return 2
 }
-# Run a command in this checkout and take away what it left there: its changes to tracked files and
-# the files it made that git neither tracks nor ignores. What git ignores stays (a build, the
-# node_modules), and so does what was there before: T land refuses a checkout with changes to
-# tracked files, but not one with files of the agent's own (notes, a .env the project forgot to
-# ignore), and the integrator lands from the main checkout.
+# Run a command in this checkout, which is on a commit and no branch, and take away what it left
+# there: the checkout is put back on that commit (the command may have committed or checked out),
+# its changes to tracked files go, and so do the files it made that git neither tracks nor ignores.
+# What git ignores stays (a build, the node_modules), and so does what was there before: T land
+# refuses a checkout with changes to tracked files, but not one with files of the agent's own
+# (notes, a .env the project forgot to ignore), and the integrator lands from the main checkout.
 leaving_nothing() {  # <command...>
-  local -A had=(); local f rc=0
+  local -A had=(); local f at rc=0
+  at="$(git rev-parse HEAD)"
   while IFS= read -r -d '' f; do had[$f]=1; done < <(git ls-files -z --others --exclude-standard)
   "$@" || rc=$?
-  git reset -q --hard
+  git switch -q --discard-changes --detach "$at"
   while IFS= read -r -d '' f; do
     [[ -n ${had[$f]:-} ]] && continue
     rm -f -- "$f"; rmdir -p --ignore-fail-on-non-empty -- "$(dirname -- "$f")" 2>/dev/null || true
@@ -2433,7 +2458,7 @@ EOF
     gate=1; revs=()
     for a in "${@:2}"; do if [[ $a == --no-gate ]]; then gate=0; else revs+=("$a"); fi; done
     [[ $# -ge 2 && ${#revs[@]} -eq 1 ]] || die "usage: $0 land-commit <repo> <branch-or-commit> [--no-gate]"
-    steer "$1"; name="${revs[0]}"
+    steer "$1"; name="${revs[0]}"; render_forget "$(team_dir)"
     rev="$(git rev-parse -q --verify "$name^{commit}")" || die "no branch or commit '$name' in $REPO (fetch it into this repo first)"
     base="$(git rev-parse main)"
     if git merge-base --is-ancestor "$rev" "$base"; then
@@ -2452,6 +2477,7 @@ EOF
       exit 1
     fi
     [[ -f $REPO/.env && ! -e .env ]] && cp "$REPO/.env" .env  # what every agent's worktree gets
+    merge="$(git rev-parse HEAD)"  # what lands, whatever the gate or the check does to the checkout
     if (( gate )); then
       echo "merged $name onto main ($(git rev-parse --short "$base")); running the fast gate: $FAST_GATE"
       if ! fast_gate "$log" gate_apart; then
@@ -2459,7 +2485,7 @@ EOF
         echo "FAILED: the fast gate failed $TRIES times with $name, so main is left as it was (full log: $log)"
         exit 1
       fi
-      if render_wanted "$base" HEAD; then
+      if render_wanted "$base" "$merge"; then
         echo "the fast gate passed; running the page check: $RENDER"
         rc=0; render_check "$log" "$(safe "$name")" gate_apart || rc=$?
         if (( rc == 1 )); then
@@ -2474,7 +2500,7 @@ EOF
       fi
     fi
     [[ $(git rev-parse main) == "$base" ]] || die "main moved during the landing although the lock was held; run it again"
-    git update-ref refs/heads/main HEAD "$base" || die "could not move main"
+    git update-ref refs/heads/main "$merge" "$base" || die "could not move main"
     team_log "operator landed $name ($(git rev-parse --short "$rev")) on main$( (( gate )) || echo " without the gate")"
     push_main
     echo "landed $name on main ($(git rev-parse --short main))$( (( gate )) && echo "; gate log: $log" || echo " without the gate")"
@@ -2570,12 +2596,13 @@ EOF
     check_no_main_checkout
     exec {lk}>"$t/.land.lock"
     flock -n "$lk" || { echo "waiting for the landing lock (another landing is in progress)..."; flock "$lk"; }
+    render_forget "$t"
     back="$(git symbolic-ref -q --short HEAD || git rev-parse HEAD)"
     without() { local x="$1" i; shift; for i in "$@"; do [[ $i == "$x" ]] || printf '%s\n' "$i"; done; }
     # attempt <item>...: 0 landed, 1 the gate or the page check failed (FAILLOG, FAILWHAT, and FAILSHOTS
     # if the check kept pictures), 2 a merge conflict (CONFLICT), 3 the page check could not run (RENDER_WHY)
     attempt() {
-      local base item log check=0
+      local base item log merge check=0
       base="$(git rev-parse main)"
       git switch -q --detach "$base"
       for item in "$@"; do
@@ -2585,16 +2612,18 @@ EOF
         fi
       done
       log="$t/land-$(date +%s).log"
+      # main moves to this commit, whatever the gate or the page check does to the checkout after it.
+      merge="$(git rev-parse HEAD)"
       echo "merged $* onto main ($(git rev-parse --short "$base")); running the fast gate: $FAST_GATE"
-      if ! fast_gate "$log"; then
+      if ! fast_gate "$log" unlocked; then
         echo "the fast gate failed $TRIES times with $* (log: $log)"
         git switch -q --detach "$base"; FAILLOG="$log"; FAILWHAT="the fast gate"; FAILSHOTS=""; return 1
       fi
-      # main moves to the merge commit itself, so nothing the check leaves in the checkout can land;
-      # it is taken away all the same, or it would be in the way of the next merge and the next T land.
-      if render_wanted "$base" HEAD; then
+      # What the check leaves in the checkout cannot land, and is taken away all the same: it would
+      # be in the way of the next merge and the next T land.
+      if render_wanted "$base" "$merge"; then
         echo "the fast gate passed; running the page check: $RENDER"
-        leaving_nothing render_check "$log" "$(IFS=+; echo "$*")" || check=$?
+        leaving_nothing render_check "$log" "$(IFS=+; echo "$*")" unlocked || check=$?
         if (( check == 1 )); then
           echo "the page check found problems with $* (log: $log${RENDER_SHOTS:+; its pictures: $RENDER_SHOTS})"
           git switch -q --detach "$base"; FAILLOG="$log"; FAILWHAT="the page check"; FAILSHOTS="$RENDER_SHOTS"; return 1
@@ -2604,14 +2633,14 @@ EOF
         fi
       fi
       [[ $(git rev-parse main) == "$base" ]] || die "main moved during the landing although the lock was held; run T land again"
-      git update-ref refs/heads/main HEAD "$base" || die "could not move main"
-      mark_done "$(git rev-parse --short HEAD)" "$@"
+      git update-ref refs/heads/main "$merge" "$base" || die "could not move main"
+      mark_done "$(git rev-parse --short "$merge")" "$@"
       push_main
       for item in "$@"; do accept_item "$item" landed; git branch -D "team/$item" "review/$item" >/dev/null 2>&1 || true; done
       echo "landed $* on main ($(git rev-parse --short main)); gate log: $log"
       return 0
     }
-    pending=("${keep[@]}"); landed=(); conflicted=(); failed=""; failed_log=""; failed_what=""; failed_shots=""; held=(); held_why=""
+    pending=("${keep[@]}"); landed=(); conflicted=(); failed=""; failed_log=""; failed_what=""; failed_shots=""; stop_what=""; held=(); held_why=""
     stop=0
     while (( ${#pending[@]} > 0 && ! stop )); do
       try=("${pending[@]}")
@@ -2644,7 +2673,7 @@ EOF
         else
           # After the culprit is found the rest get one more try as a group; if that fails too, stop
           # (main may be at fault) and leave them queued for the next T land.
-          [[ -n $failed ]] && { stop=1; break; }
+          [[ -n $failed ]] && { stop=1; stop_what="$FAILWHAT"; break; }
           if (( ${#try[@]} == 1 )); then
             failed="${try[0]}"; failed_log="$FAILLOG"; failed_what="$FAILWHAT"; failed_shots="$FAILSHOTS"
             mapfile -t pending < <(without "$failed" "${pending[@]}"); break
@@ -2665,7 +2694,13 @@ EOF
       tail -n 40 "$failed_log"
       also=""; [[ -z ${RENDER:-} ]] || also=", or the page check's findings"
       echo "FAILED: $failed fails $failed_what alone (full log: $failed_log${failed_shots:+; its pictures: $failed_shots}). If $failed is at fault: T reject $failed \"<the failing test and output$also>\"; if main or a flake is (the failure has nothing to do with $failed): rerun T land, and if it persists T tell ${NAMES[0]} the evidence."
-      (( ${#pending[@]} > 0 )) && echo "not landed (still queued): ${pending[*]}. They failed the gate again without $failed, which points at main or a flake: compare the two logs before you reject anything."
+      if (( ${#pending[@]} == 0 )); then :
+      elif [[ "$failed_what$stop_what" != *"the page check"* ]]; then
+        echo "not landed (still queued): ${pending[*]}. They failed the gate again without $failed, which points at main or a flake: compare the two logs before you reject anything."
+      else
+        again=""; [[ $stop_what != "$failed_what" ]] || again=" again"
+        echo "not landed (still queued): ${pending[*]}. They failed $stop_what$again without $failed: compare the two logs before you reject anything (the same failure in both points at main or a flake, another one at one of them)."
+      fi
     fi
     if (( ${#held[@]} > 0 )); then
       if [[ $MY_KIND == integrator ]]; then next="fix the cause if it is in the repository, else leave it to the operator (the status shows it)"
@@ -2694,25 +2729,33 @@ EOF
       fi
       echo "merged $n new commit(s) from main into $branch (fast-lane landings, already gated)"
     fi
-    old="$(git rev-parse main)"
-    # The checkout is the integrator's own: what the check leaves in it stays.
-    if render_wanted "$old" HEAD; then
+    # main moves to this commit, whatever the page check does to the checkout after it.
+    old="$(git rev-parse main)"; head="$(git rev-parse HEAD)"; undo=""
+    render_forget "$t"
+    if render_wanted "$old" "$head"; then
       log="$t/land-batch-$(date +%s).log"; name="$(IFS=+; echo "$*")"; rc=0
       echo "running the page check on $branch: $RENDER"
-      render_check "$log" "${name:-batch}" || rc=$?
+      render_check "$log" "${name:-batch}" unlocked || rc=$?
+      # The checkout is the integrator's own, so what the check leaves in it stays. It had no change
+      # to a tracked file when this began: one that is there now is the command's, and in the way.
+      mapfile -t dirty < <(git diff --name-only HEAD)
+      if (( ${#dirty[@]} > 0 )); then
+        if (( ${#dirty[@]} > 8 )); then dirty=(.); fi
+        undo=" The page check changed tracked files in this checkout: undo that first (git checkout HEAD -- ${dirty[*]}), or T land-batch is refused for it and a commit would put its output on the batch."
+      fi
       if (( rc == 1 )); then
         tail -n 15 "$log" >&2
-        die "the page check found problems with $branch, so main is not moved (full log: $log${RENDER_SHOTS:+; its pictures: $RENDER_SHOTS}): reject the item at fault (T reject <item> \"<the finding>\") and take it out of the batch (git revert -m 1 <its merge>), or fix it on the batch, then T land-batch again"
+        die "the page check found problems with $branch, so main is not moved (full log: $log${RENDER_SHOTS:+; its pictures: $RENDER_SHOTS}): reject the item at fault (T reject <item> \"<the finding>\") and take it out of the batch (git revert -m 1 <its merge>), or fix it on the batch, then T land-batch again.$undo"
       elif (( rc )); then
-        die "the page check could not run ($RENDER_WHY); main is not moved (full log: $log). Fix the @render command or tell the operator, then T land-batch again"
+        die "the page check could not run ($RENDER_WHY); main is not moved (full log: $log). Fix the @render command or tell the operator, then T land-batch again.$undo"
       fi
     fi
-    git update-ref refs/heads/main HEAD "$old"
-    mark_done "$(git rev-parse --short HEAD)" "$@"
+    git update-ref refs/heads/main "$head" "$old"
+    mark_done "$(git rev-parse --short "$head")" "$@"
     push_main
     for item in "$@"; do accept_item "$item" accepted; done
     exec {lk}>&-
-    echo "main is now $(git rev-parse --short main)${*:+ with $* DONE}. Delete the merged branches, then T fresh."
+    echo "main is now $(git rev-parse --short main)${*:+ with $* DONE}. Delete the merged branches, then T fresh.$undo"
     ;;
   release)
     [[ $# -ge 1 ]] || die "usage: $0 release <item>"
