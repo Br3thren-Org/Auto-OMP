@@ -42,6 +42,12 @@ class Steer(unittest.TestCase):
         e.sh("git", "commit", "-qm", f"operator: {name}", cwd=clone)
         e.sh("git", "fetch", "-q", clone, f"{branch}:{branch}")
 
+    def shim(self, e, script):
+        """A PATH whose python3 runs <script> (bash; {py} is the real one) around the helper's calls."""
+        os.makedirs(os.path.join(e.tmp, "bin"), exist_ok=True)
+        os.chmod(e.write("bin/python3", "#!/bin/bash\n" + script.replace("{py}", sys.executable)), 0o755)
+        return {"PATH": f"{e.tmp}/bin:{e.env['PATH']}"}
+
     def test_add_gives_the_next_ids_and_a_builder_sees_them(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             e.git_repo(ITEMS)
@@ -69,6 +75,37 @@ class Steer(unittest.TestCase):
                 self.assertIn("c1-005", e.read(e.repo, f".git/auto-team/inbox-{who}.md"), who)
             self.assertIn("you have messages", self.agent(e, "coder2", "wait", AUTO_TEAM_WAIT="1").stdout)
             self.assertIn("operator added c1-005 c1-006", e.read(e.repo, ".git/auto-team/log"))
+            self.assertEqual(r.stderr, "")
+
+    def test_add_numbers_past_items_the_integrator_filed_on_its_batch(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(ITEMS)
+            with open(os.path.join(e.repo, BACKLOG), "a") as f:  # on team/batch, not on main yet
+                f.write("- [ ] c1-007 (core, S, P0): A failure no item owns — the suite passes\n")
+            e.sh("git", "commit", "-qam", "file a failure")
+            e.team("start", e.repo, "Build it", "@" + e.write("roster", ROSTER))
+            r = e.team("add", e.repo, "core, S, P1: Mine — it works")
+            self.assertEqual(r.stdout.split()[-1], "c1-008")
+            self.assertEqual(self.git(e, "show", "main:" + BACKLOG).splitlines()[4:], ["- [ ] c1-008 (core, S, P1): Mine — it works"])
+
+    def test_add_at_the_end_of_a_cycle_warns_and_leaves_finished_agents_alone(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e)
+            # The integrator has completed its goal and coder1 has failed: nobody reads their inboxes,
+            # and an unread inbox would keep the autopilot from handing over to the next cycle.
+            sessions = os.path.join(e.home, ".omp/agent/sessions/-app")
+            os.makedirs(sessions)
+            with open(os.path.join(sessions, "1.jsonl"), "w") as f:
+                f.write('{"type":"mode_change","mode":"goal","data":{"goal":{"id":"g","objective":"x","status":"complete"}}}\n')
+            self.assertEqual(e.omp("goal-state", e.repo).stdout.strip(), "complete")
+            for run, mark in (("omp-app", "done"), ("omp-app-coder1", "failed")):
+                open(f"{e.runs}/{run}.{mark}", "w").close()
+            r = e.team("add", e.repo, "core, S, P1: Late — it works")
+            self.assertIn("- [ ] c1-005 (core, S, P1): Late — it works", self.git(e, "show", "main:" + BACKLOG))
+            self.assertRegex(r.stderr, r"warning: .*completed.*c1-005")
+            self.assertIn("no next cycle is planned", r.stderr)  # the fixture's autopilot is off
+            self.assertEqual(sorted(f for f in os.listdir(e.repo + "/.git/auto-team") if f.startswith("inbox-")),
+                             ["inbox-coder2.md", "inbox-keeper.md"])
 
     def test_add_refuses_a_malformed_item_before_changing_anything(self):
         with Env(FAKE_OMP_IDLE="1") as e:
@@ -81,6 +118,14 @@ class Steer(unittest.TestCase):
                 r = e.team("add", e.repo, good, bad, check=False)
                 self.assertEqual(r.returncode, 1, bad)
                 self.assertIn(bad.split("\n")[0].strip(), r.stderr)
+                self.assertEqual(self.tip(e), before, bad)
+            # Text the backlog reader would take for the item's state or lane is not a title or criterion.
+            for bad, marker in (("core, S, P1: Mark it DONE(abc) — c", "DONE("), ("core, S, P1: T — say WONTFIX(why)", "WONTFIX("),
+                                ("core, S, P1: T — when BLOCKED(x) shows", "BLOCKED("), ("core, S, P1: The [tester] tag — c", "[tester]"),
+                                ("core, S, P1: T — drop the [stack] tag", "[stack]")):
+                r = e.team("add", e.repo, good, bad, check=False)
+                self.assertEqual(r.returncode, 1, bad)
+                self.assertIn(f'"{marker}" in the title or criterion', r.stderr)
                 self.assertEqual(self.tip(e), before, bad)
             self.assertEqual(e.team("add", e.repo, check=False).returncode, 1)
             self.assertEqual(e.read(e.repo, ".git/auto-team/inbox-coder1.md"), "")
@@ -141,6 +186,42 @@ class Steer(unittest.TestCase):
             self.assertIn("c1-005", out)
             self.assertEqual(self.git(e, "rev-parse", "main^"), before)
 
+    def test_a_backlog_change_fails_when_main_moved_after_the_backlog_was_read(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e)
+            # Something moves main without the landing lock, right after the command has read the backlog.
+            path = self.shim(e, f'if [[ " $* " == *" add c1 "* || " $* " == *" wontfix "* ]]; then\n'
+                                f'  git -C {e.repo} update-ref refs/heads/main refs/heads/op/next\nfi\nexec {{py}} "$@"\n')
+            tmp = os.path.join(e.tmp, "scratch")
+            os.makedirs(tmp)
+            theirs = "".join(f"- [ ] {i}\n" for i in ITEMS)
+            for n, argv in enumerate((("add", e.repo, "core, S, P1: Mine — it works"), ("wontfix", e.repo, "c1-002", "mine"))):
+                theirs += f"- [ ] c1-01{n} (core, S, P0): Theirs {n} — works\n"
+                self.work(e, f"op/edit{n}", BACKLOG, theirs)
+                e.sh("git", "branch", "-f", "op/next", f"op/edit{n}")
+                r = e.team(*argv, check=False, TMPDIR=tmp, **path)
+                self.assertEqual(r.returncode, 1, argv)
+                self.assertIn("main moved", r.stderr)
+                self.assertEqual(self.tip(e), self.git(e, "rev-parse", "op/next"))
+                self.assertEqual(self.git(e, "show", "main:" + BACKLOG) + "\n", theirs)
+                self.assertEqual(os.listdir(tmp), [])
+                self.assertEqual(os.listdir(e.repo + "/.git/auto-team/claims"), [])
+
+    def test_claim_is_given_back_when_the_item_was_closed_meanwhile(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e)
+            # wontfix lands between claim's look at the backlog and its taking of the claim.
+            once = os.path.join(e.tmp, "once")
+            path = self.shim(e, f'if [[ " $* " == *" check "* && ! -e {once} ]]; then\n  touch {once}; {{py}} "$@"; rc=$?\n'
+                                f'  {e.scripts}/auto-team.sh wontfix {e.repo} c1-001 dropped >/dev/null || exit 9\n  exit $rc\nfi\nexec {{py}} "$@"\n')
+            r = self.agent(e, "coder1", "claim", "c1-001", check=False, **path)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("c1-001 is already DONE", r.stderr)
+            self.assertNotIn("claimed c1-001", r.stdout)
+            self.assertEqual(os.listdir(e.repo + "/.git/auto-team/claims"), [])
+            self.assertIn("WONTFIX(dropped)", self.git(e, "show", "main:" + BACKLOG))
+            self.assertIn("claimed c1-002", self.agent(e, "coder1", "claim", "c1-002", **path).stdout)
+
     def test_wontfix_hides_the_item_and_refuses_held_and_done_items(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.start(e, items=ITEMS + ["c1-005 DONE(abc1234) (core, S, P0): Item 5 — works"])
@@ -151,6 +232,7 @@ class Steer(unittest.TestCase):
                              f"- [x] c1-002 WONTFIX({reason}) (core, S, P0): Item 2 — works")
             self.assertEqual(self.git(e, "diff", "--name-only", "main^", "main"), BACKLOG)
             self.assertEqual(self.checkouts(e), held)
+            self.assertEqual(os.listdir(e.repo + "/.git/auto-team/claims"), [])
             todo = self.agent(e, "coder1", "todo").stdout
             self.assertNotIn("c1-002", todo)
             self.assertIn("c1-001", todo)
@@ -203,26 +285,38 @@ class Steer(unittest.TestCase):
             self.assertEqual(self.git(e, "show", "main:fix.txt"), "fixed")
             self.assertEqual(self.checkouts(e), held)
 
-    def test_land_commit_interrupted_in_the_gate_leaves_nothing_behind(self):
-        with Env(FAKE_OMP_IDLE="1") as e:
-            gate = os.path.join(e.tmp, "gate-started")
-            self.start(e, ROSTER.replace("@fast-gate true", f"@fast-gate touch {gate}; sleep 30"))
-            self.work(e, "op/fix", "fix.txt", "fixed\n")
-            before, held = self.tip(e), self.checkouts(e)
-            p = subprocess.Popen([e.scripts + "/auto-team.sh", "land-commit", e.repo, "op/fix"], cwd=e.repo, env=e.env,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                 start_new_session=True)
-            try:
-                e.until(lambda: os.path.exists(gate), 20, "the gate to start")
-                self.assertNotEqual(self.checkouts(e), held)  # the gate runs in a checkout of its own
-                os.killpg(p.pid, signal.SIGINT)  # Ctrl-c at the terminal
-                p.communicate(timeout=20)
-            finally:
-                if p.poll() is None:
-                    os.killpg(p.pid, signal.SIGKILL)
-            self.assertNotEqual(p.returncode, 0)
-            self.assertEqual(self.tip(e), before)
-            self.assertEqual(self.checkouts(e), held)
+    def test_land_commit_stopped_by_a_signal_stops_its_gate_and_leaves_nothing_behind(self):
+        # The signal reaches the script alone (kill <pid>, an SSH hang-up), not the gate.
+        for sig, limit in ((signal.SIGTERM, ""), (signal.SIGTERM, "@gate-timeout 5\n"), (signal.SIGINT, ""), (signal.SIGHUP, "")):
+            with self.subTest(sig=sig.name, limit=limit), Env(FAKE_OMP_IDLE="1") as e:
+                pidfile = os.path.join(e.tmp, "gate.pid")
+                gate = e.write("gate.sh", f"sleep 300 &\necho $! >{pidfile}\nwait\n")  # a gate with a child of its own
+                self.start(e, ROSTER.replace("@fast-gate true", f"@fast-gate bash {gate}") + limit)
+                self.work(e, "op/fix", "fix.txt", "fixed\n")
+                before, held = self.tip(e), self.checkouts(e)
+                p = subprocess.Popen([e.scripts + "/auto-team.sh", "land-commit", e.repo, "op/fix"], cwd=e.repo, env=e.env,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                     start_new_session=True)
+                try:
+                    e.until(lambda: e.read(pidfile).strip(), 20, "the gate to start")
+                    child = int(e.read(pidfile))
+                    self.assertNotEqual(self.checkouts(e), held)  # the gate runs in a checkout of its own
+                    fds = [os.readlink(f"/proc/{child}/fd/{n}") for n in os.listdir(f"/proc/{child}/fd")]
+                    self.assertEqual([f for f in fds if f.endswith(".land.lock")], [])  # a hung gate holds no lock
+                    p.send_signal(sig)
+                    p.communicate(timeout=30)
+                    self.assertFalse(os.path.exists(f"/proc/{child}"), "the gate is still running")
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+                    for pid in e.read(pidfile).split():  # only if it is still our sleep
+                        if e.read(f"/proc/{pid}/cmdline") == "sleep\0" + "300\0":
+                            os.kill(int(pid), signal.SIGKILL)
+                self.assertNotEqual(p.returncode, 0)
+                with open(e.repo + "/.git/auto-team/.land.lock", "w") as f:  # nothing holds the landing lock
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(self.tip(e), before)
+                self.assertEqual(self.checkouts(e), held)
 
     def test_land_commit_leaves_main_on_a_merge_conflict(self):
         with Env(FAKE_OMP_IDLE="1") as e:

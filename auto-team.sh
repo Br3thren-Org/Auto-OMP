@@ -46,9 +46,10 @@
 #
 # Steering: add, wontfix and land-commit change main for you while the team runs (or is stopped), the
 # way a landing does: they wait for a landing in progress, commit without a checkout and push. add
-# tells every agent, so waiting agents pick the new items up. land-commit merges your branch or
-# commit onto main in a temporary checkout and runs the fast gate there first (--no-gate skips it);
-# a conflict or a failing gate leaves main as it was.
+# tells every agent still running, so waiting agents pick the new items up, and warns when the
+# cycle is already ending. land-commit merges your branch or commit onto main in a temporary
+# checkout and runs the fast gate there first (--no-gate skips it); a conflict, a failing gate or
+# an interruption leaves main as it was.
 #
 # Fresh sessions: submit, reviewed, reject, audited and land end the agent's omp session ~20 s later,
 # and its runner starts a new one from the role goal, so every item starts with a small context.
@@ -338,10 +339,11 @@ locked() { local t; t="$(team_dir)"; mkdir -p "$t"; flock "$t/.lock" "$@"; }
 valid_item() {
   [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad item id: $1 (an id looks like c1-012: 'todo' lists them, 'help' lists the commands)"
 }
-# The newest cycle backlog on main, as a git object name (empty if there is none).
-backlog_ref() {
-  local b; b="$(git ls-tree -d --name-only main docs/goals/ 2>/dev/null | grep '/cycle-[0-9]*$' | sort -V | tail -1)" || true
-  [[ -n $b ]] && git cat-file -e "main:$b/BACKLOG.md" 2>/dev/null && echo "main:$b/BACKLOG.md"
+# The newest cycle backlog on main (or in the commit given), as a git object name (empty if there is none).
+backlog_ref() {  # [commit]
+  local at="${1:-main}" b
+  b="$(git ls-tree -d --name-only "$at" docs/goals/ 2>/dev/null | grep '/cycle-[0-9]*$' | sort -V | tail -1)" || true
+  [[ -n $b ]] && git cat-file -e "$at:$b/BACKLOG.md" 2>/dev/null && echo "$at:$b/BACKLOG.md"
   return 0
 }
 backlog() {  # <mode> [args...]: run team-backlog.py on the backlog for the calling agent
@@ -359,28 +361,31 @@ check_no_main_checkout() {
   local w; w="$(main_checkouts | head -1)"
   [[ -z $w ]] || die "main is checked out in $w; switch that checkout to another branch first (the integrator: git switch -C team/batch)"
 }
-# Commit a file as the new text of the backlog onto main without any checkout.
-# Callers hold the landing lock.
-commit_backlog() {  # <backlog ref> <file> <commit message>
-  local old blob idx tree commit
-  old="$(git rev-parse main)"; blob="$(git hash-object -w "$2")"
+# Commit a file as the new text of the backlog onto main without any checkout, and remove the file.
+# <commit>:<path> is where the old text was read (backlog_ref "$(git rev-parse main)"): the new
+# commit is built on that commit, and main moves only if it is still there. Otherwise this fails and
+# nothing changes, so a newer main is never overwritten with stale text. Callers hold the landing lock.
+commit_backlog() {  # <commit>:<path> <file> <commit message>
+  local old="${1%%:*}" blob idx tree commit rc=0
   idx="$(mktemp -u)"
-  GIT_INDEX_FILE="$idx" git read-tree main
-  GIT_INDEX_FILE="$idx" git update-index --cacheinfo "100644,$blob,${1#main:}"
-  tree="$(GIT_INDEX_FILE="$idx" git write-tree)"; rm -f "$idx"
-  commit="$(git commit-tree "$tree" -p "$old" -m "$3")"
-  git update-ref refs/heads/main "$commit" "$old"
+  blob="$(git hash-object -w "$2")" && GIT_INDEX_FILE="$idx" git read-tree "$old" \
+    && GIT_INDEX_FILE="$idx" git update-index --cacheinfo "100644,$blob,${1#*:}" \
+    && tree="$(GIT_INDEX_FILE="$idx" git write-tree)" \
+    && commit="$(git commit-tree "$tree" -p "$old" -m "$3")" \
+    && git update-ref refs/heads/main "$commit" "$old" || rc=1
+  rm -f "$idx" "$2"
+  return "$rc"
 }
 # Commit "[x] <item> DONE(<label>)" marks for the items onto main. Callers hold the landing lock.
 mark_done() {  # <label> <item>...
   local label="$1"; shift
   local ref tmp it
-  ref="$(backlog_ref)"; [[ -n $ref && $# -gt 0 ]] || return 0
+  ref="$(backlog_ref "$(git rev-parse main)")"; [[ -n $ref && $# -gt 0 ]] || return 0
   tmp="$(mktemp)"
   git show "$ref" >"$tmp"
   for it in "$@"; do sed -i -E "s/^- \[ \] ${it//./\\.}( |$)/- [x] $it DONE($label)\1/" "$tmp"; done
-  if ! git show "$ref" | cmp -s - "$tmp"; then commit_backlog "$ref" "$tmp" "chore: mark $* DONE"; fi
-  rm -f "$tmp"
+  if git show "$ref" | cmp -s - "$tmp"; then rm -f "$tmp"; return 0; fi
+  commit_backlog "$ref" "$tmp" "chore: mark $* DONE" || die "could not mark $* DONE: main moved although the landing lock was held"
 }
 push_main() {
   git remote get-url origin >/dev/null 2>&1 || return 0
@@ -390,14 +395,16 @@ push_main() {
 }
 # Run the fast gate in the current checkout, its output going to <log>. A timing flake under load
 # fails a different test each run: a failed gate is rerun (GATE_RETRIES times, @gate-retries) before
-# it counts as a failure (status 1, after TRIES runs). A real fault fails every run.
-fast_gate() {  # <log>
+# it counts as a failure (status 1, after TRIES runs). A real fault fails every run. A function
+# named after <log> is given the gate command to run (land-commit's gate_apart).
+fast_gate() {  # <log> [<runner>]
   local limit=(); (( GATE_TIMEOUT > 0 )) && limit=(timeout --kill-after=30 "${GATE_TIMEOUT}m")
   TRIES=0
-  until "$SELF" heavy "${limit[@]}" bash -c "$FAST_GATE" >>"$1" 2>&1; do
+  until "${@:2}" "$SELF" heavy "${limit[@]}" bash -c "$FAST_GATE" >>"$1" 2>&1; do
     (( ++TRIES > GATE_RETRIES )) && return 1
     echo "the fast gate failed; rerunning it to rule out a flake ($TRIES of $GATE_RETRIES)" | tee -a "$1"
   done
+  return 0
 }
 # Append a message to an agent's inbox; its T wait returns on it.
 deliver() {  # <from> <agent id> <message>
@@ -928,8 +935,29 @@ steer() {  # <repo>
   exec {lk}>"$t/.land.lock"
   flock -n "$lk" || { echo "waiting for the landing lock (a landing is in progress)..."; flock "$lk"; }
 }
-# land-commit's temporary checkout goes away however the command ends.
+# land-commit's gate runs apart from the script: in a session of its own, so that all of it can be
+# stopped; without the landing lock, so that a gate which hangs or leaves a process behind can't
+# block later landings; and as a job the script waits for, because bash acts on a signal at once
+# while it waits for a job, but only after a foreground command has ended.
+gate_apart() {  # <command...>
+  local rc=0
+  setsid "$@" {lk}>&- &
+  GATE_PID=$!
+  wait "$GATE_PID" || rc=$?
+  GATE_PID=""
+  return "$rc"
+}
+# However land-commit ends (also on INT, TERM and HUP), a gate still running is stopped first
+# (TERM, then KILL after 10 s) and then the temporary checkout goes away.
 drop_land_checkout() {
+  trap '' INT TERM HUP  # a second signal must not cut this short
+  local sig i
+  if [[ -n $GATE_PID ]]; then
+    for sig in TERM KILL; do
+      kill -s "$sig" -- "-$GATE_PID" 2>/dev/null || break  # nothing is left of it
+      for ((i = 0; i < 100; i++)); do kill -0 -- "-$GATE_PID" 2>/dev/null || break 2; sleep 0.1; done
+    done
+  fi
   cd "$REPO" || return 0
   git worktree remove --force "$LAND_WT" 2>/dev/null || true
   rm -rf "$LAND_WT"; git worktree prune || true
@@ -1500,37 +1528,57 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     # Every item is checked before waiting for a landing, and before anything changes.
     python3 -B "$BACKLOG_PY" add c0 "${new[@]}" </dev/null >/dev/null || exit 1
     steer "$1"
-    ref="$(backlog_ref)"
+    ref="$(backlog_ref "$(git rev-parse main)")"
     [[ -n $ref ]] || die "no docs/goals/cycle-*/BACKLOG.md on main to add to: commit one first (auto-plan.sh writes a cycle's)"
-    cycle="${ref#main:docs/goals/cycle-}"; cycle="${cycle%%/*}"
+    path="${ref#*:}"; cycle="${path#docs/goals/cycle-}"; cycle="${cycle%%/*}"
     tmp="$(mktemp)"; git show "$ref" >"$tmp"
-    lines="$(python3 -B "$BACKLOG_PY" add "c$cycle" "${new[@]}" <"$tmp")" || { rm -f "$tmp"; exit 1; }
     [[ -z $(tail -c1 "$tmp") ]] || echo >>"$tmp"  # the last line had no newline
+    # The integrator files items on team/batch before they reach main: number past those too.
+    lines="$({ cat "$tmp"; git show "team/batch:$path" 2>/dev/null || true; } | python3 -B "$BACKLOG_PY" add "c$cycle" "${new[@]}")" \
+      || { rm -f "$tmp"; exit 1; }
     printf '%s\n' "$lines" >>"$tmp"
     mapfile -t ids < <(cut -d' ' -f4 <<<"$lines")
-    commit_backlog "$ref" "$tmp" "chore: add ${ids[*]} to the backlog"; rm -f "$tmp"
+    commit_backlog "$ref" "$tmp" "chore: add ${ids[*]} to the backlog" \
+      || die "main moved while the backlog was being changed, so nothing was added; run it again"
     team_log "operator added ${ids[*]}"
     push_main
+    # Not to an agent whose run has ended: nobody reads its inbox, and an unread inbox keeps the
+    # autopilot from handing over to the next cycle.
     for id in "${IDS[@]}"; do
-      deliver operator "$id" "The operator added ${ids[*]} to the backlog (${ref#main:} on main). T todo lists what you can claim now."
+      st="$RUNS_DIR/$(run_name "$(agent_dir "$REPO" "$id")")"
+      [[ -e $st.done || -e $st.failed ]] && continue
+      deliver operator "$id" "The operator added ${ids[*]} to the backlog ($path on main). T todo lists what you can claim now."
     done
-    echo "added to ${ref#main:} on main ($(git rev-parse --short main)): ${ids[*]}"
+    echo "added to $path on main ($(git rev-parse --short main)): ${ids[*]}"
+    if [[ $("$AUTO_OMP" goal-state "$REPO") == complete ]]; then
+      { echo "auto-team: warning: the integrator has completed this cycle's goal, so the cycle is ending and ${ids[*]} will most likely not be built in it."
+        if [[ ${AUTOPLAN:-1} == 1 ]] && (( ${MAX_CYCLES:-0} == 0 || ${CYCLE:-0} < ${MAX_CYCLES:-0} )); then
+          echo "  The planner reads this backlog when it plans the next cycle and may take open items up, but it chooses freely"
+          echo "  and nothing carries them over: check the next cycle's backlog and add them again if they are missing."
+        else
+          echo "  The autopilot is off or at its last cycle, so no next cycle is planned: they stay open in $path."
+        fi; } >&2
+    fi
     ;;
   wontfix)
     [[ $# -eq 3 ]] || die "usage: $0 wontfix <repo> <item> \"<reason>\""
     valid_item "$2"
     steer "$1"; t="$(team_dir)"
-    ref="$(backlog_ref)"
+    ref="$(backlog_ref "$(git rev-parse main)")"
     [[ -n $ref ]] || die "no docs/goals/cycle-*/BACKLOG.md on main"
     tmp="$(mktemp)"
     git show "$ref" | python3 -B "$BACKLOG_PY" wontfix "$2" "$3" >"$tmp" || { rm -f "$tmp"; exit 1; }
-    # Work in progress is not thrown away behind its holder's back.
-    holder=""
+    # Work in progress is not thrown away behind its holder's back. The item's claim is held while
+    # main changes: an agent's claim either came first and is respected, or fails now and finds the
+    # item closed when it tries again (T claim checks the backlog once more after taking a claim).
+    mkdir -p "$t/claims"; HELD="$t/claims/$2"
+    mkdir "$HELD" 2>/dev/null \
+      || { rm -f "$tmp"; die "$2 is claimed by $(cat "$HELD/owner" 2>/dev/null || echo someone): it has to be released first (or let it land)"; }
+    trap 'rm -rf "$HELD"' EXIT; echo operator >"$HELD/owner"
     f="$(find "$t/ready" -type f -name "*-$2" 2>/dev/null | sort | head -1 || true)"  # there may be no queue yet
-    if [[ -d $t/claims/$2 ]]; then holder="is claimed by $(cat "$t/claims/$2/owner" 2>/dev/null || echo someone)"
-    elif [[ -n $f ]]; then holder="was handed in by $(sed -n 's/^coder: //p' "$f") and is queued for review"; fi
-    [[ -z $holder ]] || { rm -f "$tmp"; die "$2 $holder: it has to be released or rejected first (or let it land)"; }
-    commit_backlog "$ref" "$tmp" "chore: mark $2 WONTFIX"; rm -f "$tmp"
+    [[ -z $f ]] || { rm -f "$tmp"; die "$2 was handed in by $(sed -n 's/^coder: //p' "$f") and is queued for review: it has to be rejected first (or let it land)"; }
+    commit_backlog "$ref" "$tmp" "chore: mark $2 WONTFIX" \
+      || die "main moved while the backlog was being changed, so $2 is as it was; run it again"
     team_log "operator marked $2 WONTFIX: $3"
     push_main
     echo "$2 is WONTFIX on main ($(git rev-parse --short main)); nobody can claim it now"
@@ -1547,8 +1595,9 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     fi
     log="$(team_dir)/land-$(date +%s).log"
     # Beside the repo like the agents' worktrees; the dot keeps it apart from any agent's name.
-    LAND_WT="$(mktemp -d "$REPO-land.XXXXXX")"
+    LAND_WT="$(mktemp -d "$REPO-land.XXXXXX")"; GATE_PID=""
     trap drop_land_checkout EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
     git worktree add -q --detach "$LAND_WT" "$base"
     cd "$LAND_WT"
     if ! git merge -q --no-ff --no-edit -m "merge $name (operator)" "$rev" >"$log" 2>&1; then
@@ -1559,7 +1608,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     [[ -f $REPO/.env && ! -e .env ]] && cp "$REPO/.env" .env  # what every agent's worktree gets
     if (( gate )); then
       echo "merged $name onto main ($(git rev-parse --short "$base")); running the fast gate: $FAST_GATE"
-      if ! fast_gate "$log"; then
+      if ! fast_gate "$log" gate_apart; then
         tail -n 40 "$log"
         echo "FAILED: the fast gate failed $TRIES times with $name, so main is left as it was (full log: $log)"
         exit 1
@@ -1584,6 +1633,9 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     if [[ -n $(backlog_ref) ]]; then area="$(backlog check "$1")" || exit 1; fi
     if mkdir "$t/claims/$1" 2>/dev/null; then
       echo "$ME" >"$t/claims/$1/owner"; echo "${area:--}" >"$t/claims/$1/area"
+      # The backlog can change between the check above and the claim (the operator's wontfix): check
+      # again now that the claim is held, and give it back if the item can no longer be claimed.
+      if [[ -n $(backlog_ref) ]]; then backlog check "$1" >/dev/null || { rm -rf "${t:?}/claims/$1"; exit 1; }; fi
       echo "[$(date -Is)] $ME claimed $1" >>"$t/log"
       echo "claimed $1"
       if [[ $ME != tester ]]; then

@@ -351,8 +351,16 @@ integrator, then the title, a long dash and the acceptance criterion (which may 
 ```
 
 The items go at the end of the newest cycle's backlog with the next free ids, which the command
-prints. If one item is malformed, none is added. Every agent gets a message, so agents sitting in
-`T wait` wake up and find the items in `T todo`.
+prints; items the integrator has filed on `team/batch` that haven't landed yet count as taken. If
+one item is malformed, none is added. A title or criterion can't contain `DONE(`, `WONTFIX(`,
+`BLOCKED(`, `[stack]` or `[tester]`, because the team would read those as the item's state or lane.
+Every agent still running gets a message, so agents sitting in `T wait` wake up and find the items
+in `T todo`.
+
+Late in a cycle, mind the warning: once the integrator has completed the cycle's goal, the items
+are still added but will most likely not be built in that cycle. The planner of the next cycle reads
+the old backlog and may take open items up, but it chooses freely and nothing carries them over, so
+check the next backlog and add them again if they are missing.
 
 **Drop work.** `wontfix` closes an open item with your reason. It counts as DONE from then on:
 nobody can claim it, and items that `needs:` it are no longer held back.
@@ -362,7 +370,8 @@ nobody can claim it, and items that `needs:` it are no longer held back.
 ```
 
 It refuses an item somebody has claimed or handed in for review, and names who: that work has to be
-released or rejected first, or left to land.
+released or rejected first, or left to land. An agent claiming the item at the same moment either
+gets there first, and `wontfix` refuses, or is refused itself.
 
 **Land your own work.** `land-commit` takes a branch or commit that is in the repo (fetch it there
 if you work in a clone of your own), merges it onto main, runs the team's fast gate on the result
@@ -375,9 +384,14 @@ and, if it passes, moves main there.
 
 On a merge conflict or a failing gate it prints the end of the output, exits 1 and leaves main as it
 was. The merge and the gate happen in a temporary checkout beside the repo (`<repo>-land.*`, with
-the repo's `.env`), which is removed again whatever happens. It is a fresh checkout: a gate that
-relies on installed dependencies or build output has to produce them itself, or you test the merge
-yourself and pass `--no-gate`.
+the repo's `.env`). It is a fresh checkout: a gate that relies on installed dependencies or build
+output has to produce them itself, or you test the merge yourself and pass `--no-gate`.
+
+The checkout is removed when the command ends, also when it fails or is interrupted (Ctrl-c, `kill`,
+a dropped SSH connection): the gate is stopped first, and main stays as it was. Only a `kill -9` or
+a power loss leaves it behind, possibly with the gate still running in it. That blocks nothing;
+stop the gate if it runs, then remove the checkout with
+`git -C <repo> worktree remove --force <repo>-land.XXXXXX`.
 
 ### Fresh sessions and context size
 

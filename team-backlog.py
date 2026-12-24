@@ -20,6 +20,7 @@ import sys
 ITEM = re.compile(r"^- \[( |x|X)\] ([A-Za-z0-9._-]+)\s*(\(([^)]*)\))?\s*(.*)$")
 ID = re.compile(r"\b[A-Za-z][A-Za-z0-9]*-\d+[a-z]?\b")
 NEW = re.compile(r"([A-Za-z0-9_-]+),\s*([SML]),\s*(P[012])( \[(?:stack|tester)\])?:\s*(\S.*?)\s+—\s+(\S.*)")
+STATE = re.compile(r"(?:DONE|WONTFIX|BLOCKED)\(|\[(?:stack|tester)\]")  # what parse() and the lanes look for in a line
 
 
 def parse(text):
@@ -96,6 +97,10 @@ def add(text, prefix, new):
                      "  (an area without spaces, the size S, M or L, the priority P0, P1 or P2, then [stack] or\n"
                      "  [tester] if it needs one, the title, a long dash between spaces and the criterion)")
         area, size, prio, tag, title, criterion = m.groups()
+        marker = STATE.search(f"{title} {criterion}")
+        if marker:
+            sys.exit(f'bad item: {entry}\n  "{marker.group()}" in the title or criterion would be read as the item\'s state or lane\n'
+                     "  (done, blocked, live stack, integrator only): word it differently")
         n += 1
         lines.append(f"- [ ] {prefix}-{n:03d} ({area}, {size}, {prio}){tag or ''}: {title} — {criterion}")
     print("\n".join(lines))
