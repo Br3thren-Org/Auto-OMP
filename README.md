@@ -95,6 +95,9 @@ reviewers and auditors, described by a roster file (or just a number of coders).
 ./auto-team.sh logs   ~/code/my-app backend_a --follow   # what one agent is doing, as text
 ./auto-team.sh cancel ~/code/my-app backend_a  # stop one agent (its claim and branch are kept)
 ./auto-team.sh retry  ~/code/my-app backend_a  # start a stopped, blocked or failed agent again
+./auto-team.sh add    ~/code/my-app "api, S, P1: Title — criterion"   # new backlog items, see "Steering"
+./auto-team.sh wontfix ~/code/my-app c8-031 "why"   # close an open item without doing it
+./auto-team.sh land-commit ~/code/my-app hotfix/login   # land your own branch or commit on main
 ./auto-team.sh route  ~/code/my-app            # which model each agent's next session gets, and why
 ./auto-team.sh report ~/code/my-app 24         # the last 24 h: time per stage, calls, retries, tokens
 ./auto-team.sh attach ~/code/my-app backend_a  # one agent (default: the integrator)
@@ -327,6 +330,54 @@ The **live lane**, `[stack]` and `[tester]` items, is gated in batches because l
 
 One integrator gates the live lane for the whole team. With most items in the fast lane, batches stay
 small, and dependants of fast items unlock within minutes instead of waiting hours for a live gate.
+
+### Steering a running team
+
+Three commands let you change course without stopping the team, editing the backlog by hand or
+checking out main. Each one waits for a landing in progress, commits straight onto main, pushes it
+and leaves a line in the team log (`status` shows the latest). They work on a stopped team too, and
+like a landing they refuse while some checkout has main checked out.
+
+**Add work.** An item is a backlog line without its checkbox and id: the area, the size (`S`, `M` or
+`L`), the priority (`P0`, `P1` or `P2`), `[stack]` or `[tester]` if it needs the live stack or the
+integrator, then the title, a long dash and the acceptance criterion (which may start with
+`needs: <ids>.`). Give several items, or `@file` with one item per line.
+
+```bash
+./auto-team.sh add ~/code/my-app \
+  "api, M, P1: Rate-limit the login endpoint — a sixth attempt within a minute gets a 429" \
+  "web, S, P2 [stack]: Say when to retry — needs: c8-012. The login form shows the wait"
+# added to docs/goals/cycle-8/BACKLOG.md on main (3f2a9c1): c8-050 c8-051
+```
+
+The items go at the end of the newest cycle's backlog with the next free ids, which the command
+prints. If one item is malformed, none is added. Every agent gets a message, so agents sitting in
+`T wait` wake up and find the items in `T todo`.
+
+**Drop work.** `wontfix` closes an open item with your reason. It counts as DONE from then on:
+nobody can claim it, and items that `needs:` it are no longer held back.
+
+```bash
+./auto-team.sh wontfix ~/code/my-app c8-031 "replaced by c8-050"
+```
+
+It refuses an item somebody has claimed or handed in for review, and names who: that work has to be
+released or rejected first, or left to land.
+
+**Land your own work.** `land-commit` takes a branch or commit that is in the repo (fetch it there
+if you work in a clone of your own), merges it onto main, runs the team's fast gate on the result
+and, if it passes, moves main there.
+
+```bash
+./auto-team.sh land-commit ~/code/my-app hotfix/login
+./auto-team.sh land-commit ~/code/my-app 4be7d20 --no-gate   # you have already tested it
+```
+
+On a merge conflict or a failing gate it prints the end of the output, exits 1 and leaves main as it
+was. The merge and the gate happen in a temporary checkout beside the repo (`<repo>-land.*`, with
+the repo's `.env`), which is removed again whatever happens. It is a fresh checkout: a gate that
+relies on installed dependencies or build output has to produce them itself, or you test the merge
+yourself and pass `--no-gate`.
 
 ### Fresh sessions and context size
 
