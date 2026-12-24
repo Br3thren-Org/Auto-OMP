@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reads omp's session files (used by auto-omp.sh, team-state.py).
 
-  omp_session.py goal-state <project>                     active | paused | complete | none
+  omp_session.py goal-state <project> [since]             active | paused | complete | none; with <since>
+      (epoch seconds) only sessions written at or after it are read, so an older one cannot answer
   omp_session.py check <project> <idle minutes> <since>   what the watchdog should do, "<action>\\t<detail>":
       paused     the goal is paused (omp was restarted): resume it
       idle       nothing happened for the idle time with the goal still active: nudge it
@@ -128,11 +129,14 @@ def goal_of(recs):
     return state
 
 
-def goal_state(project):
+def goal_state(project, since=0.0):
     # The newest session that ever had a goal; one-shot runs (e.g. the planner) have none. A goal the
-    # agent completed, dropped or left goal mode for counts as complete.
+    # agent completed, dropped or left goal mode for counts as complete. Sessions last written
+    # before `since` are left out: they belong to an earlier run in the same directory.
     for f in sessions(project):
         try:
+            if since and os.path.getmtime(f) < since:
+                continue
             for size in (1 << 20, 0):  # the state is nearly always near the end
                 state = goal_of(records(f, (b'"mode_change"',), size))
                 if state != "none":
@@ -190,8 +194,8 @@ def check(project, minutes, since):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "goal-state":
-        print(goal_state(sys.argv[2]))
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "goal-state":
+        print(goal_state(sys.argv[2], float(sys.argv[3]) if len(sys.argv) == 4 else 0.0))
     elif len(sys.argv) == 5 and sys.argv[1] == "check":
         print("\t".join(check(sys.argv[2], float(sys.argv[3]), float(sys.argv[4] or 0))))
     else:

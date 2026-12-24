@@ -374,6 +374,10 @@ class Team:
         elif reviewing: stage = "reviewing"
         elif counts["running"]: stage = "working"
         else: stage = "waiting"
+        # One agent preparing the repo for the team (auto-team.sh architect): the pilot keeps where that stands.
+        arch = route.read(self.home, self.name, "architect").strip()
+        if arch:
+            stage = "architect"
         bad = sorted((a for a in agents if a["problem"]), key=lambda a: (a["state"] != "retrying", a["since"] or 0))
         alert = None
         if bad:
@@ -384,8 +388,33 @@ class Team:
             alert = {"agent": a["id"], "name": a["name"], "text": a["problem"] + (f" (and {same} more agents)" if same else ""), "at": a["since"], "action": action}
         else:
             pilot = route.read(self.home, self.name, "pilot.log").splitlines()[-1:]
-            if pilot and "failed" in pilot[0]:
+            if pilot and "failed" in pilot[0] and not arch:  # a handoff's outcome is in its state, below
                 alert = {"agent": "autopilot", "name": "autopilot", "text": omp.clean(pilot[0]), "at": None, "action": f"see {self.home}/{self.name}/pilot.log"}
+        plan = route.read(self.home, self.name, "plan-failed").splitlines()
+        if plan:
+            n = re.search(r"cycle-(\d+)", plan[0])
+            why = plan[1].split(": ", 1)[-1] if len(plan) > 1 else "see the backlog"
+            alert = {"agent": "autopilot", "name": "autopilot", "at": None,
+                     "text": omp.clean(f"the plan for cycle {n.group(1) if n else '?'} is not in the team's format: {why}"),
+                     "action": f"fix {os.path.dirname(plan[0])}/BACKLOG.md on main; the team starts when it passes (auto-team.sh doctor shows every problem)"}
+        # A start of the team that ended before every agent was running: the pilot waits for one that
+        # gets through. auto-team.sh writes the command when a start begins and why when it ends early,
+        # so the command alone is a start under way, which is no problem. The reason shown is from the
+        # last line that names an error on.
+        failed = route.read(self.home, self.name, "start-failed").splitlines()
+        if len(failed) > 1:
+            said = failed[1:]
+            at = max((i for i, l in enumerate(said) if re.match(r"\s*(auto-\w+|fatal|error):", l)), default=len(said) - 1)
+            alert = {"agent": "autopilot", "name": "autopilot", "at": None, "text": omp.clean("the team did not start: " + " ".join(said[at:]), 400),
+                     "action": f"fix that, then: {omp.clean(failed[0], 500)}"}
+        if arch == "held":
+            n = route.read(self.home, self.name, "handoff-cycle").strip() or cycle or "N"
+            alert = {"agent": "architect", "name": "architect", "at": None, "text": "the architect's work passes the checks and waits for you",
+                     "action": f"read it, then: auto-team.sh start {self.repo} @{self.repo}/docs/goals/cycle-{n}/GOAL.md"}
+        elif arch.startswith("failed: "):
+            alert = {"agent": "architect", "name": "architect", "at": None, "text": omp.clean("the handoff gave up: " + arch[8:]),
+                     "action": f"fix it ({self.home}/{self.name}/pilot.log has what the checks printed), then: auto-team.sh architect {self.repo} --resume"
+                               f" (auto-team.sh doctor {self.repo} --handoff runs the checks)"}
         if push:
             # A refused push shows nowhere else, so it comes first; what else is wrong follows in the same alert.
             since, ahead, why = push

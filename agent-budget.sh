@@ -7,6 +7,8 @@
 # is up and it isn't marked done or failed.
 
 AGENT_BUDGET="${AUTO_AGENT_BUDGET:-$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/auto-omp/budget" 2>/dev/null || echo 4)}"
+# The PATH the agents' units run with (%h is the home directory, as systemd writes it).
+AGENT_PATH='%h/.local/bin:/usr/local/bin:/usr/bin:/bin'
 BUDGET_OMP_DIR="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}"
 BUDGET_CLAUDE_DIR="${AUTO_CLAUDE_STATE_DIR:-${AUTO_CLAUDE_PROFILE:-$HOME/.claude-auto}/auto-claude}"
 

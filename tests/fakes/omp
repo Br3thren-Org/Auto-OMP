@@ -5,6 +5,9 @@
 Model ids choose the behaviour: */auth fails every call like a bad key, */flaky fails the first
 two calls with a 529, anything else answers. `omp models` lists $FAKE_OMP_MODELS. Calls are logged
 to $FAKE_OMP_CALLS as "<time> <agent> <model> <what>". FAKE_OMP_THINK is the time per call.
+`omp -p ... <prompt>` is the planner: it runs $FAKE_OMP_PLAN in bash where it stands, with the prompt
+in $FAKE_OMP_PROMPT, and exits with its status. A goal that is no team agent's (no "# ROLE:" line) is
+the architect's when $FAKE_OMP_ARCHITECT is set: it runs that in bash where it stands, then completes.
 """
 import json, os, re, select, subprocess, sys, time, uuid
 
@@ -14,6 +17,8 @@ THINK = float(os.environ.get("FAKE_OMP_THINK", "0.2"))
 if A[:1] == ["models"]:
     print(json.dumps({"models": [{"selector": m, "provider": m.split("/")[0], "id": m.split("/", 1)[1]} for m in MODELS]}))
     sys.exit()
+if "-p" in A:  # one shot, as auto-plan.sh runs the planner: a scripted plan
+    sys.exit(subprocess.run(["bash", "-c", os.environ.get("FAKE_OMP_PLAN", "true")], env={**os.environ, "FAKE_OMP_PROMPT": A[-1]}).returncode)
 open("/proc/self/comm", "w").write("omp")  # fresh_session looks for a process called omp
 opt = lambda k, d=None: A[A.index(k) + 1] if k in A else d
 cwd, home = os.getcwd(), os.environ["HOME"]
@@ -87,7 +92,8 @@ def play():
     role = re.search(r"^# ROLE: (\w+)(?: — (\w+))?", text, re.M)
     tool = re.search(r"Team tool:\s*`([^`]+)`", text)
     if not role or not tool:
-        return None if call("working on the goal") is None else True
+        script = os.environ.get("FAKE_OMP_ARCHITECT")
+        return None if call("Writing the first cycle" if script else "working on the goal", script) is None else True
     kind, T = role[2] or "integrator", tool[1]
     ending = lambda o: "This session ends" in (o or "")
     while True:

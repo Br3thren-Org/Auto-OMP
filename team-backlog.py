@@ -3,9 +3,15 @@
 
   team-backlog.py todo  <team-dir> <me> <lanes> <caller> <area-cap> [--count]
   team-backlog.py check <team-dir> <me> <lanes> <caller> <area-cap> <item>
-  team-backlog.py doctor <backlog name> [<agent>:<kind>:<lanes> ...]
+  team-backlog.py doctor <backlog name> <goal size> <strict: 0|1> [<agent>:<kind>:<lanes> ...]
       what auto-team.sh doctor reports about the backlog, one "<ok|warn|FAIL> <text>" line each, then
       "stack <number of open [stack] items>". Without agents (no roster) the lanes aren't checked.
+  team-backlog.py lint <backlog name> <goal size> <strict: 0|1> [<agent>:<kind>:<lanes> ...]
+      the "backlog format" lines alone; status 1 if one is FAIL.
+      <backlog name> is the backlog's path (docs/goals/cycle-3/BACKLOG.md). <goal size> is the size of
+      the GOAL.md beside it, -1 if there is none and -2 if there is none and none is needed. With
+      <strict> 0, doctor and lint fail only what the team would drop or misread: a line in another form
+      than the planner's is a warning. With 1 they hold every open item to the planner's format.
   team-backlog.py add <id-prefix> <new item>...     prints the lines to append, with the next free ids
   team-backlog.py wontfix <item> <reason>           prints the backlog with that open item closed
 
@@ -33,6 +39,19 @@ ID = re.compile(r"\b[A-Za-z][A-Za-z0-9]*-\d+[a-z]?\b")
 CLAIMABLE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")  # valid_item in auto-team.sh
 NEW = re.compile(r"([A-Za-z0-9_-]+),\s*([SML]),\s*(P[012])( \[(?:stack|tester)\])?:\s*(\S.*?)\s+—\s+(\S.*)")
 STATE = re.compile(r"(?:DONE|WONTFIX|BLOCKED)\(|\[(?:stack|tester)\]")  # what parse() and the lanes look for in a line
+CLOSED = re.compile(r"\b(DONE|WONTFIX)\(")  # in the text after the area: the line counts as done whatever its checkbox
+# What a planner writes for an open item, and what else is taken for an attempt at an item.
+STRICT = re.compile(r"^- \[ \] (\S+) \(([^,()]+), (S|M|L), (P0|P1|P2)\)((?: \[[a-z]+\])*): (.+?) — (.+)$")
+LOOKS_LIKE_ITEM = re.compile(r"^\s*[-*+]\s*\[[ xX]{0,2}\]")
+NEEDS = re.compile(r"^needs: ([A-Za-z][A-Za-z0-9]*-\d+[a-z]?(?:, [A-Za-z][A-Za-z0-9]*-\d+[a-z]?)*)\. (\S.*)$")
+FORMAT = "- [ ] <id> (<area>, S|M|L, P0|P1|P2)[ [stack]][ [tester]]: <title> — <acceptance>"
+GOAL_MAX = 3500
+
+
+def needs_of(line):
+    """The ids a backlog line lists after `needs:`, up to the full stop."""
+    n = re.search(r"needs:\s*(.+?)(?:\.(?:\s|$)|$)", line)
+    return ID.findall(n.group(1)) if n else []
 
 
 def parse(text):
@@ -47,13 +66,9 @@ def parse(text):
         info = " ".join(re.sub(r"\[.*?\]", "", p).strip() for p in parts[1:]).strip()
         title = re.sub(r"^(\[[a-z]+\]\s*)*:?\s*", "", rest)
         title = re.split(r"\s+—\s+", title, maxsplit=1)[0]
-        needs = []
-        n = re.search(r"needs:\s*(.+?)(?:\.(?:\s|$)|$)", line)
-        if n:
-            needs = ID.findall(n.group(1))
-        done = mark in "xX" or bool(closed) or bool(re.search(r"\b(DONE|WONTFIX)\(", rest))
+        done = mark in "xX" or bool(closed) or bool(CLOSED.search(rest))
         items.append({
-            "id": iid, "area": area, "info": info, "title": title, "needs": needs, "done": done,
+            "id": iid, "area": area, "info": info, "title": title, "needs": needs_of(line), "done": done,
             "blocked": "BLOCKED(" in rest, "tester": "[tester]" in line, "stack": "[stack]" in line,
         })
     return items
@@ -105,14 +120,132 @@ def not_for(item, caller):
     return ""
 
 
-def doctor(name, agents):
-    items = parse(sys.stdin.read())
+def lint(text, name, goal_size, agents, strict=True):
+    """What the team's tools would drop or misread in the backlog: (fails, warnings). `strict` holds
+    the open items to the planner's format too; without it, a line the team reads is a warning at most."""
+    fails, warns, short, loose = [], [], [], []
+    m = re.search(r"cycle-(\d+)", name)
+    prefix = f"c{m.group(1)}-" if m else None
+    seen, needs = {}, {}
+
+    def planner(no, iid, what):  # a rule of the planner's format: the team reads the line all the same
+        if strict:
+            fails.append(f"line {no}: {what}")
+        elif iid not in loose:
+            loose.append(iid)
+    if goal_size == -1:
+        fails.append(f"there is no GOAL.md beside {name}; every agent's request carries it: write one there and commit it on main")
+    elif goal_size > GOAL_MAX:
+        warns.append(f"GOAL.md is {goal_size} characters, over {GOAL_MAX}; it is sent with every agent's request: shorten it")
+    for no, line in enumerate(text.splitlines(), 1):
+        item = ITEM.match(line)
+        if not item:
+            if LOOKS_LIKE_ITEM.match(line):
+                fails.append(f"line {no}: the team would not see this item; an item starts at the first column with '- [ ] <id> ': {line.strip()[:70]}")
+            continue
+        iid = item.group(2)
+        if iid in seen:
+            fails.append(f"line {no}: {iid} is in the backlog twice (also on line {seen[iid]}), and the team's tools do not agree on which line counts; "
+                         "give one of the two lines a new id")
+        seen.setdefault(iid, no)
+        if item.group(1) != " " or item.group(3) or CLOSED.search(item.group(6)) or "BLOCKED(" in line:
+            continue  # closed, or held by hand: the integrator's wording
+        needs[iid] = needs_of(line)  # as the team reads them, wherever they are in the line
+        if prefix and not re.fullmatch(re.escape(prefix) + r"\d+[a-z]?", iid):
+            planner(no, iid, f"{iid} is not an id of this cycle; ids here start with {prefix}")
+        s = STRICT.match(line)
+        if not s:
+            planner(no, iid, f"{iid} is not in the form '{FORMAT}'")
+            continue
+        for t in re.findall(r"\[([a-z]+)\]", s.group(5)):
+            if t not in ("stack", "tester"):
+                planner(no, iid, f"{iid} has the tag [{t}]; the team knows only [stack] and [tester]")
+        rest, n = s.group(7), NEEDS.match(s.group(7))
+        if n:
+            rest = n.group(2)
+        if rest.startswith("needs:"):
+            planner(no, iid, f"{iid}: write 'needs: <id>, <id>. <acceptance>' directly after the long dash")
+        elif "needs:" in s.group(6) or "needs:" in rest:
+            planner(no, iid, f"{iid}: 'needs:' belongs directly after the long dash, once")
+        if len(rest.strip()) < 15:
+            short.append(iid)
+    for iid, wants in needs.items():
+        for n in wants:
+            if n == iid:
+                fails.append(f"{iid} needs itself, which the team ignores; take {iid} out of its own 'needs:'")
+            elif n not in seen and prefix and n.startswith(prefix):
+                fails.append(f"{iid} needs {n}, which is not in this backlog; the team would ignore that and let {iid} be claimed at once")
+    ring = in_a_circle(needs)
+    if ring:
+        fails.append(f"{', '.join(ring)} are in a circle of needs: none of those items could ever be claimed; take one of them out of a 'needs:' on the circle")
+    if loose:
+        one = len(loose) == 1
+        warns.append(f"{len(loose)} open item{' is' if one else 's are'} not in the planner's format ({', '.join(loose[:6])}{', ...' if len(loose) > 6 else ''}): "
+                     f"the team reads {'it' if one else 'them'}, but a planner must write '{FORMAT}'")
+    if short:
+        warns.append(f"the acceptance criterion is under 15 characters for {len(short)} item{'s' * (len(short) != 1)}: "
+                     f"{', '.join(short[:6])}{' ...' if len(short) > 6 else ''}")
+    workers = sum(1 for a in agents if a.split(":", 2)[1] in ("builder", "reviewer"))
+    if needs and workers:
+        # An item whose needs have all landed can be claimed like one without needs.
+        by_id = {i["id"]: i for i in parse(text)}
+        startable = sum(1 for iid in needs if not by_id[iid]["tester"] and not unmet(by_id[iid], by_id))
+        if startable < workers:
+            warns.append(f"only {startable} item{'s' * (startable != 1)} can be claimed at the start, for {workers} builders and reviewers; "
+                         "the others would wait: leave 'needs:' out of more items, or start fewer agents")
+    return fails, warns
+
+
+def in_a_circle(needs):
+    """The ids on one circle of needs, in the order they need each other, or None."""
+    state, path = {}, []
+
+    def visit(i):
+        if state.get(i) == 1:
+            return path[path.index(i):]
+        if state.get(i) == 2:
+            return None
+        state[i] = 1
+        path.append(i)
+        for n in needs.get(i, ()):
+            if n in needs and n != i:
+                hit = visit(n)
+                if hit:
+                    return hit
+        path.pop()
+        state[i] = 2
+        return None
+    for i in needs:
+        hit = visit(i)
+        if hit:
+            return hit
+    return None
+
+
+def lint_lines(text, name, goal_size, agents, strict=True, most=8):
+    """The lint as doctor lines; True if nothing failed."""
+    fails, warns = lint(text, name, goal_size, agents, strict)
+    for f in fails[:most]:
+        print(f"FAIL backlog format: {f}")
+    if len(fails) > most:
+        print(f"FAIL backlog format: and {len(fails) - most} more")
+    for w in warns:
+        print(f"warn backlog format: {w}")
+    if not fails and not warns:
+        print(f"ok backlog format: every open item in {name} is in the team's format")
+    return not fails
+
+
+def doctor(name, goal_size, strict, agents):
+    text = sys.stdin.read()
+    items = parse(text)
     todo = [i for i in items if not i["done"]]
     if todo:
         print(f"ok backlog: {name} on main has {len(todo)} open item{'s' * (len(todo) != 1)}")
     else:
         print(f"FAIL backlog: {name} on main has no open item, so the agents would have nothing to claim; "
               "add items ('- [ ] c1-001 (area, M, P0): Title — acceptance') and commit them on main")
+    lint_lines(text, name, goal_size, agents, strict)
     if agents:
         cover, named, warned = set(), {}, False
         for a in agents:
@@ -188,7 +321,9 @@ def wontfix(text, iid, reason):
 
 def main():
     if sys.argv[1:2] == ["doctor"]:
-        return doctor(sys.argv[2], sys.argv[3:])
+        return doctor(sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1", sys.argv[5:])
+    if sys.argv[1:2] == ["lint"]:
+        return 0 if lint_lines(sys.stdin.read(), sys.argv[2], int(sys.argv[3]), sys.argv[5:], sys.argv[4] == "1", most=40) else 1
     if sys.argv[1] == "add":
         return add(sys.stdin.read(), sys.argv[2], sys.argv[3:])
     if sys.argv[1] == "wontfix":

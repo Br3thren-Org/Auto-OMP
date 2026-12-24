@@ -193,7 +193,12 @@ run_loop() {
             type_into "$name" "/goal $(cat "$s.goal.md")"$'\n\n'"$GOAL_SUFFIX"
           elif [[ ${AUTOPLAN:-0} == 1 ]] && (( ${MAX_CYCLES:-0} == 0 || $(cat "$s.cycle" 2>/dev/null || echo 0) < ${MAX_CYCLES:-0} )); then
             echo "[$(date -Is)] goal met and queue empty; planning the next cycle" >>"$log"
-            if plan="$("$(dirname "$SELF")/auto-plan.sh" "$(cat "$s.dir")" claude "$s.goal.md" 2>>"$log")"; then
+            # Status 3 is a plan whose backlog a team's tools could not read. This run reads it as text, so it is a plan.
+            plan_rc=0; plan="$("$(dirname "$SELF")/auto-plan.sh" "$(cat "$s.dir")" claude "$s.goal.md" 2>>"$log")" || plan_rc=$?
+            if (( plan_rc == 0 || plan_rc == 3 )); then
+              if (( plan_rc == 3 )); then
+                echo "[$(date -Is)] the planned backlog is not in the team's format (the lines above); a solo run reads it as it is, so nothing to do here. Fix those lines before a team works on this cycle" >>"$log"
+              fi
               echo $(( $(cat "$s.cycle" 2>/dev/null || echo 0) + 1 )) >"$s.cycle"
               rel="${plan#"$(cat "$s.dir")"/}"
               mkdir -p "$s.queue.d"
