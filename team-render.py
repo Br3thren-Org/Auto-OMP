@@ -34,10 +34,12 @@ The approved pictures are DIR/<site>/<page>--<width>--<scheme>.png, and DIR/BROW
 them. A picture is compared only with a page drawn by that same browser: after the browser has changed, check
 cannot run until `approve --all` has made every picture again, and approve leaves no pictures of two browsers
 together. Two pages of a site that would have one picture between them (/a/ and /a.html) can have none.
-A picture is of the whole page as it comes to rest: images the page puts off until they are scrolled to are
-loaded, animations and transitions are taken to their end (what the page does when they end is waited for), those
-without an end are taken off, and the text cursor is not drawn. The page is measured before that, as it loaded,
-so a picture kept by --out can lack what a finding on a page that moves tells of.
+A page is measured, and its picture taken, with every image there: also those it puts off until they are scrolled
+to. A picture is of the whole page as it comes to rest: animations and transitions are taken to their end (what
+the page does when they end is waited for), those without an end are taken off, and the text cursor is not drawn.
+The page is measured before that, as it loaded, so a picture kept by --out can lack what a finding on a page that
+moves tells of. A page drawn more than 16384 px wide, 200000 px tall or 268435456 pixels in all can have no
+approved picture.
 The browser is $AUTO_TEAM_CHROME, else chromium, chromium-browser, google-chrome, google-chrome-stable or chrome
 on PATH, else the newest that Playwright keeps (npx playwright install chromium). The pages are served from
 127.0.0.1, one is loaded at a time, and each has 15 seconds to load. Where a page sends the browser on to another,
@@ -177,24 +179,33 @@ CHECKS = r"""
 """
 
 
-# Runs in the page before its picture is taken, and is waited for, so that the same page gives the same picture
-# every time and the picture is of all of the page.
-# Images that the page puts off until they are scrolled to (loading=lazy) are not held up by the page's load, and
-# those far down are never asked for: all are asked for now, and waited for until they can be drawn.
-# An animation or transition that ends is taken to its end; an animation that does not is taken off, and what it
-# moved is drawn as its style has it. One that follows the scrolling is left: the page is not scrolled. What the
-# page does when an animation or transition ends, it is told of at the next frame: where there was one, two frames
-# are waited for (a second at most, where none come). Only then are transitions turned off, which before that
-# would have the page told that its transitions were given up, not that they ended; and the text cursor, which
-# blinks, is not drawn. That is by a style sheet made here and not a <style> in the page, which a page's content
-# security policy may refuse. What the page started when it was told is brought to rest in the same way, and two
-# more frames waited for.
-STILL = r"""
+# Runs in a page that has loaded, before it is measured or its picture taken, and is waited for. Images that the
+# page puts off until they are scrolled to (loading=lazy) are not held up by the page's load, and those far down
+# are never asked for; yet the page is as wide and as tall as they make it, and its picture is of all of it. All are
+# asked for now, and waited for until they have come and can be drawn, or are known not to be there.
+IMAGES = r"""
 (async () => {
   const images = [...document.images];
   for (const img of images) if (img.loading === 'lazy') img.loading = 'eager';
   await Promise.all(images.map((img) => img.complete || new Promise((done) => { img.addEventListener('load', done, {once: true}); img.addEventListener('error', done, {once: true}); })));
   await Promise.all(images.map((img) => img.decode().catch(() => 0)));
+})()
+"""
+
+
+# Runs in the page before its picture is taken, and is waited for, so that the same page gives the same picture
+# every time.
+# An animation or transition that ends is taken to its end; an animation that does not is taken off, and what it
+# moved is drawn as its style has it. One that follows the scrolling is left: the page is not scrolled. What the
+# page does when an animation or transition ends, it is told of at the next frame: where there was one, two frames
+# are waited for. Where they do not come, the wait ends with the time the page has, and there is no picture: one
+# taken without what the page does then would be another picture, and a difference that no change to the page made.
+# Only then are transitions turned off, which before that would have the page told that its transitions were
+# given up, not that they ended; and the text cursor, which blinks, is not drawn. That is by a style sheet made
+# here and not a <style> in the page, which a page's content security policy may refuse. What the page started
+# when it was told is brought to rest in the same way, and two more frames waited for.
+STILL = r"""
+(async () => {
   const rest = () => {
     let n = 0;
     for (const a of document.getAnimations()) {
@@ -204,7 +215,7 @@ STILL = r"""
     }
     return n;
   };
-  const frames = () => new Promise((done) => { requestAnimationFrame(() => requestAnimationFrame(done)); setTimeout(done, 1000); });
+  const frames = () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
   if (rest()) await frames();
   const sheet = new CSSStyleSheet();
   sheet.replaceSync('*, *::before, *::after { transition: none !important; caret-color: transparent !important; }');
@@ -262,8 +273,9 @@ class Browser:
                                for home, usual, what in (("XDG_CONFIG_HOME", "~/.config", "fontconfig"), ("XDG_DATA_HOME", "~/.local/share", "fonts")))
             os.makedirs(os.path.join(own["XDG_CONFIG_HOME"], "fontconfig"))
             os.mkdir(own["XDG_DATA_HOME"])
-            with open(os.path.join(own["XDG_CONFIG_HOME"], "fontconfig", "fonts.conf"), "w") as f:
-                f.write(FONTS.format(settings=settings, fonts=fonts))
+            # The paths go in as the bytes they are on the disk, whatever this locale makes of them or cannot write.
+            with open(os.path.join(own["XDG_CONFIG_HOME"], "fontconfig", "fonts.conf"), "wb") as f:
+                f.write(os.fsencode(FONTS.format(settings=settings, fonts=fonts)))
             r1, self.w = os.pipe()
             self.fds = (r1, self.w)
             self.r, w2 = os.pipe()
@@ -384,6 +396,8 @@ class Browser:
             if drawn:
                 step = "waiting for its fonts"
                 self._eval("document.fonts.ready.then(() => 1)", s)
+                step = "waiting for the images it puts off"
+                self._eval(IMAGES, s)
             step = "looking at it"
             seen = look(s, drawn)
             step = "closing its tab"
@@ -535,10 +549,19 @@ def served(site_dir):
         server.server_close()
 
 
-def png_size(data):
+class TooLarge(ValueError):
+    """A picture of more pixels than are read: its text says so of the picture, or of the page that was drawn so."""
+
+
+def most(width, height):
+    """What no picture is read beyond, if one of this size is beyond it; else ""."""
+    return f"more than {WIDEST} px wide, {TALLEST} px tall or {MOST} pixels in all" if width > WIDEST or height > TALLEST or width * height > MOST else ""
+
+
+def png_size(data, any_size=False):
     """(width, height, channels) of a PNG, from its first bytes. ValueError, saying what it is, for anything but
-    the two kinds a browser writes: 8 bits a channel, RGB (3 channels) or RGBA (4), not interlaced; and for one
-    that says it is larger than any page's picture, which a few bytes can say."""
+    the two kinds a browser writes: 8 bits a channel, RGB (3 channels) or RGBA (4), not interlaced; and TooLarge,
+    unless any_size, for one that says it is larger than is read, which a few bytes can say."""
     if len(data) < 29 or data[:8] != PNG or data[12:16] != b"IHDR":
         raise ValueError(f"it is not a PNG (it starts with {bytes(data[:8])!r})")
     width, height, depth, colour, _, _, interlaced = struct.unpack(">IIBBBBB", data[16:29])
@@ -546,8 +569,8 @@ def png_size(data):
         kind = {0: "grey", 2: "RGB", 3: "palette", 4: "grey with alpha", 6: "RGBA"}.get(colour, f"colour type {colour}")
         raise ValueError(f"it is a PNG of a kind that is not read ({depth}-bit {kind}{', interlaced' if interlaced else ''}, {width} x {height}): "
                          "only 8-bit RGB or RGBA that is not interlaced is, as a browser writes it")
-    if width > WIDEST or height > TALLEST or width * height > MOST:
-        raise ValueError(f"it is a PNG of {width} x {height} px, and none is read that is more than {WIDEST} px wide, {TALLEST} px tall or {MOST} pixels in all")
+    if not any_size and most(width, height):
+        raise TooLarge(f"it is a PNG of {width} x {height} px, and none is read that is {most(width, height)}")
     return width, height, 3 if colour == 2 else 4
 
 
@@ -666,10 +689,14 @@ def compare(a, b):
 def differs(drawn, approved, tolerance):
     """What of a page as drawn differs from its approved picture, as a finding says it; None if nothing does, or
     no more than tolerance percent of the pixels. A page of another width or height is another page, whatever the
-    share: that is seen from the first bytes of the two files, and neither is unpacked for it."""
-    for now, was, how in zip(png_size(drawn), png_size(approved), ("wide", "tall")):
+    share and however large: that is seen from the first bytes of the two files, and neither is unpacked for it.
+    TooLarge, saying so of the page, where the two are of one size that is more than is read."""
+    wide, tall, _ = png_size(drawn, True)
+    for now, was, how in zip((wide, tall), png_size(approved, True), ("wide", "tall")):
         if now != was:
             return f"the page is {now} px {how} and its approved picture {was} px"
+    if most(wide, tall):
+        raise TooLarge(f"the page is drawn {wide} x {tall} px, as its picture is, and none is read that is {most(wide, tall)}")
     share, box, _ = compare(drawn, approved)
     if share > tolerance:
         share = f"{share:.1f}%"
@@ -859,6 +886,10 @@ def checked(browser, args, name, d, base, page, width, scheme):
     if old is not None:
         try:
             what = "the page now leaves for another before it has loaded, so there is nothing of it to compare" if drawn is None else differs(drawn, old, args.tolerance)
+        except TooLarge as e:
+            # Making the picture again would not help: approve does not take a page of this size.
+            raise CannotRun(f"the page is too large to compare with its approved picture {os.path.join(args.approved, where)}: {e}. Make the page smaller, "
+                            "or remove its approved pictures: a page of this size can have none.") from None
         except ValueError as e:
             raise CannotRun(f"the page could not be compared with its approved picture {os.path.join(args.approved, where)}: {e}. Make the picture again: "
                             f"team-render.py approve --site {shlex.quote(f'{d}={name}')} --page {shlex.quote(page)} --approved {shlex.quote(args.approved)} "
@@ -950,6 +981,10 @@ def approve(args):
                         raise CannotRun(f"{name} {page} {width} {scheme}: the page leaves for another before it has loaded (a page that only sends the browser on), "
                                         "so there is no saying what of it would be in a picture, and it cannot have an approved one. Approve the page it leads to, "
                                         "and remove any picture there is of this one. Nothing was written.")
+                    wide, tall, _ = png_size(drawn, True)
+                    if most(wide, tall):  # check could not read it, and would say so at every run
+                        raise CannotRun(f"{name} {page} {width} {scheme}: the page is drawn {wide} x {tall} px, and no picture is compared that is {most(wide, tall)}, "
+                                        "so it cannot have an approved one. Nothing was written.")
                     shots.append((f, drawn))
     # From the first picture written to the last, what is there is not all this browser's. If that was another's and
     # BROWSER went on saying so, a run that ended half way would leave check comparing this one's pictures as the

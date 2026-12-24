@@ -621,6 +621,75 @@ class Check(unittest.TestCase):
         self.assertEqual([s == shots[0] for s in shots], [True] * 20)
 
     @browser
+    def test_a_picture_the_page_puts_off_is_measured_too(self):
+        # A page is as wide as what is far down it, though a browser does not ask for that until it is scrolled to.
+        d, name = self.site(page("<div style='height:3000px'></div><img id=chart loading=lazy src=wide.svg>"),
+                            **{"wide.svg": '<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="10"/>'})
+        self.assertEqual(self.check("--site", d, "--widths", "390", "--schemes", "light")[:2],
+                         (1, [f"{name} / 390 light: wider than the window: the page is 1610 px wider than the window: img#chart"]))
+
+    @browser
+    def test_a_picture_put_off_that_never_comes_is_reported(self):
+        d, name = self.site(page(f"<div style='height:3000px'></div><img loading=lazy src='{self.hang()[0]}'>"))
+        said = f"{name} / 390 light: the page did not finish loading in 2 seconds (time ran out waiting for the images it puts off)"
+        status, out, err = self.check("--site", d, "--widths", "390", "--schemes", "light", change=SHORT)
+        self.assertEqual((status, out), (2, []), err)
+        self.assertIn(said, err)
+        top = os.path.join(tempfile.mkdtemp(dir=self.env.tmp), "approved")
+        status, out, err = self.approve("--site", d, "--approved", top, "--widths", "390", "--schemes", "light", "--page", "/", change=SHORT)
+        self.assertEqual((status, out), (2, []), err)
+        for words in (said, "Nothing was written"):
+            self.assertIn(words, err)
+        self.assertFalse(os.path.exists(top))
+        self.gone()
+
+    @browser
+    def test_a_picture_that_is_not_there_is_drawn_the_same_every_time(self):
+        # One the page asks for at once and one it puts off, and the site has neither: that is how the page is.
+        d, _ = self.site(page("<img src=/none.png alt=none><div style='height:3000px'></div><img loading=lazy src=/nor-this.png alt=none>"))
+        _, how = self.approved(d, "/")
+        for _ in range(3):
+            self.assertEqual(self.check(*how), (0, [], ""))
+
+    @browser
+    def test_a_page_whose_frames_do_not_come_has_no_picture(self):
+        # What a page does when its animations end is waited for by its frames. Where none comes (a machine too busy
+        # to draw one; here, a page that has taken them away) a picture without it would be another picture, and a
+        # difference that nothing in the page made: there is no picture.
+        d, name = self.site(ENDING.replace("<script>", "<script>requestAnimationFrame = () => 0; ", 1))
+        top = os.path.join(tempfile.mkdtemp(dir=self.env.tmp), "approved")
+        status, out, err = self.approve("--site", d, "--approved", top, "--widths", "390", "--schemes", "light", "--page", "/", change="r.LOAD_S = 4")
+        self.assertEqual((status, out), (2, []), err)
+        self.assertIn(f"{name} / 390 light: the page did not finish loading in 4 seconds (time ran out looking at it)", err)
+        self.assertFalse(os.path.exists(top))
+        self.gone()
+
+    @browser
+    def test_a_page_too_large_for_a_picture_cannot_have_one(self):
+        small = "r.WIDEST = 300"  # as if no picture wider than 300 px were read: every page here is drawn 390 wide
+        d, name = self.site(block(50, 20))
+        top, how = self.approved(d, "/")
+        there = {f: self.read(f) for f in self.files(top) if os.path.isfile(f)}
+        status, out, err = self.approve(*how, "--page", "/", change=small)
+        self.assertEqual((status, out), (2, []), err)
+        for words in (f"{name} / 390 light: the page is drawn 390 x 900 px", "more than 300 px wide", "Nothing was written"):
+            self.assertIn(words, err)
+        self.assertEqual({f: self.read(f) for f in self.files(top) if os.path.isfile(f)}, there)
+        # A page with a picture of that size from before cannot be compared with it, and it is the page that is
+        # said to be too large: making the picture again would not help.
+        status, out, err = self.check(*how, change=small)
+        self.assertEqual((status, out), (2, []), err)
+        for words in (f"{name} / 390 light: the page is too large to compare with its approved picture {os.path.join(top, name, 'index--390--light.png')}",
+                      "390 x 900 px", "more than 300 px wide", "remove its approved pictures"):
+            self.assertIn(words, err)
+        self.assertNotIn("Make the picture again", err)
+        # A page that has grown past what is read is, like any page of another size, not the page that was approved.
+        self.change(d, page(WIDE))
+        status, out, _ = self.check(*how, change="r.WIDEST = 1000")
+        self.assertEqual((status, out), (1, [f"{name} / 390 light: wider than the window: the page is 1610 px wider than the window: div#wide",
+                                             f"{name} / 390 light: {DIFFERS}: the page is 2000 px wide and its approved picture 390 px: {name}/index--390--light.png"]))
+
+    @browser
     def test_what_a_page_does_when_its_animations_end_is_in_its_picture(self):
         # Bringing a page to rest ends its animations, and the page is told so as if they had run out.
         d, _ = self.site(ENDING)
@@ -1006,6 +1075,30 @@ class Check(unittest.TestCase):
                 home = self.files(self.env.home)
                 self.assertEqual(drawn(build), with_it)
                 self.assertEqual(self.files(self.env.home) - home, set())
+
+    @browser
+    def test_the_users_fonts_are_found_where_the_locale_cannot_say_their_path(self):
+        # The browser's font settings name the user's own fonts by their path. A home with a letter that this
+        # locale has no way to write (plain ASCII here, as C is to a Python that is told not to make it UTF-8).
+        font = next(filter(None, map(renamed, sorted(glob.glob("/usr/share/fonts/**/*.[ot]tf", recursive=True)))), None)
+        if not font:
+            self.skipTest("no TrueType font under /usr/share/fonts to stand for one of the user's own")
+        home = os.path.join(tempfile.mkdtemp(dir=self.env.tmp), "Zo\u00eb")
+        fonts, plain = os.path.join(home, ".local/share/fonts"), {"LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+        d, _ = self.site(**{f"{g}.html": page(f"<p style=\"font:40px '{font[1]}', {g};white-space:nowrap;margin:0\">Sphinx of black quartz, judge my vow</p>")
+                            for g in ("serif", "monospace")})
+
+        def drawn():
+            out = tempfile.mkdtemp(dir=self.env.tmp)
+            status, _, err = self.check("--site", d, "--widths", "320", "--schemes", "light", "--out", out, HOME=home, **plain)
+            self.assertEqual((status, err), (1, ""))
+            return [self.read(out, f) for f in sorted(os.listdir(out))]
+
+        os.makedirs(home)
+        without = drawn()
+        os.makedirs(fonts)
+        self.write(font[0], fonts, "own.ttf")
+        self.assertNotEqual(drawn(), without)
 
     @browser
     def test_a_page_that_never_loads_is_reported(self):
