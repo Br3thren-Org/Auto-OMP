@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """Backlog helper for auto-team.sh (reads the backlog on stdin).
 
-  team-backlog.py todo  <team-dir> <me> <lanes> <is-integrator> <area-cap> [--count]
-  team-backlog.py check <team-dir> <me> <lanes> <is-integrator> <area-cap> <item>
+  team-backlog.py todo  <team-dir> <me> <lanes> <caller> <area-cap> [--count]
+  team-backlog.py check <team-dir> <me> <lanes> <caller> <area-cap> <item>
 
 Backlog lines look like
   - [ ] c1-015 (connectors, M, P0) [stack]: Title — needs: c1-012. Acceptance ...
 The first field in the parentheses is the item's area (its module lane). `needs:` lists items that
-must be DONE ([x]) first. [tester] items belong to the integrator.
+must be DONE ([x]) first.
+
+<caller> says what the caller's role lets it take: a `worker` anything but [tester] items, the
+`integrator` only [tester] and [stack] items (builders take the rest), and `solo`, an integrator
+with no builder or reviewer beside it, anything.
+<lanes> are the caller's areas in the order it takes them. `*` in the list stands for every area not
+named in it; an area the list doesn't cover comes last. An item can be claimed only while no earlier
+lane has an item the caller could claim.
 """
 import os
 import re
@@ -36,7 +43,7 @@ def parse(text):
         done = mark in "xX" or bool(re.search(r"\b(DONE|WONTFIX)\(", rest))
         items.append({
             "id": iid, "area": area, "info": info, "title": title, "needs": needs, "done": done,
-            "blocked": "BLOCKED(" in rest, "tester": "[tester]" in line,
+            "blocked": "BLOCKED(" in rest, "tester": "[tester]" in line, "stack": "[stack]" in line,
         })
     return items
 
@@ -78,15 +85,45 @@ def unmet(item, by_id):
     return [n for n in item["needs"] if n in by_id and not by_id[n]["done"] and n != item["id"]]
 
 
+def not_for(item, caller):
+    """Why the caller's role keeps it from this item ("" if it doesn't)."""
+    if caller == "worker":
+        return "is tagged [tester]: only the integrator may do it" if item["tester"] else ""
+    if caller == "integrator" and not (item["tester"] or item["stack"]):
+        return "is not tagged [tester] or [stack]: builders take it"
+    return ""
+
+
 def main():
-    mode, team_dir, me, lanes, integ, cap = sys.argv[1:7]
-    integ, cap = integ == "1", int(cap or 0)
-    lanes = {l for l in lanes.split(",") if l}
-    every = not lanes or "*" in lanes
+    mode, team_dir, me, lanes, caller, cap = sys.argv[1:7]
+    cap = int(cap or 0)
+    lanes = [l for l in lanes.split(",") if l] or ["*"]
+    every = lanes == ["*"]
+    rest = lanes.index("*") if "*" in lanes else len(lanes)
+
+    def rank(item):
+        return lanes.index(item["area"]) if item["area"] in lanes else rest
     items = parse(sys.stdin.read())
     by_id = {i["id"]: i for i in items}
     claims, queued = board(team_dir)
-    full = set() if integ else busy_areas(items, claims, queued, me, cap)
+    full = set() if caller != "worker" else busy_areas(items, claims, queued, me, cap)
+    lanes_text = ", ".join("any other area" if l == "*" else l for l in lanes)
+
+    # What the caller could claim right now, its first lane first, backlog order within a lane.
+    open_items = [i for i in items if not i["done"]]
+    rows, waiting, blocked, held = [], 0, 0, 0
+    for it in open_items:
+        if it["id"] in claims:
+            held += 1
+        elif it["blocked"]:
+            blocked += 1
+        elif not_for(it, caller):
+            pass
+        elif unmet(it, by_id) or it["area"] in full:
+            waiting += 1
+        else:
+            rows.append(it)
+    rows.sort(key=rank)
 
     if mode == "check":
         iid = sys.argv[7]
@@ -95,36 +132,28 @@ def main():
             return 0  # not a backlog item (e.g. an ad-hoc fix): nothing to check
         if it["done"]:
             sys.exit(f"{iid} is already DONE on main; pick another item (T todo)")
-        if it["tester"] and not integ:
-            sys.exit(f"{iid} is tagged [tester]: only the integrator may do it; pick another item (T todo)")
+        why = not_for(it, caller)
+        if why:
+            sys.exit(f"{iid} {why}; pick another item (T todo)")
         u = unmet(it, by_id)
         if u:
             sys.exit(f"{iid} needs {', '.join(u)}, not DONE on main yet; pick another item (T todo)")
         if it["area"] in full:
             sys.exit(f"area '{it['area']}' already has {cap} items being built (the cap); pick another item (T todo)")
+        # An item someone holds is left to the claim itself, which says who holds it.
+        if iid not in claims and rows and rank(rows[0]) < rank(it):
+            sys.exit(f"{iid} is in area '{it['area']}', and your lanes ({lanes_text}) put area '{rows[0]['area']}' first: "
+                     f"take {rows[0]['id']} first (T todo)")
         print(it["area"])
         return 0
 
-    open_items = [i for i in items if not i["done"]]
     if not open_items:
         print("backlog finished: no open items")
         return 0
-    mine, other, waiting, blocked, held = [], [], 0, 0, 0
-    for it in open_items:
-        if it["id"] in claims:
-            held += 1
-            continue
-        if it["blocked"]:
-            blocked += 1
-            continue
-        if it["tester"] and not integ:
-            continue
-        if unmet(it, by_id) or it["area"] in full:
-            waiting += 1
-            continue
-        (mine if every or it["area"] in lanes else other).append(it)
+    now = [it for it in rows if rank(it) == rank(rows[0])]
+    later = rows[len(now):]
     if "--count" in sys.argv:
-        print(len(mine) + len(other))
+        print(len(now))
         return 0
 
     def show(rows):
@@ -135,15 +164,19 @@ def main():
     print(f"open: {len(open_items)}  claimed or queued: {held}  waiting on needs or a full area: {waiting}  blocked: {blocked}")
     if full:
         print(f"areas at the cap of {cap}: {', '.join(sorted(full))}")
+    if caller == "integrator":
+        print("yours are the items tagged [tester] or [stack]: builders take the rest")
     if every:
         print("claimable now (highest priority first):")
-        show(mine)
+    elif now and rank(now[0]) == len(lanes):
+        print(f"claimable now (nothing in your lanes: {lanes_text}):")
     else:
-        print(f"claimable in your lanes ({', '.join(sorted(lanes))}):")
-        show(mine)
-        print("claimable in other lanes (take these only when yours has none):")
-        show(other)
-    if not mine and not other:
+        print(f"claimable now (your lanes, in order: {lanes_text}):")
+    show(now)
+    if later:
+        print("claimable later, lane by lane (T claim refuses these while an earlier lane has an item for you):")
+        show(later)
+    if not rows:
         print("nothing claimable right now: review (T review) or wait (T wait)")
     return 0
 

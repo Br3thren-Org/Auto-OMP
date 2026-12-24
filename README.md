@@ -122,8 +122,9 @@ critic    | auditor    | *             | Audits merged work against the spec and
 - **kind:**
   - `integrator`: exactly one. It works in the main checkout on `main`, is the only agent that runs the
     container stack, edits the backlog, progress and blockers files, tags and pushes, and gates the
-    others' work in batches. It also does the items tagged `[tester]`.
-  - `builder`: claims backlog items, preferring its lanes, and implements them on `team/<item>`
+    others' work in batches. It also does the items tagged `[tester]`, and of the rest it claims
+    only `[stack]` items: everything else is left to the builders (see "Claiming work").
+  - `builder`: claims backlog items in the order of its lanes and implements them on `team/<item>`
     branches. When nothing is claimable it pre-reviews queued work.
   - `reviewer`: pre-reviews queued work first and builds only when there is nothing to review.
   - `auditor`: checks what was gated onto main since its last audit (tests, acceptance criteria, spec
@@ -131,8 +132,11 @@ critic    | auditor    | *             | Audits merged work against the spec and
     backlog items. When there is nothing to audit it reviews or builds.
   - `gatekeeper`: runs the fast lane (below): lands reviewed items that need no live stack on main,
     and reviews items itself when none are reviewed yet. Optional; at most one is useful.
-- **lanes:** the backlog areas the agent prefers (the first field in an item's parentheses, e.g.
-  `(core, M, P0)`), or `*` for any. Agents take another lane's items only when theirs has none.
+- **lanes:** the backlog areas the agent works in (the first field in an item's parentheses, e.g.
+  `(core, M, P0)`), in the order it takes them, or `*` for any. The order counts: `backend` above
+  gets an `auth` item only when there is no `core` item it could claim, and an item from any other
+  area only when `core` and `auth` both have none. In a list, `*` stands for every area not named
+  in it, so `core,*` means "core first, then anything" and `*,docs` means "docs last".
 - **role:** a sentence that goes into the agent's prompt, together with its lanes.
 - **Settings** (optional lines): `@fast-gate <command>` (the fast lane's gate, default `make test`),
   `@gate-retries N` (reruns of a failed fast gate before it counts as failed, default 1),
@@ -239,11 +243,21 @@ The role prompts assume a few conventions. Adapt your repo to them, or edit the 
 ### Claiming work
 
 - `T todo` (where `T` is `auto-team.sh`) lists the items an agent can claim now: open, unclaimed,
-  every `needs:` item already DONE (`[x]`) on main, and its area under the cap. It lists them in
-  backlog order, the agent's own lanes first.
+  every `needs:` item already DONE (`[x]`) on main, and its area under the cap. It lists them in the
+  order of the agent's lanes, backlog order within a lane: the first row is always one the agent may
+  claim, and the rows of later lanes and other areas are marked as not claimable yet.
 - `T claim` enforces the same rules. It refuses an item whose `needs:` aren't DONE, an area at its
   cap, and `[tester]` items to anyone but the integrator. Without the `[tester]` tag, a builder could
   claim an item only the integrator can finish, and the cycle would never end.
+- **Lanes are enforced, in roster order.** `T claim` refuses an item while an earlier lane of the
+  agent has one it could claim right now, and names that item. With lanes `shared,platform`, a
+  `platform` item is refused until no `shared` item is claimable (all claimed, done, blocked, waiting
+  on `needs:` or at the cap), and an item from any other area until `platform` has none either.
+  Agents with lanes `*` take any item. Work that isn't in the backlog (an ad hoc fix) can always be
+  claimed.
+- **The integrator claims only `[tester]` and `[stack]` items.** `T claim` refuses it every other
+  backlog item and its `T todo` doesn't list them: builders take those, and the integrator's time
+  goes to gating. If the roster has no builder or reviewer, the integrator may claim anything.
 - Items are marked DONE on main the moment they land (`T land` / `T land-batch` do it), because that
   is what makes their dependants claimable.
 - `T claim` prints the item's backlog line and, if the repo has one, `docs/goals/roles/<area>.md`: a
@@ -358,7 +372,7 @@ normal on a 1M-token model, every turn re-reads them, and old history causes dri
 
   | Command | Used by | Does |
   | --- | --- | --- |
-  | `todo` | everyone | list the items you can claim now, your lanes first |
+  | `todo` | everyone | list the items you can claim now, in the order of your lanes |
   | `claim <item>` / `release <item>` / `claims` | everyone | take, give back or list items |
   | `submit <item> "<note>"` | everyone but the integrator | queue a branch for the integrator (must be `team/<item>`, ahead of main) |
   | `mine` | everyone | your claims, and which are still in progress |

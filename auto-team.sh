@@ -23,7 +23,9 @@
 # Roster file: one agent per line, "name | kind | lanes | role description". '#' starts a comment.
 #   kind:  integrator (exactly one) | builder | reviewer (reviews first) | auditor (audits main)
 #          | gatekeeper (lands reviewed fast-lane items on main; see "Fast lane" below)
-#   lanes: comma-separated backlog areas the agent prefers, or * for any
+#   lanes: comma-separated backlog areas in the order the agent takes them, or * for any. In a list,
+#          * stands for every area not named in it. An agent can claim an item only while no earlier
+#          lane has one it could claim; areas outside its lanes come last.
 #   "@area-cap N" limits how many items of one area are built at once (default: no limit).
 #   "@advisor <kind|*> <model>" pairs each agent of that kind with an omp advisor on <model> that
 #   reviews its work every few turns and steers it ("off" disables advisors for that kind).
@@ -51,8 +53,10 @@
 # (docs/goals/cycle-N/), and restarts the team on it. AUTO_TEAM_MAX_CYCLES caps the cycles.
 #
 # Commands the agents use (run inside the repo or a worktree):
-#   todo                          list the items you can claim now (yours first)
+#   todo                          list the items you can claim now, in the order of your lanes
 #   claim <item> | release <item> | claims | mine
+#                                 (only the integrator claims [tester] items; while the roster has
+#                                 a builder or reviewer, it claims only [tester] and [stack] ones)
 #   submit <item> "<note>"        hand the current branch to the integrator
 #   queue | next | accept <item> | reject <item> "<reason>"     integrator: review queue
 #   review | reviewed <item> "<notes>"     pre-review a queued item on review/<item>
@@ -185,7 +189,7 @@ roster_check() {  # <file>: die unless the roster is valid
       builder|reviewer|auditor|gatekeeper) [[ $name != tester ]] || die "roster: only the integrator may be called 'tester'" ;;
       *) die "roster: '$name' has unknown kind '$kind' (integrator, builder, reviewer, auditor or gatekeeper)" ;;
     esac
-    [[ -z $lanes || $lanes =~ ^[*]$|^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ ]] || die "roster: '$name' has bad lanes '$lanes'"
+    [[ -z $lanes || $lanes =~ ^([A-Za-z0-9_-]+|[*])(,([A-Za-z0-9_-]+|[*]))*$ ]] || die "roster: '$name' has bad lanes '$lanes'"
     n=$((n + 1))
   done <"$f"
   (( integ == 1 )) || die "roster: needs exactly one integrator (found $integ)"
@@ -321,7 +325,14 @@ whoami_team() {  # sets ME, MY_KIND, MY_LANES, AREA_CAP for the calling agent
   fi
   return 0
 }
-is_integ() { [[ $MY_KIND == integrator ]] && echo 1 || echo 0; }
+# Whether the roster has agents whose job is the items the integrator leaves alone.
+has_builders() { local k; for k in "${KINDS[@]}"; do [[ $k == builder || $k == reviewer ]] && return 0; done; return 1; }
+# What the caller's role lets it claim, for team-backlog.py: a "worker" anything but [tester] items,
+# the "integrator" only [tester] and [stack] items, and an integrator with nobody to leave the rest
+# to ("solo") anything.
+claimer() {
+  if [[ $MY_KIND != integrator ]]; then echo worker; elif has_builders; then echo integrator; else echo solo; fi
+}
 locked() { local t; t="$(team_dir)"; mkdir -p "$t"; flock "$t/.lock" "$@"; }
 # An id names a claim directory and the branch team/<id>, so it never starts with '-' or '.':
 # "claim --help" is a mistyped command, not an item.
@@ -337,7 +348,7 @@ backlog_ref() {
 backlog() {  # <mode> [args...]: run team-backlog.py on the backlog for the calling agent
   local ref; ref="$(backlog_ref)"
   [[ -n $ref ]] || return 2
-  git show "$ref" | python3 "$BACKLOG_PY" "$1" "$(team_dir)" "$ME" "$MY_LANES" "$(is_integ)" "${AREA_CAP:-0}" "${@:2}"
+  git show "$ref" | python3 "$BACKLOG_PY" "$1" "$(team_dir)" "$ME" "$MY_LANES" "$(claimer)" "${AREA_CAP:-0}" "${@:2}"
 }
 # An item's backlog line on main (empty if it isn't in the backlog).
 item_line() { local ref; ref="$(backlog_ref)"; [[ -n $ref ]] && git show "$ref" | grep -m1 -E "^- \[.\] ${1//./\\.}( |$)"; return 0; }
@@ -440,16 +451,16 @@ reviewable() {  # queued items the calling agent could pre-review
 }
 
 # ---- role prompts ----
+lanes_text() { if [[ $1 == '*' ]]; then echo "any area"; else echo "${1//\*/any other area}"; fi; }
 team_table() {  # agents with the same kind, lanes and role share a line: every request carries this text
-  local i j lanes names seen=" "
+  local i j names seen=" "
   for i in "${!IDS[@]}"; do
     [[ $seen == *" $i "* ]] && continue
     names="${NAMES[i]}"
     for ((j = i + 1; j < ${#IDS[@]}; j++)); do
       [[ "${KINDS[j]}|${LANES[j]}|${ROLES[j]}" == "${KINDS[i]}|${LANES[i]}|${ROLES[i]}" ]] && { names+=", ${NAMES[j]}"; seen+="$j "; }
     done
-    lanes="${LANES[i]}"; [[ $lanes == '*' ]] && lanes="any area"
-    printf -- '- %s (%s; %s)%s\n' "$names" "${KINDS[i]}" "$lanes" "${ROLES[i]:+: ${ROLES[i]}}"
+    printf -- '- %s (%s; %s)%s\n' "$names" "${KINDS[i]}" "$(lanes_text "${LANES[i]}")" "${ROLES[i]:+: ${ROLES[i]}}"
   done
 }
 
@@ -469,7 +480,9 @@ EOF
 }
 
 integrator_goal() {
-  local repo="$1" n="${#IDS[@]}"
+  local repo="$1" n="${#IDS[@]}" own='`T todo` and claim an item yourself.'
+  has_builders && own='`T todo` lists what you may claim: only items tagged [tester] or [stack]
+   (`T claim` refuses the rest: the builders take them).'
   cat <<EOF
 # ROLE: integrator (1 of $n agents on this repo; roster name: ${NAMES[0]}${ROLES[0]:+ — ${ROLES[0]}})
 
@@ -522,7 +535,7 @@ $(fast_lane_text)
       a P0 backlog item describing it with the failing output, tagged [stack] if it needs the stack.
       Then land the rest whose gates passed with \`T land-batch\`, and \`T fresh\`. Debugging a live
       failure for hours while a batch waits blocks every dependent item; a builder can fix it instead.
-4. If nothing is queued, \`T todo\` and claim an item yourself. Items tagged [tester] (and any item that
+4. If nothing is queued, $own Items tagged [tester] (and any item that
    is mainly editing the backlog, progress or blockers files) are yours alone: the others can't do them,
    so do them before the cycle ends. The others implement [stack] items too and leave the live check to
    you, so after [tester] items, take only stack work that needs hands-on debugging against the running
@@ -627,10 +640,11 @@ claim_steps() {  # the claim-and-build steps, numbered from $1
   local a="$1"
   cat <<EOF
 $a. \`T todo\` lists the items you can claim now: open, unclaimed, every \`needs:\` item DONE on main, and
-   its area not at the team's cap, highest priority first and your lanes first. Claim the first one in
-   your lanes (\`T claim <item>\`); take one from another lane only when yours has none. \`T claim\`
-   refuses [tester] items, items whose needs aren't DONE and areas at the cap: pick another. It prints
-   the item and, when the repo has one, the brief for its area: work the item as that specialist.
+   its area not at the team's cap, in the order of your lanes and highest priority first within a lane.
+   Claim the first one (\`T claim <item>\`). \`T claim\` refuses an item while an earlier lane of yours
+   has one you could claim (areas outside your lanes come last), [tester] items, items whose needs
+   aren't DONE and areas at the cap: pick another. It prints the item and, when the repo has one, the
+   brief for its area: work the item as that specialist.
    Items tagged [stack] are yours too: write the code, unit tests and any live/integration/e2e tests
    without running containers (run the ones that need no stack yourself), and in the submit note give the integrator the exact live commands to run
    and what they must show. The integrator runs them in its batch gate.
@@ -653,15 +667,14 @@ EOF
 
 worker_goal() {  # <repo> <index into the roster arrays>
   local repo="$1" i="$2" dir id kind lanes
-  id="${IDS[i]}"; kind="${KINDS[i]}"; lanes="${LANES[i]}"; dir="$(agent_dir "$repo" "$id")"
-  [[ $lanes == '*' ]] && lanes="any area"
+  id="${IDS[i]}"; kind="${KINDS[i]}"; lanes="$(lanes_text "${LANES[i]}")"; dir="$(agent_dir "$repo" "$id")"
   cat <<EOF
 # ROLE: $id — $kind (one of ${#IDS[@]} agents on this repo)
 
 ${ROLES[i]:+Your job: ${ROLES[i]}.
 }$(if [[ ${LANES[i]} == '*' ]]; then echo "You are a generalist: you take the highest-priority item in any area, and the brief \`T claim\` prints
 for its area tells you how to work it. Use other modules through their API contracts and the repo map
-rather than reading them wholesale."; else echo "Your lanes (backlog areas): $lanes. Work mainly in your lanes' modules; use other modules through
+rather than reading them wholesale."; else echo "Your lanes (backlog areas, in the order you take them): $lanes. Work mainly in your lanes' modules; use other modules through
 their API contracts and the repo map rather than reading them wholesale."; fi)
 
 You work in the git worktree \`$dir\`. The integrator (${NAMES[0]}) works in \`$repo\` (branch main),
@@ -1676,7 +1689,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
   next)
     t="$(team_dir)"
     f="$(find "$t/ready" -type f 2>/dev/null | sort | head -1)"
-    if [[ -z $f ]]; then echo "review queue is empty: claim an item yourself"; else cat "$f"; fi
+    if [[ -z $f ]]; then echo "review queue is empty: T todo lists what you can claim"; else cat "$f"; fi
     ;;
   accept|reject)
     [[ $# -ge 1 ]] || die "usage: $0 $cmd <item> [\"<reason>\"]"
