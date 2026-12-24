@@ -127,10 +127,12 @@ the gate (`@gate-timeout`, else 15 minutes).
 The pilot's loop gains one step, taken when `PHASE=architect`. Each pass it reads the solo run's
 goal state:
 
-- **active or paused:** the architect is working. The pilot records that it has seen the goal
-  running. Only a goal seen running counts as complete later, because straight after a restart the
-  newest session is still the previous, completed one.
-- **complete, and seen running:** run `doctor --handoff`.
+- **active or paused:** the architect is working.
+- **none:** the architect's session has not begun yet. Only sessions written after the architect
+  was last started are read (`auto-omp.sh goal-state <dir> <since>`), because straight after a
+  restart the newest session is still the previous, completed one. An architect that finishes
+  between two passes is therefore still seen.
+- **complete:** run `doctor --handoff`.
   - All ok: without `--hold`, set `PHASE=team` and run `start` on the new cycle's `GOAL.md` with
     the recorded roster (preflight skipped, since it has just run). With `--hold`, record `held`.
   - A FAIL, and fewer than `@handoff-repairs` repairs so far (default 2): restart the solo run with
@@ -144,6 +146,9 @@ goal state:
 
 The state is one line in `~/.omp/auto-team/<name>/architect`: `working`, `checking`,
 `repair N of M`, `held`, or `failed: <reason>`.
+
+If the team was recorded with the autopilot off (`AUTO_TEAM_AUTOPLAN=0`), the pilot still runs for
+the handoff and disables its own unit once the team is started or held.
 
 Operator commands in this phase:
 
@@ -178,18 +183,20 @@ FAIL:
 4. A tag other than `[stack]` or `[tester]`.
 5. `needs:` anywhere but directly after the long dash, or not in the form
    `needs: <id>, <id>. <acceptance>`.
-6. A `needs:` id that is not in this file, an item that needs itself, or a cycle of needs. The team
-   never treats an unknown id as done, so such an item could never be claimed.
-7. An acceptance text shorter than 15 characters.
-8. No `GOAL.md` beside the backlog.
+6. A `needs:` id of this cycle that is not in this file, an item that needs itself, or a cycle of
+   needs. The team ignores an id it cannot find, so the dependency would silently not hold. Ids of
+   earlier cycles are left alone.
+7. No `GOAL.md` beside the backlog.
 
 warn:
 
+- An acceptance text shorter than 15 characters. It is a warning, not a FAIL, because the team's
+  tools read such a line correctly and a hand-written backlog must not stop a `start` over it.
 - Fewer items that can be claimed at the start than there are builders and reviewers.
 - `GOAL.md` over 3,500 characters. It is sent with every agent's request.
 
-Closed lines are only checked for duplicate ids. Integrators close them by hand and their form
-varies.
+Closed lines, and open lines an integrator has marked `BLOCKED(...)`, are only checked for
+duplicate ids. Integrators edit them by hand and their form varies.
 
 Before this lands, `lint` is run over every existing `docs/goals/cycle-*/BACKLOG.md` on `main` of
 multi-site, KQL-Gen and BrowserScope. A FAIL on an open item of a backlog the team worked through
