@@ -139,6 +139,16 @@ class Checks(Case):
             rc, out = self.doctor(e)  # every builder takes any area
             self.has(out, "ok", "coverage:")
 
+    def test_a_lane_whose_items_have_all_landed_is_not_a_typo(self):
+        # A landed line reads "- [x] c1-002 DONE(sha) (ui, S, P0): ...": the area comes after the mark.
+        with self.env() as e:
+            e.git_repo(["c1-001 (core, S, P0): A — a"])
+            self.put(e, "docs/goals/cycle-1/BACKLOG.md", e.read(e.repo, "docs/goals/cycle-1/BACKLOG.md")
+                     + "- [x] c1-002 DONE(bfba55e) (ui, S, P0): B — b\n- [x] c1-003 WONTFIX(not needed) (docs, S, P1) [stack]: C — c\n")
+            rc, out = self.doctor(e, roster="lead | integrator | * | L\ncoder1 | builder | core | B\ncoder2 | builder | ui,docs | B\n@fast-gate true\n")
+            self.has(out, "ok", "coverage:")
+            self.hasnt(out, "typo")
+
     def test_without_a_roster_the_roster_checks_are_skipped(self):
         with self.env() as e:
             e.git_repo(ITEMS)

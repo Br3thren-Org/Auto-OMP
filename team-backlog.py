@@ -27,7 +27,8 @@ import os
 import re
 import sys
 
-ITEM = re.compile(r"^- \[( |x|X)\] ([A-Za-z0-9._-]+)\s*(\(([^)]*)\))?\s*(.*)$")
+# A landed or closed line has its mark between the id and the area: "- [x] c1-015 DONE(sha) (area, ...".
+ITEM = re.compile(r"^- \[( |x|X)\] ([A-Za-z0-9._-]+)\s*((?:DONE|WONTFIX)\([^)]*\)\s*)?(\(([^)]*)\))?\s*(.*)$")
 ID = re.compile(r"\b[A-Za-z][A-Za-z0-9]*-\d+[a-z]?\b")
 CLAIMABLE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")  # valid_item in auto-team.sh
 NEW = re.compile(r"([A-Za-z0-9_-]+),\s*([SML]),\s*(P[012])( \[(?:stack|tester)\])?:\s*(\S.*?)\s+—\s+(\S.*)")
@@ -40,7 +41,7 @@ def parse(text):
         m = ITEM.match(line)
         if not m:
             continue
-        mark, iid, _, meta, rest = m.groups()
+        mark, iid, closed, _, meta, rest = m.groups()
         parts = [p.strip() for p in (meta or "").split(",")]
         area = re.sub(r"\s*\[.*", "", parts[0]) if parts and parts[0] else "-"
         info = " ".join(re.sub(r"\[.*?\]", "", p).strip() for p in parts[1:]).strip()
@@ -50,7 +51,7 @@ def parse(text):
         n = re.search(r"needs:\s*(.+?)(?:\.(?:\s|$)|$)", line)
         if n:
             needs = ID.findall(n.group(1))
-        done = mark in "xX" or bool(re.search(r"\b(DONE|WONTFIX)\(", rest))
+        done = mark in "xX" or bool(closed) or bool(re.search(r"\b(DONE|WONTFIX)\(", rest))
         items.append({
             "id": iid, "area": area, "info": info, "title": title, "needs": needs, "done": done,
             "blocked": "BLOCKED(" in rest, "tester": "[tester]" in line, "stack": "[stack]" in line,
