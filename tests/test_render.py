@@ -74,6 +74,15 @@ MOVING = page(f"<p>{WORDS}</p><input autofocus value=cursor><div id=slide></div>
               "#move{top:200px;background:#00f;transition:left 30s linear}")
 
 
+def wrapped(width, height, channels, lines, pieces=1):
+    """A PNG that says it is of this size, around these bytes: what an encoder has made of its rows, whatever that is."""
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    packed = zlib.compress(lines)
+    cut = range(0, len(packed), len(packed) // pieces + 1)  # the data may come in any number of pieces
+    return (PNG + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, {3: 2, 4: 6}[channels], 0, 0, 0))
+            + b"".join(chunk(b"IDAT", packed[at:at + cut.step]) for at in cut) + chunk(b"IEND", b""))
+
+
 def filtered(width, height, channels, rows, how, pieces=2):
     """A PNG of these rows as an encoder that filters them writes it: row y with the filter how(y), 0 to 4, each
     byte less what the filter guesses for it from the bytes to its left (a), above (b) and above left (c)."""
@@ -81,16 +90,26 @@ def filtered(width, height, channels, rows, how, pieces=2):
         pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
         return a if pa <= pb and pa <= pc else b if pb <= pc else c
     guess = (lambda a, b, c: 0, lambda a, b, c: a, lambda a, b, c: b, lambda a, b, c: (a + b) // 2, paeth)
-    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
     lines, above = [], bytes(width * channels)
     for y, row in enumerate(rows):
         left, corner = bytes(channels) + row[:-channels], bytes(channels) + above[:-channels]
         lines.append(bytes([how(y)]) + bytes((x - guess[how(y)](a, b, c)) & 255 for x, a, b, c in zip(row, left, above, corner)))
         above = row
-    packed = zlib.compress(b"".join(lines))
-    cut = range(0, len(packed), len(packed) // pieces + 1)  # the data may come in any number of pieces
-    return (PNG + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, {3: 2, 4: 6}[channels], 0, 0, 0))
-            + b"".join(chunk(b"IDAT", packed[at:at + cut.step]) for at in cut) + chunk(b"IEND", b""))
+    return wrapped(width, height, channels, b"".join(lines), pieces)
+
+
+def square(fill):
+    """A picture 100 px square of one colour, of a few thousand bytes."""
+    return b'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="%s"/><!-- %s --></svg>' % (fill, b"." * 3000)
+
+
+# What a page does when its animation and its transition end: each adds a square to the page, which is then taller.
+ENDING = page("<div id=grow></div><div id=slide></div>"
+              "<script>const add = (colour) => { const p = document.createElement('p'); p.style.cssText = 'margin:0;width:20px;height:20px;background:' + colour; document.body.append(p); };"
+              "grow.addEventListener('animationend', () => add('#0f0')); slide.addEventListener('transitionend', () => add('#ff0'));"
+              "onload = () => { getComputedStyle(slide).width; slide.style.width = '300px'; };</script>",
+              "@keyframes grow{to{width:300px}} #grow,#slide{width:20px;height:20px} "
+              "#grow{background:#f00;animation:grow 30s linear forwards} #slide{background:#00f;transition:width 30s linear}")
 
 
 def dots(width, height, *black, channels=3):
@@ -194,9 +213,9 @@ class Check(unittest.TestCase):
         with open(os.path.join(*parts), "wb") as f:
             f.write(data)
 
-    def start(self, *args):
-        """`team-render.py check` left running."""
-        p = subprocess.Popen([sys.executable, "-B", SCRIPT, "check", *args], cwd=self.env.repo, env=self.env.env,
+    def start(self, *args, command="check"):
+        """`team-render.py check`, or another command, left running."""
+        p = subprocess.Popen([sys.executable, "-B", SCRIPT, command, *args], cwd=self.env.repo, env=self.env.env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(p.communicate)
         self.addCleanup(p.kill)
@@ -214,10 +233,8 @@ class Check(unittest.TestCase):
             self.addCleanup(s.accept()[0].close)
         return f"http://127.0.0.1:{s.getsockname()[1]}/hang", asked
 
-    def late(self, after=0.7):
-        """An address on this machine that answers with a picture 2000 px wide, but not at once."""
-        picture = b'<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="10"/>'
-
+    def late(self, after=0.7, picture=b'<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="10"/>'):
+        """An address on this machine that answers with a picture, 2000 px wide unless another is given, but not at once."""
         class Late(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 time.sleep(after)
@@ -230,7 +247,7 @@ class Check(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Late)
+        server = render.Quiet(("127.0.0.1", 0), Late)  # a browser that hangs up before the picture has come is no news
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -444,6 +461,11 @@ class Check(unittest.TestCase):
         self.assertEqual((status, out), (2, []))
         self.assertIn("shop", err)
         self.assertIn("--site DIR=NAME", err)
+        # A site's name is a directory among the approved pictures: not one that is somewhere else.
+        for name in (".", "..", "a/b", "../shop"):
+            status, out, err = self.check("--site", f"{shop}={name}", "--approved", root)
+            self.assertEqual((status, out), (2, []), name)
+            self.assertIn(f"the name {name!r} would not fit", err)
 
     @browser
     def test_a_site_can_be_given_its_name(self):
@@ -498,11 +520,21 @@ class Check(unittest.TestCase):
         for channels in (3, 4):
             rows = [bytes((x * 7 + y * 31 + c * 101) % 256 for x in range(5) for c in range(channels)) for y in range(4)]
             self.assertEqual(render.read_png(render.write_png(5, 4, channels, rows)), (5, 4, channels, rows))
-        # What a browser does not write is not read, and the error says what it is.
+        # What a browser does not write is not read, and the error says what it is. The picture's size is at byte 16,
+        # its kind at 24, and what is packed starts at 41.
         png = render.write_png(1, 1, 3, [b"abc"])
-        for at, value, found in ((24, 16, "16-bit RGB"), (28, 1, "8-bit RGB, interlaced"), (25, 3, "8-bit palette"), (1, 0, "not a PNG"), (40, None, "cut short or damaged")):
+        put = lambda at, *values: png[:at] + bytes(values) + png[at + len(values):]
+        for found, data in (("16-bit RGB", put(24, 16)), ("8-bit RGB, interlaced", put(28, 1)), ("8-bit palette", put(25, 3)), ("not a PNG", put(1, 0)),
+                            ("cut short or damaged", png[:40]), ("cut short or damaged", put(41, 0xff)), ("cut short or damaged", put(len(png) - 17, png[-17] ^ 1)),
+                            (r"filtered in a way there is none of \(5\)", wrapped(1, 1, 3, b"\5abc")),
+                            # A few bytes can say they are a picture of any size, and unpack to as much.
+                            ("70000 x 1 px", put(16, 0, 1, 0x11, 0x70)), ("1 x 300000 px", put(20, 0, 4, 0x93, 0xe0)),
+                            ("16000 x 20000 px", put(16, 0, 0, 0x3e, 0x80, 0, 0, 0x4e, 0x20)),
+                            ("holds more than the 1 x 1 px it says", wrapped(1, 1, 3, bytes(50 << 20)))):
             with self.subTest(found), self.assertRaisesRegex(ValueError, found):
-                render.read_png(png[:at] + bytes([value]) + png[at + 1:] if value is not None else png[:at])
+                render.read_png(data)
+        with mock.patch.object(render.zlib, "decompress", side_effect=AssertionError("all of it unpacked at once")):
+            self.assertEqual(render.read_png(png), (1, 1, 3, [b"abc"]))
 
     def test_every_png_filter_is_read(self):
         # A browser's encoder takes for each row whichever of the five filters packs it smallest.
@@ -526,6 +558,19 @@ class Check(unittest.TestCase):
         self.assertEqual(render.compare(plain, dots(21, 12)), (100.0, (0, 0, 20, 10), (10, 12)))
         with self.assertRaisesRegex(ValueError, "not a PNG"):
             render.compare(plain, b"<svg/>")
+
+    def test_what_differs_is_said_as_a_finding_says_it(self):
+        plain = dots(20, 10)
+        self.assertIsNone(render.differs(plain, plain, 0))
+        # One pixel of 200 is 0.5%: at the tolerance, which is not above it. One of 199 is above it.
+        self.assertIsNone(render.differs(plain, dots(20, 10, (3, 2)), 0.5))
+        self.assertEqual(render.differs(dots(199, 1), dots(199, 1, (3, 0)), 0.5), "0.5% of the picture differs, within 3,0 1x1")
+        self.assertEqual(render.differs(plain, dots(20, 10, (3, 2)), 0.49), "0.5% of the picture differs, within 3,2 1x1")
+        self.assertEqual(render.differs(dots(200, 100), dots(200, 100, (3, 2)), 0), "less than 0.1% of the picture differs, within 3,2 1x1")
+        # Another width or height is told from the first bytes of the two files: neither is unpacked.
+        with mock.patch.object(render, "read_png", side_effect=AssertionError("unpacked")):
+            self.assertEqual(render.differs(plain, dots(20, 12, (3, 2)), 100), "the page is 10 px tall and its approved picture 12 px")
+            self.assertEqual(render.differs(dots(21, 12), plain, 100), "the page is 21 px wide and its approved picture 20 px")
 
     @browser
     def test_the_browsers_own_png_is_read(self):
@@ -556,6 +601,59 @@ class Check(unittest.TestCase):
         # be if it did not, and nothing is on its way.
         self.assertEqual([colour(first, x + 10, y + 10) for x, y in ((300, 100), (0, 100), (0, 150), (300, 200), (0, 200))], [RED, WHITE, GREEN, BLUE, WHITE])
         self.assertEqual({colour(first, x, y + 10) for x in (150, 250) for y in (100, 150, 200)}, {WHITE})
+
+    @browser
+    def test_pictures_the_page_puts_off_are_in_its_picture(self):
+        # Pictures that a page asks for only once they are scrolled to do not hold up its load. One at the top of the
+        # window, two just below the window, and one far down, which is never asked for unless the page is taken
+        # there. None has a size until it comes, and each takes its time.
+        img = lambda fill: f"<img loading=lazy src='{self.late(0.1, square(fill))}'>"
+        d, _ = self.site(page(img(b"#f00") + "<div style='height:850px'></div>" + img(b"#0f0") + img(b"#00f") + "<div style='height:3000px'></div>" + img(b"#ff0"),
+                              "img{display:block}"))
+        shots = []
+        for _ in range(4):
+            b, base = self.draw(d)
+            shots += [b.shot(base + "/", 390, "light") for _ in range(5)]
+            b.close()
+        first = render.read_png(shots[0])
+        self.assertEqual(first[:2], (390, 4250))
+        self.assertEqual([colour(first, 50, y) for y in (50, 500, 1000, 1100, 2500, 4200)], [RED, WHITE, GREEN, BLUE, WHITE, (255, 255, 0)])
+        self.assertEqual([s == shots[0] for s in shots], [True] * 20)
+
+    @browser
+    def test_what_a_page_does_when_its_animations_end_is_in_its_picture(self):
+        # Bringing a page to rest ends its animations, and the page is told so as if they had run out.
+        d, _ = self.site(ENDING)
+        shots = []
+        for _ in range(4):
+            b, base = self.draw(d)
+            shots += [b.shot(base + "/", 390, "light") for _ in range(5)]
+            b.close()
+        first = render.read_png(shots[0])
+        self.assertEqual([colour(first, 250, y) for y in (10, 30)], [RED, BLUE])  # both at their end
+        self.assertEqual(({colour(first, 10, y) for y in (50, 70)}, colour(first, 10, 90)), ({GREEN, (255, 255, 0)}, WHITE))  # and both squares added
+        self.assertEqual([s == shots[0] for s in shots], [True] * 20)
+
+    @browser
+    def test_a_page_that_leaves_before_it_has_loaded_has_no_picture(self):
+        # As a page that only sends the browser on: how much of it is drawn before it leaves is chance.
+        stub = page("<script>location.replace('/new/')</script><p>This page has moved.")
+        d, name = self.site(block(50, 20), **{"new/index.html": FIXED, "old.html": stub})
+        top, how = self.approved(d, "/")
+        there = self.files(top)
+        status, out, err = self.approve(*how, "--page", "/old.html")
+        self.assertEqual((status, out), (2, []), err)
+        for words in (f"{name} /old.html 390 light: the page leaves for another before it has loaded", "Approve the page it leads to", "Nothing was written"):
+            self.assertIn(words, err)
+        self.assertEqual(self.files(top), there)
+        # A page that has a picture and becomes one of these differs from it, and what is said of it is not chance.
+        self.change(d, stub)
+        for _ in range(3):
+            self.assertEqual(self.check(*how)[:2], (1, [f"{name} / 390 light: {DIFFERS}: the page now leaves for another before it has loaded, "
+                                                        f"so there is nothing of it to compare: {name}/index--390--light.png"]))
+        status, out, err = self.approve("--site", d, "--approved", top, "--all")
+        self.assertEqual((status, out), (2, []), err)
+        self.assertIn("remove any picture there is of this one", err)
 
     @browser
     def test_a_page_is_its_own_approved_picture(self):
@@ -592,6 +690,15 @@ class Check(unittest.TestCase):
         self.change(d, tall(1001))
         status, out, _ = self.check(*how, "--tolerance", "100")  # one px taller is not a share of the picture
         self.assertEqual((status, out), (1, [f"{name} / 390 light: {DIFFERS}: the page is 1001 px tall and its approved picture 1000 px: {name}/index--390--light.png"]))
+
+    @browser
+    def test_a_wider_page_differs_by_its_width(self):
+        d, name = self.site(page("<div style='width:300px;height:10px'></div>"))
+        _, how = self.approved(d, "/")
+        self.change(d, page(WIDE))
+        status, out, _ = self.check(*how, "--tolerance", "100")
+        self.assertEqual((status, out), (1, [f"{name} / 390 light: wider than the window: the page is 1610 px wider than the window: div#wide",
+                                             f"{name} / 390 light: {DIFFERS}: the page is 2000 px wide and its approved picture 390 px: {name}/index--390--light.png"]))
 
     @browser
     def test_a_small_difference_is_within_tolerance(self):
@@ -655,6 +762,73 @@ class Check(unittest.TestCase):
         self.write(OTHER.encode() + b"\n", top, "BROWSER")
         self.assertEqual(self.approve(*how, "--page", "/")[0], 0)
         self.assertEqual(self.read(top, "BROWSER"), this)
+        # Pictures of a site that is not given, as one that is gone cannot be: it is named, with what to do about it.
+        self.write(before[0], top, name, "index--390--light.png")
+        os.mkdir(os.path.join(top, "closed"))
+        self.write(before[0], top, "closed", "index--390--light.png")
+        self.write(OTHER.encode() + b"\n", top, "BROWSER")
+        status, out, err = self.approve("--site", d, "--approved", top, "--all")
+        self.assertEqual((status, out), (2, []), err)
+        for words in ("No --site was given for closed", f"remove its pictures ({os.path.join(top, 'closed')})"):
+            self.assertIn(words, err)
+        self.assertEqual((self.read(top, name, "index--390--light.png"), self.read(top, "BROWSER")), (before[0], OTHER.encode() + b"\n"))
+
+    @browser
+    def test_an_approve_that_fails_half_way_leaves_no_browser_named(self):
+        # Two sites' pictures by another browser, and the second site's cannot be written. What is left is one
+        # picture by each browser: under the other's name, a page would be compared with a picture that is not its.
+        if not os.geteuid():
+            self.skipTest("as root, nothing is kept from being written")
+        (first, _), (second, name) = self.site(block(50, 20)), self.site(block(50, 20))
+        top = os.path.join(tempfile.mkdtemp(dir=self.env.tmp), "approved")
+        both, how = ("--site", first, "--site", second, "--approved", top), ("--widths", "390", "--schemes", "light")
+        for d in (first, second):
+            self.assertEqual(self.approve("--site", d, "--approved", top, *how, "--page", "/")[::2], (0, ""))
+        self.write(OTHER.encode() + b"\n", top, "BROWSER")
+        for d in (first, second):
+            self.change(d, block(250, 60))
+        kept = os.path.join(top, name, "index--390--light.png")
+        self.addCleanup(os.chmod, os.path.dirname(kept), 0o755)
+        os.chmod(kept, 0o444)
+        os.chmod(os.path.dirname(kept), 0o555)
+        status, out, err = self.approve(*both, "--all")
+        self.assertEqual((status, out), (2, []), err)
+        for words in (f"{kept} could not be written (Permission denied)", "half made: 1 of 2 were written", "no BROWSER file", "approve --all"):
+            self.assertIn(words, err)
+        self.assertFalse(os.path.exists(os.path.join(top, "BROWSER")))
+        status, out, err = self.check(*both, *how)
+        self.assertEqual((status, out), (2, []), err)
+        self.assertIn("no BROWSER file", err)
+        os.chmod(os.path.dirname(kept), 0o755)
+        os.chmod(kept, 0o644)
+        self.assertEqual(self.approve(*both, "--all")[::2], (0, ""))
+        self.assertEqual(self.check(*both, *how), (0, [], ""))
+
+    @browser
+    def test_an_approve_whose_reader_has_gone_writes_all_of_it(self):
+        # As with `| head -1`: it is the printing that fails, and the pictures must not be half written for that.
+        d, name = self.site(block(50, 20))
+        top = os.path.join(tempfile.mkdtemp(dir=self.env.tmp), "approved")
+        p = self.start("--site", d, "--approved", top, "--page", "/", command="approve")
+        p.stdout.close()
+        err = p.stderr.read()
+        self.assertEqual(p.wait(timeout=60), 2, err)
+        self.assertRegex(err, r"^team-render: every picture and BROWSER were written into \S+, but their names could not all be printed \(Broken pipe\)\. [^\n]*\n$")
+        self.assertEqual(self.files(top), {os.path.join(top, f) for f in ("BROWSER", name, *(f"{name}/index--{w}--{s}.png" for w in (1440, 390) for s in ("light", "dark")))})
+        self.assertEqual(self.check("--site", d, "--approved", top), (0, [], ""))
+        self.gone()
+
+    @browser
+    def test_two_pages_with_one_picture_name_are_not_checked_against_it(self):
+        d, name = self.site(**{"a/index.html": block(50, 20), "a.html": block(50, 20), "b.html": block(50, 20)})
+        top, how = self.approved(d, "/b.html")
+        self.assertEqual(self.check(*how), (0, [], ""))  # no picture has their name: there is nothing to mistake
+        self.write(self.read(top, name, "b--390--light.png"), top, name, "a--390--light.png")
+        for env in ({}, {"AUTO_TEAM_CHROME": "/nonexistent"}):  # it is known before there is a browser to load a page
+            status, out, err = self.check(*how, **env)
+            self.assertEqual((status, out), (2, []), err)
+            for words in (f"{name}: the pages /a.html and /a/ have one picture name between them (a--<width>--<scheme>.png)", os.path.join(top, name), "remove those pictures"):
+                self.assertIn(words, err)
 
     @browser
     def test_both_pictures_are_kept_for_a_difference(self):
@@ -675,8 +849,11 @@ class Check(unittest.TestCase):
         self.write(self.read(top, name, "index--390--light.png")[:200], top, name, "index--390--light.png")
         status, out, err = self.check(*how)
         self.assertEqual((status, out), (2, []), err)
-        for words in (f"{name} / 390 light: ", f"{name}/index--390--light.png", "cut short or damaged", "approve"):
+        for words in (f"{name} / 390 light: ", f"{name}/index--390--light.png", "cut short or damaged",
+                      f"team-render.py approve --site {d}={name} --page / --approved {top} --widths 390 --schemes light"):  # as it can be run
             self.assertIn(words, err)
+        self.assertEqual(self.approve("--site", f"{d}={name}", "--page", "/", "--approved", top, "--widths", "390", "--schemes", "light")[0], 0)
+        self.assertEqual(self.check(*how), (0, [], ""))
 
     def test_approve_names_the_pages_a_site_has(self):
         d, _ = self.site(FIXED, **{"capabilities/index.html": FIXED, "404.html": FIXED})
@@ -695,15 +872,23 @@ class Check(unittest.TestCase):
         self.assertEqual((status, out), (2, []), err)
         self.assertIn("--page", err)  # there is none to make again: the first is made with --page
         os.mkdir(os.path.join(top, name))
-        # A picture of a page that is gone, a file that is no page's picture, and one that two pages would share.
-        for stale, said in (("gone--390--light.png", "/, /a.html, /a/"), ("notes.png", "/, /a.html, /a/"), ("a--390--light.png", "/a.html and /a/")):
-            with self.subTest(stale):
-                self.write(b"", top, name, stale)
-                status, out, err = self.approve("--site", d, "--approved", top, "--all")
-                self.assertEqual((status, out), (2, []), err)
-                self.assertIn(os.path.join(top, name, stale) if "," in said else "a--<width>--<scheme>.png", err)
-                self.assertIn(said, err)
-                os.remove(os.path.join(top, name, stale))
+        # A picture of a page that is gone and a file that is no page's picture: both are named at once, with what
+        # to do about them.
+        stale = [os.path.join(top, name, f) for f in ("gone--1440--dark.png", "gone--390--light.png", "notes.png")]
+        for f in stale:
+            self.write(b"", f)
+        status, out, err = self.approve("--site", d, "--approved", top, "--all")
+        self.assertEqual((status, out), (2, []), err)
+        for words in (", ".join(stale), f"--site {d}", "/, /a.html, /a/", "Remove each file whose page is gone", "give that site's", "Nothing was written"):
+            self.assertIn(words, err)
+        for f in stale:
+            os.remove(f)
+        # And a picture that two pages would share.
+        self.write(b"", top, name, "a--390--light.png")
+        status, out, err = self.approve("--site", d, "--approved", top, "--all")
+        self.assertEqual((status, out), (2, []), err)
+        self.assertIn("the pages /a.html and /a/ have one picture name between them (a--<width>--<scheme>.png)", err)
+        os.remove(os.path.join(top, name, "a--390--light.png"))
         status, out, err = self.approve("--site", d, "--approved", top, "--page", "/a/")
         self.assertEqual((status, out), (2, []), err)
         self.assertIn("/a.html and /a/", err)
