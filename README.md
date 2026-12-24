@@ -90,6 +90,7 @@ reviewers and auditors, described by a roster file (or just a number of coders).
 ```bash
 ./auto-team.sh start  ~/code/my-app @GOAL.md @team.roster   # a team from a roster file
 ./auto-team.sh start  ~/code/my-app @GOAL.md 3              # an integrator ("tester") + 3 coders
+./auto-team.sh architect ~/code/my-app @brief.md @team.roster   # no backlog yet: one agent writes it, then the team starts
 ./auto-team.sh doctor ~/code/my-app @team.roster            # check the repo and this machine first
 ./auto-team.sh list                            # every team on this machine: agents up, cycle, autopilot
 ./auto-team.sh status ~/code/my-app            # every agent's state, claims, review queue, recent log
@@ -109,14 +110,196 @@ reviewers and auditors, described by a roster file (or just a number of coders).
 
 Without a third argument, `start` reuses the team's last roster (or 3 coders for a new team).
 
+### Starting from a brief: `architect`
+
+A team needs a backlog before it can do anything, and writing the first one is a job for one agent,
+not for the whole team. `architect` puts one agent on your brief, checks what it leaves behind and
+starts the team on it:
+
+```bash
+./auto-team.sh architect ~/code/my-app @brief.md @team.roster
+# Architect running on /home/you/code/my-app ('./auto-team.sh attach /home/you/code/my-app' to watch it, './auto-team.sh status /home/you/code/my-app' to check on it).
+# When its work passes the checks ('./auto-team.sh doctor /home/you/code/my-app --handoff'), the team of 4 starts by itself.
+```
+
+The brief is a file (`@brief.md`) or a quoted string: what to build and for whom, what it is built
+with, and whatever the architect must not decide for itself. The roster is the team that follows,
+given as for `start`: a roster file, a number of coders, or nothing (the recorded team's roster, or
+3 coders for a new repo). Both are copied when you run the command, so editing your files afterwards
+changes nothing.
+
+Only the architect runs: a solo omp run in the main checkout, on `main`. The roster's agents and
+their worktrees come with the team. The command refuses while a team or a solo run is live on the
+repo, and when the agent budget can't hold the architect (a solo run: `AUTO_OMP_AGENTS`, default 4)
+or the team that follows.
+
+From there the team's pilot service owns the handoff (it runs for this with `AUTO_TEAM_AUTOPLAN=0`
+too). Every 2 minutes it looks whether the architect has completed its goal. Once it has, the pilot
+runs `doctor <repo> --handoff` (see "Before you start: doctor"), and one of five things follows:
+
+1. **No check fails:** the architect is stopped and the team starts on the new cycle's `GOAL.md`.
+   Warnings don't hold it back.
+2. **No check fails and you gave `--hold`:** the architect is stopped and nothing starts until you
+   run `start`.
+3. **A check fails:** the architect is started again on the `FAIL` and `warn` lines, with the last
+   60 lines of the gate's or the project's check's output when that is what failed. When it is done
+   the checks run again. This happens at most `@handoff-repairs` times (default 2).
+4. **A check still fails after the last repair:** nothing starts. The handoff has given up and waits
+   for you: see `architect --resume` below.
+5. **No check fails but the team can't be started** (another run took the agent budget meanwhile,
+   say): nothing runs, and the handoff has given up with `start`'s reason. A start that fails
+   further on, with the team already recorded, shows as `the team did not start` instead, with the
+   `start` command to run (see "Autopilot").
+
+A failure outside the repo (a remote that doesn't answer, Docker not running, a program that isn't
+installed) uses up repairs on something the architect can't fix: it is told to write such a failure
+in `docs/goals/BLOCKERS.md` and stop. So check first what you can: `doctor <repo> @team.roster`
+tests the remote and the `@needs` programs before there is a backlog (its `backlog` line fails
+until there is one).
+
+**`--hold`** is for reading the backlog before a whole team works from it. When the checks pass,
+`status` says so and gives the command:
+
+```text
+phase: architect (held, 38m)
+  problem: architect: the architect's work passes the checks and waits for you — read it, then: auto-team.sh start /home/you/code/my-app @/home/you/code/my-app/docs/goals/cycle-1/GOAL.md
+```
+
+Commit on `main` what you want changed, then run that `start`. Without a third argument it takes
+the roster `architect` copied. A `start` by hand ends the architect's part in every other state
+too: after its usual checks it stops the architect if it is still running, and the team starts on
+the goal you give.
+
+**What the architect is told.** Its goal is your brief, followed by what its work is checked for,
+written from the roster (`~/.omp/auto-team/<repo>/architect.md` has the text):
+
+1. `docs/goals/cycle-N/GOAL.md` and `BACKLOG.md` are on `main`, N being one past the newest
+   `cycle-N` directory on `main` (1 in a new project). `GOAL.md` stays under 3500 characters,
+   because every agent's request carries it.
+2. Every backlog item is one line from the first column, in the planner's format:
+   `- [ ] cN-001 (<area>, S|M|L, P0|P1|P2): <title> — <acceptance criterion>`, with
+   `needs: <ids>.` directly after the long dash when other items must land first. Each id is used
+   once, the only tags are `[stack]` and `[tester]`, and the criterion has 15 characters or more.
+3. The areas are the roster's lanes. If every agent takes any area (`*`), the architect chooses the
+   names, one per module.
+4. At least as many items without `needs:` and without `[tester]` as the roster has builders and
+   reviewers, so that all of them can start at once.
+5. The fast gate (`@fast-gate`, default `make test`) passes in a fresh checkout of `main` within
+   `@gate-timeout` minutes (15 if the roster sets none), with the `PATH` the agents get
+   (`~/.local/bin:/usr/local/bin:/usr/bin:/bin`), not yours.
+6. The main checkout is on `main` with nothing uncommitted or untracked, and is pushed if there is a
+   remote.
+7. Only with `@handoff-check` in the roster: that command exits 0 in the same fresh checkout, and
+   its file is never edited.
+
+It is also told to run `doctor <repo> --handoff` itself until no line is `FAIL`, and never to ask
+questions. Of these points, an area that no builder or reviewer has as a lane, too few items to
+start on, a short criterion and a long `GOAL.md` are warnings in `doctor --handoff`; everything
+else is a `FAIL`.
+
+**In the roster**, three lines are for the handoff:
+
+```text
+# the project's own check of the prepared repo: it must exit 0 on main
+@handoff-check ./scripts/check-handoff.sh
+# how many times the architect is sent back to fix what the checks fail (default 2)
+@handoff-repairs 3
+
+@model strong anthropic/claude-opus-5-5:high
+@fallback strong openscale/deepseek/deepseek-v4.1-flash
+@route architect strong
+```
+
+- `@handoff-check <command>` is for what only your project knows: that the spec files exist, that
+  each module has items. It runs after the gate, in the same checkout, time limit and `PATH`. If its
+  first word is a file that is on `main` when you run `architect` (as above; not `bash scripts/...`
+  or `make ...`), a change to that file since then is a `FAIL` too, so the architect can't pass the
+  check by editing it. A check you want as advice only doesn't belong here: every `FAIL` goes back
+  to the architect.
+- `@handoff-repairs N`: with 0 the architect is never sent back, and the first `FAIL` waits for you.
+- `@route architect <tier | provider/model>` is the architect's model. Without it the architect
+  runs on the `@route planner` line's, and without that on omp's default; `@route *` is for the
+  team's agents only. The tier's `@fallback` applies as it does for them.
+
+**What `status` shows.** A `phase:` line says where the handoff stands and how long ago you ran
+`architect`. The architect is on the integrator's row, whose checkout it works in; the other agents
+are stopped until the team starts. `list` says `architect` where it says `running` or `stopped`,
+and the view's first line `ARCHITECT`.
+
+```text
+phase: architect (repair 1 of 2, 1h12m)
+  lead         integrator running  active  fake/strong                  Writing the first cycle
+  core_a       builder    stopped  none    -                            stopped
+  cli_a        builder    stopped  none    -                            stopped
+  keeper       gatekeeper stopped  none    -                            stopped
+```
+
+| `phase: architect (...)` | What is happening | What you do |
+| --- | --- | --- |
+| `working` | The architect is at work on the brief | Nothing; `attach <repo>` shows it |
+| `checking` | Its goal is complete and `doctor --handoff` is running, for as long as the gate and the check take | Nothing |
+| `repair 1 of 2` | A check failed and the architect is at work on it; `pilot.log` has what failed | Nothing |
+| `held` | The checks passed and `--hold` keeps the team back | Read the backlog, then run the `start` in the `problem:` line |
+| `failed` | The handoff gave up; the `problem:` line has the reason | Fix it, then `architect <repo> --resume` |
+| `not started` | `architect` did not get as far as starting the agent | Run `architect` again |
+
+When the team has started there is no `phase:` line any more. An architect whose calls keep failing
+shows as any agent's does (`problem: lead: auth: Invalid API key — fix the key, then retry`, with
+`BLOCKED` on its row) while the phase stays `working`: fix the cause, then `resume <repo>`.
+`~/.omp/auto-team/<repo>/pilot.log` has every line the checks printed each time they ran, and
+`handoff-gate.log` and `handoff-check.log` beside it all that the gate and the check printed the
+last time.
+
+**After it gave up**, `status` shows the first failing check (and, when several fail, how many and
+which) and the way on:
+
+```text
+phase: architect (failed, 1h35m)
+  problem: architect: the handoff gave up: handoff check: './check.sh' failed on main with the agents' PATH (/home/you/.local/bin:/usr/local/bin:/usr/bin:/bin); fix on main what it reports, and leave the check as i — fix it (/home/you/.omp/auto-team/my-app/pilot.log has what the checks printed), then: auto-team.sh architect /home/you/code/my-app --resume (auto-team.sh doctor /home/you/code/my-app --handoff runs the checks)
+```
+
+Fix what the architect could not: by hand on `main`, or outside the repo (the remote, Docker, a
+missing program, the agent budget). `doctor <repo> --handoff` shows whether it is enough, and
+starts nothing. Then:
+
+```bash
+./auto-team.sh architect ~/code/my-app --resume
+# The checks run again within two minutes ('./auto-team.sh status /home/you/code/my-app' shows how they went). If they fail, the architect is sent back once more.
+```
+
+If the checks pass now, the team starts (or is held). If they don't, the architect gets one more
+repair, whatever `@handoff-repairs` says, and the handoff gives up again if that isn't enough. The
+command is refused while the handoff has not given up. To start over instead, run `architect` again
+with a brief (after `stop`, if the architect is still at work): a new agent, which is told to write
+the cycle after the newest `docs/goals/cycle-N` on `main`.
+
+**`stop` and `resume`** act on the architect's run and the pilot; nothing else is running. `stop`
+stops both. `resume` continues both while the phase is `working`, `checking` or a repair: the
+architect carries on in its session, and checks that were cut off run again. In the other states
+there is no run to continue, so `resume` starts nothing and prints the command that is the way on:
+
+```bash
+./auto-team.sh resume ~/code/my-app
+# Nothing to resume: the handoff gave up ('./auto-team.sh status /home/you/code/my-app' shows why). Fix that, then './auto-team.sh architect /home/you/code/my-app --resume' has the checks run again.
+```
+
 ### Before you start: doctor
 
-`doctor <repo> [@roster-file] [--gate]` checks what a team needs before it costs anything. It prints
-one line per check, starting with `ok`, `warn` or `FAIL` and saying how to fix what isn't ok, and exits
-with status 1 if any line is `FAIL`:
+`doctor <repo> [@roster-file] [--gate | --handoff]` checks what a team needs before it costs
+anything. It prints one line per check, starting with `ok`, `warn` or `FAIL` and saying how to fix
+what isn't ok, and exits with status 1 if any line is `FAIL`:
 
 - **Backlog:** the newest `docs/goals/cycle-N/BACKLOG.md` on `main` exists and has an open item. `FAIL`
   otherwise: the agents would have nothing to claim.
+- **Backlog format:** the backlog is read the way the team's tools read it. `FAIL` for what they
+  would get wrong: a line that looks like an item but that they would not see (indented, a `*` or
+  `+` bullet, a malformed checkbox), an id used twice, and needs that cannot hold (an id of this
+  cycle that isn't in the backlog, an item that needs itself, a circle of needs). At most 8 such
+  lines are printed. One `warn` names the open items that the team reads but that are not in the
+  planner's format (`- [ ] cN-NNN (<area>, S|M|L, P0|P1|P2)[ [stack]][ [tester]]: <title> — <acceptance>`,
+  with this cycle's ids and `needs: <ids>.` directly after the long dash). Also a `warn`: an
+  acceptance criterion under 15 characters, fewer items that can be claimed at the start than the
+  roster has builders and reviewers, and a `GOAL.md` over 3500 characters.
 - **Coverage:** `warn` for each area with open items that no builder or reviewer has as a lane (or `*`),
   and for each lane in the roster that no backlog item uses, which is usually a typo.
 - **Push:** `git push --dry-run origin main` works (the repo's `pre-push` hook is not run). `FAIL` with
@@ -129,6 +312,26 @@ with status 1 if any line is `FAIL`:
 - **Gate** (only with `--gate`): the fast gate passes on `main`. It runs in a temporary worktree, not
   in your checkout, so it must not depend on files git doesn't track (other than `.env`, which is
   copied in). `FAIL` with its last 5 lines if it fails or runs longer than 15 minutes.
+
+`--handoff` checks a repo that a team is to start on with nobody reading the backlog first. It is
+what the pilot runs on an architect's work, and you (or the architect) can run it at any time: it
+starts and stops nothing. It is `--gate`, and:
+
+- **Tree:** the main checkout is on `main` with nothing uncommitted or untracked. `FAIL` otherwise:
+  the team starts from `main` as it is committed.
+- **Cycle** (only during an architect's handoff): the newest backlog on `main` is that of the cycle
+  the architect was told to write. `FAIL` otherwise, so an older cycle that is still open can't
+  pass for work that was never written.
+- **Backlog format** holds every open item to the planner's format: each line that isn't in it is a
+  `FAIL` instead of the one warning, and so is a backlog without a `GOAL.md` beside it.
+- **Gate:** the fast gate runs with the `PATH` the agents get, not yours, so a gate that passes
+  only from your login shell fails here as it would for the team.
+- **Handoff check:** the roster's `@handoff-check` command exits 0 on `main`, in the gate's
+  worktree and time limit. `FAIL` with its last 5 lines if not, and if its file was changed since
+  `architect` was run (the line names the commit to restore it from).
+
+All that the gate and the check printed is kept in `~/.omp/auto-team/<repo>/handoff-gate.log` and
+`handoff-check.log`.
 
 Without a roster file it uses the roster of the team recorded for the repo; with neither, it skips the
 lane and `@needs` checks and says so. It also works while the team runs.
@@ -178,7 +381,8 @@ critic    | auditor    | *             | Audits merged work against the spec and
   `@land-max N` (most reviewed fast-lane items `T land` gates together, default 6),
   `@gate-timeout N` (end a fast gate that runs longer than N minutes and count it as failed, default 0: no limit),
   `@batch-cap N` (minutes the integrator's live batch may stay open, default 60),
-  `@context-cap N` (default 150000), `@fresh off`, plus `@advisor` lines (below).
+  `@context-cap N` (default 150000), `@fresh off`, plus `@advisor` lines (below) and
+  `@handoff-check` and `@handoff-repairs` (see "Starting from a brief").
 - **`@needs <program>...`** (optional): the programs the agents need on `PATH`, e.g. `@needs uv node docker`.
   `doctor` and `start` fail when one is missing, instead of every agent installing its own copy.
 - **`@area-cap N`** (optional): at most N items of one area may be in progress at once, which keeps
@@ -208,7 +412,8 @@ what `fast`, `balanced` and `strong` mean and who gets which:
 @fallback strong  openscale/deepseek/deepseek-v4.1-flash    # only if the tier's model isn't available
 ```
 
-`@route` takes an agent's name, a kind, `*`, `planner`, or an item rule. A model is chosen when a session
+`@route` takes an agent's name, a kind, `*`, `planner`, `architect` (see "Starting from a brief"), or an
+item rule. A model is chosen when a session
 starts, and the first of these that applies wins:
 
 1. **An override:** `auto-team.sh route <repo> <agent> <tier | provider/model>`, from the agent's next
@@ -613,6 +818,11 @@ only that mirror, and it reattaches.
 
 It fails if the backlog has fewer than 10 open items.
 
+The planned backlog is then held to the planner's format, as `doctor --handoff` holds one (see
+"Before you start: doctor"). If a line fails, the planner runs once more, on the list of problems.
+If one still fails after that, `auto-plan.sh` prints the lines and the `GOAL.md` path and exits with
+status 3; with fewer than 10 open items it is no plan (status 1), whatever else is wrong with it.
+
 - **Teams (on by default):** `start` enables `auto-team-pilot@<repo>.service`. Every 2 minutes, from 10
   minutes after the team starts, it reads each agent's goal state from omp's session file
   (`auto-omp.sh goal-state <dir>`). It runs the handover once the integrator has completed its goal and
@@ -626,9 +836,32 @@ It fails if the backlog has fewer than 10 open items.
   If planning fails, it tries again 20 minutes later. Log: `~/.omp/auto-team/<repo>/pilot.log`.
   `stop` turns the pilot off and `resume` turns it back on. Disable it with `AUTO_TEAM_AUTOPLAN=0`, or
   cap it with `AUTO_TEAM_MAX_CYCLES=N`.
+
+  After status 3 the pilot holds the team back only for what a plain `doctor` fails: a line the
+  team's tools would not see, an id used twice, needs that cannot hold. Then `status` and the view
+  show the first such line and what to do:
+
+  ```text
+    problem: autopilot: the plan for cycle 2 is not in the team's format: line 11: the team would not see this item; an item starts at the first column with '- [ ] <id> ': - [ ] c2-011 (core, S, P0): Indented — it does what — fix /home/you/code/my-app/docs/goals/cycle-2/BACKLOG.md on main; the team starts when it passes (auto-team.sh doctor shows every problem)
+  ```
+
+  `doctor <repo>` lists the lines to fix; commit the fix on `main` and the team starts within 2
+  minutes. The pilot plans nothing meanwhile: a new plan would take the next cycle number and leave
+  this one behind. Lines that are only out of the planner's format (an unknown tag, another cycle's
+  id, a misplaced `needs:`) don't hold the team back: the pilot logs them and starts it.
+
+  If the pilot's own start of the team can't complete (a worktree that can't be made, the agent
+  budget taken), it plans and starts nothing more, and the problem line gives the reason and the
+  command to run once that is fixed:
+
+  ```text
+    problem: autopilot: the team did not start: fatal: '/home/you/code/my-app-coder1' is a missing but already registered worktree; use 'add -f' to override, or 'prune' or 'remove' to clear — fix that (/home/you/.omp/auto-team/my-app/pilot.log has all that the start printed), then: ./auto-team.sh start /home/you/code/my-app @/home/you/code/my-app/docs/goals/cycle-2/GOAL.md
+  ```
 - **auto-claude (opt in):** start with `AUTO_CLAUDE_AUTOPLAN=1`. When a goal is met and nothing is
   queued, it plans with `AUTO_PLAN_CLAUDE_MODEL`. It then queues a short goal pointing at the new plan,
-  which keeps it under the `/goal` length limit. Cap it with `AUTO_CLAUDE_MAX_CYCLES=N`.
+  which keeps it under the `/goal` length limit. Cap it with `AUTO_CLAUDE_MAX_CYCLES=N`. It reads
+  the backlog as text, so it carries on after status 3 and logs that the backlog is not in the
+  team's format.
 
 Each cycle builds on the last, so check in now and then: the planner picks the work, and nobody reviews
 its choices.
