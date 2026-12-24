@@ -1,12 +1,15 @@
 """The pilot's handovers: from a planner to the team, and from an architect to the team."""
+import json
 import os
+import signal
 import subprocess
 import sys
 import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import ROSTER, Env  # noqa: E402
+import harness  # noqa: E402
+from harness import ROSTER  # noqa: E402
 
 GOOD = "".join(f"- [ ] c2-00{i} (core, S, P0): Item {i} — it does what item {i} says\n" for i in range(1, 10)) \
     + "- [ ] c2-010 (core, S, P0): Item 10 — it does what item 10 says\n"
@@ -16,13 +19,36 @@ BRIEF = "Build a small command line tool that prints the time."
 WRITE = 'd=docs/goals/cycle-1; mkdir -p $d; echo "The goal." >$d/GOAL.md; ' \
         'for i in 1 2 3 4; do echo "- [ ] c1-00$i (core, S, P0): Item $i — it does what item $i says"; done >$d/BACKLOG.md; ' \
         'git add -A; git commit -qm "architect: goal and backlog"'
+# The architect's scripts: a backlog the team would not see a line of, and that one until it is sent back.
+WRONG = WRITE.replace('- [ ] c1-00$i (core', '  - [ ] c1-00$i (core')
+REPAIRABLE = f'if [[ -e $HOME/tries ]]; then git rm -rqf docs; {WRITE}; else touch $HOME/tries; {WRONG}; fi'
+
+
+def end(p):
+    """End a pilot and whatever it is running: it leads a process group of its own."""
+    if p.returncode is None:  # not waited for yet, so the group's number is still its own
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+
+
+class Env(harness.Env):
+    """Ends the pilots started in it before its home goes: one left behind could still start a team."""
+
+    def __init__(self, **extra):
+        super().__init__(**extra)
+        self.pilots = []
+
+    def __exit__(self, *exc):
+        for p in self.pilots:
+            end(p)
+        super().__exit__(*exc)
 
 
 class Case(unittest.TestCase):
     def pilot(self, e):
-        p = subprocess.Popen([e.scripts + "/auto-team.sh", "__pilot", "app"], env=e.env, cwd=e.repo,
+        p = subprocess.Popen([e.scripts + "/auto-team.sh", "__pilot", "app"], env=e.env, cwd=e.repo, start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(lambda: (p.kill(), p.wait()))
+        e.pilots.append(p)
         return p
 
     def log(self, e):
@@ -30,6 +56,18 @@ class Case(unittest.TestCase):
 
     def status(self, e):
         return e.team("status", e.repo, check=False).stdout
+
+    def bare_repo(self, e):
+        e.sh("git", "init", "-q", "-b", "main")
+        with open(e.repo + "/README.md", "w") as f:
+            f.write("x\n")
+        e.sh("git", "add", "-A"); e.sh("git", "commit", "-qm", "init")
+
+    def architect(self, e, *args, roster=ROSTER, check=True):
+        return e.team("architect", e.repo, BRIEF, "@" + e.write("roster", roster), *args, check=check)
+
+    def state(self, e):
+        return e.read(e.home, ".omp/auto-team/app/architect").strip()
 
 
 class PlannedCycle(Case):
@@ -78,18 +116,6 @@ class PlannedCycle(Case):
 
 
 class Architect(Case):
-    def bare_repo(self, e):
-        e.sh("git", "init", "-q", "-b", "main")
-        with open(e.repo + "/README.md", "w") as f:
-            f.write("x\n")
-        e.sh("git", "add", "-A"); e.sh("git", "commit", "-qm", "init")
-
-    def architect(self, e, *args, roster=ROSTER, check=True):
-        return e.team("architect", e.repo, BRIEF, "@" + e.write("roster", roster), *args, check=check)
-
-    def state(self, e):
-        return e.read(e.home, ".omp/auto-team/app/architect").strip()
-
     def test_it_starts_one_agent_on_the_brief_and_the_contract(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.bare_repo(e)
@@ -177,6 +203,146 @@ class Architect(Case):
             self.assertEqual(e.omp("goal-state", e.repo, "0").stdout.strip(), "complete")
             self.assertEqual(e.omp("goal-state", e.repo, str(int(time.time()) + 60)).stdout.strip(), "none")
             e.team("stop", e.repo)
+
+    def test_the_architect_runs_on_its_routed_model(self):
+        with Env(FAKE_OMP_ARCHITECT="true") as e:
+            self.bare_repo(e)
+            self.architect(e, roster=ROSTER + "@model strong fake/strong\n@route architect strong\n")
+            e.until(lambda: e.omp("goal-state", e.repo).stdout.strip() == "complete", 30, "the goal to complete")
+            self.assertEqual({c[2] for c in e.calls()}, {"fake/strong"})
+            e.team("stop", e.repo)
+
+    def test_the_architect_falls_back_as_the_roster_says(self):
+        with Env(FAKE_OMP_ARCHITECT="true") as e:
+            self.bare_repo(e)
+            self.architect(e, roster=ROSTER + "@model strong fake/gone\n@fallback strong fake/fast\n@route planner strong\n")
+            e.until(lambda: e.omp("goal-state", e.repo).stdout.strip() == "complete", 30, "the goal to complete")
+            self.assertEqual({c[2] for c in e.calls()}, {"fake/fast"})
+            e.team("stop", e.repo)
+
+    def test_resume_is_refused_and_stop_stops_only_the_architect_while_it_works(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.bare_repo(e)
+            self.architect(e)
+            r = e.team("architect", e.repo, "--resume", check=False)  # only after it gave up
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("has not given up", r.stderr)
+            self.assertEqual(e.team("stop", e.repo).stderr, "")  # no "no such directory" per agent that was never started
+            self.assertNotEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)
+
+
+class Handover(Case):
+    def run_architect(self, e, *args, roster=ROSTER):
+        self.bare_repo(e)
+        self.architect(e, *args, roster=roster)
+        return self.pilot(e)
+
+    def test_work_that_passes_starts_the_team(self):
+        with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT=WRITE) as e:
+            self.run_architect(e)
+            e.until(lambda: "Team of 4 running" in self.log(e), 60, "the team to start")
+            self.assertIn("PHASE=team", e.read(e.home, ".omp/auto-team/app.team"))
+            self.assertEqual(self.state(e), "")
+            self.assertIn("docs/goals/cycle-1/GOAL.md", self.log(e))
+            # The fake integrator does not do what a real one does first: leave main, which the fast lane moves.
+            e.sh("git", "switch", "-q", "-c", "team/batch")
+            e.until(lambda: "DONE(" in e.sh("git", "show", "main:docs/goals/cycle-1/BACKLOG.md").stdout, 90, "the team to land an item")
+            e.team("stop", e.repo)
+
+    def test_an_architect_that_finishes_at_once_is_still_handed_over(self):
+        with Env(AUTO_TEAM_PILOT_POLL="3", FAKE_OMP_ARCHITECT=WRITE, FAKE_OMP_THINK="0") as e:
+            self.run_architect(e)  # done long before the pilot's first pass
+            e.until(lambda: "Team of 4 running" in self.log(e), 60, "the team to start")
+            e.team("stop", e.repo)
+
+    def test_hold_waits_for_the_operator(self):
+        with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT=WRITE) as e:
+            self.run_architect(e, "--hold")
+            e.until(lambda: self.state(e) == "held", 60, "the handoff to be held")
+            s = self.status(e)
+            self.assertIn("phase: architect (held", s)
+            self.assertEqual(json.loads(e.team("status", e.repo, "--json").stdout)["stage"], "architect")
+            self.assertRegex(e.team("list").stdout, r"(?m)^app +\S+ +architect ")
+            self.assertIn("problem: architect: ", s)
+            self.assertIn("start " + e.repo + " @" + e.repo + "/docs/goals/cycle-1/GOAL.md", s)
+            self.assertNotIn("Team of 4 running", self.log(e))
+            self.assertNotEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)  # the architect was stopped
+            # Nothing is left to resume: the operator is told what the handoff waits for.
+            self.assertIn("start " + e.repo + " @", e.team("resume", e.repo).stdout)
+            self.assertNotEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)
+            e.team("start", e.repo, "@" + e.repo + "/docs/goals/cycle-1/GOAL.md")
+            self.assertNotIn("phase: architect", self.status(e))
+            e.team("stop", e.repo)
+
+    def test_failed_checks_go_back_to_the_architect(self):
+        with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT=REPAIRABLE) as e:
+            self.run_architect(e)
+            e.until(lambda: os.path.exists(e.home + "/.omp/auto-team/app/repair.md"), 60, "the repair")
+            repair = e.read(e.home, ".omp/auto-team/app/repair.md")
+            self.assertIn("repair 1 of 2", repair)
+            self.assertIn("the team would not see this item", repair)
+            self.assertIn(e.home + "/.omp/auto-team/app/architect.md", repair)
+            self.assertIn("never weaken a test or a gate", repair)
+            self.assertNotIn("The last lines of the gate", repair)  # the gate passed
+            e.until(lambda: "Team of 4 running" in self.log(e), 60, "the team to start after the repair")
+            self.assertRegex(self.log(e), r"(?m)^\[[^]]+\] the checks did not pass.*repair 1 of 2")
+            e.team("stop", e.repo)
+
+    def test_an_architect_that_wrote_nothing_is_sent_back(self):
+        with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT="true") as e:
+            self.bare_repo(e)
+            e.sh("bash", "-c", WRITE)  # an open cycle from before, in the planner's format: every other check passes on it
+            self.architect(e)
+            self.assertIn("docs/goals/cycle-2/BACKLOG.md", e.read(e.home, ".omp/auto-team/app/architect.md"))
+            self.pilot(e)
+            e.until(lambda: os.path.exists(e.home + "/.omp/auto-team/app/repair.md"), 60, "the repair")
+            self.assertRegex(e.read(e.home, ".omp/auto-team/app/repair.md"), r"(?m)^FAIL +cycle: cycle 2 was to be written, and .*the newest backlog there is that of cycle 1")
+            self.assertNotIn("Team of 4 running", self.log(e))
+            e.team("stop", e.repo)
+
+    def test_it_gives_up_after_the_last_repair_and_starts_nothing(self):
+        with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT=WRONG) as e:
+            self.run_architect(e, roster=ROSTER.replace("@fast-gate true", "@fast-gate echo the gate says no; false") + "@handoff-repairs 1\n")
+            e.until(lambda: self.state(e).startswith("failed: "), 90, "the handoff to give up")
+            self.assertRegex(self.state(e), r"^failed: 6 FAIL lines \(backlog, backlog format, gate\); the first: backlog: ")
+            self.assertRegex(e.read(e.home, ".omp/auto-team/app/repair.md"), r"## The last lines of the gate\n\n```text\nthe gate says no\n")
+            s = self.status(e)
+            self.assertIn("phase: architect (failed, ", s)
+            self.assertIn("problem: architect: ", s)
+            self.assertIn("architect " + e.repo + " --resume", s)
+            self.assertNotIn("Team of 4 running", self.log(e))
+            self.assertEqual(e.read(e.home, ".omp/auto-team/app/handoff-repairs").strip(), "1")
+            self.assertIn("architect " + e.repo + " --resume", e.team("resume", e.repo).stdout)  # 'resume' is not the way on
+
+    def test_resume_after_giving_up(self):
+        with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT=f'if [[ -e $HOME/fixed ]]; then git rm -rqf docs; {WRITE}; else {WRONG}; fi') as e:
+            self.run_architect(e, roster=ROSTER + "@handoff-repairs 0\n")
+            e.until(lambda: self.state(e).startswith("failed: "), 60, "the handoff to give up")
+            open(e.home + "/fixed", "w").close()  # whatever was wrong outside the repository is put right
+            e.team("architect", e.repo, "--resume")
+            e.until(lambda: "Team of 4 running" in self.log(e), 90, "the team to start")
+            self.assertIn("repair 1 of 1", e.read(e.home, ".omp/auto-team/app/repair.md"))
+            e.team("stop", e.repo)
+
+    def test_stop_and_resume_in_the_architect_phase(self):
+        with Env(AUTO_TEAM_PILOT_POLL="0.5", AUTO_OMP_WATCH_SECONDS="0.5", FAKE_OMP_ARCHITECT=f"sleep 4; {WRITE}") as e:
+            p = self.run_architect(e)
+            e.team("stop", e.repo); end(p)
+            self.assertNotEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)
+            e.team("resume", e.repo)
+            self.pilot(e)
+            e.until(lambda: "Team of 4 running" in self.log(e), 90, "the team to start")
+            e.team("stop", e.repo)
+
+    def test_a_team_that_would_not_start_is_reported(self):
+        with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT=WRITE) as e:
+            self.bare_repo(e)
+            self.architect(e)
+            e.env["AUTO_AGENT_BUDGET"] = "2"  # taken by something else in the meantime
+            self.pilot(e)
+            e.until(lambda: self.state(e).startswith("failed: could not start the team"), 60, "the failed start")
+            self.assertIn("agent budget", self.state(e))
+            self.assertIn("problem: architect: ", self.status(e))
 
 
 if __name__ == "__main__":

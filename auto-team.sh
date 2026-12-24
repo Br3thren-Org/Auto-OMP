@@ -9,7 +9,7 @@
 #   auto-team.sh doctor <repo> [@roster-file] [--gate | --handoff]   # check the repo and this machine before a start
 #   auto-team.sh architect <repo> <brief | @brief-file> [coders | @roster-file] [--hold]
 #                                               # one agent prepares the repo, then the team starts
-#   auto-team.sh architect <repo> --resume      # after the architect gave up: send it back once more
+#   auto-team.sh architect <repo> --resume      # after the handoff gave up: check again, send it back once more
 #   auto-team.sh list                           # every team on this machine: agents up, cycle, autopilot
 #   auto-team.sh status <repo> [--json]         # agents, models, problems, claims, review queue
 #   auto-team.sh view   <repo> [--grid [N]]     # overview: state, model, problems; opens agents and logs
@@ -98,13 +98,19 @@
 # on main, in the planner's format and the roster's lanes, with enough items to start on, the fast
 # gate passing and a clean tree. No other agent runs meanwhile. It refuses while a team or a solo
 # run is live on the repo, and when the roster's team would not fit the agent budget. When the
-# architect's goal is complete the pilot runs 'doctor <repo> --handoff'. If nothing fails it starts
-# the team on the new cycle; with --hold it waits for your 'start'. On a FAIL it sends the architect
-# back with the output, "@handoff-repairs" times at most. After that nothing starts, 'status' shows
-# the check that failed, and 'architect <repo> --resume' sends it back once more. The roster and
-# the brief are copied when you run the command, and the file of "@handoff-check" is taken as it is
-# on main then. The architect runs on the model of "@route architect", else of "@route planner".
-# 'stop', 'resume' and 'attach' work as for a team; 'start' ends the architect's part by hand.
+# architect's goal is complete the pilot (it runs for this with the autopilot off too) runs
+# 'doctor <repo> --handoff', which for this also fails a newest backlog on main that is not the
+# cycle the architect was told to write. If nothing fails it stops the architect and starts the team
+# on the new cycle; with --hold it waits for your 'start'. On a FAIL it starts the architect again
+# on the output, "@handoff-repairs" times at most. After that nothing starts, 'status' shows the
+# check that failed, and 'architect <repo> --resume' has the checks run again and, if they still
+# fail, the architect sent back once more. 'status' and the view show all of this as it happens,
+# and the pilot's log (~/.omp/auto-team/<name>/pilot.log) keeps what the checks printed. The roster
+# and the brief are copied when you run the command, and the file of "@handoff-check" is taken as it
+# is on main then. The architect runs on the model of "@route architect", else of "@route planner"
+# (with that tier's "@fallback"), else on omp's default. 'stop' and 'resume' stop and continue the
+# architect's run and the pilot, 'attach <repo>' shows the architect at work, and 'start' ends the
+# architect's part by hand.
 #
 # Commands the agents use (run inside the repo or a worktree):
 #   todo                          list the items you can claim now, in the order of your lanes
@@ -1099,9 +1105,9 @@ lanes_of_team() {  # the lanes the roster names, each once, in the roster's orde
 # The architect's goal: the operator's brief, then what the handoff will check. Every request of the
 # architect carries this text and it is told nothing else, so each point is one that doctor --handoff
 # holds its work to, in the words team-backlog.py reads a backlog by.
-architect_goal() {  # <brief file> <out file>
-  local k i workers=0 items=items lanes area limit check=""
-  k="$(next_cycle)"; lanes="$(lanes_of_team)"
+architect_goal() {  # <brief file> <out file> <cycle to write>
+  local k="$3" i workers=0 items=items lanes area limit check=""
+  lanes="$(lanes_of_team)"
   for i in "${KINDS[@]}"; do [[ $i == builder || $i == reviewer ]] && workers=$((workers + 1)); done
   (( workers > 1 )) || { workers=1; items=item; }
   limit="$((10#${GATE_TIMEOUT:-0}))"; (( limit > 0 )) || limit=15
@@ -1151,12 +1157,43 @@ What your work is held to:
 EOF
   } >"$2"
 }
+# What the architect is sent back with when doctor --handoff fails its work. Its first goal file
+# stays the contract: main has moved since, so that text is not written again.
+repair_goal() {  # <attempt> <of> <doctor output>
+  local st f; st="$TEAM_HOME/$(basename "$REPO")"
+  cat <<EOF
+# Goal: finish the architect's work so that the handoff checks pass
+
+You are the architect of this repository. Your full instructions are in \`$st/architect.md\`: read
+that file in full first. You declared the work complete, but the checks it lists failed. This is
+repair $1 of $2. You are running unattended: never ask questions.
+
+Fix the cause of every FAIL below, not the check: never weaken a test or a gate to make it pass, and
+never edit the handoff check's own file. If a failure is outside this repository (a remote that
+does not answer, Docker not running, a missing program), write it in \`docs/goals/BLOCKERS.md\`,
+commit, and stop: you cannot fix it. Run \`$SELF doctor $REPO --handoff\` yourself until it passes,
+commit with explicit paths, push if there is a remote, and stop.
+
+## What failed
+
+\`\`\`text
+$(grep -E '^(FAIL|warn|      )' <<<"$3" | head -n 60)
+\`\`\`
+EOF
+  # More of what the gate and the project's check printed than their FAIL lines carry, for the one that failed.
+  for f in gate "handoff check"; do
+    grep -q "^FAIL *$f:" <<<"$3" && [[ -s $st/handoff-${f##* }.log ]] || continue
+    printf '\n## The last lines of the %s\n\n```text\n%s\n```\n' "$f" "$(tail -n 60 "$st/handoff-${f##* }.log")"
+  done
+}
 start_architect() {  # <goal file>: a new solo run on it, in place of any that is there
-  local st m; st="$TEAM_HOME/$(basename "$REPO")"
+  local st since; st="$TEAM_HOME/$(basename "$REPO")"
   "$AUTO_OMP" stop "$REPO" >/dev/null 2>&1 || true
-  sleep 1; date +%s >"$st/handoff-since"  # a session written from now on is this run's
-  IFS=$'\x1f' read -r m _ < <(python3 -B "$ROUTE_PY" resolve "$ROSTER" /dev/null /dev/null architect | tr '\t' '\037') || true
-  AUTO_OMP_MODEL="${m:-${AUTO_OMP_MODEL:-}}" "$AUTO_OMP" start "$REPO" "@$1" >/dev/null
+  sleep 1; since="$(date +%s)"  # a session written from now on is this run's
+  # Each session asks the roster for its model, as a team agent's does, so "@fallback" holds here too.
+  AUTO_OMP_ROUTER="$(printf '%q ' "$SELF" __route "$REPO" architect)" "$AUTO_OMP" start "$REPO" "@$1" >/dev/null || return 1
+  # Only now: after a start that was refused, the run before stays the one the pilot reads.
+  echo "$since" >"$st/handoff-since"
 }
 
 # ---- doctor ----
@@ -1197,6 +1234,17 @@ doctor_checks() (  # <repo> <roster file or ""> <none | gate | handoff: also run
   fi
 
   ref="$(backlog_ref)"
+  # A handoff is for one cycle ('architect' records which it told the agent to write): an older
+  # cycle still open on main must not pass for work that was never written.
+  pin="$TEAM_HOME/$(basename "$repo")/handoff-cycle"
+  if [[ $mode == handoff && -s $pin ]]; then
+    want="$(<"$pin")"; have="${ref#main:docs/goals/cycle-}"; have="${have%%/*}"
+    if [[ $have == "$want" ]]; then
+      doc ok "cycle: the newest backlog on main is that of cycle $want, the one that was to be written"
+    else
+      doc FAIL "cycle: cycle $want was to be written, and the newest docs/goals/cycle-N on main is not docs/goals/cycle-$want with a BACKLOG.md${have:+ (the newest backlog there is that of cycle $have)}; commit GOAL.md and BACKLOG.md in docs/goals/cycle-$want on main, with ids from c$want-001, and leave no later cycle-N directory there"
+    fi
+  fi
   if [[ -z $ref ]]; then
     doc FAIL "backlog: no docs/goals/cycle-N/BACKLOG.md on main, so the agents would have nothing to claim; write one with lines like '- [ ] c1-001 (area, M, P0): Title — acceptance' and commit it on main"
   else
@@ -1365,7 +1413,7 @@ case "$cmd" in
     save_team
     # This start ends an architect's part, and a wait for a plan to be fixed: what they recorded goes
     # (the pilot writes plan-failed through plan-failed.new, which would bring it back).
-    rm -f "$TEAM_HOME/$name"/{architect,handoff-since,handoff-repairs,handoff-seal,plan-failed,plan-failed.new}
+    rm -f "$TEAM_HOME/$name"/{architect,handoff-since,handoff-repairs,handoff-seal,handoff-cycle,plan-failed,plan-failed.new}
     load_team "$repo"
     install_heavy_slice; install_batch_guard "$repo"
 
@@ -1408,7 +1456,18 @@ case "$cmd" in
     [[ $# -ge 2 ]] || die "$usage"
     repo="$(repo_root "$1")"; name="$(basename "$repo")"; st="$TEAM_HOME/$name"; shift
     if [[ $1 == --resume ]]; then
-      die "$usage"
+      [[ $# == 1 ]] || die "$usage"
+      load_team "$repo"
+      [[ ${PHASE:-team} == architect ]] || die "no architect is recorded for $repo ('$0 status $repo' shows its team)"
+      [[ $(cat "$st/architect" 2>/dev/null) == failed:* ]] || die "the architect has not given up ('$0 status $repo' says where it is)"
+      # One more repair than the roster allows, however many it has had. The pilot takes it from here:
+      # the goal it reads is still complete, so it runs the checks first.
+      max="$((10#${RNUM[handoff-repairs]:-2}))"
+      echo "$(( max > 0 ? max - 1 : -1 ))" >"$st/handoff-repairs"
+      echo working >"$st/architect"
+      install_pilot_unit; systemctl --user enable -q --now "$(pilot_unit "$name")"
+      echo "The checks run again within two minutes ('$0 status $repo' shows how they went). If they fail, the architect is sent back once more."
+      exit 0
     fi
     brief="$1"; spec=""; hold=0; shift
     [[ -n $brief && $brief != --* ]] || die "$usage"
@@ -1445,19 +1504,22 @@ case "$cmd" in
     mv "$new" "$st/roster"; mv "$newbrief" "$st/brief.md"
     ROSTER="$st/roster"; REPO="$repo"; PHASE=architect; HOLD="$hold"
     save_team; load_team "$repo"
-    rm -f "$st"/{architect,handoff-since,handoff-repairs,handoff-seal,plan-failed,plan-failed.new}
+    rm -f "$st"/{architect,handoff-since,handoff-repairs,handoff-seal,handoff-cycle,repair.md,plan-failed,plan-failed.new}
     # The project's own check stays the operator's: doctor --handoff fails a change to its file since this commit.
     read -r first _ <<<"${RVAL[handoff-check]:-}"; first="${first#./}"
     if [[ -n $first && $(git -C "$repo" cat-file -t "main:$first" 2>/dev/null) == blob ]]; then
       echo "$(git -C "$repo" rev-parse main) $first" >"$st/handoff-seal"
     fi
-    architect_goal "$st/brief.md" "$st/architect.md"
+    # The cycle the architect is told to write is the one its work is checked for: main moves on,
+    # so the number is taken once, here.
+    k="$(next_cycle)"; echo "$k" >"$st/handoff-cycle"
+    architect_goal "$st/brief.md" "$st/architect.md" "$k"
     start_architect "$st/architect.md" || die "the architect did not start (the reason is above); nothing is running. Fix that and run '$0 architect' again"
     echo working >"$st/architect"; date +%s >"$st/started"
     install_pilot_unit
     systemctl --user enable -q --now "$(pilot_unit "$name")"
     echo "Architect running on $repo ('$0 attach $repo' to watch it, '$0 status $repo' to check on it)."
-    if (( HOLD )); then echo "When its work passes the checks ('$0 doctor $repo --handoff'), the team waits for you: '$0 start $repo @$repo/docs/goals/cycle-$(next_cycle)/GOAL.md'."
+    if (( HOLD )); then echo "When its work passes the checks ('$0 doctor $repo --handoff'), the team waits for you: '$0 start $repo @$repo/docs/goals/cycle-$k/GOAL.md'."
     else echo "When its work passes the checks ('$0 doctor $repo --handoff'), the team of ${#IDS[@]} starts by itself."; fi
     ;;
   __batch-guard)  # git hook: refuse new item merges into an over-cap team/batch
@@ -1507,12 +1569,82 @@ case "$cmd" in
       for f in "$t"/inbox-*.md; do [[ -s $f ]] && return 0; done
       return 1
     }
+    # The architect's part: once its goal is complete, run the handoff's checks and act on what they
+    # say. Each outcome is logged with what the operator runs next, and 'status' shows it.
+    architect_step() {
+      local st="$TEAM_HOME/$name" was state out pass=0 n max k of goal fails why
+      was="$(cat "$st/architect" 2>/dev/null || true)"
+      # Nothing yet: 'architect' is still starting it. held, failed: the operator's move.
+      case "$was" in ""|held|failed:*) return 0 ;; esac
+      state="$("$AUTO_OMP" goal-state "$REPO" "$(cat "$st/handoff-since" 2>/dev/null || echo 0)" 2>>"$log")" || state=""
+      [[ $state == complete ]] || return 0
+      echo checking >"$st/architect"
+      note "the architect's goal is complete; running the checks ('$SELF doctor $REPO --handoff')"
+      if out="$("$SELF" doctor "$REPO" "@$ROSTER" --handoff 2>&1)"; then pass=1; fi
+      # The checks can take minutes: a start, a stop or a new architect by hand meanwhile has the last word.
+      if [[ $(cat "$st/architect" 2>/dev/null) != checking ]]; then
+        note "the handoff was taken over by hand while the checks ran; leaving it as it is now"
+        return 0
+      fi
+      printf '%s\n' "$out" >>"$log"
+      if (( pass )); then
+        # Its session stays open after the goal, in the checkout the integrator starts in.
+        "$AUTO_OMP" stop "$REPO" >/dev/null 2>>"$log" || true
+        goal="$REPO/docs/goals/cycle-$(cat "$st/handoff-cycle" 2>/dev/null || true)/GOAL.md"
+        if [[ ${HOLD:-0} == 1 ]]; then
+          echo held >"$st/architect"
+          note "the checks pass (above); the team waits for you, as --hold asked: '$SELF start $REPO @$goal' starts it"
+        elif out="$(AUTO_TEAM_PREFLIGHT=0 "$SELF" start "$REPO" "@$goal" "@$ROSTER" 2>&1)"; then
+          printf '%s\n' "$out" >>"$log"
+          note "the checks pass; started the team on $goal"
+        else
+          printf '%s\n' "$out" >>"$log"
+          echo "failed: could not start the team: $(tail -n 1 <<<"$out")" >"$st/architect"
+          note "the checks pass but the team did not start (above); nothing is running. Fix that, then '$SELF architect $REPO --resume' has it started again (or start it yourself: '$SELF start $REPO @$goal')"
+        fi
+        return 0
+      fi
+      fails="$(grep '^FAIL' <<<"$out" | sed 's/^FAIL *//')" || true
+      if [[ -z $fails ]]; then
+        echo "failed: the checks could not be run: $(tail -n 1 <<<"$out")" >"$st/architect"
+        note "the checks could not be run (above); nothing started. Fix that, then '$SELF architect $REPO --resume' runs them again"
+        return 0
+      fi
+      n="$(cat "$st/handoff-repairs" 2>/dev/null || echo 0)"; max="$((10#${RNUM[handoff-repairs]:-2}))"
+      if (( n >= max )); then
+        # One line for 'status': the first FAIL, and before it which checks fail when there are more.
+        why="${fails%%$'\n'*}"; k="$(wc -l <<<"$fails")"
+        (( k == 1 )) || why="$k FAIL lines ($(sed 's/:.*//' <<<"$fails" | awk '!seen[$0]++' | paste -sd, - | sed 's/,/, /g')); the first: $why"
+        echo "failed: $why" >"$st/architect"
+        note "the checks do not pass (above) and no repair is left; nothing started. Fix what the architect could not, then '$SELF architect $REPO --resume' runs the checks again and sends the architect back once more"
+        return 0
+      fi
+      # The repair that --resume grants beyond the roster's number is shown as the last one.
+      k="$(( n + 1 > 0 ? n + 1 : 1 ))"; of="$(( max > 0 ? max : 1 ))"
+      repair_goal "$k" "$of" "$out" >"$st/repair.md.new" && mv "$st/repair.md.new" "$st/repair.md"
+      if out="$(start_architect "$st/repair.md" 2>&1)"; then
+        echo "$((n + 1))" >"$st/handoff-repairs"; echo "repair $k of $of" >"$st/architect"
+        note "the checks did not pass (above); sent the architect back with them (repair $k of $of)"
+      else
+        printf '%s\n' "$out" >>"$log"
+        echo "failed: could not start the architect again: $(tail -n 1 <<<"$out")" >"$st/architect"
+        note "the checks did not pass and the architect did not start again (above); nothing is running. Fix that, then '$SELF architect $REPO --resume' sends it back"
+      fi
+    }
     idle=0
     while sleep "${AUTO_TEAM_PILOT_POLL:-120}"; do
       [[ -f $TEAM_HOME/$name.team ]] || exit 1
       # shellcheck disable=SC1090
       REPO="$(source "$TEAM_HOME/$name.team"; echo "$REPO")"
       load_team "$REPO"
+      if [[ ${PHASE:-team} == architect ]]; then
+        architect_step
+        # With the autopilot off, the pilot was only here for the handoff.
+        if [[ ${AUTOPLAN:-1} != 1 ]] && { [[ $(cat "$TEAM_HOME/$name/architect" 2>/dev/null) == held ]] || grep -q '^PHASE=team' "$TEAM_HOME/$name.team"; }; then
+          systemctl --user disable -q --now "$(pilot_unit "$name")" 2>/dev/null || true; exit 0
+        fi
+        continue
+      fi
       install_batch_guard "$REPO"
       # A plan the team's tools would misread: wait until a plain doctor passes the backlog on main,
       # then start on it. Planning again would take the next cycle number and leave this one behind.
@@ -1659,19 +1791,38 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     ;;
   stop|resume)
     [[ $# -ge 1 ]] || die "usage: $0 $cmd <repo>"
-    load_team "$(repo_root "$1")"
-    [[ $cmd == resume ]] && { install_heavy_slice; install_batch_guard "$REPO"; }
-    if [[ $cmd == stop ]]; then
-      systemctl --user disable -q --now "$(pilot_unit "$(basename "$REPO")")" 2>/dev/null || true
-    elif [[ ${AUTOPLAN:-1} == 1 ]]; then
-      install_pilot_unit
-      date +%s >"$TEAM_HOME/$(basename "$REPO")/started"
-      systemctl --user enable -q --now "$(pilot_unit "$(basename "$REPO")")"
+    load_team "$(repo_root "$1")"; name="$(basename "$REPO")"
+    if [[ ${PHASE:-team} == architect ]]; then
+      # The roster's agents were never started: there is the architect's run, and the pilot that
+      # hands its work over whether the autopilot is on or off.
+      if [[ $cmd == stop ]]; then
+        systemctl --user disable -q --now "$(pilot_unit "$name")" 2>/dev/null || true
+        "$AUTO_OMP" stop "$REPO" || true
+      else
+        # Not started, held or given up: there is no run to continue, and the next step is another command.
+        case "$(cat "$TEAM_HOME/$name/architect" 2>/dev/null || true)" in
+          "") echo "Nothing to resume: the architect did not start. Run '$0 architect $REPO <brief | @brief-file>' again."; exit 0 ;;
+          held) echo "Nothing to resume: the architect's work passed the checks and the team waits for you. '$0 start $REPO @$REPO/docs/goals/cycle-$(cat "$TEAM_HOME/$name/handoff-cycle" 2>/dev/null || true)/GOAL.md' starts it."; exit 0 ;;
+          failed:*) echo "Nothing to resume: the handoff gave up ('$0 status $REPO' shows why). Fix that, then '$0 architect $REPO --resume' has the checks run again."; exit 0 ;;
+        esac
+        install_pilot_unit
+        systemctl --user enable -q --now "$(pilot_unit "$name")"
+        "$AUTO_OMP" resume "$REPO" || true
+      fi
+    else
+      [[ $cmd == resume ]] && { install_heavy_slice; install_batch_guard "$REPO"; }
+      if [[ $cmd == stop ]]; then
+        systemctl --user disable -q --now "$(pilot_unit "$name")" 2>/dev/null || true
+      elif [[ ${AUTOPLAN:-1} == 1 ]]; then
+        install_pilot_unit
+        date +%s >"$TEAM_HOME/$name/started"
+        systemctl --user enable -q --now "$(pilot_unit "$name")"
+      fi
+      for ((i = 0; i < ${#IDS[@]}; i++)); do
+        [[ $cmd == resume && $i -gt 0 && ${#IDS[@]} -gt 6 ]] && sleep 2
+        "$AUTO_OMP" "$cmd" "$(agent_dir "$REPO" "${IDS[i]}")" || true
+      done
     fi
-    for ((i = 0; i < ${#IDS[@]}; i++)); do
-      [[ $cmd == resume && $i -gt 0 && ${#IDS[@]} -gt 6 ]] && sleep 2
-      "$AUTO_OMP" "$cmd" "$(agent_dir "$REPO" "${IDS[i]}")" || true
-    done
     [[ $cmd == stop ]] && tmux -L "$(view_name "$REPO")" kill-server 2>/dev/null || true
     ;;
   status)
@@ -1681,6 +1832,13 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     echo "agents in use: $(live_runs | awk '{s+=$1} END {print s+0}') of $AGENT_BUDGET   team size: ${#IDS[@]}"
     n="$(cycle_no)"
     echo "autopilot: $( if [[ ${AUTOPLAN:-1} == 1 ]]; then systemctl --user is-active "$(pilot_unit "$(basename "$REPO")")" || true; else echo off; fi)   cycle: ${n:-none}$( (( ${MAX_CYCLES:-0} > 0 )) && echo "   (the autopilot has planned ${CYCLE:-0} of at most $MAX_CYCLES)")"
+    if [[ ${PHASE:-team} == architect ]]; then
+      # One agent is preparing the repo (it shows below as the integrator, whose checkout it works in);
+      # the others start with the team. The state is the pilot's: working, checking, repair N of M, held, failed.
+      was="$(cat "$TEAM_HOME/$(basename "$REPO")/architect" 2>/dev/null || echo "not started")"
+      since="$(cat "$TEAM_HOME/$(basename "$REPO")/started" 2>/dev/null || date +%s)"
+      echo "phase: architect (${was%%:*}, $(human_min $(( ($(date +%s) - since) / 60 ))))"
+    fi
     while IFS=$'\x1f' read -r i name kind st model label; do
       # The team's problem line (the one the view shows) comes first, as agent "!".
       if [[ $i == '!' ]]; then echo "  problem: $name"; continue; fi
@@ -1709,7 +1867,8 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
         done
         if [[ ${AUTOPLAN:-1} == 1 ]]; then pilot="$(systemctl --user is-active "$(pilot_unit "$name")" 2>/dev/null || true)"; else pilot=off; fi
         n="$(cycle_no)"
-        printf '%-20s %-6s %-8s cycle:%-5s autopilot:%-9s %s\n' "$name" "$up/${#IDS[@]}" "$( (( up )) && echo running || echo stopped)" "${n:--}" "${pilot:-unknown}" "$REPO"
+        if [[ ${PHASE:-team} == architect ]]; then state=architect; elif (( up )); then state=running; else state=stopped; fi
+        printf '%-20s %-6s %-8s cycle:%-5s autopilot:%-9s %s\n' "$name" "$up/${#IDS[@]}" "$state" "${n:--}" "${pilot:-unknown}" "$REPO"
       ) || echo "$name: can't be read ($f)"
     done
     [[ $found == 1 ]] || echo "no teams recorded"

@@ -374,6 +374,10 @@ class Team:
         elif reviewing: stage = "reviewing"
         elif counts["running"]: stage = "working"
         else: stage = "waiting"
+        # One agent preparing the repo for the team (auto-team.sh architect): the pilot keeps where that stands.
+        arch = route.read(self.home, self.name, "architect").strip()
+        if arch:
+            stage = "architect"
         bad = sorted((a for a in agents if a["problem"]), key=lambda a: (a["state"] != "retrying", a["since"] or 0))
         alert = None
         if bad:
@@ -384,7 +388,7 @@ class Team:
             alert = {"agent": a["id"], "name": a["name"], "text": a["problem"] + (f" (and {same} more agents)" if same else ""), "at": a["since"], "action": action}
         else:
             pilot = route.read(self.home, self.name, "pilot.log").splitlines()[-1:]
-            if pilot and "failed" in pilot[0]:
+            if pilot and "failed" in pilot[0] and not arch:  # a handoff's outcome is in its state, below
                 alert = {"agent": "autopilot", "name": "autopilot", "text": omp.clean(pilot[0]), "at": None, "action": f"see {self.home}/{self.name}/pilot.log"}
         plan = route.read(self.home, self.name, "plan-failed").splitlines()
         if plan:
@@ -393,6 +397,14 @@ class Team:
             alert = {"agent": "autopilot", "name": "autopilot", "at": None,
                      "text": omp.clean(f"the plan for cycle {n.group(1) if n else '?'} is not in the team's format: {why}"),
                      "action": f"fix {os.path.dirname(plan[0])}/BACKLOG.md on main; the team starts when it passes (auto-team.sh doctor shows every problem)"}
+        if arch == "held":
+            n = route.read(self.home, self.name, "handoff-cycle").strip() or cycle or "N"
+            alert = {"agent": "architect", "name": "architect", "at": None, "text": "the architect's work passes the checks and waits for you",
+                     "action": f"read it, then: auto-team.sh start {self.repo} @{self.repo}/docs/goals/cycle-{n}/GOAL.md"}
+        elif arch.startswith("failed: "):
+            alert = {"agent": "architect", "name": "architect", "at": None, "text": omp.clean("the handoff gave up: " + arch[8:]),
+                     "action": f"fix it ({self.home}/{self.name}/pilot.log has what the checks printed), then: auto-team.sh architect {self.repo} --resume"
+                               f" (auto-team.sh doctor {self.repo} --handoff runs the checks)"}
         if push:
             # A refused push shows nowhere else, so it comes first; what else is wrong follows in the same alert.
             since, ahead, why = push

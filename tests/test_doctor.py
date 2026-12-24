@@ -429,6 +429,23 @@ class Handoff(Case):
             self.assertIn("the work is not done", out)
             self.assertEqual(rc, 1)
 
+    def test_the_backlog_must_be_the_cycle_that_was_to_be_written(self):
+        with self.env() as e:
+            self.repo(e)
+            os.makedirs(e.home + "/.omp/auto-team/app")
+            pin = e.home + "/.omp/auto-team/app/handoff-cycle"
+            with open(pin, "w") as f:
+                f.write("2\n")  # cycle 1 was there before: it passes every other check
+            rc, out = self.doctor(e, "--handoff")
+            self.has(out, "FAIL", "cycle: cycle 2 was to be written, and .*the newest backlog there is that of cycle 1")
+            self.assertEqual((rc, out.count("FAIL")), (1, 1), out)
+            self.hasnt(self.doctor(e, "--gate")[1], "cycle:")  # only with --handoff
+            with open(pin, "w") as f:
+                f.write("1\n")
+            rc, out = self.doctor(e, "--handoff")
+            self.has(out, "ok", "cycle: ")
+            self.assertEqual(rc, 0, out)
+
 
 class Start(Case):
     def test_start_refuses_without_a_backlog(self):
