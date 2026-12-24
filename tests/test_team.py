@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import pty
+import shutil
 import signal
 import struct
 import subprocess
@@ -390,6 +391,47 @@ class View(unittest.TestCase):
             self.assertEqual(e.tmux("other", "show", "-g").stdout + e.tmux("other", "list-keys").stdout, mine)
             self.assertTrue(e.tmux("other", "has-session", "-t", "mine", check=False).returncode == 0)
 
+    def test_going_to_an_open_window_starts_no_script(self):
+        # Every start of auto-team.sh reads the roster, which the operator feels as a pause on each key.
+        with tempfile.TemporaryDirectory() as d:
+            scripts = shutil.copytree(ROOT, d + "/s", ignore=shutil.ignore_patterns(".git", "__pycache__", "tests"))
+            with Env(scripts=scripts, FAKE_OMP_IDLE="1") as e:
+                e.git_repo(ITEMS)
+                e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+                T, calls = scripts + "/auto-team.sh", e.tmp + "/starts"
+                rows = lambda: e.tmux(VIEW, "show", "-gv", "status").stdout.strip()
+                c = Client(e, 150, 40, T, "view", e.repo)
+                e.until(lambda: "coder2" in self.screen(e), 15, "the overview")
+                # Open everything once: building a window is the script's work.
+                c.type(b"j"); time.sleep(0.5); c.type(b"\r")
+                e.until(lambda: self.window(e) == "coder1", 8, "coder1's window")
+                c.type(b"\x01o"); e.until(lambda: self.window(e) == "overview", 8, "the overview again")
+                c.type(b"g"); e.until(lambda: self.window(e) == "grid" and rows() == "2", 8, "the grid")
+                c.type(b"\x01o"); e.until(lambda: self.window(e) == "overview" and rows() == "on", 8, "the overview again")
+                # From here on, record each start of the script (the view's keys call it by this path).
+                os.link(T, scripts + "/auto-team-real.sh")
+                with open(T + ".new", "w") as f:
+                    f.write(f'#!/bin/bash\nprintf "%s\\n" "$*" >>{calls}\nexec {scripts}/auto-team-real.sh "$@"\n')
+                os.chmod(T + ".new", 0o755)
+                os.replace(T + ".new", T)
+                ui = lambda: [l.split()[-1] for l in e.read(calls).splitlines() if l.startswith("__ui ")]
+                for _ in range(2):
+                    c.type(b"\r"); e.until(lambda: self.window(e) == "coder1", 8, "coder1's window")
+                    c.type(b"\x01o"); e.until(lambda: self.window(e) == "overview", 8, "the overview")
+                c.type(b"\x01?"); e.until(lambda: "Ctrl-a o" in self.screen(e), 5, "the help")
+                c.type(b"x"); time.sleep(0.7)
+                self.assertEqual(ui(), [])
+                # The grid's button rows are there with the window; only evening its tiles starts the script.
+                c.type(b"g"); e.until(lambda: self.window(e) == "grid", 8, "the grid")
+                self.assertEqual(rows(), "2")
+                c.type(b"\x01o"); e.until(lambda: self.window(e) == "overview" and rows() == "on", 8, "the overview")
+                c.type(b"\x01g"); e.until(lambda: self.window(e) == "grid" and rows() == "2", 8, "the grid")
+                # A click on the status bar's Overview button (" app  ◀ Overview" starts in column 7).
+                c.type(b"\x1b[<0;10;1M\x1b[<0;10;1m"); e.until(lambda: self.window(e) == "overview", 8, "the overview")
+                time.sleep(1)
+                self.assertEqual(set(ui()), {"layout"})
+                e.team("stop", e.repo)
+
     def test_grid_sizes_and_pages(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             names = [f"c{i}" for i in range(1, 7)]
@@ -598,6 +640,35 @@ class StateFiles(unittest.TestCase):
                     e.tmux("ctl", "kill-server")
                     self.assertIsNone(c.cmd("list-windows", "-t", "view"))
                     self.assertTrue(c.dead)
+                finally:
+                    c.close()
+            finally:
+                if old is None:
+                    os.environ.pop("TMUX_TMPDIR", None)
+                else:
+                    os.environ["TMUX_TMPDIR"] = old
+
+    def test_control_reads_its_own_answer_and_survives_a_failed_command(self):
+        # A hook's commands report to the control client as well, and a failed command's block ends in %error.
+        import importlib
+        state = importlib.import_module("team-state")
+        with Env() as e:
+            old = os.environ.get("TMUX_TMPDIR")
+            os.environ["TMUX_TMPDIR"] = os.path.join(e.tmp, "t")
+            try:
+                e.tmux("ctl", "-f", "/dev/null", "new-session", "-d", "-s", "view", "-n", "a", "sleep", "999")
+                e.tmux("ctl", "new-window", "-d", "-t", "view", "-n", "b", "sleep", "999")
+                e.tmux("ctl", "set-hook", "-g", "session-window-changed", 'if -F 1 "set -g @x 1 ; set -g @y 2"')
+                c = state.Control("ctl")
+                try:
+                    self.assertIsNotNone(c.cmd("list-windows", "-t", "view"))
+                    e.tmux("ctl", "select-window", "-t", "view:=b")
+                    self.assertEqual(c.cmd("display-message", "-p", "-t", "view:=b", "#{window_panes}"), ["1"])
+                    t0 = time.time()
+                    self.assertIsNone(c.cmd("set", "-p", "-t", "view:=nowhere.3", "@col", "red"))
+                    self.assertLess(time.time() - t0, 2)
+                    self.assertFalse(c.dead)
+                    self.assertEqual(c.cmd("display-message", "-p", "ok"), ["ok"])
                 finally:
                     c.close()
             finally:

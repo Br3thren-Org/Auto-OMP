@@ -762,6 +762,7 @@ class UI:
         self.sel, self.last_idx = ids[i], i
 
     def start(self, argv, verb):
+        self.poll()     # the last action may have ended since the loop last looked: don't refuse a key for it
         if self.proc is not None:
             self.message = "busy: %s is still running" % self.verb
             return
@@ -792,6 +793,16 @@ class UI:
             else (last or "%s: ok" % self.verb)
         self.proc = self.out = None
 
+    def show(self, window):
+        """Go to a window of the view that is already open, without starting auto-team.sh (which reads
+        the whole roster first). False if there is no such window yet: building it is the script's work."""
+        try:
+            return subprocess.run(["tmux", "-L", self.view, "select-window", "-t", "view:=" + window],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  timeout=2).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
     def ui_action(self, what):
         a = self.current()
         if not a and what != "detach":
@@ -802,6 +813,11 @@ class UI:
                 self.message = "refusing action: bad agent id"
                 return
             argv.append(a["id"])
+        name = str(a.get("name") or "") if a else ""
+        window = {"grid": "grid", "open": name, "logs": "logs-" + name}.get(what)
+        if window and (what == "grid" or ID_RE.match(name)) and self.show(window):
+            self.message = ""
+            return
         self.start(argv, what)
 
     def ask(self, what):
@@ -896,7 +912,6 @@ class UI:
         except curses.error:
             pass
         scr.keypad(True)
-        scr.timeout(500)
         attrs = styles()
         try:
             curses.mousemask(curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED)
@@ -904,6 +919,7 @@ class UI:
             pass
         sig, rows, force = None, [], False
         while True:
+            scr.timeout(50 if self.proc is not None else 500)   # see an action end soon after it does
             try:
                 self.refresh()
                 self.poll()

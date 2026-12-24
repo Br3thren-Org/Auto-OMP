@@ -466,7 +466,7 @@ class Control:
             self.close()
             self.dead = True
             return None
-        started, content, error = False, [], False
+        started, content = False, []
         end = time.time() + self.TIMEOUT
         while True:
             line = self.readline(max(0.1, end - time.time()))
@@ -479,12 +479,11 @@ class Control:
                 self.dead = True
                 return None
             if line.startswith("%begin "):
-                started, content, error = True, [], False
-            elif line.startswith("%end "):
+                # Hooks and key bindings run commands whose blocks arrive here too; tmux flags ours 1.
+                started, content = line.split()[-1] == "1", []
+            elif line.startswith(("%end ", "%error ")):     # a failed command's block ends in %error
                 if started:
-                    return None if error else content
-            elif line.startswith("%error"):
-                error = True
+                    return None if line.startswith("%error ") else content
             elif line.startswith("%"):
                 continue
             elif started:
