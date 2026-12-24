@@ -3,6 +3,9 @@
 
   team-backlog.py todo  <team-dir> <me> <lanes> <caller> <area-cap> [--count]
   team-backlog.py check <team-dir> <me> <lanes> <caller> <area-cap> <item>
+  team-backlog.py doctor <backlog name> [<agent>:<kind>:<lanes> ...]
+      what auto-team.sh doctor reports about the backlog, one "<ok|warn|FAIL> <text>" line each, then
+      "stack <number of open [stack] items>". Without agents (no roster) the lanes aren't checked.
 
 Backlog lines look like
   - [ ] c1-015 (connectors, M, P0) [stack]: Title — needs: c1-012. Acceptance ...
@@ -95,7 +98,48 @@ def not_for(item, caller):
     return ""
 
 
+def doctor(name, agents):
+    items = parse(sys.stdin.read())
+    todo = [i for i in items if not i["done"]]
+    if todo:
+        print(f"ok backlog: {name} on main has {len(todo)} open item{'s' * (len(todo) != 1)}")
+    else:
+        print(f"FAIL backlog: {name} on main has no open item, so the agents would have nothing to claim; "
+              "add items ('- [ ] c1-001 (area, M, P0): Title — acceptance') and commit them on main")
+    if agents:
+        cover, named, warned = set(), {}, False
+        for a in agents:
+            who, kind, lanes = a.split(":", 2)
+            lanes = {l for l in lanes.split(",") if l} or {"*"}
+            if kind in ("builder", "reviewer"):
+                cover |= lanes
+            for l in lanes - {"*"}:
+                named.setdefault(l, []).append(who)
+        # [tester] items are the integrator's whatever their area, and "-" is an item without an area.
+        wanted = {}
+        for i in todo:
+            if not i["tester"] and i["area"] != "-":
+                wanted[i["area"]] = wanted.get(i["area"], 0) + 1
+        for area, n in sorted(wanted.items()):
+            if "*" not in cover and area not in cover:
+                warned = True
+                print(f"warn coverage: area '{area}' has {n} open item{'s' * (n != 1)} but no builder or reviewer has that lane "
+                      "(or *): they are taken only when an agent's own lanes are empty; add the lane to an agent in the roster")
+        areas = sorted({i["area"] for i in items} - {"-"})
+        for lane, who in sorted(named.items()):
+            if lane not in areas:
+                warned = True
+                print(f"warn coverage: lane '{lane}' ({', '.join(who)}) has no item in the backlog, likely a typo; "
+                      f"the backlog's areas are: {', '.join(areas) or 'none'}")
+        if not warned:
+            print("ok coverage: a builder or reviewer covers every area with open items, and every lane has items")
+    print(f"stack {sum(i['stack'] for i in todo)}")
+    return 0
+
+
 def main():
+    if sys.argv[1:2] == ["doctor"]:
+        return doctor(sys.argv[2], sys.argv[3:])
     mode, team_dir, me, lanes, caller, cap = sys.argv[1:7]
     cap = int(cap or 0)
     lanes = [l for l in lanes.split(",") if l] or ["*"]
