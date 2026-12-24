@@ -1599,8 +1599,14 @@ case "$cmd" in
           note "the checks pass; started the team on $goal"
         else
           printf '%s\n' "$out" >>"$log"
-          echo "failed: could not start the team: $(tail -n 1 <<<"$out")" >"$st/architect"
-          note "the checks pass but the team did not start (above); nothing is running. Fix that, then '$SELF architect $REPO --resume' has it started again (or start it yourself: '$SELF start $REPO @$goal')"
+          if grep -q '^PHASE=team' "$TEAM_HOME/$name.team"; then
+            # 'start' had recorded the team and ended the architect's part before it failed: from here
+            # on this is a team that did not fully start, and no handoff state may come back.
+            note "the checks pass, but the team did not fully start: $(tail -n 1 <<<"$out") (all of it is above). The team is recorded, so fix that and run '$SELF start $REPO @$goal': it starts the agents that are not running"
+          else
+            echo "failed: could not start the team: $(tail -n 1 <<<"$out")" >"$st/architect"
+            note "the checks pass but the team did not start (above); nothing is running. Fix that, then '$SELF architect $REPO --resume' has it started again (or start it yourself: '$SELF start $REPO @$goal')"
+          fi
         fi
         return 0
       fi

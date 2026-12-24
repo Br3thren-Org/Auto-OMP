@@ -1,6 +1,7 @@
 """The pilot's handovers: from a planner to the team, and from an architect to the team."""
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -339,10 +340,46 @@ class Handover(Case):
             self.bare_repo(e)
             self.architect(e)
             e.env["AUTO_AGENT_BUDGET"] = "2"  # taken by something else in the meantime
-            self.pilot(e)
+            p = self.pilot(e)
             e.until(lambda: self.state(e).startswith("failed: could not start the team"), 60, "the failed start")
             self.assertIn("agent budget", self.state(e))
-            self.assertIn("problem: architect: ", self.status(e))
+            self.assertIn("PHASE=architect", e.read(e.home, ".omp/auto-team/app.team"))  # the start recorded nothing
+            s = self.status(e)
+            self.assertIn("problem: architect: ", s)
+            self.assertIn("architect " + e.repo + " --resume", s)
+            # The budget is free again: what the alert names starts the team.
+            end(p); e.env["AUTO_AGENT_BUDGET"] = "50"
+            e.team("architect", e.repo, "--resume")
+            self.pilot(e)
+            e.until(lambda: "Team of 4 running" in self.log(e), 60, "the team to start")
+            self.assertEqual(self.state(e), "")
+            e.team("stop", e.repo)
+
+    def test_a_start_that_fails_after_recording_the_team_leaves_a_team_and_no_handoff(self):
+        with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT=WRITE) as e:
+            self.bare_repo(e)
+            # A worktree git still has on record though its directory is gone: 'start' fails on it, after the team file is written.
+            e.sh("git", "worktree", "add", "-q", "--detach", e.repo + "-coder1", "main")
+            shutil.rmtree(e.repo + "-coder1")
+            self.architect(e)
+            self.pilot(e)
+            e.until(lambda: "the team did not fully start" in self.log(e), 60, "the failed start")
+            self.assertIn("PHASE=team", e.read(e.home, ".omp/auto-team/app.team"))
+            self.assertEqual(self.state(e), "")
+            s = self.status(e)
+            self.assertNotIn("phase: architect", s)
+            self.assertNotIn("problem: ", s)  # no handoff that gave up, and nothing a later start would leave standing
+            start = ("start", e.repo, "@" + e.repo + "/docs/goals/cycle-1/GOAL.md")
+            self.assertIn(" ".join(start) + "'", self.log(e).splitlines()[-1])
+            self.assertRegex(s, r"(?m)^  pilot: .*the team did not fully start: .* start " + e.repo + " @")  # status shows that line
+            r = e.team("architect", e.repo, "--resume", check=False)  # nothing sends the operator here any more
+            self.assertIn("no architect is recorded", r.stderr)
+            # With the cause gone, the command the log names starts the team.
+            e.sh("git", "worktree", "prune")
+            e.team(*start)
+            self.assertEqual(e.tmux("auto-omp-app-coder1", "has-session", "-t", "omp-app-coder1", check=False).returncode, 0)
+            self.assertNotIn("problem: ", self.status(e))
+            e.team("stop", e.repo)
 
 
 if __name__ == "__main__":
