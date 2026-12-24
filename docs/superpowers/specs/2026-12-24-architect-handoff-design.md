@@ -172,6 +172,12 @@ A new mode of `team-backlog.py`, `lint`, used by `doctor` (as the "backlog forma
 `auto-plan.sh`. It reads the backlog the way the team does, with the same parser, and reports what
 the parser would silently drop or misread.
 
+It has two levels. What a planner or an architect writes is held to all of the rules below: that
+is `lint` itself, as `auto-plan.sh` and the pilot run it, and `doctor --handoff`. A plain `doctor`,
+and so every `start`, fails only on what the team's parser would get wrong (rules 1 and 6, and an
+id used twice); the rest is one warning there. A backlog written by hand that the team reads
+correctly must not stop a `start`, and a `start` with the goal given as text needs no `GOAL.md`.
+
 FAIL:
 
 1. A line that looks like an item but is not one to the parser: indented, a `*` or `+` bullet, or a
