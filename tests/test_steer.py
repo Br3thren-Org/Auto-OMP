@@ -162,7 +162,8 @@ class Steer(unittest.TestCase):
             e.sh("git", "rm", "-q", BACKLOG)
             e.sh("git", "commit", "-qm", "no backlog")
             e.sh("git", "branch", "-f", "main", "team/batch")
-            e.team("start", e.repo, "Build it", "@" + e.write("roster", ROSTER))
+            # start refuses a repo with no backlog unless told to go ahead
+            e.team("start", e.repo, "Build it", "@" + e.write("roster", ROSTER), AUTO_TEAM_PREFLIGHT="0")
             before = self.tip(e)
             r = e.team("add", e.repo, "core, S, P1: Fine — it works", check=False)
             self.assertEqual(r.returncode, 1)
