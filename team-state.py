@@ -212,6 +212,8 @@ class Team:
         self.repo, self.runs, self.name = a.repo, a.runs, os.path.basename(a.repo)
         self.home, self.cap, self.autopilot = a.home, a.batch_cap, a.autopilot
         self.roster = route.load(a.roster)[0]
+        # What the page check is for (@render-paths: the roster's last such line, as auto-team.sh reads it).
+        self.render_paths = (re.findall(r"(?m)^[ \t]*@render-paths[ \t]+(.*\S)", route.read(a.roster)) or [""])[-1]
         self.dir = os.path.join(git(a.repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip(), "auto-team")
         self.agents = []
         for ag in self.roster["agents"]:
@@ -390,6 +392,14 @@ class Team:
             pilot = route.read(self.home, self.name, "pilot.log").splitlines()[-1:]
             if pilot and "failed" in pilot[0] and not arch:  # a handoff's outcome is in its state, below
                 alert = {"agent": "autopilot", "name": "autopilot", "text": omp.clean(pilot[0]), "at": None, "action": f"see {self.home}/{self.name}/pilot.log"}
+        # The page check could not run at a landing (auto-team.sh render_check: when that began, the
+        # command, why). It is read every time, so the alert ends with the landing whose check runs.
+        render = route.read(self.dir, "render-failed").splitlines()
+        if render:
+            alert = {"agent": "page check", "name": "page check", "at": int(render[0]) if render[0].isdigit() else None,
+                     "text": omp.clean("could not run: " + (render[2] if len(render) > 2 else "see the landing's log")),
+                     "action": f"fix the @render command (auto-team.sh doctor {self.repo} --gate runs it); until it runs, "
+                               f"nothing that touches {self.render_paths or 'the repository'} lands"}
         plan = route.read(self.home, self.name, "plan-failed").splitlines()
         if plan:
             n = re.search(r"cycle-(\d+)", plan[0])
