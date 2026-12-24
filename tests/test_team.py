@@ -432,6 +432,78 @@ class View(unittest.TestCase):
                 self.assertEqual(set(ui()), {"layout"})
                 e.team("stop", e.repo)
 
+    def test_an_agents_screen_is_the_size_of_the_window_being_looked_at(self):
+        # An agent's screen has one size. Its grid tile and its own window each ask for theirs.
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(ITEMS)
+            e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+            c = Client(e, 150, 40, e.scripts + "/auto-team.sh", "view", e.repo, "--grid")
+            wide = lambda a: e.tmux(f"auto-omp-app-{a}", "display", "-p", "-t", f"omp-app-{a}", "#{window_width}", check=False).stdout.strip()
+            tile = lambda i: e.tmux(VIEW, "display", "-p", "-t", f"view:=grid.{i}", "#{pane_width}", check=False).stdout.strip()
+            e.until(lambda: self.window(e) == "grid" and tile(2) and wide("coder1") == tile(1), 15, "the tile's size")
+            self.assertLess(int(tile(1)), 100)
+            c.type(b"\x01o"); e.until(lambda: self.window(e) == "overview", 8, "the overview")
+            c.type(b"j"); time.sleep(0.5); c.type(b"\r")
+            e.until(lambda: self.window(e) == "coder1" and wide("coder1") == "150", 8, "the whole window")
+            self.assertEqual(wide("coder2"), tile(2))
+            c.type(b"\x01o"); e.until(lambda: self.window(e) == "overview" and wide("coder1") == tile(1), 8, "the tile's size again")
+            c.type(b"\r"); e.until(lambda: self.window(e) == "coder1" and wide("coder1") == "150", 8, "the whole window again")
+            c.type(b"\x01g"); e.until(lambda: self.window(e) == "grid" and wide("coder1") == tile(1), 8, "the tile's size from the grid")
+            e.team("stop", e.repo)
+
+    def test_the_overview_comes_back(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(ITEMS)
+            e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+            T = e.scripts + "/auto-team.sh"
+            c = Client(e, 120, 30, T, "view", e.repo, "--grid")
+            pane = lambda f: e.tmux(VIEW, "list-panes", "-t", "view:=overview", "-F", f, check=False).stdout.strip()
+            shown = lambda: pane("#{pane_current_command} #{pane_dead}") == "python3 0" and "coder2" in self.screen(e)
+            e.until(shown, 15, "the overview")
+            # Its program ends (a terminal error, a kill): the window stays and the program starts again.
+            pid = pane("#{pane_pid}")
+            os.kill(int(pid), signal.SIGKILL)
+            e.until(lambda: shown() and pane("#{pane_pid}") != pid, 10, "the overview's program again")
+            # The window itself is closed: it is built again, and the overview key waits for it.
+            e.tmux(VIEW, "kill-window", "-t", "view:=overview")
+            c.type(b"\x01o")
+            e.until(lambda: self.window(e) == "overview" and shown(), 10, "the overview's window again")
+            # The updater does that. Opening a view that has lost its updater starts one.
+            updater = lambda: subprocess.run(["pgrep", "-f", f"team-state.py watch --repo {e.repo} "], capture_output=True, text=True).stdout.split()
+            for p in updater():
+                os.kill(int(p), signal.SIGKILL)
+            e.until(lambda: not updater(), 5, "the updater's end")
+            e.tmux(VIEW, "kill-window", "-t", "view:=overview")
+            c.type(b"\x01d"); e.until(c.ended, 8, "the detach")
+            Client(e, 120, 30, T, "view", e.repo)
+            e.until(shown, 10, "the overview after opening the view")
+            e.team("stop", e.repo)
+
+    def test_the_cycle_is_the_one_the_items_are_named_after(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(ITEMS)
+            e.sh("git", "switch", "-q", "main")
+            os.makedirs(e.repo + "/docs/goals/cycle-3")
+            with open(e.repo + "/docs/goals/cycle-3/BACKLOG.md", "w") as f:
+                f.write("- [ ] c3-001 (core, S, P0): Item — works\n")
+            e.sh("git", "add", "-A"); e.sh("git", "commit", "-qm", "cycle 3"); e.sh("git", "switch", "-q", "team/batch")
+            e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+            self.assertEqual(json.loads(e.team("status", e.repo, "--json").stdout)["cycle"], 3)
+            self.assertIn("cycle: 3", e.team("status", e.repo).stdout)
+            e.team("stop", e.repo)
+
+    def test_list_shows_every_team(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.assertIn("no teams recorded", e.team("list").stdout)
+            e.git_repo(ITEMS)
+            e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+            line = next(l for l in e.team("list").stdout.splitlines() if l.startswith("app "))
+            self.assertEqual(line.split()[1:3], ["4/4", "running"])
+            self.assertIn(e.repo, line)
+            e.team("stop", e.repo)
+            line = next(l for l in e.team("list").stdout.splitlines() if l.startswith("app "))
+            self.assertEqual(line.split()[1:3], ["0/4", "stopped"])
+
     def test_grid_sizes_and_pages(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             names = [f"c{i}" for i in range(1, 7)]
@@ -520,6 +592,9 @@ class FakeWatchControl:
             self.set_calls.append(args)
             return ["ok"]
         return []
+
+    def wait(self, timeout):
+        pass
 
     def close(self):
         self.closed = True

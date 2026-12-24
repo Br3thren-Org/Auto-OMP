@@ -90,6 +90,7 @@ reviewers and auditors, described by a roster file (or just a number of coders).
 ```bash
 ./auto-team.sh start  ~/code/my-app @GOAL.md @team.roster   # a team from a roster file
 ./auto-team.sh start  ~/code/my-app @GOAL.md 3              # an integrator ("tester") + 3 coders
+./auto-team.sh list                            # every team on this machine: agents up, cycle, autopilot
 ./auto-team.sh status ~/code/my-app            # every agent's state, claims, review queue, recent log
 ./auto-team.sh view   ~/code/my-app            # the overview: state, model and problem of every agent
 ./auto-team.sh logs   ~/code/my-app backend_a --follow   # what one agent is doing, as text
@@ -389,6 +390,8 @@ tasks 10/40 done · 2 in progress · 3 queued (1 reviewed) · 2 blocked
 > coder1 BLOCKED  c4-015  31m  fake/balanced   auth: Invalid API key
 ```
 
+`cycle` is the cycle the team is working on: the N of the newest `docs/goals/cycle-N`, as in its item ids.
+
 Token counts are measured, for each agent's current session. Cost is omp's own estimate from its price table.
 
 | Key | Does |
@@ -406,6 +409,13 @@ Token counts are measured, for each agent's current session. Cost is omp's own e
 | Ctrl-a + / Ctrl-a - | one more / one fewer tile per page of the grid |
 | Ctrl-a t | type the number of tiles per page, 1 to 32 |
 | Ctrl-a n / Ctrl-a p | the grid's next / previous page |
+
+An agent's screen has one size. While you have an agent's own window open in front, its screen is the size
+of that window; otherwise it is the size of its tile in the grid, so the grid shows each screen whole. The
+change takes a moment when you move between the two.
+
+The overview is always there to come back to: if its program ends it starts again within a few seconds,
+and if its window is closed it is built again.
 
 The top bar has the same as buttons. **BLOCKED** means the agent's calls keep failing with an error that
 retrying can't fix (a refused key, billing, an unknown model): fix the cause, then press r. **FAILED** means
