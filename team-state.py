@@ -386,6 +386,13 @@ class Team:
             pilot = route.read(self.home, self.name, "pilot.log").splitlines()[-1:]
             if pilot and "failed" in pilot[0]:
                 alert = {"agent": "autopilot", "name": "autopilot", "text": omp.clean(pilot[0]), "at": None, "action": f"see {self.home}/{self.name}/pilot.log"}
+        plan = route.read(self.home, self.name, "plan-failed").splitlines()
+        if plan:
+            n = re.search(r"cycle-(\d+)", plan[0])
+            why = plan[1].split(": ", 1)[-1] if len(plan) > 1 else "see the backlog"
+            alert = {"agent": "autopilot", "name": "autopilot", "at": None,
+                     "text": omp.clean(f"the plan for cycle {n.group(1) if n else '?'} is not in the team's format: {why}"),
+                     "action": f"fix {os.path.dirname(plan[0])}/BACKLOG.md on main; the team starts when it passes (auto-team.sh doctor shows every problem)"}
         if push:
             # A refused push shows nowhere else, so it comes first; what else is wrong follows in the same alert.
             since, ahead, why = push

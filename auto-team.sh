@@ -74,6 +74,8 @@
 # has completed its goal and the other agents have too (or the board has stayed empty for 10
 # minutes), it stops the team, has auto-plan.sh write and commit the next cycle's goal and backlog
 # (docs/goals/cycle-N/), and restarts the team on it. AUTO_TEAM_MAX_CYCLES caps the cycles.
+# A backlog the team's tools cannot read (still, after the planner's one repair) does not start the
+# team: 'status' shows the first problem, and the team starts once the backlog on main passes.
 #
 # Commands the agents use (run inside the repo or a worktree):
 #   todo                          list the items you can claim now, in the order of your lanes
@@ -390,6 +392,13 @@ backlog_ref() {  # [commit]
 }
 # The size of the GOAL.md beside a backlog (<commit>:<path>/BACKLOG.md), or -1 if there is none.
 goal_size() { git cat-file -s "${1%BACKLOG.md}GOAL.md" 2>/dev/null || echo -1; }
+# The lint's lines for the newest backlog on main (in the repo, after load_team). Status 1 on a FAIL.
+backlog_lint() {
+  local ref i agents=(); ref="$(backlog_ref)"
+  [[ -n $ref ]] || { echo "FAIL backlog: no docs/goals/cycle-N/BACKLOG.md on main; commit the cycle's BACKLOG.md there"; return 1; }
+  for i in "${!IDS[@]}"; do agents+=("${NAMES[i]}:${KINDS[i]}:${LANES[i]}"); done
+  git show "$ref" | python3 -B "$BACKLOG_PY" lint "${ref#main:}" "$(goal_size "$ref")" "${agents[@]}"
+}
 backlog() {  # <mode> [args...]: run team-backlog.py on the backlog for the calling agent
   local ref; ref="$(backlog_ref)"
   [[ -n $ref ]] || return 2
@@ -1285,12 +1294,27 @@ case "$cmd" in
       return 1
     }
     idle=0
-    while sleep 120; do
+    while sleep "${AUTO_TEAM_PILOT_POLL:-120}"; do
       [[ -f $TEAM_HOME/$name.team ]] || exit 1
       # shellcheck disable=SC1090
       REPO="$(source "$TEAM_HOME/$name.team"; echo "$REPO")"
       load_team "$REPO"
       install_batch_guard "$REPO"
+      # A plan the team cannot read: wait for the backlog on main to pass, then start on it. Planning
+      # again would take the next cycle number and leave the unreadable one behind.
+      pf="$TEAM_HOME/$name/plan-failed"
+      if [[ -e $pf ]]; then
+        goal="$(head -n 1 "$pf")"
+        if out="$(cd "$REPO" && backlog_lint)"; then
+          rm -f "$pf"
+          sed -i "s/^CYCLE=.*/CYCLE=$((CYCLE + 1))/" "$TEAM_HOME/$name.team"
+          note "the backlog beside $goal passes now; starting the team"
+          AUTO_TEAM_PREFLIGHT=0 "$SELF" start "$REPO" "@$goal" "@$ROSTER" >>"$log" 2>&1 || note "team restart failed"
+        else
+          { echo "$goal"; grep '^FAIL' <<<"$out" || true; } >"$pf.new"; mv "$pf.new" "$pf"
+        fi
+        continue
+      fi
       # Batch cap. At the cap: one inbox reminder per batch. 30 minutes past it: end the integrator's
       # session (at most once every 30 minutes) so a fresh one starts with step 3e, but never while it
       # is running a test, gate or build (that would throw the run away); a run holds that off for at
@@ -1340,7 +1364,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       fi
       [[ ${AUTOPLAN:-1} == 1 ]] || exit 0
       # Give a fresh team time to open its new sessions before reading their state.
-      (( $(date +%s) - $(cat "$TEAM_HOME/$name/started" 2>/dev/null || echo 0) > 600 )) || continue
+      (( $(date +%s) - $(cat "$TEAM_HOME/$name/started" 2>/dev/null || echo 0) > ${AUTO_TEAM_PILOT_SETTLE:-600} )) || continue
       [[ $("$AUTO_OMP" goal-state "$REPO") == complete ]] || { idle=0; continue; }
       busy=""
       for ((i = 1; i < ${#IDS[@]}; i++)); do
@@ -1381,7 +1405,13 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
           note "$d has uncommitted changes; left as is"
         fi
       done
-      if ! goal="$("$HERE/auto-plan.sh" "$REPO" omp "$TEAM_HOME/$name/goal.md" 2>>"$log")"; then
+      rc=0; goal="$("$HERE/auto-plan.sh" "$REPO" omp "$TEAM_HOME/$name/goal.md" 2>>"$log")" || rc=$?
+      if (( rc == 3 )); then
+        out="$(cd "$REPO" && backlog_lint)" || true
+        { echo "$goal"; grep '^FAIL' <<<"$out" || true; } >"$pf.new"; mv "$pf.new" "$pf"
+        note "the plan beside $goal is not in the team's format after one repair; the team starts when the backlog on main passes ('$SELF doctor $REPO' shows what is wrong)"
+        continue
+      elif (( rc )); then
         note "planning failed (see above); retrying in about 20 minutes"
         date +%s >"$TEAM_HOME/$name/started"; sleep 1200
         continue
