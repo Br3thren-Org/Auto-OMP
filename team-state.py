@@ -212,17 +212,28 @@ class Team:
         self.repo, self.runs, self.name = a.repo, a.runs, os.path.basename(a.repo)
         self.home, self.cap, self.autopilot = a.home, a.batch_cap, a.autopilot
         self.roster = route.load(a.roster)[0]
-        # Whether the roster has a page check (@render) and what it is for (@render-paths: the last
-        # such line, as auto-team.sh reads it).
-        lines = route.read(a.roster)
-        self.render = bool(re.search(r"(?m)^[ \t]*@render[ \t]+\S", lines))
-        self.render_paths = (re.findall(r"(?m)^[ \t]*@render-paths[ \t]+(.*\S)", lines) or [""])[-1]
+        self.roster_path, self.roster_sig, self.render, self.render_paths = a.roster, None, False, ""
         self.dir = os.path.join(git(a.repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip(), "auto-team")
         self.agents = []
         for ag in self.roster["agents"]:
             d = a.repo if ag["id"] == "tester" else f"{a.repo}-{ag['id']}"
             self.agents.append({**ag, "dir": d, "run": "omp-" + safe(os.path.basename(d)), "session": Session(d)})
         self.slow_at, self.slow, self.slow_sig = 0, (None, None, None, None), None
+
+    def render_lines(self):
+        """Whether the roster has a page check (@render) and what it is for (@render-paths: the last
+        such line, as auto-team.sh reads it). The operator changes the roster while a view runs, so
+        it is read again when the file has changed."""
+        try:
+            st = os.stat(self.roster_path)
+            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            sig = ()
+        if sig != self.roster_sig:
+            self.roster_sig, lines = sig, route.read(self.roster_path)
+            self.render = bool(re.search(r"(?m)^[ \t]*@render[ \t]+\S", lines))
+            self.render_paths = (re.findall(r"(?m)^[ \t]*@render-paths[ \t]+(.*\S)", lines) or [""])[-1]
+        return self.render, self.render_paths
 
     def refs_sig(self):
         """Cheap change test for what git_state reads; None means it can't be trusted."""
@@ -398,13 +409,14 @@ class Team:
         # The page check could not run (auto-team.sh render_check: when that began, the command, why,
         # what was being landed). It is read every time, so the alert ends with the check that runs.
         # Without an @render line nothing waits for the check: a record left from before says nothing.
-        render = route.read(self.dir, "render-failed").splitlines() if self.render else []
+        wanted, paths = self.render_lines()
+        render = route.read(self.dir, "render-failed").splitlines() if wanted else []
         if render:
             what = f" for {render[3]}" if len(render) > 3 else ""
             alert = {"agent": "page check", "name": "page check", "at": int(render[0]) if render[0].isdigit() else None,
                      "text": omp.clean(f"could not run{what}: " + (render[2] if len(render) > 2 else "see the landing's log"), 400),
                      "action": f"fix the @render command (auto-team.sh doctor {self.repo} --gate runs it); until it runs, "
-                               f"nothing that touches {self.render_paths or 'the repository'} lands"}
+                               f"nothing that touches {paths or 'the repository'} lands"}
         plan = route.read(self.home, self.name, "plan-failed").splitlines()
         if plan:
             n = re.search(r"cycle-(\d+)", plan[0])

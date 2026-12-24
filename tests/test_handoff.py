@@ -304,7 +304,8 @@ class Handover(Case):
             e.until(lambda: "Team of 4 running" in self.log(e), 60, "the team to start")
             self.assertIn("PHASE=team", e.read(e.home, ".omp/auto-team/app.team"))
             self.assertEqual(self.state(e), "")
-            self.assertIn("docs/goals/cycle-1/GOAL.md", self.log(e))
+            # The pilot says what it started the team on in its next line, once the start has returned.
+            e.until(lambda: "docs/goals/cycle-1/GOAL.md" in self.log(e), 30, "the pilot to name the goal the team started on")
             # The fake integrator does not do what a real one does first: leave main, which the fast lane moves.
             e.sh("git", "switch", "-q", "-c", "team/batch")
             e.until(lambda: "DONE(" in e.sh("git", "show", "main:docs/goals/cycle-1/BACKLOG.md").stdout, 90, "the team to land an item")

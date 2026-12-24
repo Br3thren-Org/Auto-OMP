@@ -608,25 +608,28 @@ unlocked() { ( exec {lk}>&-; "$@" ); }  # <command...>
 # It needs RENDER, GATE_TIMEOUT and a checkout of the repository to stand in, no more, so doctor
 # can call it too.
 render_check() {  # <log> <name> [<runner...>]
-  local limit=() t f st from rc=0 own="" last how since="" began=$SECONDS
+  local limit=() t f st from rc=0 own="" last how since=""
   t="$(team_dir)"; f="$t/render-failed"; st="$t/render-status.$$"; RENDER_WHY=""
   RENDER_SHOTS="$t/shots/$(date +%s)-${2:0:120}"; [[ ! -e $RENDER_SHOTS ]] || RENDER_SHOTS+=".$$"
   (( GATE_TIMEOUT > 0 )) && limit=(timeout --kill-after=30 "${GATE_TIMEOUT}m")
   mkdir -p "$RENDER_SHOTS"; rm -f "$st"; from="$(( $(stat -c %s "$1" 2>/dev/null || echo 0) + 1 ))"
   # The shell around the command says nothing itself (bash's "Killed" for a command that died of a
   # signal would be taken for the command's last line); the command's own output goes on as it was.
+  # It outlives the limit's TERM and waits for the command: timeout waits for this shell, so a
+  # command that ignores TERM is still there for its KILL 30 s later. And it writes no status for a
+  # run the limit ended, however the command took the TERM (one that then exits 0 has not passed).
   # shellcheck disable=SC2016
   AUTO_TEAM_SHOTS="$RENDER_SHOTS" "${@:3}" "$SELF" heavy "${limit[@]}" \
-    bash -c 'exec 3>&2 2>/dev/null; bash -c "$1" 2>&3 3>&-; s=$?; echo "$s" >"$2"; exit "$s"' _ "$RENDER" "$st" >>"$1" 2>&1 || rc=$?
+    bash -c 'trap "t=1" TERM; exec 3>&2 2>/dev/null; bash -c "$1" 2>&3 3>&-; s=$?; [ -n "$t" ] || echo "$s" >"$2"; exit "$s"' _ "$RENDER" "$st" >>"$1" 2>&1 || rc=$?
   { read -r own <"$st"; } 2>/dev/null || true  # no file: the command did not end by itself
   rm -f "$st"
   if [[ $own != 1 ]]; then rm -rf "${RENDER_SHOTS:?}"; RENDER_SHOTS=""
   elif rmdir "$RENDER_SHOTS" 2>/dev/null; then RENDER_SHOTS=""; fi  # a finding without a picture
   rmdir "$t/shots" 2>/dev/null || true
   if [[ $own == [01] ]]; then rm -f "$f"; return "$own"; fi
-  # The limit ends the shell that would have written the status: timeout reports 124, or dies of its
-  # own KILL (137) when the command outlived TERM by 30 s.
-  if [[ -z $own ]] && (( GATE_TIMEOUT > 0 )) && (( rc == 124 || (rc == 137 && SECONDS - began >= GATE_TIMEOUT * 60) )); then
+  # A run the limit ended has no status of its own: timeout reports 124, or dies of its own KILL
+  # (137) with a command that outlived TERM by 30 s.
+  if [[ -z $own ]] && (( GATE_TIMEOUT > 0 )) && (( rc == 124 || rc == 137 )); then
     RENDER_WHY="it ran longer than $GATE_TIMEOUT minute$( (( GATE_TIMEOUT == 1 )) || echo s)"
   else
     # The last line printed that says something, as one line of plain text (not heavy's own line
@@ -2821,10 +2824,14 @@ EOF
       log="$t/land-batch-$(date +%s).log"; name="$(IFS=+; echo "$*")"; rc=0
       echo "running the page check on $branch: $RENDER"
       render_check "$log" "${name:-batch}" unlocked || rc=$?
-      # The checkout is the integrator's own, so what the check leaves in it stays. It had no change
-      # to a tracked file when this began: one that is there now is the command's, and in the way.
+      # The checkout is the integrator's own, so what the check leaves in it stays. It was on the
+      # commit that was checked, with no change to a tracked file, when this began: a commit or a
+      # change that is there now is the command's, and in the way.
       mapfile -t dirty < <(git diff --name-only HEAD)
-      if (( ${#dirty[@]} > 0 )); then
+      n="$(git rev-list --count "$head..HEAD")"
+      if (( n > 0 )); then
+        undo=" The page check made $n commit(s) on $branch: take that out first (git reset --hard ${head:0:12}, which also undoes its changes to tracked files), or it lands with the batch."
+      elif (( ${#dirty[@]} > 0 )); then
         if (( ${#dirty[@]} > 8 )); then dirty=(.); fi
         undo=" The page check changed tracked files in this checkout: undo that first (git checkout HEAD -- ${dirty[*]}), or T land-batch is refused for it and a commit would put its output on the batch."
       fi

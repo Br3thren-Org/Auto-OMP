@@ -28,7 +28,8 @@ FINDING = 'app /bad.html 390 light: squeezed text: 4 words on 4 lines: main > p 
 # every one of them), render-shot (leave a picture), render-leaves (leave files in the checkout:
 # one untracked, one ignored, and a change to every tracked page), render-sleep (seconds it takes),
 # render-commits (commit a file in the checkout), render-sleeper (leave a process behind),
-# render-missing (run a program that is not there), render-kill (die of a KILL).
+# render-missing (run a program that is not there), render-kill (die of a KILL), render-graceful
+# (exit 0 when told to end), render-stubborn (ignore being told to end).
 SCRIPT = r"""
 echo "$PWD $(git rev-parse HEAD) $AUTO_TEAM_SHOTS $(date +%s%N)" >>"$HOME/render-calls"
 [[ ! -e $HOME/render-shot ]] || echo picture >"$AUTO_TEAM_SHOTS/page.png"
@@ -42,6 +43,8 @@ if [[ -e $HOME/render-commits ]]; then
 fi
 [[ ! -e $HOME/render-says ]] || cat "$HOME/render-says"
 [[ ! -e $HOME/render-sleep ]] || sleep "$(cat "$HOME/render-sleep")"
+if [[ -e $HOME/render-graceful ]]; then trap "exit 0" TERM; sleep 61 & echo $! >>"$HOME/sleepers"; wait; fi
+if [[ -e $HOME/render-stubborn ]]; then trap "" TERM; echo $$ >>"$HOME/sleepers"; exec sleep 62; fi
 if [[ -e $HOME/render-sleeper ]]; then sleep 300 & echo $! >>"$HOME/sleepers"; fi
 if [[ -e $HOME/render-missing ]]; then no-such-page-checker --site site; exit $?; fi
 [[ ! -e $HOME/render-kill ]] || kill -KILL $$
@@ -340,6 +343,32 @@ class RenderGate(Case):
                     self.set(e, how, None)
                     os.remove(e.repo + "/.git/auto-team/render-failed")
 
+    def test_a_running_view_follows_the_roster(self):
+        # One state object, as the view's watcher keeps for as long as it runs, asked three times
+        # while the operator changes the team's roster under it.
+        drive = ("import argparse, importlib, json, sys\n"
+                 "sys.path.insert(0, sys.argv[1]); state = importlib.import_module('team-state')\n"
+                 "repo, roster, runs, home = sys.argv[2:6]\n"
+                 "team = state.Team(argparse.Namespace(repo=repo, roster=roster, runs=runs, home=home, batch_cap=60, autopilot=0))\n"
+                 "alerts = [team.snapshot()['alert']]\n"
+                 "for text in sys.argv[6:]:\n"
+                 "    open(roster, 'w').write(text)\n"
+                 "    alerts.append(team.snapshot()['alert'])\n"
+                 "print(json.dumps(alerts))\n")
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e)
+            self.queue(e, "c1-001", {"site/a.html": "a\n"})
+            self.set(e, "render-exit", "3\n")
+            self.assertIn("PAGE CHECK COULD NOT RUN", self.land(e).stdout)
+            home = e.home + "/.omp/auto-team"
+            r = e.sh(sys.executable, "-B", "-c", drive, e.scripts, e.repo, home + "/app/roster", e.runs, home,
+                     RENDER.replace("@render-paths site/", "@render-paths site/shop/ packages/"), GATED)
+            first, narrowed, gone = json.loads(r.stdout)
+            self.assertTrue(first["action"].endswith("nothing that touches site/ lands"), first)
+            self.assertEqual(narrowed["name"], "page check")
+            self.assertTrue(narrowed["action"].endswith("nothing that touches site/shop/ packages/ lands"), narrowed)
+            self.assertIsNone(gone)
+
     def test_the_record_ends_with_the_render_line(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.start(e)
@@ -401,27 +430,42 @@ class RenderGate(Case):
             self.queue(e, "c1-001", {"site/a.html": "a\n"})
             self.set(e, "render-says", "page 1 of 40\n")
             before = self.tip(e)
-            # The limit itself, with its minutes turned into seconds, and what it reports: status 124.
+            # The limit itself, with its minutes turned into seconds and 2 s, not 30, between its
+            # TERM and its KILL.
             shim = os.path.join(e.tmp, "bin")
             os.makedirs(shim)
-            e.write("bin/timeout", '#!/bin/bash\na=(); for x; do [[ $x =~ ^[0-9]+m$ ]] && x="${x%m}s"; a+=("$x"); done; exec /usr/bin/timeout "${a[@]}"\n')
+            e.write("bin/timeout", '#!/bin/bash\na=(); for x; do [[ $x =~ ^[0-9]+m$ ]] && x="${x%m}s"; [[ $x == --kill-after=* ]] && x=--kill-after=2; a+=("$x"); done\n'
+                                   'exec /usr/bin/timeout "${a[@]}"\n')
             os.chmod(shim + "/timeout", 0o755)
-            # A command that ends by itself with the status the limit reports was not ended by the limit.
-            for how, env, why in (("render-sleep", {"PATH": f"{shim}:{e.env['PATH']}"}, "it ran longer than 2 minutes"),
-                                  ("render-exit", {}, "page 1 of 40 (status 124)")):
-                with self.subTest(how=how):
-                    self.set(e, how, "124\n")
-                    t0 = time.time()
-                    r = e.sh(e.scripts + "/auto-team.sh", "land", cwd=e.repo + "-keeper", check=False, **env)
-                    self.assertLess(time.time() - t0, 30)
-                    self.assertEqual(r.returncode, 1)
-                    self.assertIn(f"PAGE CHECK COULD NOT RUN: {why}. Held back: c1-001.", r.stdout)
-                    self.assertNotIn("FAILED:", r.stdout)
-                    self.assertEqual(self.tip(e), before)
-                    self.assertEqual(self.record(e)[2], why)
-                    self.assertEqual(list(self.queued(e)), ["c1-001"])
-                    self.set(e, how, None)
-                    os.remove(e.repo + "/.git/auto-team/render-failed")
+            limit, longer = {"PATH": f"{shim}:{e.env['PATH']}"}, "it ran longer than 2 minutes"
+
+            def left():
+                """What is still running of the commands' own sleeps."""
+                return [p for p in e.read(e.home, "sleepers").split() if e.read(f"/proc/{p}/cmdline").startswith("sleep\0")]
+            try:
+                # Ended by the limit: a command that just takes too long, one that takes the TERM and
+                # exits 0 (it has not passed), and one that ignores the TERM (the KILL must reach it).
+                # And a command that ends by itself with the status the limit reports: not the limit.
+                for how, env, why in (("render-sleep", limit, longer), ("render-graceful", limit, longer),
+                                      ("render-stubborn", limit, longer), ("render-exit", {}, "page 1 of 40 (status 124)")):
+                    with self.subTest(how=how):
+                        self.set(e, how, "124\n")
+                        t0 = time.time()
+                        r = e.sh(e.scripts + "/auto-team.sh", "land", cwd=e.repo + "-keeper", check=False, **env)
+                        self.assertLess(time.time() - t0, 30)
+                        self.assertEqual(r.returncode, 1)
+                        self.assertIn(f"PAGE CHECK COULD NOT RUN: {why}. Held back: c1-001.", r.stdout)
+                        self.assertNotIn("FAILED:", r.stdout)
+                        self.assertEqual(self.tip(e), before)
+                        self.assertEqual(self.record(e)[2], why)
+                        self.assertEqual(list(self.queued(e)), ["c1-001"])
+                        e.until(lambda: not left(), 5, "the command to be gone when the landing has ended")
+                        self.assertEqual([f for f in os.listdir(e.repo + "/.git/auto-team") if f.startswith("render-status")], [])
+                        self.set(e, how, None)
+                        os.remove(e.repo + "/.git/auto-team/render-failed")
+            finally:
+                for pid in left():
+                    os.kill(int(pid), signal.SIGKILL)
 
     def test_pictures_are_kept_only_for_a_finding(self):
         with Env(FAKE_OMP_IDLE="1") as e:
@@ -514,6 +558,15 @@ class RenderGate(Case):
             self.assertIn("commit your changes first", e.sh(T, "land-batch", cwd=e.repo, check=False).stderr)
             self.set(e, "render-leaves", None)
             e.sh("git", "checkout", "HEAD", "--", "site/a.html")
+            # A commit the command makes there is on the batch: it is named too, with the way out.
+            self.set(e, "render-commits")
+            r = e.sh(T, "land-batch", cwd=e.repo, check=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(self.tip(e), before)
+            self.assertNotEqual(self.git(e, "rev-parse", "team/batch"), batch)
+            self.assertIn(f"The page check made 1 commit(s) on team/batch: take that out first (git reset --hard {batch[:12]}", r.stderr)
+            self.set(e, "render-commits", None)
+            e.sh("git", "reset", "-q", "--hard", batch[:12])
             self.set(e, "render-exit", "3\n")
             self.set(e, "render-says", "no browser was found: install one\n")
             r = e.sh(T, "land-batch", cwd=e.repo, check=False)
@@ -525,9 +578,10 @@ class RenderGate(Case):
             self.set(e, "render-exit", "0\n")
             r = e.sh(T, "land-batch", cwd=e.repo)
             self.assertEqual(self.tip(e), batch)
-            self.assertEqual(len(self.calls(e)), 2 + 1)
+            self.assertEqual(len(self.calls(e)), 3 + 1)
+            self.assertNotIn("The page check", r.stdout + r.stderr)
             self.assertEqual(self.record(e), [])
-            self.assertEqual(len(self.shots(e)), 1)  # the finding's; none for the run that passed
+            self.assertEqual(len(self.shots(e)), 2)  # the two findings'; none for the runs that passed or could not run
 
     def test_land_commit_is_checked_unless_told_not_to(self):
         with Env(FAKE_OMP_IDLE="1") as e:
