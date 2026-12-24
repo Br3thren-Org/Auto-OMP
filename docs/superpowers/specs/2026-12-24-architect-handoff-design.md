@@ -75,7 +75,9 @@ flowchart TD
 3. It starts a solo run in the main checkout with `auto-omp.sh start`, on the model from a new
    `@route architect` line, else `@route planner`, else omp's default. Each session asks the
    roster's routes for it, as a team agent's does, so the tier's `@fallback` applies.
-4. It enables the team's pilot unit. From here the pilot owns the handoff, so it survives a logout
+4. It enables the team's pilot unit and restarts it, so that a pilot left running by an older
+   script does not read the architect's completed goal as a finished team (`architect --resume`
+   does the same). From here the pilot owns the handoff, so it survives a logout
    or a reboot like the rest of the team.
 
 The roster and the brief are read from the copies taken at step 1. The architect cannot change what
@@ -165,7 +167,8 @@ write), `handoff-seal` (the commit and path of the check command's file), `archi
 remove the first four and the state.
 
 If the team was recorded with the autopilot off (`AUTO_TEAM_AUTOPLAN=0`), the pilot still runs for
-the handoff and disables its own unit once the team is started or held.
+the handoff and disables its own unit once the team is started or held, also when the operator's
+own `start` made it a team.
 
 Operator commands in this phase:
 
@@ -195,6 +198,8 @@ Operator commands in this phase:
 A new mode of `team-backlog.py`, `lint`, used by `doctor` (as the "backlog format" line) and by
 `auto-plan.sh`. It reads the backlog the way the team does, with the same parser, and reports what
 the parser would silently drop or misread.
+`doctor` takes no line from the helper for no pass: if it prints neither its `backlog:` verdict nor
+a `backlog format:` line (it stopped on an error), that is a FAIL saying the check did not finish.
 
 It has two levels. What a planner or an architect writes is held to all of the rules below: that
 is `lint` itself, as `auto-plan.sh` runs it, and `doctor --handoff`. A plain `doctor`,
@@ -255,13 +260,18 @@ without trouble means the rule is wrong, not the backlog.
   behind.
 - A solo Claude run (`auto-claude.sh`) reads its backlog as text, so it carries on after exit 3
   and logs that the backlog is not in the team's format.
-- If the pilot's own `start` of the team does not complete with the team recorded (here, after a
-  held plan passes, or after a handoff whose `start` got past recording the team), the pilot writes
-  the `start` command and `start`'s last lines to `~/.omp/auto-team/<name>/start-failed`. While
-  that file is there it plans and starts nothing: on its next pass it would otherwise read the
-  completed goal of the run before as a finished team and plan over a cycle nobody worked.
-  `status` and the view show the reason and the command as the alert, and a `start` that completes
-  removes the file.
+- `start` writes the `start` command to `~/.omp/auto-team/<name>/start-failed` when it records the
+  team and removes the file once every agent is started. While that file is there the pilot plans
+  and starts nothing: until the integrator's new session exists, the newest goal in the main
+  checkout is the completed one of the run before (an architect's, the last cycle's integrator's),
+  and the pilot would read it as a finished team and plan over a cycle nobody worked. A `start`
+  that ends early, the operator's or the pilot's own (here, after a held plan passes, or after a
+  handoff), leaves the file and adds why: its own last lines when the pilot ran it, else a line
+  saying where to look. A `start` of the pilot's that is refused before it records anything gets
+  the file all the same, except during the architect's part, whose state reports it. With a
+  reason in the file `status` and the view show it and the command as the alert; with the command
+  alone a start is under way and nothing is shown. Only a `start` that gets through removes the
+  file. `resume` does not start such a team: it prints the command and leaves the file.
 
 The planner prompt is also corrected where it has gone stale: it says agents "prefer items in their
 own lanes", and lanes are now an order the tool enforces.

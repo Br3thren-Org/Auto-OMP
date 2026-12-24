@@ -852,13 +852,18 @@ status 3; with fewer than 10 open items it is no plan (status 1), whatever else 
   this one behind. Lines that are only out of the planner's format (an unknown tag, another cycle's
   id, a misplaced `needs:`) don't hold the team back: the pilot logs them and starts it.
 
-  If the pilot's own start of the team can't complete (a worktree that can't be made, the agent
-  budget taken), it plans and starts nothing more, and the problem line gives the reason and the
-  command to run once that is fixed:
+  While a `start` of the team is under way the pilot leaves the team alone, and it goes on doing so
+  when that start ends before every agent is running, whether the pilot ran it (a worktree that
+  can't be made, the agent budget taken) or you did. It plans and starts nothing more, and the
+  problem line gives the reason and the command to run once that is fixed:
 
   ```text
-    problem: autopilot: the team did not start: fatal: '/home/you/code/my-app-coder1' is a missing but already registered worktree; use 'add -f' to override, or 'prune' or 'remove' to clear — fix that (/home/you/.omp/auto-team/my-app/pilot.log has all that the start printed), then: ./auto-team.sh start /home/you/code/my-app @/home/you/code/my-app/docs/goals/cycle-2/GOAL.md
+    problem: autopilot: the team did not start: fatal: '/home/you/code/my-app-coder1' is a missing but already registered worktree; use 'add -f' to override, or 'prune' or 'remove' to clear (all that this start printed is in /home/you/.omp/auto-team/my-app/pilot.log) — fix that, then: ./auto-team.sh start /home/you/code/my-app @/home/you/code/my-app/docs/goals/cycle-2/GOAL.md
   ```
+
+  Only a `start` that gets through ends the wait. `resume` does not: such a team has no run of its
+  cycle to continue, so `resume` starts nothing and prints the same `start` command. After a start
+  of your own that ended early, the reason is where you ran it.
 - **auto-claude (opt in):** start with `AUTO_CLAUDE_AUTOPLAN=1`. When a goal is met and nothing is
   queued, it plans with `AUTO_PLAN_CLAUDE_MODEL`. It then queues a short goal pointing at the new plan,
   which keeps it under the `/goal` length limit. Cap it with `AUTO_CLAUDE_MAX_CYCLES=N`. It reads
@@ -975,7 +980,7 @@ The runners, the pilot and the planner execute these scripts continuously, and b
 it runs. Never edit one in place while it may be running: write a copy, check it with `bash -n`, and
 `mv` it over the original. A running team pilot keeps its old code until
 `systemctl --user restart auto-team-pilot@<repo>`; don't restart it while it is planning, because that
-kills the planner.
+kills the planner. `architect` and `architect --resume` restart it themselves.
 
 ## Cautions
 

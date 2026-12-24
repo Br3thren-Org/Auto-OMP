@@ -429,6 +429,18 @@ class Handoff(Case):
             self.assertIn("the work is not done", out)
             self.assertEqual(rc, 1)
 
+    def test_a_backlog_check_that_stops_half_way_is_not_a_pass(self):
+        with self.env() as e:
+            self.repo(e)
+            self.assertEqual(self.doctor(e, "--handoff")[0], 0)
+            # The helper gives its first verdict and then dies, as it would on an error inside the format check.
+            self.fake(e, "python3", 'case " $* " in *"team-backlog.py doctor "*) echo "ok backlog: docs/goals/cycle-1/BACKLOG.md on main has 3 open items"; '
+                      'echo "Traceback (most recent call last):" >&2; exit 1 ;; esac\nexec ' + sys.executable + ' "$@"')
+            for flag in ("--handoff", "--gate"):
+                rc, out = self.doctor(e, flag)
+                self.has(out, "FAIL", "backlog format: the check of docs/goals/cycle-1/BACKLOG.md did not finish")
+                self.assertEqual(rc, 1, out)
+
     def test_the_backlog_must_be_the_cycle_that_was_to_be_written(self):
         with self.env() as e:
             self.repo(e)

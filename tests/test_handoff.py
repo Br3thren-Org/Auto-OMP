@@ -70,6 +70,10 @@ class Case(unittest.TestCase):
     def state(self, e):
         return e.read(e.home, ".omp/auto-team/app/architect").strip()
 
+    def systemd(self, e):
+        """What was asked of systemd, a line each, without the -q."""
+        return e.read(e.home, ".fake-systemd/calls").replace(" -q", "").splitlines()
+
 
 class PlannedCycle(Case):
     def finished_team(self, e, backlog):
@@ -132,6 +136,14 @@ class PlannedCycle(Case):
             time.sleep(3)  # six passes of the pilot: before, the first of them planned again
             self.assertEqual(self.log(e).count("planning cycle"), 1)
             self.assertIn("CYCLE=1\n", e.read(e.home, ".omp/auto-team/app.team"))
+            # 'resume' has no run of cycle 2 to continue: it names the command and leaves the pilot waiting.
+            out = e.team("resume", e.repo).stdout
+            self.assertIn("Nothing to resume", out)
+            self.assertIn("auto-team.sh " + " ".join(start) + "'", out)
+            self.assertTrue(os.path.exists(failed))
+            self.assertNotEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)
+            time.sleep(3)
+            self.assertEqual(self.log(e).count("planning cycle"), 1)
             # With the cause gone, the command the alert names starts the team on the cycle that was planned.
             end(p); e.sh("git", "worktree", "prune")
             e.team(*start)
@@ -140,19 +152,27 @@ class PlannedCycle(Case):
             self.assertEqual(e.read(e.home, ".omp/auto-team/app/goal.md"), "The goal.\n")
             e.team("stop", e.repo)
 
-    def test_resume_takes_up_a_start_the_pilot_could_not_make(self):
+    def test_resume_does_not_start_a_team_whose_start_did_not_complete(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             e.git_repo(["c1-001 (core, S, P0): Only — it does what the only item says"])
             e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
             e.team("stop", e.repo)
             failed = e.home + "/.omp/auto-team/app/start-failed"
+            command = "auto-team.sh start " + e.repo + " @goal.md"
             with open(failed, "w") as f:
-                f.write("auto-team.sh start " + e.repo + " @goal.md\nagent budget: 50 of 50 agents already in use\nauto-team: not enough agent budget for a team of 4\n")
+                f.write(command + "\nagent budget: 50 of 50 agents already in use\nauto-team: not enough agent budget for a team of 4\n")
             self.assertIn("problem: autopilot: the team did not start: auto-team: not enough agent budget for a team of 4 — ", self.status(e))
-            e.team("resume", e.repo)
-            self.assertFalse(os.path.exists(failed))
-            self.assertNotIn("problem: autopilot", self.status(e))
-            e.team("stop", e.repo)
+            out = e.team("resume", e.repo).stdout
+            self.assertIn("Nothing to resume", out)
+            self.assertIn("'" + command + "'", out)
+            self.assertEqual(e.read(failed).splitlines()[0], command)
+            self.assertNotEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)
+            # With the command alone, a start is under way: nothing to resume either, and no problem to show.
+            with open(failed, "w") as f:
+                f.write(command + "\n")
+            self.assertNotIn("problem: ", self.status(e))
+            self.assertIn("Nothing to resume", e.team("resume", e.repo).stdout)
+            self.assertNotEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)
 
 
 class Architect(Case):
@@ -170,7 +190,8 @@ class Architect(Case):
                 self.assertIn(must, goal)
             self.assertEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)
             self.assertNotEqual(e.tmux("auto-omp-app-coder1", "has-session", "-t", "omp-app-coder1", check=False).returncode, 0)
-            self.assertIn("enable --now auto-team-pilot@app.service", e.read(e.home, ".fake-systemd/calls").replace(" -q", ""))
+            # Enabled, and started anew: a pilot left running by an older script would not know the architect's part.
+            self.assertEqual(self.systemd(e)[-2:], ["--user enable auto-team-pilot@app.service", "--user restart auto-team-pilot@app.service"])
             e.team("stop", e.repo)
 
     def test_hold_is_recorded(self):
@@ -360,6 +381,7 @@ class Handover(Case):
             e.until(lambda: self.state(e).startswith("failed: "), 60, "the handoff to give up")
             open(e.home + "/fixed", "w").close()  # whatever was wrong outside the repository is put right
             e.team("architect", e.repo, "--resume")
+            self.assertEqual(self.systemd(e)[-2:], ["--user enable auto-team-pilot@app.service", "--user restart auto-team-pilot@app.service"])
             e.until(lambda: "Team of 4 running" in self.log(e), 90, "the team to start")
             self.assertIn("repair 1 of 1", e.read(e.home, ".omp/auto-team/app/repair.md"))
             e.team("stop", e.repo)
@@ -431,6 +453,85 @@ class Handover(Case):
             self.assertFalse(os.path.exists(failed))
             self.assertEqual(e.tmux("auto-omp-app-coder1", "has-session", "-t", "omp-app-coder1", check=False).returncode, 0)
             self.assertNotIn("problem: ", self.status(e))
+            e.team("stop", e.repo)
+
+
+    # The autopilot on, a pilot that reads a team after 3 s, and a planner that would write cycle 2.
+    BY_HAND = dict(AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PILOT_POLL="0.5", AUTO_TEAM_PILOT_SETTLE="3", FAKE_OMP_PLAN=PLAN)
+
+    def waiting_for_a_start_by_hand(self, e, state, *args, roster=ROSTER):
+        """A handoff that waits in <state> under a live pilot, long after the architect was run; a 'start' that takes its time."""
+        with open(e.home + "/next-backlog", "w") as f:
+            f.write(GOOD)
+        hook = e.repo + "/.git/hooks/post-checkout"  # git runs it for each worktree 'start' makes
+        self.run_architect(e, *args, roster=roster)
+        with open(hook, "w") as f:
+            f.write('#!/bin/sh\n[ ! -e "$HOME/slow-start" ] || sleep 2\n')
+        os.chmod(hook, 0o755)
+        e.until(lambda: self.state(e).startswith(state), 60, "the handoff to be " + state)
+        with open(e.home + "/.omp/auto-team/app/started", "w") as f:
+            f.write(str(int(time.time()) - 3600))
+        return ("start", e.repo, "@" + e.repo + "/docs/goals/cycle-1/GOAL.md")
+
+    def left_to_work(self, e):
+        """The team is running and working, and the pilot has not taken it for a finished one."""
+        time.sleep(6)  # past the settle time, and several passes of the pilot more
+        self.assertNotIn("planning cycle", self.log(e))
+        self.assertFalse(os.path.isdir(e.repo + "/docs/goals/cycle-2"))
+        for a in ("", "-coder1", "-coder2", "-keeper"):
+            self.assertEqual(e.tmux("auto-omp-app" + a, "has-session", "-t", "omp-app" + a, check=False).returncode, 0, a)
+        self.assertIn("app-coder1", {c[1] for c in e.calls()})
+        self.assertFalse(os.path.exists(e.home + "/.omp/auto-team/app/start-failed"))
+        self.assertNotIn("problem: ", self.status(e))
+
+    def test_a_start_by_hand_after_a_hold_is_not_planned_over(self):
+        with Env(FAKE_OMP_ARCHITECT=WRITE, **self.BY_HAND) as e:
+            start = self.waiting_for_a_start_by_hand(e, "held", "--hold")
+            open(e.home + "/slow-start", "w").close()
+            e.team(*start)  # six seconds in which the newest goal of the main checkout is the architect's, complete
+            self.left_to_work(e)
+            e.team("stop", e.repo)
+
+    def test_a_start_by_hand_after_the_handoff_gave_up_is_not_planned_over(self):
+        with Env(FAKE_OMP_ARCHITECT=WRONG, **self.BY_HAND) as e:
+            start = self.waiting_for_a_start_by_hand(e, "failed: ", roster=ROSTER + "@handoff-repairs 0\n")
+            e.sh("bash", "-c", "git rm -rqf docs; " + WRITE)  # the operator writes the backlog the architect could not
+            open(e.home + "/slow-start", "w").close()
+            e.team(*start)
+            self.left_to_work(e)
+            e.team("stop", e.repo)
+
+    def test_a_start_by_hand_that_fails_late_holds_the_pilot(self):
+        with Env(FAKE_OMP_ARCHITECT=WRITE, **self.BY_HAND) as e:
+            start = self.waiting_for_a_start_by_hand(e, "held", "--hold")
+            e.sh("git", "worktree", "add", "-q", "--detach", e.repo + "-coder1", "main")
+            shutil.rmtree(e.repo + "-coder1")  # on git's record, gone from the disk: 'start' fails on it after recording the team
+            self.assertNotEqual(e.team(*start, check=False).returncode, 0)
+            failed = e.read(e.home, ".omp/auto-team/app/start-failed").splitlines()
+            self.assertEqual(failed[0], e.scripts + "/auto-team.sh " + " ".join(start))
+            self.assertGreater(len(failed), 1)  # and why: that is what tells it from a start under way
+            s = self.status(e)
+            self.assertIn("problem: autopilot: the team did not start: ", s)
+            self.assertIn("then: " + failed[0], s)
+            time.sleep(5)
+            self.assertNotIn("planning cycle", self.log(e))
+            self.assertFalse(os.path.isdir(e.repo + "/docs/goals/cycle-2"))
+            e.sh("git", "worktree", "prune")
+            e.team(*start)
+            self.left_to_work(e)
+            e.team("stop", e.repo)
+
+    def test_a_pilot_left_from_the_handoff_ends_for_good_when_the_autopilot_is_off(self):
+        with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_IDLE="1") as e:
+            self.bare_repo(e)
+            self.architect(e)
+            e.team("stop", e.repo)
+            e.sh("bash", "-c", WRITE)
+            e.team("start", e.repo, "@" + e.repo + "/docs/goals/cycle-1/GOAL.md")  # by hand, while the architect was still working
+            asked = len(self.systemd(e))
+            self.assertEqual(self.pilot(e).wait(30), 0)
+            # Not only ended: systemd would start a unit that is still enabled again, every few minutes.
+            self.assertIn("--user disable --now auto-team-pilot@app.service", self.systemd(e)[asked:])
             e.team("stop", e.repo)
 
 
