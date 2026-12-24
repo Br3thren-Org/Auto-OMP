@@ -215,12 +215,21 @@ without trouble means the rule is wrong, not the backlog.
 - After the planner writes a cycle, `auto-plan.sh` runs `lint` on it.
 - On a FAIL it runs the planner once more, with the same models, on a repair prompt: the FAIL
   lines, and an instruction to edit only that cycle's two files, commit and push.
-- If it still fails, `auto-plan.sh` exits 3 and prints the `GOAL.md` path as usual.
-- On exit 3 the pilot does not start the team. It writes the first FAIL lines to
+- If it still fails, `auto-plan.sh` exits 3 and prints the `GOAL.md` path as usual. A plan with
+  fewer than 10 open items is no plan at all and exits 1, as before.
+- On exit 3 the pilot checks the backlog the way a plain `doctor` does. If only the planner's
+  format is at fault (an unknown tag, another cycle's id, a misplaced `needs:`), the team can read
+  what it needs, so the pilot says so in its log and starts the team: an idle team costs more than
+  a cycle worked from loosely written lines.
+- If the team's tools would misread the backlog (a line they would not see, an id used twice,
+  needs that cannot hold), the pilot does not start the team. It writes the FAIL lines to
   `~/.omp/auto-team/<name>/plan-failed`, which `status`, `list` and the view show as the alert.
-  Every pass it runs `lint` again. When the backlog passes, because the operator fixed it, the
-  pilot removes the file and starts the team. It does not plan again by itself: a new plan would
-  take the next cycle number and leave the broken one behind.
+  Every pass it checks again. When the backlog passes, because the operator fixed it, the pilot
+  removes the file and starts the team. `doctor` shows the same lines that keep it held. It does
+  not plan again by itself: a new plan would take the next cycle number and leave the broken one
+  behind.
+- A solo Claude run (`auto-claude.sh`) reads its backlog as text, so it carries on after exit 3
+  and logs that the backlog is not in the team's format.
 
 The planner prompt is also corrected where it has gone stale: it says agents "prefer items in their
 own lanes", and lanes are now an order the tool enforces.
