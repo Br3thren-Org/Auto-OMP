@@ -115,6 +115,45 @@ class PlannedCycle(Case):
             self.assertNotIn("problem: autopilot", self.status(e))
             e.team("stop", e.repo)
 
+    def test_a_planned_cycle_the_team_did_not_start_on_is_not_planned_over(self):
+        with Env(AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_PLAN=PLAN) as e:
+            self.finished_team(e, GOOD)
+            # A worktree git still has on record though its directory is gone: the pilot's start fails on it.
+            e.omp("stop", e.repo + "-coder1")
+            shutil.rmtree(e.repo + "-coder1")
+            p = self.pilot(e)
+            failed = e.home + "/.omp/auto-team/app/start-failed"
+            e.until(lambda: os.path.exists(failed), 120, "the start to fail")
+            start = ("start", e.repo, "@" + e.repo + "/docs/goals/cycle-2/GOAL.md")
+            self.assertTrue(e.read(failed).splitlines()[0].endswith("/auto-team.sh " + " ".join(start)))
+            s = self.status(e)
+            self.assertIn("problem: autopilot: the team did not start: fatal: ", s)
+            self.assertIn("auto-team.sh " + " ".join(start), s)
+            time.sleep(3)  # six passes of the pilot: before, the first of them planned again
+            self.assertEqual(self.log(e).count("planning cycle"), 1)
+            self.assertIn("CYCLE=1\n", e.read(e.home, ".omp/auto-team/app.team"))
+            # With the cause gone, the command the alert names starts the team on the cycle that was planned.
+            end(p); e.sh("git", "worktree", "prune")
+            e.team(*start)
+            self.assertFalse(os.path.exists(failed))
+            self.assertNotIn("problem: ", self.status(e))
+            self.assertEqual(e.read(e.home, ".omp/auto-team/app/goal.md"), "The goal.\n")
+            e.team("stop", e.repo)
+
+    def test_resume_takes_up_a_start_the_pilot_could_not_make(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(["c1-001 (core, S, P0): Only — it does what the only item says"])
+            e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+            e.team("stop", e.repo)
+            failed = e.home + "/.omp/auto-team/app/start-failed"
+            with open(failed, "w") as f:
+                f.write("auto-team.sh start " + e.repo + " @goal.md\nagent budget: 50 of 50 agents already in use\nauto-team: not enough agent budget for a team of 4\n")
+            self.assertIn("problem: autopilot: the team did not start: auto-team: not enough agent budget for a team of 4 — ", self.status(e))
+            e.team("resume", e.repo)
+            self.assertFalse(os.path.exists(failed))
+            self.assertNotIn("problem: autopilot", self.status(e))
+            e.team("stop", e.repo)
+
 
 class Architect(Case):
     def test_it_starts_one_agent_on_the_brief_and_the_contract(self):
@@ -356,27 +395,40 @@ class Handover(Case):
             e.team("stop", e.repo)
 
     def test_a_start_that_fails_after_recording_the_team_leaves_a_team_and_no_handoff(self):
-        with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT=WRITE) as e:
+        # The autopilot is on and reads a team at once: after the start that failed, the architect's completed goal is all it finds.
+        with Env(AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PILOT_POLL="0.5", AUTO_TEAM_PILOT_SETTLE="0", FAKE_OMP_ARCHITECT=WRITE, FAKE_OMP_PLAN=PLAN) as e:
             self.bare_repo(e)
+            with open(e.home + "/next-backlog", "w") as f:
+                f.write(GOOD)
             # A worktree git still has on record though its directory is gone: 'start' fails on it, after the team file is written.
             e.sh("git", "worktree", "add", "-q", "--detach", e.repo + "-coder1", "main")
             shutil.rmtree(e.repo + "-coder1")
             self.architect(e)
-            self.pilot(e)
-            e.until(lambda: "the team did not fully start" in self.log(e), 60, "the failed start")
+            p = self.pilot(e)
+            failed = e.home + "/.omp/auto-team/app/start-failed"
+            e.until(lambda: os.path.exists(failed), 60, "the start to fail")
             self.assertIn("PHASE=team", e.read(e.home, ".omp/auto-team/app.team"))
             self.assertEqual(self.state(e), "")
+            start = ("start", e.repo, "@" + e.repo + "/docs/goals/cycle-1/GOAL.md")
+            self.assertTrue(e.read(failed).splitlines()[0].endswith("/auto-team.sh " + " ".join(start)))
             s = self.status(e)
             self.assertNotIn("phase: architect", s)
-            self.assertNotIn("problem: ", s)  # no handoff that gave up, and nothing a later start would leave standing
-            start = ("start", e.repo, "@" + e.repo + "/docs/goals/cycle-1/GOAL.md")
+            self.assertNotIn("handoff gave up", s)
+            self.assertIn("problem: autopilot: the team did not start: fatal: ", s)
+            self.assertIn("auto-team.sh " + " ".join(start), s)
             self.assertIn(" ".join(start) + "'", self.log(e).splitlines()[-1])
-            self.assertRegex(s, r"(?m)^  pilot: .*the team did not fully start: .* start " + e.repo + " @")  # status shows that line
             r = e.team("architect", e.repo, "--resume", check=False)  # nothing sends the operator here any more
             self.assertIn("no architect is recorded", r.stderr)
-            # With the cause gone, the command the log names starts the team.
+            time.sleep(3)  # six passes of the pilot: before, the first of them planned cycle 2 over the one nobody worked
+            self.assertNotIn("planning cycle", self.log(e))
+            self.assertFalse(os.path.isdir(e.repo + "/docs/goals/cycle-2"))
+            # A start that fails the same way leaves the pilot waiting; with the cause gone, the command starts the team.
+            end(p)
+            self.assertNotEqual(e.team(*start, check=False).returncode, 0)
+            self.assertTrue(os.path.exists(failed))
             e.sh("git", "worktree", "prune")
             e.team(*start)
+            self.assertFalse(os.path.exists(failed))
             self.assertEqual(e.tmux("auto-omp-app-coder1", "has-session", "-t", "omp-app-coder1", check=False).returncode, 0)
             self.assertNotIn("problem: ", self.status(e))
             e.team("stop", e.repo)

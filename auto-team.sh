@@ -92,6 +92,8 @@
 # would not see, an id used twice, needs that cannot hold) does not start the team: 'status' shows
 # the first problem, 'doctor <repo>' the lines to fix, and the team starts once the backlog on main
 # passes. Lines that are only out of the planner's format do not hold the team back.
+# If the pilot's own start of the team does not complete, it plans and starts nothing more:
+# 'status' shows why and the 'start' command to run once that is fixed ('resume' ends the wait too).
 #
 # Architect: for a repo with no backlog yet. 'architect' starts one agent in the main checkout on
 # your brief, followed by what its work is checked for: the next free cycle's GOAL.md and BACKLOG.md
@@ -1444,6 +1446,8 @@ case "$cmd" in
       start_worker "$(agent_dir "$repo" "${IDS[i]}")" "$TEAM_HOME/$name/${IDS[i]}.md"
     done
     date +%s >"$TEAM_HOME/$name/started"
+    # Only a start that got this far ends the pilot's wait for one (it may be the same start, failing again).
+    rm -f "$TEAM_HOME/$name/start-failed"
     if [[ $AUTOPLAN == 1 ]]; then
       install_pilot_unit
       systemctl --user enable -q --now "$(pilot_unit "$name")"
@@ -1504,7 +1508,7 @@ case "$cmd" in
     mv "$new" "$st/roster"; mv "$newbrief" "$st/brief.md"
     ROSTER="$st/roster"; REPO="$repo"; PHASE=architect; HOLD="$hold"
     save_team; load_team "$repo"
-    rm -f "$st"/{architect,handoff-since,handoff-repairs,handoff-seal,handoff-cycle,repair.md,plan-failed,plan-failed.new}
+    rm -f "$st"/{architect,handoff-since,handoff-repairs,handoff-seal,handoff-cycle,repair.md,plan-failed,plan-failed.new,start-failed}
     # The project's own check stays the operator's: doctor --handoff fails a change to its file since this commit.
     read -r first _ <<<"${RVAL[handoff-check]:-}"; first="${first#./}"
     if [[ -n $first && $(git -C "$repo" cat-file -t "main:$first" 2>/dev/null) == blob ]]; then
@@ -1569,6 +1573,23 @@ case "$cmd" in
       for f in "$t"/inbox-*.md; do [[ -s $f ]] && return 0; done
       return 1
     }
+    # The pilot's own start of the team; what it prints goes to the log, and its last line to START_ERR
+    # when it fails. A start that fails with the team recorded would be read on the next pass by what
+    # the run before it left (a completed goal: "the team has finished") and be planned over, so
+    # start-failed makes the pilot wait for the operator: the command to run, then start's last lines.
+    start_team() {  # <goal file>
+      local out sf="$TEAM_HOME/$name/start-failed"
+      if out="$(AUTO_TEAM_PREFLIGHT=0 "$SELF" start "$REPO" "@$1" "@$ROSTER" 2>&1)"; then printf '%s\n' "$out" >>"$log"; return 0; fi
+      printf '%s\n' "$out" >>"$log"; START_ERR="$(tail -n 1 <<<"$out")"
+      # Not while the architect's part is still recorded (the start was refused before it wrote anything): architect_step reports that.
+      if ! grep -q '^PHASE=architect' "$TEAM_HOME/$name.team"; then
+        { echo "$SELF start $REPO @$1"; tail -n 5 <<<"$out"; } >"$sf.new" && mv "$sf.new" "$sf"
+        # 'status' and the view show this from start-failed. The line does not say "failed": they take a log
+        # that ends on that word for a problem, and it would still end on it after the operator's start.
+        note "the team did not start (above); nothing more is planned or started until that is fixed and you run '$SELF start $REPO @$1'"
+      fi
+      return 1
+    }
     # The architect's part: once its goal is complete, run the handoff's checks and act on what they
     # say. Each outcome is logged with what the operator runs next, and 'status' shows it.
     architect_step() {
@@ -1594,19 +1615,13 @@ case "$cmd" in
         if [[ ${HOLD:-0} == 1 ]]; then
           echo held >"$st/architect"
           note "the checks pass (above); the team waits for you, as --hold asked: '$SELF start $REPO @$goal' starts it"
-        elif out="$(AUTO_TEAM_PREFLIGHT=0 "$SELF" start "$REPO" "@$goal" "@$ROSTER" 2>&1)"; then
-          printf '%s\n' "$out" >>"$log"
+        elif start_team "$goal"; then
           note "the checks pass; started the team on $goal"
-        else
-          printf '%s\n' "$out" >>"$log"
-          if grep -q '^PHASE=team' "$TEAM_HOME/$name.team"; then
-            # 'start' had recorded the team and ended the architect's part before it failed: from here
-            # on this is a team that did not fully start, and no handoff state may come back.
-            note "the checks pass, but the team did not fully start: $(tail -n 1 <<<"$out") (all of it is above). The team is recorded, so fix that and run '$SELF start $REPO @$goal': it starts the agents that are not running"
-          else
-            echo "failed: could not start the team: $(tail -n 1 <<<"$out")" >"$st/architect"
-            note "the checks pass but the team did not start (above); nothing is running. Fix that, then '$SELF architect $REPO --resume' has it started again (or start it yourself: '$SELF start $REPO @$goal')"
-          fi
+        elif grep -q '^PHASE=architect' "$TEAM_HOME/$name.team"; then
+          # Refused before it recorded anything. (Had 'start' recorded the team and ended the architect's
+          # part before it failed, this is a team that did not start, which start_team has reported.)
+          echo "failed: could not start the team: $START_ERR" >"$st/architect"
+          note "the checks pass but the team did not start (above); nothing is running. Fix that, then '$SELF architect $REPO --resume' has it started again (or start it yourself: '$SELF start $REPO @$goal')"
         fi
         return 0
       fi
@@ -1652,6 +1667,8 @@ case "$cmd" in
         continue
       fi
       install_batch_guard "$REPO"
+      # A start of the pilot's own that did not complete: wait for the operator's start, or resume.
+      [[ ! -e $TEAM_HOME/$name/start-failed ]] || continue
       # A plan the team's tools would misread: wait until a plain doctor passes the backlog on main,
       # then start on it. Planning again would take the next cycle number and leave this one behind.
       pf="$TEAM_HOME/$name/plan-failed"
@@ -1661,7 +1678,7 @@ case "$cmd" in
           rm -f "$pf"
           sed -i "s/^CYCLE=.*/CYCLE=$((CYCLE + 1))/" "$TEAM_HOME/$name.team"
           note "the backlog beside $goal passes now; starting the team"
-          AUTO_TEAM_PREFLIGHT=0 "$SELF" start "$REPO" "@$goal" "@$ROSTER" >>"$log" 2>&1 || note "team restart failed"
+          start_team "$goal" || true
         else
           { echo "$goal"; grep '^FAIL' <<<"$out" || true; } >"$pf.new"; mv "$pf.new" "$pf"
         fi
@@ -1778,7 +1795,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       sed -i "s/^CYCLE=.*/CYCLE=$((CYCLE + 1))/" "$TEAM_HOME/$name.team"
       note "planned cycle $((CYCLE + 1)): $goal; restarting the team"
       # Without the checks: a remote that is down for a minute must not end an unattended run.
-      AUTO_TEAM_PREFLIGHT=0 "$SELF" start "$REPO" "@$goal" "@$ROSTER" >>"$log" 2>&1 || note "team restart failed"
+      start_team "$goal" || true
     done
     ;;
   doctor)
@@ -1816,7 +1833,8 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
         "$AUTO_OMP" resume "$REPO" || true
       fi
     else
-      [[ $cmd == resume ]] && { install_heavy_slice; install_batch_guard "$REPO"; }
+      # A resume takes up a start the pilot could not complete, as a start does.
+      [[ $cmd == resume ]] && { rm -f "$TEAM_HOME/$name/start-failed"; install_heavy_slice; install_batch_guard "$REPO"; }
       if [[ $cmd == stop ]]; then
         systemctl --user disable -q --now "$(pilot_unit "$name")" 2>/dev/null || true
       elif [[ ${AUTOPLAN:-1} == 1 ]]; then

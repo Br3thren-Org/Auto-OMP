@@ -397,6 +397,14 @@ class Team:
             alert = {"agent": "autopilot", "name": "autopilot", "at": None,
                      "text": omp.clean(f"the plan for cycle {n.group(1) if n else '?'} is not in the team's format: {why}"),
                      "action": f"fix {os.path.dirname(plan[0])}/BACKLOG.md on main; the team starts when it passes (auto-team.sh doctor shows every problem)"}
+        # A start of the pilot's own that did not complete: it waits for the operator's (auto-team.sh
+        # wrote the command, then start's last lines; the reason is from the last that names an error on).
+        failed = route.read(self.home, self.name, "start-failed").splitlines()
+        if failed:
+            said = failed[1:] or ["see the log"]
+            at = max((i for i, l in enumerate(said) if re.match(r"\s*(auto-\w+|fatal|error):", l)), default=len(said) - 1)
+            alert = {"agent": "autopilot", "name": "autopilot", "at": None, "text": omp.clean("the team did not start: " + " ".join(said[at:]), 300),
+                     "action": f"fix that ({self.home}/{self.name}/pilot.log has all that the start printed), then: {omp.clean(failed[0], 500)}"}
         if arch == "held":
             n = route.read(self.home, self.name, "handoff-cycle").strip() or cycle or "N"
             alert = {"agent": "architect", "name": "architect", "at": None, "text": "the architect's work passes the checks and waits for you",
