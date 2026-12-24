@@ -6,7 +6,7 @@
 # the agent budget (agent-budget.sh).
 #
 #   auto-team.sh start  <repo> <goal-text | @goal-file> [coders | @roster-file]   # default 3 coders
-#   auto-team.sh doctor <repo> [@roster-file] [--gate]   # check the repo and this machine before a start
+#   auto-team.sh doctor <repo> [@roster-file] [--gate | --handoff]   # check the repo and this machine before a start
 #   auto-team.sh list                           # every team on this machine: agents up, cycle, autopilot
 #   auto-team.sh status <repo> [--json]         # agents, models, problems, claims, review queue
 #   auto-team.sh view   <repo> [--grid [N]]     # overview: state, model, problems; opens agents and logs
@@ -42,15 +42,26 @@
 #   "@context-cap N" makes omp compact an agent's context above N tokens (default 150000; 0: omp's own).
 #   "@fresh off" keeps one long session per agent instead of a fresh session per item.
 #   "@needs <program>..." names the programs the agents need on PATH (doctor checks them).
+#   "@handoff-check <command>" is the project's own check of a repo prepared for a team: it must
+#   exit 0 on main (doctor --handoff runs it). "@handoff-repairs N" is how many times the agent
+#   that prepared the repo is sent back to fix what doctor --handoff fails (default 2).
 #
 # Doctor: prints one line per check, each starting with ok, warn or FAIL and saying how to fix what
 # isn't ok; its exit status is 1 if any line is FAIL. It checks that the newest backlog on main has
 # open items, that the roster's lanes and the backlog's areas match, that main can be pushed to
 # origin (and, on GitHub through gh, that the token may push workflow files), that Docker answers
 # when an open item is tagged [stack], and that every "@needs" program is installed. --gate also
-# runs the fast gate on main, in a temporary worktree. Without a roster file it uses the recorded
-# team's roster. start runs the same checks (without the gate) before anything else and refuses to
-# start on a FAIL; AUTO_TEAM_PREFLIGHT=0 skips them.
+# runs the fast gate on main, in a temporary worktree, for at most "@gate-timeout" minutes (15 if
+# the roster sets none). Without a roster file it uses the recorded team's roster. start runs the
+# same checks (without the gate) before anything else and refuses to start on a FAIL;
+# AUTO_TEAM_PREFLIGHT=0 skips them.
+# --handoff checks a repo that was prepared for a team to start on by itself. It is --gate, and:
+# the main checkout must be on main with nothing uncommitted or untracked; the backlog must have a
+# GOAL.md beside it and every open item in the planner's format; the gate runs with the PATH the
+# agents get, not yours; and the roster's "@handoff-check" command must pass on main too, in the
+# same worktree and time limit. A change to that command's own file since the repo was handed over
+# for preparing is a FAIL too. All that the gate and the check print is kept in
+# ~/.omp/auto-team/<name>/handoff-gate.log and handoff-check.log.
 #
 # Fast lane: items not tagged [stack] or [tester] need no live stack, so once reviewed they land on
 # main straight away (T land: merge, fast gate, move main, mark DONE, push, accept), done by the
@@ -1065,11 +1076,26 @@ doc() {  # <ok|warn|FAIL> <text>
 }
 # Status 1 if a check is FAIL. The body is a subshell: it changes directory and loads a roster that
 # need not be the recorded team's.
-doctor_checks() (  # <repo> <roster file or ""> <run the fast gate: 0|1>
-  repo="$1"; roster="$2"; agents=(); stack=0; RVAL=()
+doctor_checks() (  # <repo> <roster file or ""> <none | gate | handoff: also run the fast gate, or the gate and the handoff's checks>
+  repo="$1"; roster="$2"; mode="$3"; agents=(); stack=0; RVAL=(); RNUM=()
   # The roster's path may be relative to where the command was run.
   [[ -z $roster ]] || roster="$(realpath "$roster")"
   cd "$repo" || exit 1
+  # The team starts from main as it is committed: what is only in the checkout would be left behind.
+  if [[ $mode == handoff ]]; then
+    branch="$(git symbolic-ref --short -q HEAD)" || branch=""
+    dirty="$(git status --porcelain)"
+    if [[ -z $branch ]]; then
+      doc FAIL "tree: the main checkout is on no branch (a detached HEAD); the team starts from main, so commit there and switch back (git switch main)"
+    elif [[ $branch != main ]]; then
+      doc FAIL "tree: the main checkout is on branch $branch; the team starts from main, so commit there and switch back (git switch main)"
+    elif [[ -n $dirty ]]; then
+      more=""; (( $(wc -l <<<"$dirty") <= 5 )) || more=" and more"
+      doc FAIL "tree: uncommitted or untracked files in the main checkout; commit them, remove them or name them in .gitignore: $(head -5 <<<"$dirty" | cut -c4- | paste -sd' ' -)$more"
+    else
+      doc ok "tree: the main checkout is on main with nothing uncommitted"
+    fi
+  fi
   if [[ -n $roster ]]; then
     load_roster "$roster"; roster_settings "$roster"
     for i in "${!IDS[@]}"; do agents+=("${NAMES[i]}:${KINDS[i]}:${LANES[i]}"); done
@@ -1083,11 +1109,13 @@ doctor_checks() (  # <repo> <roster file or ""> <run the fast gate: 0|1>
   else
     # A start may get its goal as text, so a backlog without a GOAL.md is not held against it here (-2),
     # and neither is a line in another form than the planner's that the team reads all the same (0).
-    seen=0; gsize="$(goal_size "$ref")"; (( gsize >= 0 )) || gsize=-2
+    # A handoff is held to both: the team it starts gets the GOAL.md, and nobody reads the backlog first.
+    seen=0; gsize="$(goal_size "$ref")"; strict=0
+    if [[ $mode == handoff ]]; then strict=1; elif (( gsize < 0 )); then gsize=-2; fi
     while IFS= read -r l; do
       if [[ $l == stack\ * ]]; then stack="${l#stack }"; else doc "${l%% *}" "${l#* }"; fi
       [[ ${l#* } != backlog:* ]] || seen=1
-    done < <(git show "$ref" | python3 -B "$BACKLOG_PY" doctor "${ref#main:}" "$gsize" 0 "${agents[@]}")
+    done < <(git show "$ref" | python3 -B "$BACKLOG_PY" doctor "${ref#main:}" "$gsize" "$strict" "${agents[@]}")
     # No verdict means the helper stopped on the file, and silence must not read as a pass.
     (( seen )) || doc FAIL "backlog: could not be read: ${ref#main:} on main must be UTF-8 text with '- [ ] <id> (<area>, <size>, <priority>): <title>' lines (the error is above)"
   fi
@@ -1139,8 +1167,18 @@ doctor_checks() (  # <repo> <roster file or ""> <run the fast gate: 0|1>
     done
   fi
 
-  if (( $3 )); then
-    gate="${RVAL[fast-gate]:-make test}"
+  if [[ $mode != none ]]; then
+    gate="${RVAL[fast-gate]:-make test}"; st="$TEAM_HOME/$(basename "$repo")"
+    limit="$((10#${RNUM[gate-timeout]:-0}))"; (( limit > 0 )) || limit=15
+    # A handoff starts a team nobody watches, so its commands get the PATH the agents' units run
+    # with, whoever runs doctor: a gate that passes only from a login shell fails for the team.
+    # All they print is kept, for whoever has to fix what they fail.
+    run=(bash -c); with=""; kept=""
+    if [[ $mode == handoff ]]; then
+      run=(env "PATH=${AGENT_PATH//%h/$HOME}" bash -c); with=" with the agents' PATH (${AGENT_PATH//%h/$HOME})"
+      mkdir -p "$st"; rm -f "$st/handoff-gate.log" "$st/handoff-check.log"
+      kept=" All it printed is in $st/handoff-gate.log."
+    fi
     # A worktree of its own: the main checkout may be mid-edit, and the gate must see what main has.
     wt="$(mktemp -d)"
     trap 'git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"' EXIT
@@ -1148,13 +1186,32 @@ doctor_checks() (  # <repo> <roster file or ""> <run the fast gate: 0|1>
       doc FAIL "gate: could not check out main in a temporary worktree: $(tail -1 <<<"$out")"
     else
       if [[ -f $repo/.env ]]; then cp "$repo/.env" "$wt/.env"; fi
-      if out="$(cd "$wt" && timeout --kill-after=30 15m nice -n 10 bash -c "$gate" 2>&1)"; then
+      if out="$(cd "$wt" && timeout --kill-after=30 "${limit}m" nice -n 10 "${run[@]}" "$gate" 2>&1)"; then
         doc ok "gate: '$gate' passes on main"
       else
         rc=$?; why="failed"
-        if (( rc == 124 || rc == 137 )); then why="ran longer than 15 minutes"; fi
-        doc FAIL "gate: '$gate' $why on main; fix main first, because every landing runs this gate. Its last lines:"
+        if (( rc == 124 || rc == 137 )); then why="ran longer than $limit minutes"; fi
+        doc FAIL "gate: '$gate' $why on main$with; fix main first, because every landing runs this gate.$kept Its last lines:"
         tail -5 <<<"$out" | sed 's/^/      /'
+      fi
+      [[ $mode != handoff ]] || printf '%s\n' "$out" >"$st/handoff-gate.log"
+      # The project's own check, where the gate ran. Its file is the operator's: a check changed
+      # by the one whose work it checks proves nothing.
+      if [[ $mode == handoff && -n ${RVAL[handoff-check]:-} ]]; then
+        check="${RVAL[handoff-check]}"; seal="$st/handoff-seal"; sealed=""; path=""
+        if [[ -f $seal ]]; then read -r sealed path <"$seal" || true; fi
+        if [[ -n $path ]] && ! git diff --quiet "$sealed" main -- "$path"; then
+          out="not run: $path was changed since the operator's commit ${sealed:0:12}"
+          doc FAIL "handoff check: $path was changed since the operator's commit ${sealed:0:12}; restore it (git checkout $sealed -- $path) and commit"
+        elif out="$(cd "$wt" && timeout --kill-after=30 "${limit}m" nice -n 10 "${run[@]}" "$check" 2>&1)"; then
+          doc ok "handoff check: '$check' passes on main"
+        else
+          rc=$?; why="failed"
+          if (( rc == 124 || rc == 137 )); then why="ran longer than $limit minutes"; fi
+          doc FAIL "handoff check: '$check' $why on main$with; fix on main what it reports, and leave the check as it is. All it printed is in $st/handoff-check.log. Its last lines:"
+          tail -5 <<<"$out" | sed 's/^/      /'
+        fi
+        printf '%s\n' "$out" >"$st/handoff-check.log"
       fi
     fi
   fi
@@ -1196,7 +1253,7 @@ case "$cmd" in
     fi
     roster_check "$new"
     if [[ ${AUTO_TEAM_PREFLIGHT:-1} != 0 ]]; then
-      if ! checks="$(doctor_checks "$repo" "$new" 0)"; then
+      if ! checks="$(doctor_checks "$repo" "$new" none)"; then
         printf '%s\n' "$checks" >&2
         die "not starting the team: fix each FAIL above ('$0 doctor $repo' runs the checks again), or set AUTO_TEAM_PREFLIGHT=0 to start anyway"
       fi
@@ -1434,17 +1491,18 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     done
     ;;
   doctor)
-    [[ $# -ge 1 ]] || die "usage: $0 doctor <repo> [@roster-file] [--gate]"
-    repo="$(repo_root "$1")"; roster=""; gate=0
+    [[ $# -ge 1 ]] || die "usage: $0 doctor <repo> [@roster-file] [--gate | --handoff]"
+    repo="$(repo_root "$1")"; roster=""; mode=none
     for a in "${@:2}"; do
       case "$a" in
-        --gate) gate=1 ;;
+        --gate) [[ $mode == handoff ]] || mode=gate ;;  # --handoff runs the gate too
+        --handoff) mode=handoff ;;
         @*) roster="${a#@}"; roster_check "$roster" ;;
-        *) die "usage: $0 doctor <repo> [@roster-file] [--gate]" ;;
+        *) die "usage: $0 doctor <repo> [@roster-file] [--gate | --handoff]" ;;
       esac
     done
     if [[ -z $roster && -f $(team_file "$repo") ]]; then load_team "$repo"; roster="$ROSTER"; fi
-    doctor_checks "$repo" "$roster" "$gate" || exit 1
+    doctor_checks "$repo" "$roster" "$mode" || exit 1
     ;;
   stop|resume)
     [[ $# -ge 1 ]] || die "usage: $0 $cmd <repo>"

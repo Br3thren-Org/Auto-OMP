@@ -309,12 +309,125 @@ class Checks(Case):
             self.assertEqual(rc, 0, out)
             self.assertEqual(len(e.sh("git", "worktree", "list").stdout.splitlines()), 1)
 
+    def test_the_gates_time_limit_is_the_rosters(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            self.fake(e, "timeout", f'echo "$*" >>"$HOME/limits"\nexec {shutil.which("timeout")} "$@"')
+            self.has(self.doctor(e, "--gate")[1], "ok", "gate: ")
+            self.has(self.doctor(e, "--gate", roster=ROSTER + "@gate-timeout 7\n")[1], "ok", "gate: ")
+            limits = [l.split()[1] for l in e.read(e.home, "limits").splitlines() if "bash -c" in l]
+            self.assertEqual(limits, ["15m", "7m"])
+
     def test_a_bad_roster_is_refused(self):
         with self.env() as e:
             e.git_repo(ITEMS)
             r = e.team("doctor", e.repo, "@" + e.write("roster", "lead | integrator | * | L\n"), check=False)
             self.assertEqual(r.returncode, 1)
             self.assertIn("roster:", r.stderr)
+
+
+class Handoff(Case):
+    def repo(self, e, goal="The goal.\n", **files):
+        """A repository as an architect leaves it: the checkout on main, a goal beside the backlog."""
+        e.git_repo(ITEMS)
+        e.sh("git", "switch", "-q", "main")
+        if goal:
+            files = {"docs/goals/cycle-1/GOAL.md": goal, **files}
+        for path, text in files.items():
+            self.put_on_main(e, path, text)
+
+    def put_on_main(self, e, path, text):
+        p = os.path.join(e.repo, path)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+        e.sh("git", "add", path)
+        e.sh("git", "commit", "-qm", "edit " + path)
+
+    def test_the_checkout_must_be_on_main_and_clean(self):
+        with self.env() as e:
+            self.repo(e)
+            rc, out = self.doctor(e, "--handoff")
+            self.has(out, "ok", "tree: ")
+            self.assertEqual(rc, 0, out)
+            with open(e.repo + "/notes.txt", "w") as f:
+                f.write("x\n")
+            rc, out = self.doctor(e, "--handoff")
+            self.has(out, "FAIL", "tree: .*notes.txt")
+            os.remove(e.repo + "/notes.txt")
+            e.sh("git", "switch", "-q", "-c", "work")
+            self.has(self.doctor(e, "--handoff")[1], "FAIL", "tree: the main checkout is on branch work")
+            self.hasnt(self.doctor(e, "--gate")[1], "tree:")  # only with --handoff
+
+    def test_a_backlog_without_a_goal_beside_it_fails_only_here(self):
+        with self.env() as e:
+            self.repo(e, goal=None)
+            for flag in ((), ("--gate",)):  # a start may get its goal as text
+                rc, out = self.doctor(e, *flag)
+                self.assertEqual((rc, out.count("FAIL")), (0, 0), out)
+            rc, out = self.doctor(e, "--handoff")
+            self.has(out, "FAIL", r"backlog format: there is no GOAL\.md beside docs/goals/cycle-1/BACKLOG\.md")
+            self.assertEqual(rc, 1)
+
+    def test_an_item_out_of_the_planners_format_fails_only_here(self):
+        with self.env() as e:
+            self.repo(e)
+            self.put_on_main(e, "docs/goals/cycle-1/BACKLOG.md",
+                             "".join(f"- [ ] {i}\n" for i in ITEMS) + "- [ ] c1-004 (core): No size and no criterion\n")
+            for flag in ((), ("--gate",)):  # the team reads the line all the same
+                rc, out = self.doctor(e, *flag)
+                self.has(out, "warn", "backlog format: 1 open item is not in the planner's format")
+                self.assertEqual((rc, out.count("FAIL")), (0, 0), out)
+            rc, out = self.doctor(e, "--handoff")
+            self.has(out, "FAIL", "backlog format: line 4: c1-004 is not in the form")
+            self.assertEqual(rc, 1)
+
+    def test_the_gate_runs_with_the_agents_path(self):
+        with self.env() as e:
+            self.repo(e)
+            self.fake(e, "only-in-my-shell", "exit 0")
+            roster = ROSTER.replace("@fast-gate true", "@fast-gate only-in-my-shell")
+            self.has(self.doctor(e, "--gate", roster=roster)[1], "ok", "gate: ")
+            rc, out = self.doctor(e, "--handoff", roster=roster)
+            self.has(out, "FAIL", "gate: ")
+            self.assertIn("only-in-my-shell", e.read(e.home, ".omp/auto-team/app/handoff-gate.log"))
+
+    def test_the_projects_own_check(self):
+        with self.env() as e:
+            self.repo(e, **{"check.sh": "#!/bin/bash\ntest -f spec.md || { echo 'spec.md is missing'; exit 1; }\n"})
+            roster = ROSTER + "@handoff-check bash check.sh\n"
+            self.hasnt(self.doctor(e, "--gate", roster=roster)[1], "handoff check:")
+            rc, out = self.doctor(e, "--handoff", roster=roster)
+            self.has(out, "FAIL", "handoff check: ")
+            self.assertIn("spec.md is missing", out)
+            self.assertIn("spec.md is missing", e.read(e.home, ".omp/auto-team/app/handoff-check.log"))
+            self.put_on_main(e, "spec.md", "x\n")
+            rc, out = self.doctor(e, "--handoff", roster=roster)
+            self.has(out, "ok", "handoff check: ")
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn("spec.md is missing", e.read(e.home, ".omp/auto-team/app/handoff-check.log"))
+
+    def test_the_check_must_be_the_one_the_operator_wrote(self):
+        with self.env() as e:
+            self.repo(e, **{"check.sh": "#!/bin/bash\necho 'the work is not done'; exit 1\n"})
+            roster = ROSTER + "@handoff-check ./check.sh\n"
+            e.sh("chmod", "+x", "check.sh")
+            e.sh("git", "commit", "-qam", "the check can be run")
+            sealed = e.sh("git", "rev-parse", "main").stdout.strip()
+            os.makedirs(e.home + "/.omp/auto-team/app")
+            with open(e.home + "/.omp/auto-team/app/handoff-seal", "w") as f:
+                f.write(sealed + " check.sh\n")
+            self.put_on_main(e, "check.sh", "#!/bin/bash\nexit 0\n")  # the architect made it pass
+            rc, out = self.doctor(e, "--handoff", roster=roster)
+            self.has(out, "FAIL", "handoff check: check.sh was changed")
+            self.assertEqual((rc, out.count("FAIL")), (1, 1), out)
+            # Restored as the line says, it is run again.
+            e.sh("git", "checkout", sealed, "--", "check.sh")
+            e.sh("git", "commit", "-qm", "restore check.sh")
+            rc, out = self.doctor(e, "--handoff", roster=roster)
+            self.has(out, "FAIL", "handoff check: './check.sh' failed on main")
+            self.assertIn("the work is not done", out)
+            self.assertEqual(rc, 1)
 
 
 class Start(Case):
