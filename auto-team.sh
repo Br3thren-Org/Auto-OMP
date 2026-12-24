@@ -7,6 +7,9 @@
 #
 #   auto-team.sh start  <repo> <goal-text | @goal-file> [coders | @roster-file]   # default 3 coders
 #   auto-team.sh doctor <repo> [@roster-file] [--gate | --handoff]   # check the repo and this machine before a start
+#   auto-team.sh architect <repo> <brief | @brief-file> [coders | @roster-file] [--hold]
+#                                               # one agent prepares the repo, then the team starts
+#   auto-team.sh architect <repo> --resume      # after the architect gave up: send it back once more
 #   auto-team.sh list                           # every team on this machine: agents up, cycle, autopilot
 #   auto-team.sh status <repo> [--json]         # agents, models, problems, claims, review queue
 #   auto-team.sh view   <repo> [--grid [N]]     # overview: state, model, problems; opens agents and logs
@@ -90,6 +93,19 @@
 # the first problem, 'doctor <repo>' the lines to fix, and the team starts once the backlog on main
 # passes. Lines that are only out of the planner's format do not hold the team back.
 #
+# Architect: for a repo with no backlog yet. 'architect' starts one agent in the main checkout on
+# your brief, followed by what its work is checked for: the next free cycle's GOAL.md and BACKLOG.md
+# on main, in the planner's format and the roster's lanes, with enough items to start on, the fast
+# gate passing and a clean tree. No other agent runs meanwhile. It refuses while a team or a solo
+# run is live on the repo, and when the roster's team would not fit the agent budget. When the
+# architect's goal is complete the pilot runs 'doctor <repo> --handoff'. If nothing fails it starts
+# the team on the new cycle; with --hold it waits for your 'start'. On a FAIL it sends the architect
+# back with the output, "@handoff-repairs" times at most. After that nothing starts, 'status' shows
+# the check that failed, and 'architect <repo> --resume' sends it back once more. The roster and
+# the brief are copied when you run the command, and the file of "@handoff-check" is taken as it is
+# on main then. The architect runs on the model of "@route architect", else of "@route planner".
+# 'stop', 'resume' and 'attach' work as for a team; 'start' ends the architect's part by hand.
+#
 # Commands the agents use (run inside the repo or a worktree):
 #   todo                          list the items you can claim now, in the order of your lanes
 #   claim <item> | release <item> | claims | mine
@@ -117,6 +133,7 @@ STATE_PY="$HERE/team-state.py"
 UI_PY="$HERE/team-ui.py"
 GRID_PY="$HERE/team-grid.py"
 GRID_MAX=32  # tiles on one page of the view's grid
+GOAL_MAX=3500  # characters of a GOAL.md that team-backlog.py lets pass without a warning: every request carries it
 RUNS_DIR="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}"
 # shellcheck source=agent-budget.sh
 source "$HERE/agent-budget.sh"
@@ -257,7 +274,7 @@ load_roster() {
 load_team() {
   local tf; tf="$(team_file "$1")"
   [[ -f $tf ]] || die "no team recorded for $1"
-  ROSTER=""; CODERS=""; AUTOPLAN=""; MAX_CYCLES=""; CYCLE=""
+  ROSTER=""; CODERS=""; AUTOPLAN=""; MAX_CYCLES=""; CYCLE=""; PHASE=""; HOLD=""
   # shellcheck disable=SC1090
   source "$tf"
   if [[ -z $ROSTER || ! -f $ROSTER ]]; then
@@ -277,9 +294,11 @@ load_team() {
   local k; for k in "${!KINDS[@]}"; do [[ ${KINDS[k]} == gatekeeper && -z $GATEKEEPER ]] && GATEKEEPER="${NAMES[k]}"; done
   return 0
 }
+# PHASE is architect while one agent prepares the repo for the team (a file without it is a team's),
+# and HOLD is 1 if the team then waits for the operator's start.
 save_team() {
-  printf 'REPO=%q\nROSTER=%q\nAUTOPLAN=%q\nMAX_CYCLES=%q\nCYCLE=%q\n' \
-    "$REPO" "$ROSTER" "${AUTOPLAN:-1}" "${MAX_CYCLES:-0}" "${CYCLE:-0}" >"$(team_file "$REPO")"
+  printf 'REPO=%q\nROSTER=%q\nAUTOPLAN=%q\nMAX_CYCLES=%q\nCYCLE=%q\nPHASE=%q\nHOLD=%q\n' \
+    "$REPO" "$ROSTER" "${AUTOPLAN:-1}" "${MAX_CYCLES:-0}" "${CYCLE:-0}" "${PHASE:-team}" "${HOLD:-0}" >"$(team_file "$REPO")"
 }
 
 # ---- agent-side context ----
@@ -1066,6 +1085,80 @@ drop_land_checkout() {
 
 view_name() { echo "auto-team-view-$(safe "$(basename "$1")")"; }
 
+# ---- architect ----
+# One agent prepares the repo before the team starts: a solo run in the main checkout (needs load_team).
+next_cycle() { local k; k="$(cycle_no)"; echo $(( 10#${k:-0} + 1 )); }  # the first cycle main has no directory for
+lanes_of_team() {  # the lanes the roster names, each once, in the roster's order
+  local l seen=, out=""
+  while IFS= read -r l; do
+    [[ -z $l || $l == '*' || $seen == *",$l,"* ]] && continue
+    seen+="$l,"; out+="${out:+, }$l"
+  done < <(printf '%s\n' "${LANES[@]}" | tr ',' '\n')
+  echo "$out"
+}
+# The architect's goal: the operator's brief, then what the handoff will check. Every request of the
+# architect carries this text and it is told nothing else, so each point is one that doctor --handoff
+# holds its work to, in the words team-backlog.py reads a backlog by.
+architect_goal() {  # <brief file> <out file>
+  local k i workers=0 items=items lanes area limit check=""
+  k="$(next_cycle)"; lanes="$(lanes_of_team)"
+  for i in "${KINDS[@]}"; do [[ $i == builder || $i == reviewer ]] && workers=$((workers + 1)); done
+  (( workers > 1 )) || { workers=1; items=item; }
+  limit="$((10#${GATE_TIMEOUT:-0}))"; (( limit > 0 )) || limit=15
+  if [[ -n $lanes ]]; then area="The area of an item is one of the team's lanes: $lanes. Agents take items in their own lanes first."
+  else area="The area of an item is a name you choose, one per module (letters, digits, - or _): every agent"$'\n'"   of this team takes any area."; fi
+  [[ -z ${RVAL[handoff-check]:-} ]] || check=$'\n'"7. \`${RVAL[handoff-check]}\` exits 0 in that fresh checkout, within the same time. Never edit that command or its file."
+  { printf '%s\n' "$(<"$1")"; cat <<EOF
+
+# What follows you
+
+You are the architect: one agent preparing this repository for a team of ${#IDS[@]} coding agents, which
+takes over once your work passes the checks below. You work alone, in this checkout, on \`main\`.
+You are running unattended: never ask questions, decide.
+
+The team:
+$(team_table)
+
+When your goal is complete these checks run, and the team starts only if none of them fails. If one
+fails you are sent back with its output. So run them yourself before you finish:
+
+    $SELF doctor $REPO --handoff
+
+It prints one line per check. Do what each FAIL line says, and each warn line where you can, commit,
+and run it again until no line is FAIL. Then stop: your goal is complete. If a FAIL is about
+something outside this repository (a remote that does not answer, Docker not running, a program
+that is not installed), you cannot fix it: write it in \`docs/goals/BLOCKERS.md\`, commit, and stop.
+
+What your work is held to:
+
+1. \`docs/goals/cycle-$k/GOAL.md\` and \`docs/goals/cycle-$k/BACKLOG.md\` are on \`main\`. GOAL.md says what
+   this cycle is to achieve, in under $GOAL_MAX characters: every agent's request carries it.
+2. Every backlog item is one line, starting at the first column, in exactly one of these two forms:
+       - [ ] c$k-001 (<area>, S|M|L, P0|P1|P2): <title> — <acceptance criterion>
+       - [ ] c$k-002 (<area>, S|M|L, P0|P1|P2): <title> — needs: c$k-001, c$k-NNN. <acceptance criterion>
+   The ids count up from c$k-001, each used once. "needs:" names the items of this backlog that must
+   land before the item can be started; leave it out when there are none. A tag goes between the
+   closing parenthesis and the colon, as in "P1) [stack]: <title>": [stack] only if the criterion
+   cannot be checked without live services, and [tester] only for work on the backlog, progress or
+   blockers files, tagging or releasing. There are no other tags. One long dash per line, with a
+   space on each side. The criterion says how a reviewer checks the item, in 15 characters or more.
+3. $area
+4. At least $workers $items without "needs:" and without [tester], so that every builder and reviewer can
+   start at once.
+5. \`$FAST_GATE\` passes within $limit minutes in a fresh checkout of \`main\`, with this PATH:
+   ${AGENT_PATH//%h/$HOME}
+6. The main checkout is on \`main\` with nothing uncommitted or untracked. Push if there is a remote.$check
+EOF
+  } >"$2"
+}
+start_architect() {  # <goal file>: a new solo run on it, in place of any that is there
+  local st m; st="$TEAM_HOME/$(basename "$REPO")"
+  "$AUTO_OMP" stop "$REPO" >/dev/null 2>&1 || true
+  sleep 1; date +%s >"$st/handoff-since"  # a session written from now on is this run's
+  IFS=$'\x1f' read -r m _ < <(python3 -B "$ROUTE_PY" resolve "$ROSTER" /dev/null /dev/null architect | tr '\t' '\037') || true
+  AUTO_OMP_MODEL="${m:-${AUTO_OMP_MODEL:-}}" "$AUTO_OMP" start "$REPO" "@$1" >/dev/null
+}
+
 # ---- doctor ----
 # What has to hold before a team starts. One line per check: "ok", "warn" or "FAIL", what was checked
 # and, when it isn't ok, how to fix it.
@@ -1239,7 +1332,7 @@ case "$cmd" in
       source "$(team_file "$repo")"
     fi
     AUTOPLAN="${AUTO_TEAM_AUTOPLAN:-${AUTOPLAN:-1}}"; MAX_CYCLES="${AUTO_TEAM_MAX_CYCLES:-${MAX_CYCLES:-0}}"
-    REPO="$repo"
+    REPO="$repo"; PHASE=team; HOLD=0  # a start by hand ends an architect's part too
     if [[ $spec == @* ]]; then
       roster_check "${spec#@}"
       cp "${spec#@}" "$new"
@@ -1270,6 +1363,9 @@ case "$cmd" in
     fi
     mv "$new" "$dest"; mv "$newgoal" "$TEAM_HOME/$name/goal.md"; ROSTER="$dest"
     save_team
+    # This start ends an architect's part, and a wait for a plan to be fixed: what they recorded goes
+    # (the pilot writes plan-failed through plan-failed.new, which would bring it back).
+    rm -f "$TEAM_HOME/$name"/{architect,handoff-since,handoff-repairs,handoff-seal,plan-failed,plan-failed.new}
     load_team "$repo"
     install_heavy_slice; install_batch_guard "$repo"
 
@@ -1306,6 +1402,63 @@ case "$cmd" in
     fi
     echo "Team of $n running on $repo. '$0 status $repo' to check on it, '$0 view $repo' to watch it."
     if [[ $AUTOPLAN == 1 ]]; then echo "Autopilot on: when the team finishes, it plans the next cycle and restarts the team."; fi
+    ;;
+  architect)
+    usage="usage: $0 architect <repo> <brief | @brief-file> [coders | @roster-file] [--hold]   |   $0 architect <repo> --resume"
+    [[ $# -ge 2 ]] || die "$usage"
+    repo="$(repo_root "$1")"; name="$(basename "$repo")"; st="$TEAM_HOME/$name"; shift
+    if [[ $1 == --resume ]]; then
+      die "$usage"
+    fi
+    brief="$1"; spec=""; hold=0; shift
+    [[ -n $brief && $brief != --* ]] || die "$usage"
+    for a in "$@"; do case "$a" in --hold) hold=1 ;; *) [[ -z $spec ]] || die "$usage"; spec="$a" ;; esac; done
+    mkdir -p "$st"
+    # As in start: the roster and the brief replace the recorded ones only once nothing can refuse.
+    new="$st/roster.new"; newbrief="$st/brief.md.new"
+    trap 'rm -f "$new" "$newbrief"' EXIT
+    if [[ $brief == @* ]]; then cp "${brief#@}" "$newbrief" || die "cannot read ${brief#@}"
+    else printf '%s\n' "$brief" >"$newbrief"; fi
+    # A team recorded for this repo keeps its autopilot settings and its count of planned cycles.
+    AUTOPLAN=1; MAX_CYCLES=0; CYCLE=0; ROSTER=""
+    if [[ -f $(team_file "$repo") ]]; then
+      # shellcheck disable=SC1090
+      source "$(team_file "$repo")"
+    fi
+    AUTOPLAN="${AUTO_TEAM_AUTOPLAN:-${AUTOPLAN:-1}}"; MAX_CYCLES="${AUTO_TEAM_MAX_CYCLES:-${MAX_CYCLES:-0}}"
+    if [[ $spec == @* ]]; then cp "${spec#@}" "$new" || die "cannot read ${spec#@}"
+    elif [[ -n $spec ]]; then
+      [[ $spec =~ ^[1-9][0-9]?$ ]] || die "$usage"
+      gen_roster "$spec" "$new"
+    elif [[ -n $ROSTER && -f $ROSTER ]]; then cp "$ROSTER" "$new"
+    else gen_roster "${CODERS:-3}" "$new"; fi
+    roster_check "$new"; load_roster "$new"
+    # Nothing may be running on this repository: the architect works in the main checkout.
+    live="$(live_runs)"
+    for id in "${IDS[@]}"; do
+      r="$(run_name "$(agent_dir "$repo" "$id")")"
+      ! grep -q " omp:$r\$" <<<"$live" || die "'$r' is running on this repository: stop it first ('$0 stop $repo', or '$AUTO_OMP stop $repo' for a solo run)"
+    done
+    # The budget has to hold the team that follows, and the architect's own run now.
+    check_budget "${#IDS[@]}" || die "not enough agent budget for the team of ${#IDS[@]} that follows the architect (see '$0 budget')"
+    check_budget "${AUTO_OMP_AGENTS:-4}" || die "not enough agent budget for the architect, a solo run that counts as ${AUTO_OMP_AGENTS:-4} agents (see '$0 budget', or set AUTO_OMP_AGENTS lower)"
+    mv "$new" "$st/roster"; mv "$newbrief" "$st/brief.md"
+    ROSTER="$st/roster"; REPO="$repo"; PHASE=architect; HOLD="$hold"
+    save_team; load_team "$repo"
+    rm -f "$st"/{architect,handoff-since,handoff-repairs,handoff-seal,plan-failed,plan-failed.new}
+    # The project's own check stays the operator's: doctor --handoff fails a change to its file since this commit.
+    read -r first _ <<<"${RVAL[handoff-check]:-}"; first="${first#./}"
+    if [[ -n $first && $(git -C "$repo" cat-file -t "main:$first" 2>/dev/null) == blob ]]; then
+      echo "$(git -C "$repo" rev-parse main) $first" >"$st/handoff-seal"
+    fi
+    architect_goal "$st/brief.md" "$st/architect.md"
+    start_architect "$st/architect.md" || die "the architect did not start (the reason is above); nothing is running. Fix that and run '$0 architect' again"
+    echo working >"$st/architect"; date +%s >"$st/started"
+    install_pilot_unit
+    systemctl --user enable -q --now "$(pilot_unit "$name")"
+    echo "Architect running on $repo ('$0 attach $repo' to watch it, '$0 status $repo' to check on it)."
+    if (( HOLD )); then echo "When its work passes the checks ('$0 doctor $repo --handoff'), the team waits for you: '$0 start $repo @$repo/docs/goals/cycle-$(next_cycle)/GOAL.md'."
+    else echo "When its work passes the checks ('$0 doctor $repo --handoff'), the team of ${#IDS[@]} starts by itself."; fi
     ;;
   __batch-guard)  # git hook: refuse new item merges into an over-cap team/batch
     [[ $(git branch --show-current 2>/dev/null) == team/batch ]] || exit 0

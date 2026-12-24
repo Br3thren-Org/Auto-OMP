@@ -83,6 +83,18 @@ class Routing(unittest.TestCase):
         self.assertEqual(self.resolve(TIERS + "@route builder strong\n")[3], "")
         self.assertEqual(self.resolve(TIERS + "@route builder strong\n@fallback strong q/z\n")[3], "q/z")
 
+    def test_the_architect_uses_its_own_line_then_the_planners(self):
+        self.assertEqual(self.resolve(TIERS + "@route * fast\n", "architect")[:2], ("", "default"))
+        self.assertEqual(self.resolve(TIERS + "@route planner balanced\n", "architect")[:3], ("p/b", "balanced", "@route planner"))
+        both = TIERS + "@route planner balanced\n@route architect strong\n@fallback strong q/z\n"
+        self.assertEqual(self.resolve(both, "architect"), ("p/s", "strong", "@route architect", "q/z"))
+        self.assertEqual(self.resolve(both, "planner")[0], "p/b")
+        # A team's own agent of that name is routed like any other agent.
+        named = ROSTER.replace("coder2", "architect") + TIERS + "@route planner balanced\n@route builder fast\n"
+        r, errors = route.load(self.put("roster", named))
+        self.assertEqual(errors, [])
+        self.assertEqual(route.resolve(r, self.put("overrides", ""), self.dir, "architect")[:3], ("p/f", "fast", "@route builder"))
+
     def test_mistakes_are_reported(self):
         for bad in ("@model strong opus", "@route builder strong", "@route nobody p/x", "@escalate-after x", "@model huge p/x", "@fallback fast p/x", "@route builder"):
             self.assertTrue(route.load(self.put("roster", ROSTER + bad + "\n"))[1], bad)

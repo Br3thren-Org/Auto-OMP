@@ -7,14 +7,15 @@
 
 Roster lines:
   @model <fast|balanced|strong> <provider/model>       what each tier means
-  @route <who> <tier | provider/model>                 who: an agent's name, a kind, * or planner, or what the
-                                                       claimed item is: size:L prio:P0 area:core tag:stack
+  @route <who> <tier | provider/model>                 who: an agent's name, a kind, *, planner or architect, or
+                                                       what the claimed item is: size:L prio:P0 area:core tag:stack
   @fallback <tier> <provider/model>                    use this if the tier's model isn't available
   @escalate-after N                                    rejections of an item before its author works it on
                                                        the strong tier (default 1; 0: never)
 The first that applies wins: an override (auto-team.sh route), escalation, the claimed item's rules (the
 last matching line), the agent's name, its kind, *. Without @model and @route lines every agent uses
-omp's default model.
+omp's default model. The planner and the architect (auto-team.sh architect) are no agents of the team:
+only their own line applies to them, and an architect without one uses the planner's.
 """
 import importlib.util
 import os
@@ -64,7 +65,7 @@ def load(path):
     for who, to in r["route"]:
         if to in TIERS and to not in r["model"]:
             errors.append(f"'@route {who} {to}' needs an '@model {to} <provider/model>' line")
-        if who not in names and who not in KINDS and who not in ("*", "planner") and not re.match(r"^(size|prio|area|tag):\S+$", who):
+        if who not in names and who not in KINDS and who not in ("*", "planner", "architect") and not re.match(r"^(size|prio|area|tag):\S+$", who):
             errors.append(f"'@route {who}': no agent, kind or item rule (size: prio: area: tag:) is called that")
     for t in r["fallback"]:
         if t not in r["model"]:
@@ -111,8 +112,12 @@ def resolve(r, overrides, team_dir, agent_id):
         if who == agent_id and (to in r["model"] or MODEL.match(to)):
             return out(to, "set by hand (auto-team.sh route)")
     rules = dict(r["route"])
-    if agent_id == "planner":
-        return out(rules["planner"], "@route planner") if "planner" in rules else ("", "default", "no @route line applies", "")
+    # A roster may call one of its own agents "architect": that one is routed like any other agent.
+    if agent_id == "planner" or (agent_id == "architect" and all(a["id"] != "architect" for a in r["agents"])):
+        for who in ((agent_id, "planner") if agent_id == "architect" else ("planner",)):
+            if who in rules:
+                return out(rules[who], f"@route {who}")
+        return "", "default", "no @route line applies", ""
     work = in_progress(team_dir, agent_id)
     if r["escalate"] and "strong" in r["model"]:
         for item, n, _ in work:

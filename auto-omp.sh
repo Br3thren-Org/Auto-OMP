@@ -8,7 +8,8 @@
 #   auto-omp.sh stop    <project-dir>    # stop and don't restart at boot
 #   auto-omp.sh resume  <project-dir>    # restart a stopped run (--continue)
 #   auto-omp.sh list
-#   auto-omp.sh goal-state <project-dir>   # active | paused | complete | none
+#   auto-omp.sh goal-state <project-dir> [since-epoch]   # active | paused | complete | none
+#                                        # (with a time: only sessions written since then count)
 #
 # The first launch sends the goal; every later launch (crash, reboot, resume)
 # runs `omp --continue` in the project so the same session carries on.
@@ -83,8 +84,9 @@ EOF
   fi
 }
 
-# The newest omp session's goal state for <dir>: active, paused, complete or none.
-goal_state() { python3 -B "$SESSION_PY" goal-state "$1"; }
+# The newest omp session's goal state for <dir>: active, paused, complete or none. With <since>
+# (epoch seconds) sessions last written before it are not read.
+goal_state() { python3 -B "$SESSION_PY" goal-state "$1" ${2:+"$2"}; }  # <dir> [since]
 
 # One line in the run's event file (JSON, no prompts or output): <name> <event> [<key> <value>]...
 event() {
@@ -327,8 +329,8 @@ case "$cmd" in
     [[ $found == 1 ]] || echo "no runs recorded"
     ;;
   goal-state)
-    [[ $# -ge 1 ]] || die "usage: $0 goal-state <project-dir>"
-    goal_state "$(cd "$1" 2>/dev/null && pwd)" || die "no such directory: $1"
+    [[ $# -ge 1 && ${2:-0} =~ ^[0-9]+([.][0-9]+)?$ ]] || die "usage: $0 goal-state <project-dir> [since-epoch]"
+    goal_state "$(cd "$1" 2>/dev/null && pwd)" "${2:-}" || die "no such directory: $1"
     ;;
   __launch)  # called by systemd
     name="$1"; s="$STATE_DIR/$name"
