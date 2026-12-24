@@ -1487,7 +1487,10 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       top+="#{?#{&&:#{==:#{window_name},grid},#{!=:#{window_zoomed_flag},1}},${tiles},}$(button help colour240 '? Help')"
       top+="#{?#{e|>=:#{client_width},#{?#{==:#{window_name},grid},220,170}},#[fg=colour220]#{@rate}${base}  #[fg=colour213]#{@adv}${base},}"
       top+="#[align=right]$(button close colour88 '✕ Close view')"
-      tmux -L "$v" set -g prefix C-a \; unbind C-b \; bind C-a send-prefix \; set -g mouse on \; set -s escape-time 10 \
+      # assume-paste-time 0: tmux takes keys that arrive within a millisecond of each other for a paste
+      # and skips their bindings, and a slow connection delivers typed keys in such bursts. Ctrl-a then
+      # did nothing but leave the next key to be read as a command.
+      tmux -L "$v" set -g prefix C-a \; unbind C-b \; bind C-a send-prefix \; set -g mouse on \; set -s escape-time 10 \; set -g assume-paste-time 0 \
         \; set -g status on \; set -g status-position top \; set -g status-style "bg=colour236 fg=colour250" \
         \; set -g pane-border-format ' #[bold]#{pane_title}#[nobold] #[fg=#{?#{@col},#{@col},colour250}]#{@doing}#[default] ' \
         \; set -g pane-active-border-style fg=green \; set -g allow-rename off \

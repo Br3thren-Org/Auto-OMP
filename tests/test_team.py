@@ -432,6 +432,20 @@ class View(unittest.TestCase):
                 self.assertEqual(set(ui()), {"layout"})
                 e.team("stop", e.repo)
 
+    def test_keys_that_arrive_in_one_burst_still_work(self):
+        # A slow connection delivers what was typed in bursts; tmux would take those for a paste.
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(ITEMS)
+            e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+            c = Client(e, 120, 30, e.scripts + "/auto-team.sh", "view", e.repo, "--grid")
+            table = lambda: [l.split()[-1] for l in e.tmux(VIEW, "list-clients", "-F", "#{client_tty} #{client_key_table}").stdout.splitlines() if l.startswith("/dev")]
+            e.until(lambda: self.window(e) == "grid" and "coder2" in self.screen(e), 15, "the grid and the overview behind it")
+            time.sleep(1)
+            c.type(b"x\x01o")  # a key, then Ctrl-a o, with nothing between them
+            e.until(lambda: self.window(e) == "overview", 5, "the overview")
+            self.assertEqual(table(), ["root"])
+            e.team("stop", e.repo)
+
     def test_an_agents_screen_is_the_size_of_the_window_being_looked_at(self):
         # An agent's screen has one size. Its grid tile and its own window each ask for theirs.
         with Env(FAKE_OMP_IDLE="1") as e:
