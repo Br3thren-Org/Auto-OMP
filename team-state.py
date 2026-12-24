@@ -482,7 +482,42 @@ class Control:
                 return False
             if line.startswith("%session-changed"):
                 break
-        return self.cmd("refresh-client", "-f", "no-output,ignore-size") is not None
+        # tmux now and then loses what a control client writes in the first moments after it attaches,
+        # and the command would wait TIMEOUT for an answer that never comes. Ask for an echo until one
+        # comes back: answers come in order, so after it nothing earlier is still on its way.
+        for n in range(8):
+            got = self.echo(f"ready{n}")
+            if got is None:
+                self.close()
+                self.dead = True
+                return False
+            if got:
+                return self.cmd("refresh-client", "-f", "no-output,ignore-size") is not None
+        self.close()
+        self.dead = True
+        return False
+
+    def echo(self, word, timeout=0.5):
+        """Did tmux answer this word within the time? None if the client has gone."""
+        try:
+            self.proc.stdin.write(f"display-message -p {word}\n".encode())
+            self.proc.stdin.flush()
+        except OSError:
+            return None
+        end, mine = time.time() + timeout, False
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return False
+            line = self.readline(left)
+            if line is None:
+                return False
+            if not line or line.startswith("%exit"):
+                return None
+            if line.startswith("%begin "):
+                mine = line.split()[-1] == "1"
+            elif mine and line == word:
+                return True
 
     def cmd(self, *args):
         if self.dead:

@@ -442,7 +442,7 @@ class View(unittest.TestCase):
             tile = lambda i: e.tmux(VIEW, "display", "-p", "-t", f"view:=grid.{i}", "#{pane_width}", check=False).stdout.strip()
             e.until(lambda: self.window(e) == "grid" and tile(2) and wide("coder1") == tile(1), 15, "the tile's size")
             self.assertLess(int(tile(1)), 100)
-            c.type(b"\x01o"); e.until(lambda: self.window(e) == "overview", 8, "the overview")
+            c.type(b"\x01o"); e.until(lambda: self.window(e) == "overview" and "coder2" in self.screen(e), 15, "the overview")
             c.type(b"j"); time.sleep(0.5); c.type(b"\r")
             e.until(lambda: self.window(e) == "coder1" and wide("coder1") == "150", 8, "the whole window")
             self.assertEqual(wide("coder2"), tile(2))
@@ -751,6 +751,36 @@ class StateFiles(unittest.TestCase):
                     os.environ.pop("TMUX_TMPDIR", None)
                 else:
                     os.environ["TMUX_TMPDIR"] = old
+
+    def test_control_gets_through_when_tmux_loses_its_first_line(self):
+        # tmux now and then drops what a control client writes in the first moments after it attaches.
+        import importlib
+        state = importlib.import_module("team-state")
+        with Env() as e:
+            old = {k: os.environ.get(k) for k in ("TMUX_TMPDIR", "PATH")}
+            os.makedirs(e.tmp + "/bin")
+            with open(e.tmp + "/bin/tmux", "w") as f:   # a control client whose first line goes nowhere
+                f.write(f'#!/bin/bash\nreal={shutil.which("tmux")}\n[[ " $* " == *" -C "* ]] || exec "$real" "$@"\n'
+                        '{ read -r _; exec cat; } | "$real" "$@"\n')
+            os.chmod(e.tmp + "/bin/tmux", 0o755)
+            os.environ["TMUX_TMPDIR"] = os.path.join(e.tmp, "t")
+            try:
+                e.tmux("ctl", "-f", "/dev/null", "new-session", "-d", "-s", "view", "sleep", "999")
+                os.environ["PATH"] = e.tmp + "/bin:" + old["PATH"]
+                c = state.Control("ctl")
+                try:
+                    t0 = time.time()
+                    self.assertEqual(c.cmd("display-message", "-p", "hello"), ["hello"])
+                    self.assertLess(time.time() - t0, 3)
+                    self.assertFalse(c.dead)
+                finally:
+                    c.close()
+            finally:
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
     def test_write_json_preserves_the_old_file_and_cleans_up_on_failure(self):
         import importlib
