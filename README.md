@@ -194,8 +194,10 @@ written from the roster (`~/.omp/auto-team/<repo>/architect.md` has the text):
 
 It is also told to run `doctor <repo> --handoff` itself until no line is `FAIL`, and never to ask
 questions. Of these points, an area that no builder or reviewer has as a lane, too few items to
-start on, a short criterion and a long `GOAL.md` are warnings in `doctor --handoff`; everything
-else is a `FAIL`.
+start on, a short criterion and a long `GOAL.md` are warnings in `doctor --handoff`. The push
+itself is not checked, only that origin would take `main` (`git push --dry-run`), so an architect
+that didn't push holds nothing back: the team's first landing pushes `main` with all that is on it.
+Everything else is a `FAIL`.
 
 **In the roster**, three lines are for the handoff:
 
@@ -813,7 +815,7 @@ only that mirror, and it reattaches.
 - `docs/goals/cycle-N/GOAL.md`: the mission, the loop, the gates, a milestone tag every 10 items and
   the Definition of Done
 - `docs/goals/cycle-N/BACKLOG.md`: 30 to 60 prioritised items in the form
-  `- [ ] cN-NNN (<area>, S|M|L): <title> — <acceptance criterion>`. `[stack]` marks items that can't
+  `- [ ] cN-NNN (<area>, S|M|L, P0|P1|P2): <title> — <acceptance criterion>`. `[stack]` marks items that can't
   be checked without real running services (browser tests that stub the backend can), and `[tester]` marks items only the integrator may do.
 
 It fails if the backlog has fewer than 10 open items.

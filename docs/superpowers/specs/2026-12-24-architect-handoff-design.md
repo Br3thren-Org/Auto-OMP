@@ -97,7 +97,9 @@ checked, so that it can run the same checks itself:
   the agents' `PATH`, which is printed.
 - Leave `main` checked out with nothing uncommitted or untracked, and push if there is a remote.
 - If the roster has `@handoff-check`, that command must exit 0 in the same fresh checkout.
-- `auto-team.sh doctor <repo> --handoff` runs every one of these checks. Run it before finishing.
+- `auto-team.sh doctor <repo> --handoff` runs every one of these checks but one: the push itself is
+  not checked, only that origin would take `main` (`git push --dry-run`). The team's first landing
+  pushes `main` if the architect did not. Run it before finishing.
 - Never ask questions, never edit the check command's file.
 
 ### The checks: `doctor --handoff`
