@@ -143,6 +143,7 @@ commit_plan() {  # <message>: commit the two files if they differ from HEAD
   [[ -z $(git status --porcelain -- "$rel/GOAL.md" "$rel/BACKLOG.md") ]] && return 0
   git add "$rel/GOAL.md" "$rel/BACKLOG.md" && git commit -q -m "$1" -- "$rel/GOAL.md" "$rel/BACKLOG.md"
 }
+rc=0
 if ! problems="$(lint)"; then
   # No FAIL line means the check itself stopped on the file, which the planner can't be asked to fix.
   fails="$(grep '^FAIL' <<<"$problems")" || die "could not check $rel/BACKLOG.md (the error is above); it must be UTF-8 text: fix it and commit it before a team starts on this cycle"
@@ -162,12 +163,13 @@ $fails" || true
   if ! problems="$(lint)"; then
     echo "auto-plan: $rel/BACKLOG.md is still not in the team's format after one repair. Fix the lines below in it and commit it before a team starts on this cycle:" >&2
     grep '^FAIL' <<<"$problems" >&2 || true
-    echo "$dir/GOAL.md"
-    exit 3
+    rc=3
   fi
 fi
-grep '^warn' <<<"$problems" >&2 || true
-# Counted after the repair: an item the team could not see at first counts once it is fixed.
+(( rc )) || grep '^warn' <<<"$problems" >&2 || true
+# Counted after the repair: an item the team could not see at first counts once it is fixed, and
+# a backlog with too few items the team can see is no plan, whatever else is wrong with it.
 items="$(grep -c '^- \[ \]' "$dir/BACKLOG.md" || true)"
 (( items >= 10 )) || die "$rel/BACKLOG.md has only $items open items"
 echo "$dir/GOAL.md"
+exit "$rc"

@@ -82,6 +82,11 @@ class Plan(unittest.TestCase):
             rc, out, prompts = self.planner(e, f'if [[ $n == 1 ]]; then {self.BAD}; else {self.NINE}; fi')
             self.assertEqual((rc, len(prompts), out), (1, 2, ""))
 
+    def test_a_thin_backlog_still_wrong_after_the_repair_is_not_a_plan(self):
+        with Env() as e:
+            rc, out, prompts = self.planner(e, self.NINE + '; echo "  - [ ] c2-010 (core, S, P0): Indented — it does what item 10 says" >>$d/BACKLOG.md')
+            self.assertEqual((rc, len(prompts), out), (1, 2, ""))
+
     def test_the_prompt_says_lanes_are_an_order(self):
         with Env() as e:
             p = self.plan(e, ROSTER.replace("coder1 | builder | *", "coder1 | builder | core,*"))
