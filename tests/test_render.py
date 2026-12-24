@@ -1,8 +1,9 @@
-"""team-render.py check: small sites written by each test, measured as a browser draws them."""
+"""team-render.py check and approve: small sites written by each test, measured and pictured as a browser draws them."""
 import glob
 import http.server
 import importlib
 import os
+import random
 import shutil
 import signal
 import socket
@@ -15,6 +16,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zlib
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -46,10 +48,62 @@ FIXED = BROKEN.replace("min-content", "1fr").replace(";width:0", "")
 NARROW = f"<div class=col>{WORDS}</div>"    # squeezed where .col is 40 px wide
 WIDE = "<div id=wide></div>"
 SQUEEZED = "11 words on 11 lines in a column"
+DIFFERS = "differs from its approved picture"
+OTHER = "HeadlessChrome/1.0.0.0"  # a browser that made no picture here
+WHITE, RED, GREEN, BLUE = (255, 255, 255), (255, 0, 0), (0, 255, 0), (0, 0, 255)
 
 
 def page(body, css=""):
     return f"<!doctype html><meta charset=utf-8><style>body{{margin:0}} .col{{width:40px}} #wide{{width:2000px;height:10px}} {css}</style>{body}"
+
+
+def block(left, top, size=100, colour="#f00"):
+    """A page with one square on it."""
+    return page(f"<div id=block style='position:absolute;left:{left}px;top:{top}px;width:{size}px;height:{size}px;background:{colour}'></div>")
+
+
+# What would make two pictures of one page differ. A square on its way across for 30 seconds that stays where it
+# ends, one that goes round for ever, one sent across by a transition once the page has loaded, and a text cursor.
+MOVING = page(f"<p>{WORDS}</p><input autofocus value=cursor><div id=slide></div><div id=spin></div><div id=move></div>"
+              "<script>onload = () => { document.getElementById('move').style.left = '300px' }</script>",
+              "div{position:absolute;left:0;width:20px;height:20px} "
+              "@keyframes slide{to{left:300px}} @keyframes spin{to{transform:translateX(300px)}} "
+              "#slide{top:100px;background:#f00;animation:slide 30s linear forwards} "
+              "#spin{top:150px;background:#0f0;animation:spin 0.7s linear infinite} "
+              "#move{top:200px;background:#00f;transition:left 30s linear}")
+
+
+def filtered(width, height, channels, rows, how, pieces=2):
+    """A PNG of these rows as an encoder that filters them writes it: row y with the filter how(y), 0 to 4, each
+    byte less what the filter guesses for it from the bytes to its left (a), above (b) and above left (c)."""
+    def paeth(a, b, c):
+        pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+        return a if pa <= pb and pa <= pc else b if pb <= pc else c
+    guess = (lambda a, b, c: 0, lambda a, b, c: a, lambda a, b, c: b, lambda a, b, c: (a + b) // 2, paeth)
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    lines, above = [], bytes(width * channels)
+    for y, row in enumerate(rows):
+        left, corner = bytes(channels) + row[:-channels], bytes(channels) + above[:-channels]
+        lines.append(bytes([how(y)]) + bytes((x - guess[how(y)](a, b, c)) & 255 for x, a, b, c in zip(row, left, above, corner)))
+        above = row
+    packed = zlib.compress(b"".join(lines))
+    cut = range(0, len(packed), len(packed) // pieces + 1)  # the data may come in any number of pieces
+    return (PNG + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, {3: 2, 4: 6}[channels], 0, 0, 0))
+            + b"".join(chunk(b"IDAT", packed[at:at + cut.step]) for at in cut) + chunk(b"IEND", b""))
+
+
+def dots(width, height, *black, channels=3):
+    """A white picture with these pixels black."""
+    rows = [bytearray(b"\xff" * width * channels) for _ in range(height)]
+    for x, y in black:
+        rows[y][x * channels:x * channels + 3] = bytes(3)
+    return render.write_png(width, height, channels, [bytes(r) for r in rows])
+
+
+def colour(picture, x, y):
+    """The colour of one pixel of what read_png gave."""
+    _, _, channels, rows = picture
+    return tuple(rows[y][x * channels:x * channels + 3])
 
 
 class Check(unittest.TestCase):
@@ -62,18 +116,60 @@ class Check(unittest.TestCase):
     def site(self, index=None, **files):
         """A directory with these pages in it: index is its index.html, the others are named by their path."""
         d = tempfile.mkdtemp(prefix="site", dir=self.env.tmp)
+        self.change(d, index, **files)
+        return d, os.path.basename(d)
+
+    def change(self, d, index=None, **files):
+        """Writes these pages into the site d, over those of the same name."""
         for name, text in {**({"index.html": index} if index else {}), **files}.items():
             os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
             with open(os.path.join(d, name), "w", encoding="utf-8") as f:
                 f.write(text)
-        return d, os.path.basename(d)
 
-    def check(self, *args, change=None, **env):
-        """Runs `team-render.py check`: its status, the lines it printed, what it wrote to stderr."""
+    def tool(self, command, *args, change=None, **env):
+        """Runs `team-render.py <command>`: its status, the lines it printed, what it wrote to stderr."""
         argv = [SCRIPT] if change is None else ["-c", CHANGED, change]
-        r = self.env.sh(sys.executable, "-B", *argv, "check", *args, check=False, **env)
+        r = self.env.sh(sys.executable, "-B", *argv, command, *args, check=False, **env)
         self.assertNotIn("Traceback", r.stderr)
         return r.returncode, r.stdout.splitlines(), r.stderr
+
+    def check(self, *args, **kw):
+        return self.tool("check", *args, **kw)
+
+    def approve(self, *args, **kw):
+        return self.tool("approve", *args, **kw)
+
+    def approved(self, d, *pages):
+        """Approves these pages of the site d at 390 px, light: the directory the pictures are in, and the arguments
+        that have `check` or `approve` use it in the same way."""
+        top = os.path.join(tempfile.mkdtemp(dir=self.env.tmp), "approved")
+        how = ("--site", d, "--approved", top, "--widths", "390", "--schemes", "light")
+        for p in pages:
+            self.assertEqual(self.approve(*how, "--page", p)[::2], (0, ""))
+        return top, how
+
+    def draw(self, d):
+        """A browser of the test's own, started as a run in the environment starts one, and the address the site d is
+        served at for it."""
+        base, server = render.serve(d)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.env.repo)
+        surroundings = mock.patch.dict(os.environ, self.env.env, clear=True)
+        surroundings.start()
+        self.addCleanup(surroundings.stop)
+        b = render.Browser(BROWSER)
+        self.addCleanup(b.close)
+        return b, base
+
+    def read(self, *parts):
+        with open(os.path.join(*parts), "rb") as f:
+            return f.read()
+
+    def write(self, data, *parts):
+        with open(os.path.join(*parts), "wb") as f:
+            f.write(data)
 
     def start(self, *args):
         """`team-render.py check` left running."""
@@ -368,6 +464,222 @@ class Check(unittest.TestCase):
                 self.assertEqual(e.exception.read(), body)
             self.assertIn(b"<h2>Binaries</h2>", urllib.request.urlopen(base + "/", timeout=30).read())
 
+    # --- approved pictures
+
+    def test_png_round_trip(self):
+        for channels in (3, 4):
+            rows = [bytes((x * 7 + y * 31 + c * 101) % 256 for x in range(5) for c in range(channels)) for y in range(4)]
+            self.assertEqual(render.read_png(render.write_png(5, 4, channels, rows)), (5, 4, channels, rows))
+        # What a browser does not write is not read, and the error says what it is.
+        png = render.write_png(1, 1, 3, [b"abc"])
+        for at, value, found in ((24, 16, "16-bit RGB"), (28, 1, "8-bit RGB, interlaced"), (25, 3, "8-bit palette"), (1, 0, "not a PNG"), (40, None, "cut short or damaged")):
+            with self.subTest(found), self.assertRaisesRegex(ValueError, found):
+                render.read_png(png[:at] + bytes([value]) + png[at + 1:] if value is not None else png[:at])
+
+    def test_every_png_filter_is_read(self):
+        # A browser's encoder takes for each row whichever of the five filters packs it smallest.
+        some = random.Random(1)
+        for channels in (3, 4):
+            rows = [some.randbytes(9 * channels) for _ in range(12)]
+            for name, how in (*((str(n), lambda y, n=n: n) for n in range(5)), ("each in turn", lambda y: y % 5), ("in one piece", lambda y: (y + 3) % 5)):
+                with self.subTest(channels=channels, filter=name):
+                    self.assertEqual(render.read_png(filtered(9, 12, channels, rows, how, pieces=1 if name == "in one piece" else 2)), (9, 12, channels, rows))
+
+    def test_two_pictures_are_compared_pixel_by_pixel(self):
+        plain = dots(20, 10)
+        self.assertEqual(render.compare(plain, plain), (0.0, None, (10, 10)))
+        self.assertEqual(render.compare(plain, dots(20, 10, channels=4)), (0.0, None, (10, 10)))  # the same colours, with a value for see-through or without
+        self.assertEqual(render.compare(plain, dots(20, 10, (3, 2), (7, 5))), (1.0, (3, 2, 5, 4), (10, 10)))  # 2 pixels of 200
+        self.assertEqual(render.compare(dots(20, 10, (0, 0)), dots(20, 10, (19, 9))), (1.0, (0, 0, 20, 10), (10, 10)))
+        # Of two heights, the share is of what both cover.
+        self.assertEqual(render.compare(plain, dots(20, 14, (3, 12))), (0.0, None, (10, 14)))
+        self.assertEqual(render.compare(dots(20, 14, (3, 2)), plain), (0.5, (3, 2, 1, 1), (14, 10)))
+        # Of two widths nothing is in the same place.
+        self.assertEqual(render.compare(plain, dots(21, 12)), (100.0, (0, 0, 20, 10), (10, 12)))
+        with self.assertRaisesRegex(ValueError, "not a PNG"):
+            render.compare(plain, b"<svg/>")
+
+    @browser
+    def test_the_browsers_own_png_is_read(self):
+        b, base = self.draw(self.site(block(30, 50, 10))[0])
+        picture = render.read_png(b.shot(base + "/", 390, "light"))
+        width, height, channels, rows = picture
+        self.assertEqual((width, height, len(rows), {len(r) for r in rows}), (390, 900, 900, {390 * channels}))
+        found = {}
+        for y in range(height):
+            for x in range(width):
+                found.setdefault(colour(picture, x, y), set()).add((x, y))
+        self.assertEqual(set(found), {RED, WHITE})
+        self.assertEqual(found[RED], {(x, y) for x in range(30, 40) for y in range(50, 60)})
+
+    @browser
+    def test_a_page_is_drawn_the_same_every_time(self):
+        d, _ = self.site(MOVING)
+        shots = []
+        for takes in (3, 2):  # by one browser and then by the next, as `approve` and each `check` after it have their own
+            b, base = self.draw(d)
+            shots += [b.shot(base + "/", 390, "light") for _ in range(takes)]
+            b.close()
+        self.gone()
+        first = render.read_png(shots[0])
+        self.assertEqual([render.compare(s, shots[0])[:2] for s in shots[1:]], [(0.0, None)] * 4)
+        self.assertTrue(all(render.read_png(s) == first for s in shots[1:]))
+        # And as it comes to rest: what moves for a time is where it ends, what moves for ever is where it would
+        # be if it did not, and nothing is on its way.
+        self.assertEqual([colour(first, x + 10, y + 10) for x, y in ((300, 100), (0, 100), (0, 150), (300, 200), (0, 200))], [RED, WHITE, GREEN, BLUE, WHITE])
+        self.assertEqual({colour(first, x, y + 10) for x in (150, 250) for y in (100, 150, 200)}, {WHITE})
+
+    @browser
+    def test_a_page_is_its_own_approved_picture(self):
+        d, name = self.site(FIXED, **{"capabilities/index.html": page(f"<p>{WORDS}</p>")})
+        top = os.path.join(tempfile.mkdtemp(dir=self.env.tmp), "approved")
+        status, out, err = self.approve("--site", d, "--page", "/capabilities/", "--approved", top)
+        self.assertEqual((status, err), (0, ""))
+        wrote = [os.path.join(top, name, f"capabilities--{width}--{scheme}.png") for width in (1440, 390) for scheme in ("light", "dark")] + [os.path.join(top, "BROWSER")]
+        self.assertEqual(out, wrote)
+        self.assertEqual(self.files(top), {os.path.join(top, name), *wrote})  # it goes into a project's repository: nothing else is put there
+        self.assertRegex(self.read(top, "BROWSER").decode(), r"^\S*Chrom\w*/\d+\.[\d.]+\n$")
+        self.assertEqual({self.read(f)[:8] for f in wrote[:-1]}, {PNG})
+        self.gone()
+        self.assertEqual(self.check("--site", d, "--approved", top), (0, [], ""))
+        self.assertEqual(self.files(top), {os.path.join(top, name), *wrote})
+
+    @browser
+    def test_a_moved_block_differs(self):
+        d, name = self.site(block(50, 20))
+        _, how = self.approved(d, "/")
+        self.change(d, block(250, 60))
+        status, out, err = self.check(*how)
+        self.assertEqual((status, err), (1, ""))
+        # Two squares of 100 px, where it was and where it is, in a picture of 390 by 900: 20000 pixels of 351000.
+        self.assertEqual(out, [f"{name} / 390 light: {DIFFERS}: 5.7% of the picture differs, within 50,20 300x140: {name}/index--390--light.png"])
+        self.assertEqual(self.check(*how, "--tolerance", "5.6")[0], 1)
+        self.assertEqual(self.check(*how, "--tolerance", "5.8"), (0, [], ""))
+
+    @browser
+    def test_a_taller_page_differs_by_its_height(self):
+        tall = lambda px: page(f"<div style='height:{px}px'></div>")
+        d, name = self.site(tall(1000))
+        _, how = self.approved(d, "/")
+        self.change(d, tall(1001))
+        status, out, _ = self.check(*how, "--tolerance", "100")  # one px taller is not a share of the picture
+        self.assertEqual((status, out), (1, [f"{name} / 390 light: {DIFFERS}: the page is 1001 px tall and its approved picture 1000 px: {name}/index--390--light.png"]))
+
+    @browser
+    def test_a_small_difference_is_within_tolerance(self):
+        d, name = self.site(block(7, 5, 1))
+        _, how = self.approved(d, "/")
+        self.change(d, block(7, 5, 1, "#00f"))
+        self.assertEqual(self.check(*how), (0, [], ""))
+        status, out, _ = self.check(*how, "--tolerance", "0")
+        self.assertEqual((status, out), (1, [f"{name} / 390 light: {DIFFERS}: less than 0.1% of the picture differs, within 7,5 1x1: {name}/index--390--light.png"]))
+
+    @browser
+    def test_a_page_without_a_picture_is_not_compared(self):
+        d, _ = self.site(block(50, 20), **{"other.html": block(50, 20)})
+        top, how = self.approved(d, "/")
+        self.change(d, **{"other.html": block(250, 60)})
+        self.assertEqual(self.check(*how), (0, [], ""))
+        # Nor is a page at a width it has no picture for, nor any page before the first picture is approved.
+        self.change(d, block(250, 60))
+        self.assertEqual(self.check("--site", d, "--approved", top, "--widths", "1440", "--schemes", "light,dark"), (0, [], ""))
+        self.assertEqual(self.check("--site", d, "--approved", os.path.join(self.env.tmp, "none-yet")), (0, [], ""))
+        self.assertEqual(self.check(*how)[0], 1)
+
+    @browser
+    def test_pictures_from_another_browser_cannot_be_checked(self):
+        d, _ = self.site(block(50, 20))
+        top, how = self.approved(d, "/")
+        this = self.read(top, "BROWSER").decode().strip()
+        self.change(d, block(250, 60))  # a difference to find, were they compared
+        self.write(OTHER.encode() + b"\n", top, "BROWSER")
+        status, out, err = self.check(*how)
+        self.assertEqual((status, out), (2, []), err)
+        for words in (f"made with {OTHER}", f"this is {this}", "approve --all"):
+            self.assertIn(words, err)
+        os.remove(os.path.join(top, "BROWSER"))
+        status, out, err = self.check(*how)
+        self.assertEqual((status, out), (2, []), err)
+        for words in ("no BROWSER file", f"this is {this}", "approve --all"):
+            self.assertIn(words, err)
+        self.gone()
+
+    @browser
+    def test_approve_will_not_mix_browsers(self):
+        d, name = self.site(block(50, 20), **{"b.html": block(50, 20)})
+        top, how = self.approved(d, "/", "/b.html")
+        pictures, record = [os.path.join(top, name, f"{page}--390--light.png") for page in ("b", "index")], os.path.join(top, "BROWSER")
+        this, before = self.read(record), [self.read(p) for p in pictures]
+        self.write(OTHER.encode() + b"\n", record)
+        self.change(d, block(250, 60), **{"b.html": block(250, 60)})
+        status, out, err = self.approve(*how, "--page", "/")
+        self.assertEqual((status, out), (2, []), err)
+        for words in (f"made with {OTHER}", f"this is {this.decode().strip()}", "approve --all", pictures[0]):
+            self.assertIn(words, err)
+        self.assertEqual([self.read(p) for p in pictures] + [self.read(record)], before + [OTHER.encode() + b"\n"])  # refused before anything was written
+        self.assertEqual(self.approve("--site", d, "--approved", top, "--all"), (0, pictures + [record], ""))
+        self.assertEqual(self.read(record), this)
+        for p, was in zip(pictures, before):
+            self.assertNotEqual(self.read(p), was)
+        self.assertEqual(self.check(*how), (0, [], ""))
+        # Where one page's pictures are all there is, making them again leaves none of the other browser's.
+        top, how = self.approved(d, "/")
+        self.write(OTHER.encode() + b"\n", top, "BROWSER")
+        self.assertEqual(self.approve(*how, "--page", "/")[0], 0)
+        self.assertEqual(self.read(top, "BROWSER"), this)
+
+    @browser
+    def test_both_pictures_are_kept_for_a_difference(self):
+        d, name = self.site(block(50, 20))
+        top, how = self.approved(d, "/")
+        self.change(d, block(250, 60))
+        out = os.path.join(tempfile.mkdtemp(dir=self.env.tmp), "pictures")
+        self.assertEqual(self.check(*how, "--out", out)[0], 1)
+        self.assertEqual(sorted(os.listdir(out)), [f"{name}--index--390--light--approved.png", f"{name}--index--390--light.png"])
+        self.assertEqual(self.read(out, f"{name}--index--390--light--approved.png"), self.read(top, name, "index--390--light.png"))
+        drawn = render.read_png(self.read(out, f"{name}--index--390--light.png"))
+        self.assertEqual([colour(drawn, x, y) for x, y in ((60, 30), (260, 70))], [WHITE, RED])
+
+    @browser
+    def test_an_approved_picture_that_cannot_be_read_is_reported(self):
+        d, name = self.site(block(50, 20))
+        top, how = self.approved(d, "/")
+        self.write(self.read(top, name, "index--390--light.png")[:200], top, name, "index--390--light.png")
+        status, out, err = self.check(*how)
+        self.assertEqual((status, out), (2, []), err)
+        for words in (f"{name} / 390 light: ", f"{name}/index--390--light.png", "cut short or damaged", "approve"):
+            self.assertIn(words, err)
+
+    def test_approve_names_the_pages_a_site_has(self):
+        d, _ = self.site(FIXED, **{"capabilities/index.html": FIXED, "404.html": FIXED})
+        top = os.path.join(tempfile.mkdtemp(dir=self.env.tmp), "approved")
+        for asked in ("/capabilites/", "capabilities", "/capabilities/index.html"):
+            status, out, err = self.approve("--site", d, "--approved", top, "--page", asked)
+            self.assertEqual((status, out), (2, []), err)
+            self.assertIn(f"--page {asked}", err)
+            self.assertIn("/, /404.html, /capabilities/", err)
+        self.assertFalse(os.path.exists(top))
+
+    def test_approve_all_makes_only_pictures_of_pages_that_are_there(self):
+        d, name = self.site(FIXED, **{"a/index.html": FIXED, "a.html": FIXED})
+        top = tempfile.mkdtemp(dir=self.env.tmp)
+        status, out, err = self.approve("--site", d, "--approved", top, "--all")
+        self.assertEqual((status, out), (2, []), err)
+        self.assertIn("--page", err)  # there is none to make again: the first is made with --page
+        os.mkdir(os.path.join(top, name))
+        # A picture of a page that is gone, a file that is no page's picture, and one that two pages would share.
+        for stale, said in (("gone--390--light.png", "/, /a.html, /a/"), ("notes.png", "/, /a.html, /a/"), ("a--390--light.png", "/a.html and /a/")):
+            with self.subTest(stale):
+                self.write(b"", top, name, stale)
+                status, out, err = self.approve("--site", d, "--approved", top, "--all")
+                self.assertEqual((status, out), (2, []), err)
+                self.assertIn(os.path.join(top, name, stale) if "," in said else "a--<width>--<scheme>.png", err)
+                self.assertIn(said, err)
+                os.remove(os.path.join(top, name, stale))
+        status, out, err = self.approve("--site", d, "--approved", top, "--page", "/a/")
+        self.assertEqual((status, out), (2, []), err)
+        self.assertIn("/a.html and /a/", err)
+
     # --- when it cannot run
 
     def test_a_site_with_no_page_cannot_be_checked(self):
@@ -519,6 +831,20 @@ class Check(unittest.TestCase):
         r = self.env.sh(sys.executable, "-B", SCRIPT, "measure", "--site", d, check=False)
         self.assertEqual((r.returncode, r.stdout), (2, ""))
         self.assertIn(USAGE, r.stderr)
+        for args in (["--site", d, "--tolerance", "-1"], ["--site", d, "--tolerance", "101"], ["--site", d, "--tolerance", "some"],
+                     ["--site", d, "--page", "/"], ["--site", d, "--all"]):
+            status, out, err = self.check(*args)
+            self.assertEqual((status, out), (2, []), args)
+            self.assertIn(USAGE, err)
+        top = tempfile.mkdtemp(dir=self.env.tmp)
+        for args in (["--site", d, "--page", "/"], ["--site", d, "--approved", top], ["--approved", top, "--page", "/"],
+                     ["--site", d, "--approved", top, "--page", "/", "--all"], ["--site", d, "--approved", top, "--all", "--widths", "390"],
+                     ["--site", d, "--approved", top, "--all", "--schemes", "dark"], ["--site", d, "--approved", top, "--page", "/", "--tolerance", "1"],
+                     ["--site", d, "--approved", top, "--page", "/", "--out", top]):
+            status, out, err = self.approve(*args)
+            self.assertEqual((status, out), (2, []), args)
+            self.assertIn(USAGE, err)
+        self.assertEqual(os.listdir(top), [])
 
     def test_the_browser_is_looked_for_in_order(self):
         home, on_path = tempfile.mkdtemp(dir=self.env.tmp), tempfile.mkdtemp(dir=self.env.tmp)

@@ -1,20 +1,39 @@
 #!/usr/bin/env python3
 """Checks a built site's pages as a browser draws them (a team's @render command runs it at each landing).
 
-  team-render.py check --site DIR[=NAME] [--site ...] [--widths 1440,390] [--schemes light,dark] [--out DIR]
+  team-render.py check --site DIR[=NAME] [--site ...] [--widths 1440,390] [--schemes light,dark]
+                       [--approved DIR] [--tolerance 0.5] [--out DIR]
       loads every .html file under each DIR at each width and colour scheme, and prints one line for each finding:
         <site> <page> <width> <scheme>: <check>: <what>: <where> "<first words>"
       exit status 0: no finding; 1: findings; 2: it could not run (stderr says why and what to do)
+
+  team-render.py approve --site DIR[=NAME] --page /capabilities/ --approved DIR [--widths 1440,390] [--schemes light,dark]
+  team-render.py approve --site DIR[=NAME] [--site ...] --all --approved DIR
+      writes into DIR the picture of one page as it is drawn now, at each width and colour scheme, or with --all
+      every picture DIR has of these sites again, and prints each file it wrote. Look at the pictures before they
+      land: from then on `check --approved DIR` finds whatever differs from them.
+      exit status 0: written; 2: it could not run (stderr says why and what to do). Nothing is written unless
+      every picture asked for could be taken.
 
 The checks:
   wider than the window    the page can be scrolled sideways; <where> is what reaches furthest past the right edge
   squeezed text            an element's own text of four words or more drawn on four lines or more with 1.25
                            words a line or fewer: a column about one word wide. Lines the author broke (<br>,
                            newlines that are kept) do not count towards the four, and tables are left out.
+  differs from its approved picture
+                           only for a page, width and scheme that has a picture in --approved: more than --tolerance
+                           percent of the pixels differ from it, or the page is taller or shorter than it. <where>
+                           is the picture, under --approved, and there are no first words.
 
 A site is named after its directory, or after the one above it when that is "dist" (sites/shop/dist is shop);
 =NAME gives it another name. <where> is the element and up to two of its parents.
---out DIR keeps a picture of each page that has a finding: DIR/<site>--<page>--<width>--<scheme>.png
+--out DIR keeps a picture of each page that has a finding: DIR/<site>--<page>--<width>--<scheme>.png, and beside
+it the approved picture it differs from: ...--approved.png
+The approved pictures are DIR/<site>/<page>--<width>--<scheme>.png, and DIR/BROWSER names the browser that made
+them. A picture is compared only with a page drawn by that same browser: after the browser has changed, check
+cannot run until `approve --all` has made every picture again, and approve leaves no pictures of two browsers
+together. A picture is of the whole page, with what moves on it brought to rest first: animations are taken to
+their end, those without an end are taken off, transitions are off, and the text cursor is not drawn.
 The browser is $AUTO_TEAM_CHROME, else chromium, chromium-browser, google-chrome, google-chrome-stable or chrome
 on PATH, else the newest that Playwright keeps (npx playwright install chromium). The pages are served from
 127.0.0.1, one is loaded at a time, and each has 15 seconds to load. Where a page sends the browser on to another,
@@ -22,15 +41,18 @@ that is not followed: the page is measured as it stood, or not at all if it left
 """
 import argparse
 import base64
+import contextlib
 import functools
 import glob
 import http.server
+import itertools
 import json
 import os
 import re
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -38,6 +60,8 @@ import threading
 import time
 import traceback
 import urllib.parse
+import zlib
+from array import array
 
 LOAD_S = 15             # seconds a page has to load and be measured
 START_S = 30            # seconds the browser has to start and answer
@@ -45,6 +69,9 @@ SWEEP_S = 3             # seconds to see the last of an ended browser and its fi
 HEIGHT = 900            # px of window; the width is what is asked for
 NAMES = ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome")
 SCHEMES = ("light", "dark")
+WIDTHS = "1440,390"
+PNG = b"\x89PNG\r\n\x1a\n"
+DIFFERS = "differs from its approved picture"
 FINDING = "{site} {page} {width} {scheme}: {check}: {what}: {where} \"{text}\""
 GET_ONE = "Get one with `npx playwright install chromium`, or name one with AUTO_TEAM_CHROME=<path to a Chromium or Chrome>."
 # No first-run page, update check or other request of the browser's own: nothing is asked for but the pages.
@@ -128,6 +155,24 @@ CHECKS = r"""
     if (seen && squeezed(n)) out.push({check: 'squeezed text', what: count + ' words on ' + n + ' lines in a column ' + Math.round(el.getBoundingClientRect().width) + ' px wide', where: where(el), text: first(el)});
   }
   return out;
+})()
+"""
+
+
+# Runs in the page before its picture is taken, so that the same page gives the same picture every time. Transitions
+# are turned off, which takes those under way to their end, and the text cursor, which blinks, is not drawn. An
+# animation that ends is taken to its end; one that does not is taken off, and what it moved is drawn as its
+# style has it. One that follows the scrolling is left: the page is not scrolled. The style sheet is one made
+# here and not a <style> in the page, which a page's content security policy may refuse.
+STILL = r"""
+(() => {
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync('*, *::before, *::after { transition: none !important; caret-color: transparent !important; }');
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  for (const a of document.getAnimations()) {
+    if (a.timeline !== document.timeline) continue;
+    try { if (a.effect && a.effect.getComputedTiming().endTime === Infinity) a.cancel(); else a.finish(); } catch (e) { a.cancel(); }
+  }
 })()
 """
 
@@ -260,10 +305,12 @@ class Browser:
         return self._page(url, width, scheme, lambda session, drawn: self._eval(CHECKS, session) if drawn else [])
 
     def shot(self, url, width, scheme):
-        """A PNG of the whole page at url, drawn width px wide in the light or dark scheme."""
+        """A PNG of the whole page at url, drawn width px wide in the light or dark scheme, with what moves on it
+        brought to rest (see STILL): the same page is the same picture every time."""
         return self._page(url, width, scheme, self._shot)
 
     def _shot(self, session, drawn=True):
+        self._eval(STILL, session)
         size = self._call("Page.getLayoutMetrics", {}, session)["cssContentSize"]
         clip = {"x": 0, "y": 0, "width": size["width"], "height": size["height"], "scale": 1}
         return base64.b64decode(self._call("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True, "clip": clip}, session)["data"])
@@ -415,6 +462,173 @@ def serve(site_dir):
     return f"http://127.0.0.1:{server.server_address[1]}", server
 
 
+@contextlib.contextmanager
+def served(site_dir):
+    """The address site_dir is served at for as long as the with block lasts."""
+    base, server = serve(site_dir)
+    try:
+        yield base
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def size(data):
+    """(width, height, channels) of a PNG, from its first bytes. ValueError, saying what it is, for anything but
+    the two kinds a browser writes: 8 bits a channel, RGB (3 channels) or RGBA (4), not interlaced."""
+    if len(data) < 29 or data[:8] != PNG or data[12:16] != b"IHDR":
+        raise ValueError(f"it is not a PNG (it starts with {bytes(data[:8])!r})")
+    width, height, depth, colour, _, _, interlaced = struct.unpack(">IIBBBBB", data[16:29])
+    if depth != 8 or colour not in (2, 6) or interlaced or not width or not height:
+        kind = {0: "grey", 2: "RGB", 3: "palette", 4: "grey with alpha", 6: "RGBA"}.get(colour, f"colour type {colour}")
+        raise ValueError(f"it is a PNG of a kind that is not read ({depth}-bit {kind}{', interlaced' if interlaced else ''}, {width} x {height}): "
+                         "only 8-bit RGB or RGBA that is not interlaced is, as a browser writes it")
+    return width, height, 3 if colour == 2 else 4
+
+
+def read_png(data):
+    """A PNG's pixels: (width, height, channels, rows), each row the bytes of its pixels from left to right,
+    channels of them a pixel. ValueError, saying what was found, for what size() does not take and for a file that
+    is cut short or damaged. The encoder took from each byte what one of five filters guessed for it from the
+    bytes before it, and that is added back here. Rows of 1440 pixels come in thousands, so wherever it can be
+    a row is done whole and not byte by byte: as one long number, or by Python's own running sums."""
+    width, height, channels = size(data)
+    at, packed = 8, []
+    try:
+        while at < len(data):
+            n, kind = struct.unpack(">I4s", data[at:at + 8])
+            if kind == b"IEND":
+                break
+            if kind == b"IDAT":
+                packed.append(data[at + 8:at + 8 + n])
+            at += n + 12
+        raw = zlib.decompress(b"".join(packed))
+    except (struct.error, zlib.error):
+        raw = b""
+    n = width * channels
+    if len(raw) != height * (n + 1):
+        raise ValueError("it is a PNG that is cut short or damaged")
+    low, top = int.from_bytes(b"\x7f" * n, "big"), int.from_bytes(b"\x80" * n, "big")
+    sums = array("I")
+    last = slice(0 if sys.byteorder == "little" else sums.itemsize - 1, None, sums.itemsize)  # the low byte of each sum
+    rows, above = [], bytes(n)
+    for at in range(0, len(raw), n + 1):
+        how, row = raw[at], raw[at + 1:at + 1 + n]
+        if how == 2:
+            # Up: the byte above is added to each. All the row's bytes are added at once, as two long numbers, with
+            # the top bit of each byte kept out of the sum so that none carries into the next.
+            x, y = int.from_bytes(row, "big"), int.from_bytes(above, "big")
+            row = (((x & low) + (y & low)) ^ ((x ^ y) & top)).to_bytes(n, "big")
+        elif how == 1:
+            # Sub: the byte one pixel to the left is added to each, so a channel is the running sum of its bytes.
+            out = bytearray(n)
+            for c in range(channels):
+                out[c::channels] = array("I", itertools.accumulate(row[c::channels])).tobytes()[last]
+            row = bytes(out)
+        elif how in (3, 4):
+            # Average and Paeth: each byte hangs on the one just made to its left (a), the one above (b) and for
+            # Paeth the one above left (c), whichever of the three is nearest to a + b - c. Byte by byte, then.
+            out = bytearray(n)
+            for ch in range(channels):
+                a = c = 0
+                line = []
+                if how == 3:
+                    for x, b in zip(row[ch::channels], above[ch::channels]):
+                        a = (x + ((a + b) >> 1)) & 255
+                        line.append(a)
+                else:
+                    for x, b in zip(row[ch::channels], above[ch::channels]):
+                        pa, pb = b - c, a - c
+                        pc = pa + pb
+                        if pa < 0:
+                            pa = -pa
+                        if pb < 0:
+                            pb = -pb
+                        if pc < 0:
+                            pc = -pc
+                        a = (x + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+                        c = b
+                        line.append(a)
+                out[ch::channels] = bytes(line)
+            row = bytes(out)
+        elif how:
+            raise ValueError(f"it is a PNG with a row filtered in a way there is none of ({how})")
+        rows.append(row)
+        above = row
+    return width, height, channels, rows
+
+
+def write_png(width, height, channels, rows):
+    """A PNG of these rows, none of them filtered. For the tests: every picture that is kept is the browser's own."""
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return (PNG + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2 if channels == 3 else 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(b"\0" + row for row in rows))) + chunk(b"IEND", b""))
+
+
+def compare(a, b):
+    """How two PNGs differ: (the share in percent of the pixels that differ, over the rows both have; the smallest
+    rectangle (x, y, width, height) that holds those pixels, or None; their two heights). Of two widths every pixel
+    differs. Two pictures of the same page are nearly always the same file, which costs nothing to see; of two that
+    are not, only the rows that differ are looked into. ValueError as read_png has it."""
+    if a == b:
+        return 0.0, None, (size(a)[1],) * 2
+    (wide, ha, ca, ra), (wb, hb, cb, rb) = read_png(a), read_png(b)
+    tall = min(ha, hb)
+    if wide != wb:
+        return 100.0, (0, 0, min(wide, wb), tall), (ha, hb)
+    count, left, right, top, bottom = 0, wide, 0, tall, 0
+    for y, (p, q) in enumerate(zip(ra, rb)):
+        if p == q and ca == cb:
+            continue
+        # One byte a pixel, 0 where it is the same in both: each channel of the row as one long number.
+        # Where only one picture says how see-through a pixel is, in the other it is not at all.
+        differ = 0
+        for c in range(max(ca, cb)):
+            differ |= int.from_bytes(p[c::ca] if c < ca else b"\xff" * wide, "big") ^ int.from_bytes(q[c::cb] if c < cb else b"\xff" * wide, "big")
+        if differ:
+            differ = differ.to_bytes(wide, "big")
+            count += wide - differ.count(0)
+            left, right = min(left, wide - len(differ.lstrip(b"\0"))), max(right, len(differ.rstrip(b"\0")))
+            top, bottom = min(top, y), y + 1
+    return 100 * count / (wide * tall), (left, top, right - left, bottom - top) if count else None, (ha, hb)
+
+
+def differs(drawn, approved, tolerance):
+    """What of a page as drawn differs from its approved picture, as a finding says it; None if nothing does, or
+    no more than tolerance percent of the pixels. A page of another height is another page, whatever the share."""
+    share, box, (tall, was) = compare(drawn, approved)
+    if tall != was:
+        return f"the page is {tall} px tall and its approved picture {was} px"
+    if share > tolerance:
+        share = f"{share:.1f}%"
+        return f"{'less than 0.1%' if share == '0.0%' else share} of the picture differs, within {box[0]},{box[1]} {box[2]}x{box[3]}"
+    return None
+
+
+def picture(name, page, width, scheme):
+    """A page's approved picture, from the directory given by --approved: <site>/<page>--<width>--<scheme>.png."""
+    return f"{name}/{slug(page)}--{width}--{scheme}.png"
+
+
+def pictures(approved, name=None):
+    """Every approved picture there is, or those of one site, sorted."""
+    def listed(d):
+        try:
+            return os.listdir(d)
+        except OSError:
+            return []  # not there, or BROWSER, which is no site
+    return sorted(os.path.join(approved, s, f) for s in ([name] if name else listed(approved)) for f in listed(os.path.join(approved, s)) if f.endswith(".png"))
+
+
+def maker(approved):
+    """The browser that made the approved pictures, as approve wrote it into BROWSER; "" where it is not written."""
+    try:
+        with open(os.path.join(approved, "BROWSER"), encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
 def pages(site_dir):
     """Every .html file under site_dir as a browser asks for it, sorted: an index.html is its directory (/,
     /capabilities/), any other its path (/404.html)."""
@@ -452,14 +666,14 @@ def say(text):
         raise CannotRun(f"the findings could not be printed ({e.strerror or e}). Run the check again with its output going somewhere that takes it.") from None
 
 
-def keep(out, name, data):
-    """Writes a picture into the directory given by --out, which is made if it is not there."""
+def keep(out, name, data, option="--out"):
+    """Writes a picture into a directory under the one the option gives, which is made if it is not there."""
     try:
         os.makedirs(out, exist_ok=True)
         with open(os.path.join(out, name), "wb") as f:
             f.write(data)
     except OSError as e:
-        raise CannotRun(f"the picture {name} could not be written into {out} ({e.strerror}). Give --out a directory that can be written to.") from None
+        raise CannotRun(f"{name} could not be written into {out} ({e.strerror}). Give {option} a directory that can be written to.") from None
 
 
 def site(arg):
@@ -477,6 +691,25 @@ def site(arg):
     return name, d, found
 
 
+def sites(args):
+    """Every --site as site() has it. CannotRun if two have one name."""
+    found = [site(a) for a in args]
+    names = [name for name, _, _ in found]
+    twice = sorted({name for name in names if names.count(name) > 1})
+    if twice:
+        raise CannotRun(f"more than one site is named {twice[0]}, so their findings and pictures could not be told apart. Name each: --site DIR=NAME.")
+    return found
+
+
+def start():
+    """The browser, started. CannotRun if there is none."""
+    path = find_browser()
+    if not path or not shutil.which(path):
+        raise CannotRun((f"the browser {path} is not there or cannot be run" if path else "no Chromium or Chrome was found")
+                        + f", so no page can be drawn. {GET_ONE}")
+    return Browser(path)
+
+
 def widths(text):
     if not re.fullmatch(r"[1-9]\d{0,4}(,[1-9]\d{0,4})*", text):
         raise argparse.ArgumentTypeError(f"{text!r} is not widths in px with commas between them, like 1440,390")
@@ -489,6 +722,16 @@ def schemes(text):
     return list(dict.fromkeys(text.split(",")))
 
 
+def percent(text):
+    try:
+        share = float(text)
+    except ValueError:
+        share = -1
+    if not 0 <= share <= 100:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a share in percent, from 0 to 100, like 0.5")
+    return share
+
+
 class Arguments(argparse.ArgumentParser):
     """A command line that cannot be read ends the run with status 2, what is wrong with it and the usage."""
 
@@ -499,50 +742,137 @@ class Arguments(argparse.ArgumentParser):
         self.exit(2, f"team-render: {message}\n\n{__doc__}")
 
 
+def again(approved):
+    """What to do about approved pictures that this browser did not make."""
+    return (f"Make them again on this machine, all in one run: team-render.py approve --all --approved {approved} with a --site for each site that has "
+            "pictures there. Look at them, and land them.")
+
+
+def checked(browser, args, name, base, page, width, scheme):
+    """Checks one page at one width and scheme, prints its findings and keeps the pictures asked for: how many findings."""
+    findings = browser.measure(base + page, width, scheme)
+    for f in findings:  # printed before the picture is taken: if that fails they are not lost
+        say(line(name, page, width, scheme, f["check"], f["what"], f["where"], f["text"]))
+    found, where, old = len(findings), picture(name, page, width, scheme), None
+    if args.approved and os.path.isfile(os.path.join(args.approved, where)):
+        try:
+            with open(os.path.join(args.approved, where), "rb") as f:
+                old = f.read()
+        except OSError as e:
+            raise CannotRun(f"its approved picture {os.path.join(args.approved, where)} could not be read ({e.strerror}). See that it can be, then run the check again.") from None
+    if old is None and not (found and args.out):
+        return found
+    drawn, kept = browser.shot(base + page, width, scheme), f"{name}--{slug(page)}--{width}--{scheme}"
+    if old is not None:
+        try:
+            what = differs(drawn, old, args.tolerance)
+        except ValueError as e:
+            raise CannotRun(f"the page could not be compared with its approved picture {os.path.join(args.approved, where)}: {e}. Make the picture again: "
+                            f"team-render.py approve --site <this site's directory> --page {page} --approved {args.approved} --widths {width} --schemes {scheme}") from None
+        if what:
+            say(line(name, page, width, scheme, DIFFERS, what, where, ""))
+            found += 1
+            if args.out:
+                keep(args.out, kept + "--approved.png", old)
+    if found and args.out:
+        keep(args.out, kept + ".png", drawn)
+    return found
+
+
 def check(args):
     """Checks every page of every site at every width and scheme, prints the findings: 1 if there was one, else 0."""
-    sites = [site(a) for a in args.site]
-    twice = sorted({name for name, _, _ in sites if [s[0] for s in sites].count(name) > 1})
-    if twice:
-        raise CannotRun(f"more than one site is named {twice[0]}, so their findings and pictures could not be told apart. Name each: --site DIR=NAME.")
-    path = find_browser()
-    if not path or not shutil.which(path):
-        raise CannotRun((f"the browser {path} is not there or cannot be run" if path else "no Chromium or Chrome was found")
-                        + f", so no page can be drawn. {GET_ONE}")
-    found = 0
-    with Browser(path) as browser:
-        for name, d, paths in sites:
-            base, server = serve(d)
-            try:
+    named, found = sites(args.site), 0
+    with start() as browser:
+        if args.approved and pictures(args.approved) and maker(args.approved) != browser.version():
+            # Two browsers draw one page differently, and that is no fault of the page or of whoever changed it.
+            that = maker(args.approved) or "a browser that is not named (there is no BROWSER file there)"
+            raise CannotRun(f"the approved pictures in {args.approved} were made with {that} and this is {browser.version()}: a page drawn by one browser "
+                            f"is not compared with a picture from another, so nothing was checked. {again(args.approved)}")
+        for name, d, paths in named:
+            with served(d) as base:
                 for page in paths:
                     for width in args.widths:
                         for scheme in args.schemes:
                             try:
-                                findings = browser.measure(base + page, width, scheme)
-                                for f in findings:  # printed before the picture is taken: if that fails they are not lost
-                                    say(line(name, page, width, scheme, f["check"], f["what"], f["where"], f["text"]))
-                                if findings and args.out:
-                                    keep(args.out, f"{name}--{slug(page)}--{width}--{scheme}.png", browser.shot(base + page, width, scheme))
+                                found += checked(browser, args, name, base, page, width, scheme)
                             except CannotRun as e:
                                 raise CannotRun(f"{name} {page} {width} {scheme}: {e}") from None
-                            found += len(findings)
-            finally:
-                server.shutdown()
-                server.server_close()
     return 1 if found else 0
+
+
+def approve(args):
+    """Writes the approved pictures of one page, or with --all every one there is of the sites given again, and the
+    browser that made them; prints each file written. Nothing is written unless every picture could be taken: 0."""
+    jobs = []  # (site, its directory, [(page, width, scheme, the picture's file)])
+    for name, d, found in sites(args.site):
+        by = {}
+        for p in found:
+            by.setdefault(slug(p), []).append(p)
+        has = f"{name} has these pages: {', '.join(found)}"
+        if args.all:
+            wanted = []
+            for f in pictures(args.approved, name):
+                m = re.fullmatch(r"(.+)--([1-9]\d*)--(light|dark)\.png", os.path.basename(f))
+                if not m or m[1] not in by:
+                    raise CannotRun(f"{f} is not the picture of a page of {name} as it is now, so it cannot be made again. {has}. "
+                                    "Remove the file if its page is gone, then run approve again.")
+                wanted.append((by[m[1]][0], int(m[2]), m[3], f))
+        else:
+            page = args.page if args.page in found else urllib.parse.quote(args.page)
+            if page not in found:
+                raise CannotRun(f"--page {args.page}: {name} has no such page. {has}. Give one of those, as it is written here.")
+            wanted = [(page, width, scheme, os.path.join(args.approved, picture(name, page, width, scheme))) for width in args.widths for scheme in args.schemes]
+        for page in dict.fromkeys(w[0] for w in wanted):
+            if len(by[slug(page)]) > 1:
+                raise CannotRun(f"{name}: the pages {' and '.join(by[slug(page)])} would have one picture between them ({slug(page)}--<width>--<scheme>.png), "
+                                "so neither can have an approved picture. Give one of them another name in the site.")
+        jobs.append((name, d, wanted))
+    files = [w[3] for _, _, wanted in jobs for w in wanted]
+    if not files:
+        raise CannotRun(f"there is no approved picture of {', '.join(name for name, _, _ in jobs)} in {args.approved} to make again. "
+                        "The first picture of a page is made with --page, as in: --page /capabilities/")
+    with start() as browser:
+        this, that = browser.version(), maker(args.approved)
+        left = sorted(set(pictures(args.approved)) - set(files))
+        if left and that != this:
+            raise CannotRun(f"the approved pictures in {args.approved} were made with {that or 'a browser that is not named (there is no BROWSER file there)'} and this is {this}, "
+                            f"and pictures from two browsers are not kept together: {len(left)} of them would stay as they are ({', '.join(left[:3])}{', ...' if len(left) > 3 else ''}). "
+                            f"Nothing was written. {again(args.approved)}")
+        shots = []
+        for name, d, wanted in jobs:
+            with served(d) as base:
+                for page, width, scheme, f in wanted:
+                    try:
+                        shots.append((f, browser.shot(base + page, width, scheme)))
+                    except CannotRun as e:
+                        raise CannotRun(f"{name} {page} {width} {scheme}: {e} Nothing was written.") from None
+    for f, data in (*shots, (os.path.join(args.approved, "BROWSER"), (this + "\n").encode())):
+        keep(os.path.dirname(f), os.path.basename(f), data, "--approved")
+        say(f)
+    return 0
 
 
 def main(argv=None):
     """Runs the command line and returns the exit status."""
     p = Arguments(prog="team-render.py", allow_abbrev=False)
-    p.add_argument("command", choices=["check"])
-    p.add_argument("--site", action="append", required=True)
-    p.add_argument("--widths", type=widths, default="1440,390")
-    p.add_argument("--schemes", type=schemes, default="light,dark")
-    p.add_argument("--out")
+    commands = p.add_subparsers(dest="command", required=True)
+    checks, approves = (commands.add_parser(name, allow_abbrev=False) for name in ("check", "approve"))
+    for c in (checks, approves):
+        c.add_argument("--site", action="append", required=True)
+        c.add_argument("--widths", type=widths)
+        c.add_argument("--schemes", type=schemes)
+        c.add_argument("--approved", required=c is approves)
+    checks.add_argument("--tolerance", type=percent, default=0.5)
+    checks.add_argument("--out")
+    which = approves.add_mutually_exclusive_group(required=True)
+    which.add_argument("--page")
+    which.add_argument("--all", action="store_true")
     args = p.parse_args(argv)
+    if args.command == "approve" and args.all and (args.widths or args.schemes):
+        p.error("--all makes each picture again at the width and in the scheme of its name: leave out --widths and --schemes")
+    args.widths, args.schemes = args.widths or widths(WIDTHS), args.schemes or list(SCHEMES)
     try:
-        return check(args)
+        return (check if args.command == "check" else approve)(args)
     except CannotRun as e:
         print(f"team-render: {e}", file=sys.stderr)
     except Exception as e:  # a fault here must not read as a finding: Python's own status for it is 1
