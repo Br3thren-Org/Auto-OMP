@@ -85,6 +85,23 @@ class Lint(unittest.TestCase):
         warns = lint(text, agents=AGENTS)[1]
         self.assertTrue(any("only 2 items" in w and "3 builders and reviewers" in w for w in warns), warns)
 
+    def test_what_is_not_ok_says_how_to_fix_it(self):
+        self.fails(GOOD, "GOAL.md", "write one there and commit it on main", goal=-1)
+        self.fails(GOOD + "- [x] c3-001 DONE(abc1234) (core, S, P0): First — landed\n", "twice", "give one of the two lines a new id")
+        self.fails("- [ ] c3-001 (core, S, P0): Self — needs: c3-001. It works as described\n", "needs itself", "take c3-001 out of its own 'needs:'")
+        # The circle is named whole, without the item that only leads into it.
+        text = "- [ ] c3-003 (core, S, P0): C — needs: c3-001. It works as described\n" \
+               "- [ ] c3-001 (core, S, P0): A — needs: c3-002. It works as described\n" \
+               "- [ ] c3-002 (core, S, P0): B — needs: c3-001. It works as described\n"
+        ring = [f for f in lint(text)[0] if "circle" in f]
+        self.assertEqual(len(ring), 1, ring)
+        self.assertIn("c3-001, c3-002 ", ring[0])
+        self.assertNotIn("c3-003", ring[0])
+        self.assertIn("take one of them out of a 'needs:'", ring[0])
+        warns = lint(text, goal=4000, agents=AGENTS)[1]
+        self.assertTrue(any("GOAL.md" in w and "shorten it" in w for w in warns), warns)
+        self.assertTrue(any("only 0 items" in w and "leave 'needs:' out of more items" in w for w in warns), warns)
+
     def test_lines_closed_or_blocked_by_hand_are_left_alone(self):
         text = GOOD + "- [x] c3-002 DONE(abc1234) whatever the integrator wrote\n" \
                       "- [x] c3-003 WONTFIX(no longer wanted) (core, S, P0): Gone\n" \

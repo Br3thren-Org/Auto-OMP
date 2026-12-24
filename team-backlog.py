@@ -134,9 +134,9 @@ def lint(text, name, goal_size, agents, strict=True):
         elif iid not in loose:
             loose.append(iid)
     if goal_size == -1:
-        fails.append(f"there is no GOAL.md beside {name}; every agent's request carries it")
+        fails.append(f"there is no GOAL.md beside {name}; every agent's request carries it: write one there and commit it on main")
     elif goal_size > GOAL_MAX:
-        warns.append(f"GOAL.md is {goal_size} characters, over {GOAL_MAX}; it is sent with every agent's request")
+        warns.append(f"GOAL.md is {goal_size} characters, over {GOAL_MAX}; it is sent with every agent's request: shorten it")
     for no, line in enumerate(text.splitlines(), 1):
         item = ITEM.match(line)
         if not item:
@@ -145,7 +145,8 @@ def lint(text, name, goal_size, agents, strict=True):
             continue
         iid = item.group(2)
         if iid in seen:
-            fails.append(f"line {no}: {iid} is in the backlog twice (also on line {seen[iid]}); the team goes by the last line")
+            fails.append(f"line {no}: {iid} is in the backlog twice (also on line {seen[iid]}), and the team's tools do not agree on which line counts; "
+                         "give one of the two lines a new id")
         seen.setdefault(iid, no)
         if item.group(1) != " " or item.group(3) or CLOSED.search(item.group(6)) or "BLOCKED(" in line:
             continue  # closed, or held by hand: the integrator's wording
@@ -171,12 +172,12 @@ def lint(text, name, goal_size, agents, strict=True):
     for iid, wants in needs.items():
         for n in wants:
             if n == iid:
-                fails.append(f"{iid} needs itself")
+                fails.append(f"{iid} needs itself, which the team ignores; take {iid} out of its own 'needs:'")
             elif n not in seen and prefix and n.startswith(prefix):
                 fails.append(f"{iid} needs {n}, which is not in this backlog; the team would ignore that and let {iid} be claimed at once")
-    hit = in_a_circle(needs)
-    if hit:
-        fails.append(f"{hit} is in a circle of needs: none of those items could ever be claimed")
+    ring = in_a_circle(needs)
+    if ring:
+        fails.append(f"{', '.join(ring)} are in a circle of needs: none of those items could ever be claimed; take one of them out of a 'needs:' on the circle")
     if loose:
         one = len(loose) == 1
         warns.append(f"{len(loose)} open item{' is' if one else 's are'} not in the planner's format ({', '.join(loose[:6])}{', ...' if len(loose) > 6 else ''}): "
@@ -190,25 +191,28 @@ def lint(text, name, goal_size, agents, strict=True):
         by_id = {i["id"]: i for i in parse(text)}
         startable = sum(1 for iid in needs if not by_id[iid]["tester"] and not unmet(by_id[iid], by_id))
         if startable < workers:
-            warns.append(f"only {startable} item{'s' * (startable != 1)} can be claimed at the start, for {workers} builders and reviewers")
+            warns.append(f"only {startable} item{'s' * (startable != 1)} can be claimed at the start, for {workers} builders and reviewers; "
+                         "the others would wait: leave 'needs:' out of more items, or start fewer agents")
     return fails, warns
 
 
 def in_a_circle(needs):
-    """One id on a circle of needs, or None."""
-    state = {}
+    """The ids on one circle of needs, in the order they need each other, or None."""
+    state, path = {}, []
 
     def visit(i):
         if state.get(i) == 1:
-            return i
+            return path[path.index(i):]
         if state.get(i) == 2:
             return None
         state[i] = 1
+        path.append(i)
         for n in needs.get(i, ()):
             if n in needs and n != i:
                 hit = visit(n)
                 if hit:
                     return hit
+        path.pop()
         state[i] = 2
         return None
     for i in needs:
