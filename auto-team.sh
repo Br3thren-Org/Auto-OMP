@@ -6,6 +6,7 @@
 # the agent budget (agent-budget.sh).
 #
 #   auto-team.sh start  <repo> <goal-text | @goal-file> [coders | @roster-file]   # default 3 coders
+#   auto-team.sh list                           # every team on this machine: agents up, cycle, autopilot
 #   auto-team.sh status <repo> [--json]         # agents, models, problems, claims, review queue
 #   auto-team.sh view   <repo> [--grid [N]]     # overview: state, model, problems; opens agents and logs
 #   auto-team.sh attach <repo> [agent]          # one agent (default: the integrator); detach: Ctrl-b d
@@ -877,8 +878,11 @@ rate_args() {  # <repo>: needs load_team
 # Run team-state.py on the team (needs load_team).
 state_py() {  # <command> [args...]
   python3 -B "$STATE_PY" "$1" --repo "$REPO" --roster "$ROSTER" --runs "$RUNS_DIR" --home "$TEAM_HOME" \
-    --batch-cap "$BATCH_CAP" --cycle "${CYCLE:-0}" --autopilot "${AUTOPLAN:-1}" "${@:2}"
+    --batch-cap "$BATCH_CAP" --autopilot "${AUTOPLAN:-1}" "${@:2}"
 }
+# The cycle the team is working on: the newest docs/goals/cycle-N on main, the N in its item ids.
+# CYCLE is something else: how many cycles the autopilot has planned, which is what MAX_CYCLES caps.
+cycle_no() { git -C "$REPO" ls-tree -d --name-only main docs/goals/ 2>/dev/null | sed -n 's|.*/cycle-\([0-9]\{1,\}\)$|\1|p' | sort -n | tail -1 || true; }
 find_agent() {  # <agent>: sets WHO (roster index), AGENT_DIR and RUN, or dies
   local i
   for i in "${!IDS[@]}"; do
@@ -1146,7 +1150,8 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     load_team "$(repo_root "$1")"
     if [[ ${2:-} == --json ]]; then state_py show; exit; fi
     echo "agents in use: $(live_runs | awk '{s+=$1} END {print s+0}') of $AGENT_BUDGET   team size: ${#IDS[@]}"
-    echo "autopilot: $( if [[ ${AUTOPLAN:-1} == 1 ]]; then systemctl --user is-active "$(pilot_unit "$(basename "$REPO")")" || true; else echo off; fi)   cycle: ${CYCLE:-0}$( (( ${MAX_CYCLES:-0} > 0 )) && echo " of $MAX_CYCLES")"
+    n="$(cycle_no)"
+    echo "autopilot: $( if [[ ${AUTOPLAN:-1} == 1 ]]; then systemctl --user is-active "$(pilot_unit "$(basename "$REPO")")" || true; else echo off; fi)   cycle: ${n:-none}$( (( ${MAX_CYCLES:-0} > 0 )) && echo "   (the autopilot has planned ${CYCLE:-0} of at most $MAX_CYCLES)")"
     while IFS=$'\x1f' read -r i name kind st model label; do
       case "$st" in off) up=stopped ;; done) up=finished ;; blocked|failed) up="${st^^}" ;; *) up=running ;; esac
       printf '  %-12s %-10s %-8s %-7s %-28s %s\n' "$name" "$kind" "$up" \
@@ -1160,6 +1165,24 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     for f in "$(team_dir)"/inbox-*.md; do [[ -e $f ]] && echo "--- unread: $(basename "$f" .md) ---" && head -c 2000 "$f"; done
     echo "--- recent ---"; tail -n 8 "$(team_dir)/log" 2>/dev/null || true
     ;;
+  list)  # every team recorded on this host, one per line
+    found=0
+    for f in "$TEAM_HOME"/*.team; do
+      [[ -e $f ]] || continue
+      found=1; name="$(basename "$f" .team)"
+      (
+        load_team "$name"; up=0
+        for id in "${IDS[@]}"; do
+          r="$(run_name "$(agent_dir "$REPO" "$id")")"
+          if tmux -L "auto-$r" has-session -t "$r" 2>/dev/null; then up=$((up + 1)); fi
+        done
+        if [[ ${AUTOPLAN:-1} == 1 ]]; then pilot="$(systemctl --user is-active "$(pilot_unit "$name")" 2>/dev/null || true)"; else pilot=off; fi
+        n="$(cycle_no)"
+        printf '%-20s %-6s %-8s cycle:%-5s autopilot:%-9s %s\n' "$name" "$up/${#IDS[@]}" "$( (( up )) && echo running || echo stopped)" "${n:--}" "${pilot:-unknown}" "$REPO"
+      ) || echo "$name: can't be read ($f)"
+    done
+    [[ $found == 1 ]] || echo "no teams recorded"
+    ;;
   view)
     [[ $# -ge 1 ]] || die "usage: $0 view <repo> [--grid [tiles per page, 1-$GRID_MAX]]"
     if [[ ${2:-} == --grid && -n ${3:-} ]]; then
@@ -1168,10 +1191,12 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     load_team "$(repo_root "$1")"; v="$(view_name "$REPO")"; me="$(printf '%q' "$SELF")"
     # tmux expands # in the commands it runs, so a # in a path has to be doubled.
     esc() { printf '%s' "${1//#/##}"; }
+    updater="__names $(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$REPO") $v\$"  # its command line, for pkill and pgrep
+    start_updater() { tmux -L "$v" run-shell -b "$(esc "$(printf '%q ' "$SELF" __names "$REPO" "$v")") >/dev/null 2>&1"; }
     if [[ $(tmux -L "$v" show -gqv @agents 2>/dev/null) != "${IDS[*]}" ]]; then
       tmux -L "$v" kill-server 2>/dev/null || true
       # An updater from before (it may be an older version) would take the new view for its own.
-      pkill -f "__names $(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$REPO") $v\$" 2>/dev/null || true
+      pkill -f "$updater" 2>/dev/null || true
       state="$TEAM_HOME/$(basename "$REPO")/state.json"
       rm -f "$state"  # the long-lived updater writes the first snapshot; don't show an old one or take two
       # Its own server without the user's tmux.conf: the settings below can't touch other sessions,
@@ -1179,6 +1204,11 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       ui="$(printf '%q ' python3 -B "$UI_PY" "$state" "$SELF" "$REPO" "$v")"
       tmux -L "$v" -f /dev/null new-session -d -s view -n overview -x "$(tput cols 2>/dev/null || echo 120)" -y "$(tput lines 2>/dev/null || echo 40)" \
         "$ui"
+      # The overview is the way back from every other window, so it must outlive its program. The
+      # window stays when the program ends, and the updater starts the program again, or builds the
+      # window again from @overview if it was closed. (Not tmux's pane-died hook: tmux 3.4 can miss
+      # that its child has ended until another one does.)
+      tmux -L "$v" set -g @overview "$ui" \; set -w -t view:=overview remain-on-exit on
       ui_cmd() { esc "$me __ui $(printf '%q' "$REPO") $v $1"; }
       base="#[bg=colour236 fg=colour250]"
       button() { printf '#[range=user|%s]#[bg=%s fg=colour231] %s #[norange]%s ' "$1" "$2" "$3" "$base"; }
@@ -1206,9 +1236,10 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       # Ctrl-a then: o overview, g grid, ? help, + - t tiles per page, n p pages. d detaches (tmux's own).
       # Going to a window that is open is tmux's own work: starting us for it would hold the key up
       # while we read the roster. Only a grid that isn't built yet needs us.
-      tmux -L "$v" bind o select-window -t view:=overview
-      tmux -L "$v" bind '?' select-window -t view:=overview '\;' send-keys -t view:=overview '?'
-      tmux -L "$v" bind g if -F '#{W:#{?#{==:#{window_name},grid},1,}}' 'select-window -t view:=grid' "run-shell \"$(ui_cmd grid)\""
+      has() { printf '#{W:#{?#{==:#{window_name},%s},1,}}' "$1"; }  # a format that is true if the view has that window
+      tmux -L "$v" bind o if -F "$(has overview)" 'select-window -t view:=overview' "run-shell \"$(ui_cmd overview)\""
+      tmux -L "$v" bind '?' if -F "$(has overview)" 'select-window -t view:=overview ; send-keys -t view:=overview ?' "run-shell \"$(ui_cmd help)\""
+      tmux -L "$v" bind g if -F "$(has grid)" 'select-window -t view:=grid' "run-shell \"$(ui_cmd grid)\""
       for k in "+ size more" "= size more" "- size less"; do tmux -L "$v" bind "${k%% *}" run-shell "$(ui_cmd "${k#* }")"; done
       tmux -L "$v" bind t command-prompt -N -p "Tiles per page (1-$GRID_MAX):" "run-shell \"$(ui_cmd "size '%%'")\""
       for k in "n next" "p prev"; do
@@ -1216,7 +1247,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       done
       # Click a tile in the grid: enlarge it. Anywhere else the click goes to the program in the pane.
       tmux -L "$v" bind -n MouseDown1Pane if -F '#{||:#{==:#{window_panes},1},#{||:#{window_zoomed_flag},#{!=:#{window_name},grid}}}' 'select-pane -t = ; send-keys -M' 'select-pane -t = ; resize-pane -Z'
-      tmux -L "$v" bind -n MouseDown1Status if -F '#{==:#{mouse_status_range},overview}' 'select-window -t view:=overview' \
+      tmux -L "$v" bind -n MouseDown1Status if -F "#{&&:#{==:#{mouse_status_range},overview},$(has overview)}" 'select-window -t view:=overview' \
         "run-shell \"$(ui_cmd click) '#{mouse_status_range}' '#{client_name}'\""
       # The grid's agent buttons need more status rows. A window change sets the rows at once, as fit
       # last laid them out (@grid_rows), so nothing moves afterwards and no other window starts us. The
@@ -1224,7 +1255,9 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       tmux -L "$v" set-hook -g session-window-changed \
         "if -F '#{==:#{window_name},grid}' 'set -gF status \"#{?@grid_rows,#{@grid_rows},on}\" ; run-shell \"#{@layout}\"' 'set -g status on'"
       for h in client-resized client-attached; do tmux -L "$v" set-hook -g "$h" 'run-shell "#{@layout}"'; done
-      tmux -L "$v" run-shell -b "$(esc "$(printf '%q ' "$SELF" __names "$REPO" "$v")") >/dev/null 2>&1"
+      start_updater
+    elif ! pgrep -f "$updater" >/dev/null; then
+      start_updater  # it keeps the overview alive as well as current, so a view without one is half a view
     fi
     if [[ ${2:-} == --grid ]]; then "$SELF" __ui "$REPO" "$v" ${3:+size} "${3:-grid}"; fi
     exec env -u TMUX tmux -L "$v" attach -t view
@@ -1239,10 +1272,21 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
   __ui)  # <repo> <view server> <action> [agent | click range] [client]: what the view's keys and buttons do
     load_team "$1"; v="$2"; act="${3:-}"; arg="${4:-}"; client="${5:-}"
     vt() { tmux -L "$v" "$@"; }
-    # Each mirror attaches to one agent's own tmux server and re-attaches if that drops.
-    mirror() {  # <roster index>
+    # Each mirror attaches to one agent's own tmux server and re-attaches if that drops. An agent's
+    # screen has one size, and its grid tile decides it. The mirror in the agent's own window ("own")
+    # attaches without a say in it; the updater gives it the say while that window is the one in front.
+    mirror() {  # <roster index> [own]
       local r; r="$(run_name "$(agent_dir "$REPO" "${IDS[$1]}")")"
-      printf 'while :; do env -u TMUX tmux -L %q attach -t %q 2>/dev/null || { clear; echo "%s is not running. Ctrl-a o: overview"; sleep 5; }; done' "auto-$r" "$r" "${NAMES[$1]}"
+      printf 'while :; do env -u TMUX tmux -L %q attach%s -t %q 2>/dev/null || { clear; echo "%s is not running. Ctrl-a o: overview"; sleep 5; }; done' \
+        "auto-$r" "${2:+ -f ignore-size}" "$r" "${NAMES[$1]}"
+    }
+    overview() {  # go to the overview; if its window was closed, the updater is building it again
+      local i
+      for i in {1..25}; do
+        if vt select-window -t view:=overview 2>/dev/null; then return 0; fi
+        sleep 0.2
+      done
+      die "the overview is gone and nothing has built it again: close this view (✕) and run '$0 view $REPO'"
     }
     # The grid shows `per` tiles on each of `pages` pages; tile t of page p is agent p * per + t.
     n="${#IDS[@]}"; most=$(( n < GRID_MAX ? n : GRID_MAX ))
@@ -1318,9 +1362,9 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       [[ $act != click ]] || act="$arg"
     fi
     case "$act" in
-      overview) vt select-window -t view:=overview ;;
-      help) vt select-window -t view:=overview; vt send-keys -t view:=overview '?' ;;
-      open) find_agent "$arg"; window "${NAMES[WHO]}" "$(mirror "$WHO")" ;;
+      overview) overview ;;
+      help) overview; vt send-keys -t view:=overview '?' ;;
+      open) find_agent "$arg"; window "${NAMES[WHO]}" "$(mirror "$WHO" own)" ;;
       logs) find_agent "$arg"; window "logs-${NAMES[WHO]}" "$(printf '%q ' "$SELF" logs "$REPO" "${IDS[WHO]}" --follow)" ;;
       detach)
         [[ -n $client ]] || client="$(vt list-clients -F '#{client_activity} #{client_tty} #{client_name}' | awk '$2 != "" {print $1, $3}' | sort -n | tail -1 | cut -d' ' -f2-)"

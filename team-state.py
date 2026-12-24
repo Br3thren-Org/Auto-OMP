@@ -6,7 +6,7 @@
   team-state.py lines  <ctx...>                        "index\\x1fname\\x1fkind\\x1fstate\\x1fmodel\\x1flabel" per agent
   team-state.py logs   <ctx...> --agent <id> [--follow]
   team-state.py report <ctx...> [--hours N]            time per stage, calls, retries and tokens per model
-  <ctx> is --repo R --roster F --runs D --home D [--batch-cap M] [--cycle N] [--autopilot 0|1]
+  <ctx> is --repo R --roster F --runs D --home D [--batch-cap M] [--autopilot 0|1]
 
 What it trusts: the claims, queue and review locks in .git/auto-team, the runner's files (.route,
 .blocked, .failed, .done) and omp's session records. It never reads a tmux pane. Everything it prints
@@ -210,14 +210,14 @@ class Session:
 class Team:
     def __init__(self, a):
         self.repo, self.runs, self.name = a.repo, a.runs, os.path.basename(a.repo)
-        self.home, self.cap, self.cycle, self.autopilot = a.home, a.batch_cap, a.cycle, a.autopilot
+        self.home, self.cap, self.autopilot = a.home, a.batch_cap, a.autopilot
         self.roster = route.load(a.roster)[0]
         self.dir = os.path.join(git(a.repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip(), "auto-team")
         self.agents = []
         for ag in self.roster["agents"]:
             d = a.repo if ag["id"] == "tester" else f"{a.repo}-{ag['id']}"
             self.agents.append({**ag, "dir": d, "run": "omp-" + safe(os.path.basename(d)), "session": Session(d)})
-        self.slow_at, self.slow, self.slow_sig = 0, (None, None), None
+        self.slow_at, self.slow, self.slow_sig = 0, (None, None, None), None
 
     def refs_sig(self):
         """Cheap change test for the branches git_state reads; None means it can't be trusted."""
@@ -232,8 +232,9 @@ class Team:
         return tuple(sig) if any(sig) else None
 
     def git_state(self):
-        """Backlog counts and the live batch. These start processes, so at most every 15 s, and
-        only when main or team/batch may have moved."""
+        """Backlog counts, the live batch and the cycle (the newest docs/goals/cycle-N on main, the N
+        in its item ids). These start processes, so at most every 15 s, and only when main or
+        team/batch may have moved."""
         if time.time() - self.slow_at < 15:
             return self.slow
         self.slow_at = time.time()
@@ -242,11 +243,13 @@ class Team:
             return self.slow
         self.slow_sig = sig
         cycles = [l for l in git(self.repo, "ls-tree", "-d", "--name-only", "main", "docs/goals/").split() if re.search(r"/cycle-\d+$", l)]
-        items = backlog.parse(git(self.repo, "show", f"main:{max(cycles, key=lambda c: int(c.rsplit('-', 1)[1]))}/BACKLOG.md")) if cycles else []
+        newest = max(cycles, key=lambda c: int(c.rsplit("-", 1)[1])) if cycles else None
+        items = backlog.parse(git(self.repo, "show", f"main:{newest}/BACKLOG.md")) if newest else []
         merges = git(self.repo, "log", "--merges", "--format=%ct", "--invert-grep", "--grep=^Merge main", "main..team/batch").split()
         tasks = {"total": len(items), "done": sum(i["done"] for i in items), "open": sum(not i["done"] for i in items),
                  "blocked": sum(i["blocked"] and not i["done"] for i in items)} if items else None
-        self.slow = (tasks, {"items": len(merges), "first": int(merges[-1])} if merges else None)
+        self.slow = (tasks, {"items": len(merges), "first": int(merges[-1])} if merges else None,
+                     int(newest.rsplit("-", 1)[1]) if newest else None)
         self.slow_sig = self.refs_sig() if sig is not None and tasks is not None else None
         return self.slow
 
@@ -336,7 +339,7 @@ class Team:
         return False
 
     def snapshot(self):
-        tasks, batch = self.git_state()
+        tasks, batch, cycle = self.git_state()
         claims, queued, building, reviewing, reviewed = self.board()
         landing = self.landing()
         agents = [self.agent(i, a, building, reviewing, batch, landing) for i, a in enumerate(self.agents)]
@@ -368,7 +371,7 @@ class Team:
         costs = [s.cost for s in sess if s.cost is not None]
         started = route.read(self.home, self.name, "started")
         return {"v": 1, "repo": self.repo, "name": self.name, "written": time.time(), "team_started": int(started) if started.isdigit() else None,
-                "cycle": self.cycle, "autopilot": bool(self.autopilot), "stage": stage,
+                "cycle": cycle, "autopilot": bool(self.autopilot), "stage": stage,
                 "batch": {"items": batch["items"], "age_min": int((time.time() - batch["first"]) / 60), "cap_min": self.cap} if batch else None,
                 "tasks": {**tasks, "claimed": len([c for c in claims if c not in queued]), "queued": len(queued), "reviewed": reviewed} if tasks else None,
                 "counts": counts, "alert": alert, "agents": agents,
@@ -394,7 +397,7 @@ def tmux(server, *args):
 def quote(s):
     if s and all(c.isalnum() or c in "_-./:@%+=," for c in s):
         return s
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") + '"'
 
 
 class Control:
@@ -405,6 +408,7 @@ class Control:
 
     def __init__(self, server):
         self.server, self.proc, self.dead, self.buf = server, None, False, b""
+        self.moved = False  # the operator went to another window since wait() last returned
 
     def readline(self, timeout):
         """The next line, "" on EOF, or None when the server doesn't answer in time."""
@@ -485,9 +489,29 @@ class Control:
                 if started:
                     return None if line.startswith("%error ") else content
             elif line.startswith("%"):
-                continue
+                self.moved = self.moved or line.startswith("%session-window-changed")
             elif started:
                 content.append(line)
+
+    def wait(self, timeout):
+        """Sleep, but no longer than until the operator goes to another window: tmux says so at once."""
+        if self.dead or self.proc is None:
+            time.sleep(timeout)
+            return
+        end = time.time() + timeout
+        while not self.moved:
+            left = end - time.time()
+            if left <= 0:
+                return
+            line = self.readline(left)
+            if line is None:
+                return
+            if not line or line.startswith("%exit"):
+                self.close()
+                self.dead = True
+                return
+            self.moved = line.startswith("%session-window-changed")
+        self.moved = False
 
     def close(self):
         p, self.proc = self.proc, None
@@ -539,10 +563,58 @@ def _note(last, ex, now):
         last[0], last[1] = msg, now
 
 
+def keep_overview(control, lines):
+    """The overview is the way back from every other window. Start its program again if it has
+    ended (its window stays: remain-on-exit), and build the window again if it has been closed."""
+    panes = {l.split(" ")[0]: l.split(" ")[-1] for l in lines}
+    if panes.get("overview") == "1":
+        control.cmd("respawn-pane", "-t", "view:=overview")
+    elif "overview" not in panes:
+        ui = control.cmd("show", "-gqv", "@overview")
+        if ui and ui[0].strip():
+            if control.cmd("new-window", "-d", "-t", "view:0", "-n", "overview", ui[0]) is None and not control.dead:
+                control.cmd("new-window", "-d", "-t", "view:", "-n", "overview", ui[0])  # window 0 is taken
+            control.cmd("set", "-w", "-t", "view:=overview", "remain-on-exit", "on")
+
+
+def look(control, team, lines, looked):
+    """An agent's screen has one size, and its grid tile and its own window in the view each ask for
+    theirs. Give it to the one in front: the mirror in an agent's own window attaches with no say in
+    the size (auto-team.sh, mirror), and has the say, the tile losing it, while that window is current.
+    `looked` is the agent this was last done for (False: not known, so every agent is put right).
+    Returns the agent whose window is in front now, or None."""
+    viewed, first = None, 0
+    for line in lines:
+        name, wid, active = (line.split(" ") + ["", ""])[:3]
+        if active == "1" and any(ag["name"] == name for ag in team.agents):
+            viewed = name
+        if name == "grid":
+            try:
+                first = int(wid.partition(".")[2] or 0)
+            except ValueError:
+                first = 0
+    if viewed is None and looked is None:
+        return None
+    panes = control.cmd("list-panes", "-s", "-t", "view", "-F", "#{window_name} #{pane_index} #{pane_tty}")
+    if panes is None:
+        return looked  # the next pass tries again
+    tty = {tuple(p.split(" ")[:2]): p.split(" ")[2] for p in panes if p.count(" ") == 2}
+    for i, ag in enumerate(team.agents):
+        if looked is not False and ag["name"] not in (viewed, looked):
+            continue
+        own = ag["name"] == viewed
+        # A mirror that attached again has its first setting back, so the one in front is set on every pass.
+        for client, says in ((tty.get((ag["name"], "0")), own), (tty.get(("grid", str(i - first))), not own)):
+            if client and alive("auto-" + ag["run"]):
+                tmux("auto-" + ag["run"], "refresh-client", "-t", client, "-f", "!ignore-size" if says else "ignore-size")
+    return viewed
+
+
 def watch(team, view, out):
-    """Refresh the snapshot, the grid's tile titles and colours, the agents' window names and
-    (when the view's status bar asks for them) the one-line token rates."""
-    shown, titles, renamed, grid, before, wrote, on_page = {}, {}, {}, None, None, 0, ()
+    """Refresh the snapshot, the grid's tile titles and colours, the agents' window names, whose
+    window sets each agent's screen size and (when the view's status bar asks for them) the one-line
+    token rates."""
+    shown, titles, renamed, grid, before, wrote, on_page, looked = {}, {}, {}, None, None, 0, (), False
     rate_cache, rate_at, rate_text, rates_on = {}, 0.0, None, None
     grid_ok, win, first = True, ".", 0
     last_error = [None, 0.0]
@@ -551,7 +623,7 @@ def watch(team, view, out):
         while True:
             if not alive(view):
                 return
-            lines = control.cmd("list-windows", "-t", "view", "-F", "#{window_name} #{window_id}.#{@first}")
+            lines = control.cmd("list-windows", "-t", "view", "-F", "#{window_name} #{window_id}.#{@first} #{window_active} #{pane_dead}")
             if lines is None:
                 if not control.dead:
                     return  # the view session is gone
@@ -561,6 +633,10 @@ def watch(team, view, out):
                 time.sleep(1)
                 control = Control(view)
                 grid, grid_ok, shown, titles, renamed, rate_text = None, True, {}, {}, {}, None
+                continue
+            looked = look(control, team, lines, looked)  # first: the operator is waiting for this one
+            keep_overview(control, lines)
+            if control.dead:
                 continue
             if rates_on is None:
                 opts = control.cmd("show-options", "-g")
@@ -597,7 +673,7 @@ def watch(team, view, out):
                         rate_text = text
             wins = {}
             for line in lines:
-                name, _, wid = line.partition(" ")
+                name, wid = (line.split(" ") + [""])[:2]
                 if name and "." in wid:
                     wins[name] = wid
             if wins.get("grid") != grid:
@@ -660,7 +736,7 @@ def watch(team, view, out):
                                 titles[ag["run"]] = title
             if control.dead:
                 continue
-            time.sleep(3)
+            control.wait(3)
     finally:
         control.close()
 
@@ -812,7 +888,6 @@ def main():
     for a in ("--repo", "--roster", "--runs", "--home"):
         p.add_argument(a, required=True)
     p.add_argument("--batch-cap", type=int, default=60)
-    p.add_argument("--cycle", type=int, default=0)
     p.add_argument("--autopilot", type=int, default=1)
     p.add_argument("--view")
     p.add_argument("--out")
