@@ -1,0 +1,342 @@
+"""auto-team.sh doctor: what is checked before a team starts, that `start` runs the same checks,
+and that a push the remote rejects shows up in the team's status."""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from harness import ROSTER, TESTS, Env  # noqa: E402
+
+ITEMS = [f"c1-00{i} (core, S, P0): Item {i} — works" for i in range(1, 4)]
+LANES = """lead | integrator | * | Owns main
+coder1 | builder | core | Coder
+coder2 | reviewer | ui,bakend | Reviewer
+critic | auditor | old | Auditor
+@fast-gate true
+"""
+GH_HELPER = "credential.https://github.com.helper"
+
+
+class Case(unittest.TestCase):
+    def env(self, path=None, **extra):
+        """An Env with a directory for fake programs (docker, gh) at the front of PATH."""
+        fakes = tempfile.mkdtemp(prefix="aobin")
+        self.addCleanup(shutil.rmtree, fakes, ignore_errors=True)
+        e = Env(PATH=f"{fakes}:{TESTS}/fakes:{path or os.environ['PATH']}", **extra)
+        e.bin = fakes
+        return e
+
+    def fake(self, e, name, script):
+        p = os.path.join(e.bin, name)
+        with open(p, "w") as f:
+            f.write("#!/bin/bash\n" + script + "\n")
+        os.chmod(p, 0o755)
+
+    def path_without(self, prog):
+        """PATH where every directory that has <prog> is replaced by links to all its other programs."""
+        out = []
+        for d in os.environ["PATH"].split(":"):
+            if not os.path.exists(os.path.join(d, prog)):
+                out.append(d)
+                continue
+            mirror = tempfile.mkdtemp(prefix="aopath")
+            self.addCleanup(shutil.rmtree, mirror, ignore_errors=True)
+            for f in os.listdir(d):
+                if f != prog:
+                    os.symlink(os.path.join(d, f), os.path.join(mirror, f))
+            out.append(mirror)
+        return ":".join(out)
+
+    def put(self, e, path, text):
+        """Commit a file on main (the checkout is on team/batch, as in a running team)."""
+        p = os.path.join(e.repo, path)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+        e.sh("git", "add", path)
+        e.sh("git", "commit", "-qm", "edit " + path)
+        e.sh("git", "branch", "-f", "main", "HEAD")
+
+    def repo_without_backlog(self, e):
+        e.sh("git", "init", "-q", "-b", "main")
+        with open(e.repo + "/README.md", "w") as f:
+            f.write("x\n")
+        e.sh("git", "add", "-A")
+        e.sh("git", "commit", "-qm", "init")
+        e.sh("git", "switch", "-q", "-c", "team/batch")
+
+    def origin(self, e):
+        """A bare repository as origin, with main pushed to it."""
+        bare = os.path.join(e.tmp, "origin.git")
+        e.sh("git", "init", "-q", "--bare", bare)
+        e.sh("git", "remote", "add", "origin", bare)
+        e.sh("git", "push", "-q", "origin", "main")
+        return bare
+
+    def doctor(self, e, *args, roster=ROSTER, **env):
+        spec = ("@" + e.write("roster", roster),) if roster is not None else ()
+        r = e.team("doctor", e.repo, *spec, *args, check=False, **env)
+        return r.returncode, r.stdout
+
+    def has(self, out, severity, text):
+        self.assertRegex(out, rf"(?m)^{severity} +{text}")
+
+    def hasnt(self, out, text):
+        self.assertNotRegex(out, rf"(?m)^(ok|warn|FAIL) +{text}")
+
+
+class Checks(Case):
+    def test_a_backlog_with_open_items_passes(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            rc, out = self.doctor(e)
+            self.has(out, "ok", r"backlog: .*cycle-1/BACKLOG\.md.* 3 open items")
+            self.has(out, "ok", "coverage:")
+            self.has(out, "warn", "push: no remote 'origin'")
+            self.assertEqual(rc, 0, out)  # a warning alone doesn't fail
+            for l in out.splitlines():
+                self.assertRegex(l, r"^(ok|warn|FAIL) +\S")
+
+    def test_no_backlog_or_nothing_open_fails(self):
+        with self.env() as e:
+            self.repo_without_backlog(e)
+            rc, out = self.doctor(e)
+            self.has(out, "FAIL", r"backlog: no docs/goals/cycle-N/BACKLOG\.md on main")
+            self.assertEqual(rc, 1)
+            self.put(e, "docs/goals/cycle-1/BACKLOG.md", "# Backlog\n")
+            rc, out = self.doctor(e)
+            self.has(out, "FAIL", r"backlog: .*cycle-1/BACKLOG\.md.* no open item")
+            self.assertEqual(rc, 1)
+
+    def test_the_newest_cycle_is_the_one_checked(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            self.put(e, "docs/goals/cycle-2/BACKLOG.md", "- [x] c2-001 (core, S, P0): A — DONE(abc)\n- [ ] c2-002 (core, S, P0): B — WONTFIX(no)\n")
+            rc, out = self.doctor(e)
+            self.has(out, "FAIL", r"backlog: .*cycle-2/BACKLOG\.md.* no open item")
+            self.assertEqual(rc, 1)
+
+    def test_uncovered_areas_and_unknown_lanes_warn(self):
+        with self.env() as e:
+            e.git_repo(["c1-001 (core, S, P0): A — a", "c1-002 (ui, S, P0): B — b", "c1-003 (docs, S, P1): C — c",
+                        "c1-004 (docs, S, P1): D — d", "c1-005 (ops, S, P0) [tester]: E — e"])
+            self.put(e, "docs/goals/cycle-1/BACKLOG.md", e.read(e.repo, "docs/goals/cycle-1/BACKLOG.md") + "- [x] c1-006 (old, S, P0): F — DONE(abc)\n")
+            rc, out = self.doctor(e, roster=LANES)
+            self.has(out, "warn", "coverage: area 'docs' has 2 open items")
+            self.has(out, "warn", r"coverage: lane 'bakend' \(coder2\)")
+            self.assertEqual(out.count("coverage:"), 2, out)  # not core or ui, not the integrator's ops, not old
+            self.assertEqual(rc, 0, out)
+            rc, out = self.doctor(e)  # every builder takes any area
+            self.has(out, "ok", "coverage:")
+
+    def test_without_a_roster_the_roster_checks_are_skipped(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            rc, out = self.doctor(e, roster=None)
+            self.has(out, "warn", "roster: ")
+            self.hasnt(out, "(coverage|tools):")
+            self.has(out, "ok", "backlog:")
+            self.assertEqual(rc, 0, out)
+
+    def test_push_to_a_reachable_origin_passes(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            self.origin(e)
+            rc, out = self.doctor(e)
+            self.has(out, "ok", "push:")
+            self.assertEqual(rc, 0, out)
+
+    def test_push_that_would_fail_is_reported_with_gits_reason(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            bare = self.origin(e)
+            # Origin has a commit this repo doesn't: git refuses the push.
+            other = os.path.join(e.tmp, "other")
+            e.sh("git", "clone", "-q", "-b", "main", bare, other)
+            e.sh("bash", "-c", "echo y >y && git add y && git commit -qm y && git push -q origin main", cwd=other)
+            rc, out = self.doctor(e)
+            self.has(out, "FAIL", r"push: .*\[rejected\] +main -> main")
+            self.assertEqual(rc, 1)
+            e.sh("git", "remote", "set-url", "origin", os.path.join(e.tmp, "gone.git"))
+            rc, out = self.doctor(e)
+            self.has(out, "FAIL", "push: .*does not appear to be a git repository")
+            self.assertEqual(rc, 1)
+
+    def test_workflow_scope(self):
+        # Pushes to https://github.com are refused without touching the network; only the scope lines matter here.
+        with self.env(GIT_ALLOW_PROTOCOL="file") as e:
+            e.git_repo(ITEMS)
+            e.sh("git", "remote", "add", "origin", "https://github.com/example/app.git")
+            e.sh("git", "config", "--global", GH_HELPER, "!/usr/bin/gh auth git-credential")
+            status = "github.com\n  ✓ Logged in to github.com account x (keyring)\n  - Token: gho_****\n  - Token scopes: %s\n"
+            self.fake(e, "gh", 'cat "$HOME/gh-status"')
+            with open(e.home + "/gh-status", "w") as f:
+                f.write(status % "'gist', 'read:org', 'repo'")
+            self.hasnt(self.doctor(e)[1], "workflow scope:")  # main has no workflow files
+            self.put(e, ".github/workflows/ci.yml", "on: push\n")
+            rc, out = self.doctor(e)
+            self.has(out, "FAIL", "workflow scope: .*gh auth refresh -s workflow")
+            self.assertEqual(rc, 1)
+            with open(e.home + "/gh-status", "w") as f:
+                f.write(status % "'gist', 'read:org', 'repo', 'workflow'")
+            self.has(self.doctor(e)[1], "ok", "workflow scope:")
+            e.sh("git", "config", "--global", "--unset-all", GH_HELPER)
+            self.hasnt(self.doctor(e)[1], "workflow scope:")  # another helper holds the credentials
+
+    def test_workflow_scope_without_gh_warns(self):
+        with self.env(path=self.path_without("gh"), GIT_ALLOW_PROTOCOL="file") as e:
+            e.git_repo(ITEMS)
+            self.put(e, ".github/workflows/ci.yml", "on: push\n")
+            e.sh("git", "remote", "add", "origin", "https://github.com/example/app.git")
+            e.sh("git", "config", "--global", GH_HELPER, "!/usr/bin/gh auth git-credential")
+            self.has(self.doctor(e)[1], "warn", "workflow scope: .*gh")
+
+    def test_docker_is_needed_only_for_open_stack_items(self):
+        with self.env() as e:
+            e.git_repo(ITEMS + ["c1-008 (core, S, P0) [stack]: Live — works"])
+            self.fake(e, "docker", "echo 'Server:'; echo 'Cannot connect to the Docker daemon' >&2; exit 1")
+            rc, out = self.doctor(e)
+            self.has(out, "FAIL", "docker: .*Cannot connect to the Docker daemon")
+            self.assertEqual(rc, 1)
+            self.fake(e, "docker", "echo 'Server:'")
+            rc, out = self.doctor(e)
+            self.has(out, "ok", "docker:")
+            self.assertEqual(rc, 0, out)
+            self.fake(e, "docker", "exit 1")
+            self.put(e, "docs/goals/cycle-1/BACKLOG.md", "- [ ] c1-001 (core, S, P0): A — a\n- [x] c1-008 (core, S, P0) [stack]: Live — DONE(abc)\n")
+            rc, out = self.doctor(e)
+            self.hasnt(out, "docker:")
+            self.assertEqual(rc, 0, out)
+
+    def test_needed_tools(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            rc, out = self.doctor(e, roster=ROSTER + "@needs git no-such-tool-a no-such-tool-b  # the SDKs\n")
+            self.has(out, "ok", "tools: .*git")
+            self.has(out, "FAIL", "tools: .*no-such-tool-a")
+            self.has(out, "FAIL", "tools: .*no-such-tool-b")
+            self.assertEqual(out.count("tools:"), 3, out)
+            self.assertEqual(rc, 1)
+            rc, out = self.doctor(e, roster=ROSTER + "@needs git bash\n")
+            self.assertEqual((rc, out.count("FAIL")), (0, 0), out)
+
+    def test_the_gate_runs_on_main_outside_the_checkout(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            roster = ROSTER.replace("@fast-gate true", '@fast-gate pwd >"$HOME/gate-dir"; seq 1 7; test -f ok.txt')
+            with open(e.repo + "/ok.txt", "w") as f:  # in the checkout but not on main
+                f.write("x\n")
+            self.hasnt(self.doctor(e, roster=roster)[1], "gate:")  # only with --gate
+            rc, out = self.doctor(e, "--gate", roster=roster)
+            self.has(out, "FAIL", "gate: ")
+            self.assertEqual(rc, 1)
+            self.assertEqual([l.strip() for l in out.splitlines() if l.strip().isdigit()], ["3", "4", "5", "6", "7"])
+            where = e.read(e.home, "gate-dir").strip()
+            self.assertTrue(where and where != e.repo and not os.path.exists(where), where)
+            self.assertEqual(len(e.sh("git", "worktree", "list").stdout.splitlines()), 1)
+            self.put(e, "ok.txt", "x\n")
+            rc, out = self.doctor(e, "--gate", roster=roster)
+            self.has(out, "ok", "gate: ")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(len(e.sh("git", "worktree", "list").stdout.splitlines()), 1)
+
+    def test_a_bad_roster_is_refused(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            r = e.team("doctor", e.repo, "@" + e.write("roster", "lead | integrator | * | L\n"), check=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("roster:", r.stderr)
+
+
+class Start(Case):
+    def test_start_refuses_without_a_backlog(self):
+        with self.env() as e:
+            self.repo_without_backlog(e)
+            r = e.team("start", e.repo, "Build it", "@" + e.write("roster", ROSTER), check=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertRegex(r.stderr, r"(?m)^FAIL +backlog: ")
+            self.assertIn("AUTO_TEAM_PREFLIGHT=0", r.stderr)
+            # Nothing of a team exists: no record, no goal, no worktree, no agent.
+            self.assertFalse(os.path.exists(e.home + "/.omp/auto-team/app.team"))
+            self.assertFalse(os.path.exists(e.home + "/.omp/auto-team/app/goal.md"))
+            self.assertFalse(os.path.exists(e.repo + "-coder1"))
+            self.assertFalse(os.path.exists(e.runs))
+
+    def test_a_refused_start_leaves_the_recorded_team_as_it_was(self):
+        with self.env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(ITEMS)
+            e.team("start", e.repo, "First goal", "@" + e.write("roster", ROSTER))
+            e.team("stop", e.repo)
+            r = e.team("start", e.repo, "Second goal", "@" + e.write("roster2", ROSTER + "@needs no-such-tool-a\n"), check=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertRegex(r.stderr, r"(?m)^FAIL +tools: .*no-such-tool-a")
+            self.assertEqual(e.read(e.home, ".omp/auto-team/app/goal.md"), "First goal\n")
+            self.assertEqual(e.read(e.home, ".omp/auto-team/app/roster"), ROSTER)
+
+    def test_start_without_the_checks_and_doctor_on_the_recorded_team(self):
+        with self.env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo()  # an empty backlog
+            roster = "@" + e.write("roster", ROSTER + "@needs git no-such-tool-a\n")
+            self.assertEqual(e.team("start", e.repo, "Build it", roster, check=False).returncode, 1)
+            e.team("start", e.repo, "Build it", roster, AUTO_TEAM_PREFLIGHT="0")
+            self.assertTrue(os.path.isdir(e.repo + "-coder1"))
+            self.assertEqual(json.loads(e.team("status", e.repo, "--json").stdout)["counts"]["total"], 4)
+            # No roster argument: the running team's roster is the one checked.
+            rc, out = self.doctor(e, roster=None)
+            self.has(out, "FAIL", "backlog: ")
+            self.has(out, "FAIL", "tools: .*no-such-tool-a")
+            self.hasnt(out, "roster:")
+            self.assertEqual(rc, 1)
+            e.team("stop", e.repo)
+
+    def test_start_prints_the_warnings(self):
+        with self.env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(ITEMS)
+            r = e.team("start", e.repo, "Build it", "@" + e.write("roster", ROSTER))
+            self.assertRegex(r.stdout, r"(?m)^warn +push: no remote 'origin'")
+            self.assertNotRegex(r.stdout, r"(?m)^ok ")
+            e.team("stop", e.repo)
+
+
+class RejectedPush(Case):
+    def land(self, e, item):
+        """Build, submit, review and land one item by hand; returns what `land` printed."""
+        T, w, k = e.scripts + "/auto-team.sh", e.repo + "-coder1", e.repo + "-keeper"
+        e.sh(T, "claim", item, cwd=w)
+        e.sh("bash", "-c", f"git switch -q -c team/{item} main && echo x >{item} && git add {item} && git commit -qm {item}", cwd=w)
+        e.sh(T, "submit", item, "n", cwd=w)
+        e.sh(T, "review", cwd=k)
+        e.sh("git", "switch", "-q", "-c", f"review/{item}", f"team/{item}", cwd=k)
+        e.sh(T, "reviewed", item, "ok", cwd=k)
+        return e.sh(T, "land", cwd=k).stdout
+
+    def test_a_rejected_push_shows_in_status_until_a_push_succeeds(self):
+        with self.env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(ITEMS)
+            bare = self.origin(e)
+            e.team("start", e.repo, "Build it", "@" + e.write("roster", ROSTER))
+            snap = lambda: json.loads(e.team("status", e.repo, "--json").stdout)
+            self.assertIsNone(snap()["alert"])
+            hook = os.path.join(bare, "hooks/pre-receive")
+            with open(hook, "w") as f:
+                f.write("#!/bin/sh\necho 'no pushes today' >&2\nexit 1\n")
+            os.chmod(hook, 0o755)
+            self.assertIn("pushing main failed", self.land(e, "c1-001"))
+            a = snap()["alert"]
+            self.assertEqual(a["name"], "push")
+            self.assertRegex(a["text"], r"^main is 3 commits ahead of origin: .*pre-receive hook declined")
+            self.assertAlmostEqual(a["at"], os.path.getmtime(e.repo + "/.git/auto-team/log"), delta=30)
+            self.assertRegex(e.team("status", e.repo).stdout, r"(?m)^ +problem: push: main is 3 commits ahead of origin: .*pre-receive hook declined")
+            os.remove(hook)
+            self.assertNotIn("pushing main failed", self.land(e, "c1-002"))
+            self.assertIsNone(snap()["alert"])
+            self.assertNotIn("problem:", e.team("status", e.repo).stdout)
+            self.assertEqual(e.sh("git", "rev-parse", "main").stdout, e.sh("git", "rev-parse", "origin/main").stdout)
+            e.team("stop", e.repo)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,6 +6,7 @@
 # the agent budget (agent-budget.sh).
 #
 #   auto-team.sh start  <repo> <goal-text | @goal-file> [coders | @roster-file]   # default 3 coders
+#   auto-team.sh doctor <repo> [@roster-file] [--gate]   # check the repo and this machine before a start
 #   auto-team.sh status <repo> [--json]         # agents, models, problems, claims, review queue
 #   auto-team.sh view   <repo> [--grid [N]]     # overview: state, model, problems; opens agents and logs
 #   auto-team.sh attach <repo> [agent]          # one agent (default: the integrator); detach: Ctrl-b d
@@ -33,6 +34,16 @@
 #   "@model", "@route", "@fallback" and "@escalate-after" choose models per role or item: see team-route.py.
 #   "@context-cap N" makes omp compact an agent's context above N tokens (default 150000; 0: omp's own).
 #   "@fresh off" keeps one long session per agent instead of a fresh session per item.
+#   "@needs <program>..." names the programs the agents need on PATH (doctor checks them).
+#
+# Doctor: prints one line per check, each starting with ok, warn or FAIL and saying how to fix what
+# isn't ok; its exit status is 1 if any line is FAIL. It checks that the newest backlog on main has
+# open items, that the roster's lanes and the backlog's areas match, that main can be pushed to
+# origin (and, on GitHub through gh, that the token may push workflow files), that Docker answers
+# when an open item is tagged [stack], and that every "@needs" program is installed. --gate also
+# runs the fast gate on main, in a temporary worktree. Without a roster file it uses the recorded
+# team's roster. start runs the same checks (without the gate) before anything else and refuses to
+# start on a FAIL; AUTO_TEAM_PREFLIGHT=0 skips them.
 #
 # Fast lane: items not tagged [stack] or [tester] need no live stack, so once reviewed they land on
 # main straight away (T land: merge, fast gate, move main, mark DONE, push, accept), done by the
@@ -367,11 +378,30 @@ mark_done() {  # <label> <item>...
   commit="$(git commit-tree "$tree" -p "$old" -m "chore: mark $* DONE")"
   git update-ref refs/heads/main "$commit" "$old"
 }
+# The line of git push's output that says why it failed: the ref's "! [rejected]" line when there is
+# one (what follows it only says that the push failed), else the first fatal or error line, else the
+# last line.
+push_error() {  # stdin: what git push printed
+  awk '/^[[:space:]]*$/ || /^hint:/ { next }
+       /^ ! / { ref = $0 }
+       /^(fatal|error):/ && err == "" { err = $0 }
+       { last = $0 }
+       END { why = ref != "" ? ref : err != "" ? err : last
+             gsub(/[[:space:]]+/, " ", why); sub(/^ (! )?/, "", why); sub(/ $/, "", why); print why }'
+}
+# Push main to origin. While origin stays behind, push-failed holds when that began and git's reason,
+# for status and the view: a remote that rejects every push must not go unnoticed for days.
 push_main() {
   git remote get-url origin >/dev/null 2>&1 || return 0
-  timeout 120 git push -q origin main 2>&1 | tail -3 || true
-  [[ $(git rev-parse main) == "$(git rev-parse origin/main 2>/dev/null)" ]] \
-    || echo "auto-team: pushing main failed; it is landed locally and the next landing pushes it"
+  local f out since=""; f="$(team_dir)/push-failed"
+  out="$(timeout 120 git push -q origin main 2>&1)" || true
+  [[ -z $out ]] || tail -3 <<<"$out"
+  if [[ $(git rev-parse main) == "$(git rev-parse origin/main 2>/dev/null)" ]]; then rm -f "$f"; return 0; fi
+  [[ -f $f ]] && read -r since <"$f" || true
+  [[ $since =~ ^[0-9]+$ ]] || since="$(date +%s)"
+  out="$(push_error <<<"$out")"
+  printf '%s\n%s\n' "$since" "${out:-no answer from origin within 120 s}" >"$f"
+  echo "auto-team: pushing main failed; it is landed locally and the next landing pushes it"
 }
 accept_item() {  # <item> <verb>: drop the item's claim, queue entry and review lock
   local t f coder; t="$(team_dir)"
@@ -891,6 +921,102 @@ team_log() { echo "[$(date -Is)] $*" >>"$(git -C "$REPO" rev-parse --path-format
 
 view_name() { echo "auto-team-view-$(safe "$(basename "$1")")"; }
 
+# ---- doctor ----
+# What has to hold before a team starts. One line per check: "ok", "warn" or "FAIL", what was checked
+# and, when it isn't ok, how to fix it.
+DOCTOR_FAILS=0
+doc() {  # <ok|warn|FAIL> <text>
+  printf '%-4s  %s\n' "$1" "$2"
+  [[ $1 != FAIL ]] || DOCTOR_FAILS=$((DOCTOR_FAILS + 1))
+}
+# Status 1 if a check is FAIL. The body is a subshell: it changes directory and loads a roster that
+# need not be the recorded team's.
+doctor_checks() (  # <repo> <roster file or ""> <run the fast gate: 0|1>
+  repo="$1"; roster="$2"; agents=(); stack=0; RVAL=()
+  cd "$repo" || exit 1
+  if [[ -n $roster ]]; then
+    load_roster "$roster"; roster_settings "$roster"
+    for i in "${!IDS[@]}"; do agents+=("${NAMES[i]}:${KINDS[i]}:${LANES[i]}"); done
+  else
+    doc warn "roster: none given and no team is recorded for this repo, so lanes and @needs were not checked (pass @roster-file)"
+  fi
+
+  ref="$(backlog_ref)"
+  if [[ -z $ref ]]; then
+    doc FAIL "backlog: no docs/goals/cycle-N/BACKLOG.md on main, so the agents would have nothing to claim; write one with lines like '- [ ] c1-001 (area, M, P0): Title — acceptance' and commit it on main"
+  else
+    while IFS= read -r l; do
+      if [[ $l == stack\ * ]]; then stack="${l#stack }"; else doc "${l%% *}" "${l#* }"; fi
+    done < <(git show "$ref" | python3 -B "$BACKLOG_PY" doctor "${ref#main:}" "${agents[@]}")
+  fi
+
+  # A dry run asks origin whether it would take main, without sending anything.
+  if ! url="$(git remote get-url --push origin 2>/dev/null)"; then
+    url=""
+    doc warn "push: no remote 'origin', so what the team lands stays on this machine (git remote add origin <url>)"
+  elif out="$(GIT_TERMINAL_PROMPT=0 timeout 30 git push --dry-run origin main 2>&1)"; then
+    doc ok "push: 'git push --dry-run origin main' works ($url)"
+  else
+    out="$(push_error <<<"$out")"
+    doc FAIL "push: 'git push --dry-run origin main' failed: ${out:-no answer from origin within 30 s}; fix the remote or its credentials, or nothing the team lands leaves this machine"
+  fi
+  # GitHub refuses a push that adds or changes a workflow file unless the token has the workflow
+  # scope, which a dry run doesn't show: from that commit on, every push of main is rejected.
+  if [[ $url =~ ^https://([^/@]*@)?github\.com/ && -n $(git ls-tree --name-only main .github/workflows/ 2>/dev/null) \
+        && $(git config --get-urlmatch credential.helper "$url" 2>/dev/null) == *"gh auth git-credential"* ]]; then
+    if ! type -P gh >/dev/null; then
+      doc warn "workflow scope: main has workflow files and git pushes with gh's token, but gh is not on PATH, so the token's scopes were not checked"
+    else
+      out="$(gh auth status --hostname github.com 2>&1 | grep -m1 'Token scopes:' || true)"
+      if [[ -z $out ]]; then
+        doc warn "workflow scope: 'gh auth status' shows no token scopes (not logged in, or a token without scopes), so they were not checked"
+      elif [[ $out == *workflow* ]]; then
+        doc ok "workflow scope: gh's token may push main's workflow files"
+      else
+        doc FAIL "workflow scope: main has files under .github/workflows/ and gh's token lacks the 'workflow' scope, so GitHub rejects every push that carries a change to them; run: gh auth refresh -s workflow"
+      fi
+    fi
+  fi
+
+  if (( stack > 0 )); then
+    if out="$(timeout 10 docker info 2>&1)"; then
+      doc ok "docker: 'docker info' works (open [stack] items: $stack)"
+    else
+      out="$(grep -v '^[[:space:]]*$' <<<"$out" | tail -1 || true)"
+      doc FAIL "docker: open items tagged [stack]: $stack, and 'docker info' failed: ${out:-no answer within 10 s}; start Docker, or give this user access to it"
+    fi
+  fi
+
+  if [[ -n $roster ]]; then
+    needs="${RVAL[needs]:-}"; read -ra tools <<<"${needs%%#*}" || true
+    for tool in "${tools[@]}"; do
+      if type -P "$tool" >/dev/null; then doc ok "tools: $tool is on PATH"
+      else doc FAIL "tools: '$tool' (@needs in the roster) is not on PATH; install it before the start, or every agent that misses it installs its own"; fi
+    done
+  fi
+
+  if (( $3 )); then
+    gate="${RVAL[fast-gate]:-make test}"
+    # A worktree of its own: the main checkout may be mid-edit, and the gate must see what main has.
+    wt="$(mktemp -d)"
+    trap 'git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"' EXIT
+    if ! out="$(git worktree add -q --detach "$wt" main 2>&1)"; then
+      doc FAIL "gate: could not check out main in a temporary worktree: $(tail -1 <<<"$out")"
+    else
+      if [[ -f $repo/.env ]]; then cp "$repo/.env" "$wt/.env"; fi
+      if out="$(cd "$wt" && timeout --kill-after=30 15m nice -n 10 bash -c "$gate" 2>&1)"; then
+        doc ok "gate: '$gate' passes on main"
+      else
+        rc=$?; why="failed"
+        if (( rc == 124 || rc == 137 )); then why="ran longer than 15 minutes"; fi
+        doc FAIL "gate: '$gate' $why on main; fix main first, because every landing runs this gate. Its last lines:"
+        tail -5 <<<"$out" | sed 's/^/      /'
+      fi
+    fi
+  fi
+  (( DOCTOR_FAILS == 0 ))
+)
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   start)
@@ -898,9 +1024,7 @@ case "$cmd" in
     repo="$(repo_root "$1")"; goal="$2"; spec="${3:-}"
     name="$(basename "$repo")"
     mkdir -p "$TEAM_HOME/$name"
-    if [[ $goal == @* ]]; then
-      [[ ${goal#@} -ef $TEAM_HOME/$name/goal.md ]] || cp "${goal#@}" "$TEAM_HOME/$name/goal.md" || die "cannot read ${goal#@}"
-    else printf '%s\n' "$goal" >"$TEAM_HOME/$name/goal.md"; fi
+    [[ $goal != @* || -r ${goal#@} ]] || die "cannot read ${goal#@}"
 
     # Keep the autopilot settings and cycle count across restarts.
     AUTOPLAN=1; MAX_CYCLES=0; CYCLE=0; ROSTER=""
@@ -910,19 +1034,32 @@ case "$cmd" in
     fi
     AUTOPLAN="${AUTO_TEAM_AUTOPLAN:-${AUTOPLAN:-1}}"; MAX_CYCLES="${AUTO_TEAM_MAX_CYCLES:-${MAX_CYCLES:-0}}"
     REPO="$repo"
-    dest="$TEAM_HOME/$name/roster"
+    # The roster is written beside the recorded one and replaces it, like the goal, only once the
+    # checks pass: a refused start leaves a running team as it was.
+    dest="$TEAM_HOME/$name/roster"; new="$dest.new"
     if [[ $spec == @* ]]; then
       roster_check "${spec#@}"
-      [[ ${spec#@} -ef $dest ]] || cp "${spec#@}" "$dest"
+      cp "${spec#@}" "$new"
     elif [[ -n $spec ]]; then
       [[ $spec =~ ^[1-9][0-9]?$ ]] || die "the third argument is a number of coders (1-99) or @roster-file"
-      gen_roster "$spec" "$dest"
+      gen_roster "$spec" "$new"
     elif [[ -z $ROSTER || ! -f $ROSTER ]]; then
-      gen_roster "${CODERS:-3}" "$dest"
-    elif [[ ! $ROSTER -ef $dest ]]; then
-      cp "$ROSTER" "$dest"
+      gen_roster "${CODERS:-3}" "$new"
+    else
+      cp "$ROSTER" "$new"
     fi
-    ROSTER="$dest"; roster_check "$ROSTER"
+    roster_check "$new"
+    if [[ ${AUTO_TEAM_PREFLIGHT:-1} != 0 ]]; then
+      if ! checks="$(doctor_checks "$repo" "$new" 0)"; then
+        printf '%s\n' "$checks" >&2
+        die "not starting the team: fix each FAIL above ('$0 doctor $repo' runs the checks again), or set AUTO_TEAM_PREFLIGHT=0 to start anyway"
+      fi
+      grep '^warn' <<<"$checks" || true
+    fi
+    mv "$new" "$dest"; ROSTER="$dest"
+    if [[ $goal == @* ]]; then
+      [[ ${goal#@} -ef $TEAM_HOME/$name/goal.md ]] || cp "${goal#@}" "$TEAM_HOME/$name/goal.md" || die "cannot read ${goal#@}"
+    else printf '%s\n' "$goal" >"$TEAM_HOME/$name/goal.md"; fi
     save_team
     load_team "$repo"
     n="${#IDS[@]}"
@@ -1121,8 +1258,22 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       fi
       sed -i "s/^CYCLE=.*/CYCLE=$((CYCLE + 1))/" "$TEAM_HOME/$name.team"
       note "planned cycle $((CYCLE + 1)): $goal; restarting the team"
-      "$SELF" start "$REPO" "@$goal" "@$ROSTER" >>"$log" 2>&1 || note "team restart failed"
+      # Without the checks: a remote that is down for a minute must not end an unattended run.
+      AUTO_TEAM_PREFLIGHT=0 "$SELF" start "$REPO" "@$goal" "@$ROSTER" >>"$log" 2>&1 || note "team restart failed"
     done
+    ;;
+  doctor)
+    [[ $# -ge 1 ]] || die "usage: $0 doctor <repo> [@roster-file] [--gate]"
+    repo="$(repo_root "$1")"; roster=""; gate=0
+    for a in "${@:2}"; do
+      case "$a" in
+        --gate) gate=1 ;;
+        @*) roster="${a#@}"; roster_check "$roster" ;;
+        *) die "usage: $0 doctor <repo> [@roster-file] [--gate]" ;;
+      esac
+    done
+    if [[ -z $roster && -f $(team_file "$repo") ]]; then load_team "$repo"; roster="$ROSTER"; fi
+    doctor_checks "$repo" "$roster" "$gate" || exit 1
     ;;
   stop|resume)
     [[ $# -ge 1 ]] || die "usage: $0 $cmd <repo>"
@@ -1148,6 +1299,8 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     echo "agents in use: $(live_runs | awk '{s+=$1} END {print s+0}') of $AGENT_BUDGET   team size: ${#IDS[@]}"
     echo "autopilot: $( if [[ ${AUTOPLAN:-1} == 1 ]]; then systemctl --user is-active "$(pilot_unit "$(basename "$REPO")")" || true; else echo off; fi)   cycle: ${CYCLE:-0}$( (( ${MAX_CYCLES:-0} > 0 )) && echo " of $MAX_CYCLES")"
     while IFS=$'\x1f' read -r i name kind st model label; do
+      # The team's problem line (the one the view shows) comes first, as agent "!".
+      if [[ $i == '!' ]]; then echo "  problem: $name"; continue; fi
       case "$st" in off) up=stopped ;; done) up=finished ;; blocked|failed) up="${st^^}" ;; *) up=running ;; esac
       printf '  %-12s %-10s %-8s %-7s %-28s %s\n' "$name" "$kind" "$up" \
         "$("$AUTO_OMP" goal-state "$(agent_dir "$REPO" "${IDS[i]}")")" "$model" "$label"

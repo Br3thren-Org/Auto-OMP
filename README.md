@@ -90,6 +90,7 @@ reviewers and auditors, described by a roster file (or just a number of coders).
 ```bash
 ./auto-team.sh start  ~/code/my-app @GOAL.md @team.roster   # a team from a roster file
 ./auto-team.sh start  ~/code/my-app @GOAL.md 3              # an integrator ("tester") + 3 coders
+./auto-team.sh doctor ~/code/my-app @team.roster            # check the repo and this machine first
 ./auto-team.sh status ~/code/my-app            # every agent's state, claims, review queue, recent log
 ./auto-team.sh view   ~/code/my-app            # the overview: state, model and problem of every agent
 ./auto-team.sh logs   ~/code/my-app backend_a --follow   # what one agent is doing, as text
@@ -103,6 +104,35 @@ reviewers and auditors, described by a roster file (or just a number of coders).
 ```
 
 Without a third argument, `start` reuses the team's last roster (or 3 coders for a new team).
+
+### Before you start: doctor
+
+`doctor <repo> [@roster-file] [--gate]` checks what a team needs before it costs anything. It prints
+one line per check, starting with `ok`, `warn` or `FAIL` and saying how to fix what isn't ok, and exits
+with status 1 if any line is `FAIL`:
+
+- **Backlog:** the newest `docs/goals/cycle-N/BACKLOG.md` on `main` exists and has an open item. `FAIL`
+  otherwise: the agents would have nothing to claim.
+- **Coverage:** `warn` for each area with open items that no builder or reviewer has as a lane (or `*`),
+  and for each lane in the roster that no backlog item uses, which is usually a typo.
+- **Push:** `git push --dry-run origin main` works. `FAIL` with git's reason if not; `warn` if there is
+  no `origin`.
+- **Workflow scope:** when `main` has files under `.github/workflows/` and git pushes to GitHub over
+  https with `gh`'s token, that token needs the `workflow` scope, or GitHub rejects every push that
+  changes a workflow. `FAIL` with the fix (`gh auth refresh -s workflow`).
+- **Docker:** when an open item is tagged `[stack]`, `docker info` must answer. `FAIL` otherwise.
+- **Tools:** every program on the roster's `@needs` line is on `PATH`. One `FAIL` per missing program.
+- **Gate** (only with `--gate`): the fast gate passes on `main`. It runs in a temporary worktree, not
+  in your checkout, so it must not depend on files git doesn't track (other than `.env`, which is
+  copied in). `FAIL` with its last 5 lines if it fails or runs longer than 15 minutes.
+
+Without a roster file it uses the roster of the team recorded for the repo; with neither, it skips the
+lane and `@needs` checks and says so. It also works while the team runs.
+
+`start` runs the same checks (without the gate) before it records or launches anything. On a `FAIL` it
+prints the lines and starts nothing (a team that is already running keeps its goal and roster);
+warnings are printed and the team starts. `AUTO_TEAM_PREFLIGHT=0` skips the checks. The autopilot's
+own restarts always skip them, so a remote that is down for a minute can't end an unattended run.
 
 ### The roster
 
@@ -140,6 +170,8 @@ critic    | auditor    | *             | Audits merged work against the spec and
   `@gate-timeout N` (end a fast gate that runs longer than N minutes and count it as failed, default 0: no limit),
   `@batch-cap N` (minutes the integrator's live batch may stay open, default 60),
   `@context-cap N` (default 150000), `@fresh off`, plus `@advisor` lines (below).
+- **`@needs <program>...`** (optional): the programs the agents need on `PATH`, e.g. `@needs uv node docker`.
+  `doctor` and `start` fail when one is missing, instead of every agent installing its own copy.
 - **`@area-cap N`** (optional): at most N items of one area may be in progress at once, which keeps
   agents from colliding in the same module. Submitted items no longer count.
 
@@ -232,8 +264,9 @@ The role prompts assume a few conventions. Adapt your repo to them, or edit the 
   then land through the fast lane instead of waiting for a live batch.
 - **A backlog** in `docs/goals/cycle-N/BACKLOG.md` (the planner writes this layout), with lines like
   `- [ ] c1-015 (connectors, M, P0) [stack]: Title — needs: c1-012. Acceptance criterion`, plus
-  progress and blockers files that only the integrator edits. Without that backlog the team still
-  runs, but `todo`, lanes, `needs:` and the area cap have nothing to work from.
+  progress and blockers files that only the integrator edits. `todo`, lanes, `needs:` and the area cap
+  all work from that backlog, so `start` refuses to start a team without one (see
+  [doctor](#before-you-start-doctor)).
 - **Branch `main`** is the integration branch.
 
 ### Claiming work
@@ -388,6 +421,10 @@ tasks 10/40 done · 2 in progress · 3 queued (1 reviewed) · 2 blocked
   lead   gate     batch…  12m  fake/strong     Running the live gates
 > coder1 BLOCKED  c4-015  31m  fake/balanced   auth: Invalid API key
 ```
+
+The second line is the team's most pressing problem. A push that origin rejects comes first: when a
+landing can't push, the line (and `status`) says how many commits `main` is ahead of origin and quotes
+git's reason, until a later landing's push succeeds. The work is landed locally in the meantime.
 
 Token counts are measured, for each agent's current session. Cost is omp's own estimate from its price table.
 
