@@ -26,6 +26,7 @@ import unicodedata
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 STALE_S = 15
 SYS_S = 2.0     # seconds between readings of the host's statistics
+SYS_FIRST = 0.4  # seconds from the reading that starts the clock to the first one shown
 PROC_W, SIDE_GAP, SIDE_MIN = 52, 3, 76      # the process list's columns, the gap, and the least the meters need beside it
 GRID_ROWS, GRID_GAP = 8, 3                  # rows the thread cells aim to fill, and the gap between their columns
 SPARK = "▁▂▃▄▅▆▇█"
@@ -710,19 +711,25 @@ class UI:
         self.gen = 0
         self.sampler, self.sys_why = make_sampler(repo)
         self.sys_on, self.sysinfo, self.sort = True, None, "cpu"
-        self.sys_at, self.sys_gen = None, 0
+        self.sys_at, self.sys_gen, self.sys_shown = None, 0, False
 
     def sys_tick(self, mono):
-        """Read the host's statistics every SYS_S seconds while the panel is on."""
-        if not self.sys_on or self.sampler is None or (self.sys_at is not None and mono - self.sys_at < SYS_S):
+        """Read the host's statistics every SYS_S seconds while the panel is on.
+
+        Rates need two readings, so the first only starts the clock. The second follows SYS_FIRST
+        later: the panel must be there soon after it is asked for, or s looks like it did nothing."""
+        if not self.sys_on or self.sampler is None:
             return
-        first, self.sys_at = self.sys_at is None, mono
+        first = self.sys_at is None
+        if not first and mono - self.sys_at < (SYS_S if self.sys_shown else SYS_FIRST):
+            return
+        self.sys_at = mono
         try:
             si = self.sampler.sample()
         except Exception as ex:
             si, self.message = None, "system statistics: %s" % clean("%s: %s" % (type(ex).__name__, ex))
-        if not first:       # rates need two readings: the first only starts the clock
-            self.sysinfo = si
+        if not first:
+            self.sysinfo, self.sys_shown = si, True
             self.sys_gen += 1
 
     def agents(self):
@@ -853,7 +860,7 @@ class UI:
             if k != curses.KEY_RESIZE:
                 self.mode = "list"
             return
-        ch = chr(k) if 0 <= k < 256 else ""
+        ch = chr(k).lower() if 0 <= k < 256 else ""   # Caps Lock must not turn every key off
         if k == curses.KEY_UP or ch == "k":
             self.move(-1)
         elif k == curses.KEY_DOWN or ch == "j":
@@ -881,8 +888,9 @@ class UI:
                 self.message = self.sys_why or "no system statistics on this host"
             else:
                 self.sys_on = not self.sys_on
-                self.sysinfo, self.sys_at = None, None
+                self.sysinfo, self.sys_at, self.sys_shown = None, None, False
                 self.sys_gen += 1
+                self.message = "" if self.sys_on else "system statistics hidden: s shows them again"
         elif ch == "m":
             self.sort = "mem" if self.sort == "cpu" else "cpu"
         elif ch in ("?", "h"):
@@ -919,7 +927,8 @@ class UI:
             pass
         sig, rows, force = None, [], False
         while True:
-            scr.timeout(50 if self.proc is not None else 500)   # see an action end soon after it does
+            # See an action end soon after it does, and take the panel's second reading on time.
+            scr.timeout(50 if self.proc is not None else 100 if self.sys_on and self.sampler and not self.sys_shown else 500)
             try:
                 self.refresh()
                 self.poll()
