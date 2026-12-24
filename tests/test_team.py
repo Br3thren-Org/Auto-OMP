@@ -142,6 +142,17 @@ class Team(unittest.TestCase):
             self.assertFalse(os.path.exists(f"{e.tmp}/t/tmux-{os.getuid()}/{VIEW}"))
             self.assertIn("rejections: 1", e.team("report", e.repo).stdout)
 
+    def test_a_refused_hand_in_is_made_again_without_doing_the_work_twice(self):
+        """Main moves between an agent's rebase and its `T submit` or `T reviewed`: the fake rebases and hands in again."""
+        with Env(FAKE_OMP_MAIN_MOVES="c1-001") as e:
+            self.start(e, items=ITEMS[:1])
+            show = lambda ref: e.sh("git", "show", f"{ref}:c1-001.txt", check=False).stdout.split()
+            e.until(lambda: "submitted c1-001" in e.read(e.repo, ".git/auto-team/log"), 60, "the submission")
+            self.assertEqual(len(show("team/c1-001")), 1)  # the builder did not build it again
+            e.until(lambda: show("main"), 120, "the landing")  # the gatekeeper's review was handed in again
+            self.assertEqual(len(show("main")), 1)
+            self.assertEqual(e.sh("git", "log", "--format=%s", "main").stdout.count("main moves under"), 2)  # both were refused once
+
     def test_failure_is_visible_and_contained(self):
         """One agent on a refused key: it is reported by name and cause, and the others keep working."""
         with Env(AUTO_OMP_WATCH_SECONDS="0.5", AUTO_OMP_IDLE_MINUTES="0.05") as e:
