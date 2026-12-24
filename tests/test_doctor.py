@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -68,13 +69,19 @@ class Case(unittest.TestCase):
         e.sh("git", "commit", "-qm", "init")
         e.sh("git", "switch", "-q", "-c", "team/batch")
 
-    def origin(self, e):
+    def origin(self, e, fetch=None):
         """A bare repository as origin, with main pushed to it."""
         bare = os.path.join(e.tmp, "origin.git")
         e.sh("git", "init", "-q", "--bare", bare)
         e.sh("git", "remote", "add", "origin", bare)
+        if fetch:
+            e.sh("git", "config", "remote.origin.fetch", fetch)
         e.sh("git", "push", "-q", "origin", "main")
         return bare
+
+    def no_answer(self, e, push):
+        """`timeout ... git push <push> ...` ends as it does when origin doesn't answer in time."""
+        self.fake(e, "timeout", f'[[ " $* " == *" push {push} "* ]] && exit 124\nexec {shutil.which("timeout")} "$@"')
 
     def doctor(self, e, *args, roster=ROSTER, **env):
         spec = ("@" + e.write("roster", roster),) if roster is not None else ()
@@ -163,6 +170,45 @@ class Checks(Case):
             e.sh("git", "remote", "set-url", "origin", os.path.join(e.tmp, "gone.git"))
             rc, out = self.doctor(e)
             self.has(out, "FAIL", "push: .*does not appear to be a git repository")
+            self.assertEqual(rc, 1)
+
+    def test_the_dry_run_skips_the_pre_push_hook_and_names_a_timeout(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            self.origin(e)
+            hook = e.repo + "/.git/hooks/pre-push"
+            with open(hook, "w") as f:
+                f.write("#!/bin/sh\necho 'the slow test suite failed' >&2\nexit 1\n")
+            os.chmod(hook, 0o755)
+            rc, out = self.doctor(e)
+            self.has(out, "ok", "push:")
+            self.assertEqual(rc, 0, out)
+            self.no_answer(e, "--dry-run")
+            rc, out = self.doctor(e)
+            self.has(out, "FAIL", "push: .*failed: no answer from origin within 30 s;")
+            self.assertEqual(rc, 1)
+
+    def test_a_roster_path_relative_to_another_directory(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            e.write("team.roster", LANES + "@needs no-such-tool-a\n")
+            r = e.team("doctor", e.repo, "@team.roster", check=False, cwd=e.tmp)
+            self.has(r.stdout, "warn", "coverage: lane 'bakend'")
+            self.has(r.stdout, "FAIL", "tools: .*no-such-tool-a")
+            self.hasnt(r.stdout, "roster:")
+            self.assertEqual(r.returncode, 1)
+
+    def test_a_backlog_that_cannot_be_read_fails(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            with open(e.repo + "/docs/goals/cycle-1/BACKLOG.md", "wb") as f:
+                f.write("- [ ] c1-001 (core, S, P0): Café - works\n".encode("latin-1"))
+            e.sh("git", "commit", "-qam", "latin-1")
+            e.sh("git", "branch", "-f", "main", "HEAD")
+            # Python decodes stdin strictly in an ordinary UTF-8 locale (the tests' C.UTF-8 does not).
+            rc, out = self.doctor(e, PYTHONIOENCODING="utf-8:strict")
+            self.has(out, "FAIL", "backlog: could not be read")
+            self.hasnt(out, "(ok|warn) +backlog:")
             self.assertEqual(rc, 1)
 
     def test_workflow_scope(self):
@@ -276,6 +322,21 @@ class Start(Case):
             self.assertEqual(e.read(e.home, ".omp/auto-team/app/goal.md"), "First goal\n")
             self.assertEqual(e.read(e.home, ".omp/auto-team/app/roster"), ROSTER)
 
+    def test_a_start_over_budget_leaves_the_running_team_as_it_was(self):
+        with self.env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(ITEMS)
+            e.team("start", e.repo, "First goal", "@" + e.write("roster", ROSTER))
+            r = e.team("start", e.repo, "Second goal", "@" + e.write("roster2", ROSTER + "# changed\n"), check=False, AUTO_AGENT_BUDGET="3")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("not enough agent budget", r.stderr)
+            home = e.home + "/.omp/auto-team/app"
+            self.assertEqual(e.read(home, "goal.md"), "First goal\n")
+            self.assertEqual(e.read(home, "roster"), ROSTER)
+            self.assertEqual(sorted(f for f in os.listdir(home) if f.endswith(".new")), [])
+            agents = json.loads(e.team("status", e.repo, "--json").stdout)["agents"]
+            self.assertNotIn("off", [a["state"] for a in agents])  # the integrator included
+            e.team("stop", e.repo)
+
     def test_start_without_the_checks_and_doctor_on_the_recorded_team(self):
         with self.env(FAKE_OMP_IDLE="1") as e:
             e.git_repo()  # an empty backlog
@@ -313,28 +374,135 @@ class RejectedPush(Case):
         e.sh(T, "reviewed", item, "ok", cwd=k)
         return e.sh(T, "land", cwd=k).stdout
 
+    def team(self, e, **origin):
+        """An idle team on a repo whose origin is a bare repository; returns that repository."""
+        e.git_repo(ITEMS)
+        bare = self.origin(e, **origin)
+        e.team("start", e.repo, "Build it", "@" + e.write("roster", ROSTER))
+        return bare
+
+    def reject(self, bare, on=True):
+        hook = os.path.join(bare, "hooks/pre-receive")
+        if not on:
+            return os.remove(hook)
+        with open(hook, "w") as f:
+            f.write("#!/bin/sh\necho 'no pushes today' >&2\nexit 1\n")
+        os.chmod(hook, 0o755)
+
+    def alert(self, e):
+        return json.loads(e.team("status", e.repo, "--json").stdout)["alert"]
+
+    def record(self, e):
+        return e.read(e.repo, ".git/auto-team/push-failed").splitlines()
+
     def test_a_rejected_push_shows_in_status_until_a_push_succeeds(self):
         with self.env(FAKE_OMP_IDLE="1") as e:
-            e.git_repo(ITEMS)
-            bare = self.origin(e)
-            e.team("start", e.repo, "Build it", "@" + e.write("roster", ROSTER))
-            snap = lambda: json.loads(e.team("status", e.repo, "--json").stdout)
-            self.assertIsNone(snap()["alert"])
-            hook = os.path.join(bare, "hooks/pre-receive")
-            with open(hook, "w") as f:
-                f.write("#!/bin/sh\necho 'no pushes today' >&2\nexit 1\n")
-            os.chmod(hook, 0o755)
+            bare = self.team(e)
+            self.assertIsNone(self.alert(e))
+            self.reject(bare)
             self.assertIn("pushing main failed", self.land(e, "c1-001"))
-            a = snap()["alert"]
+            a = self.alert(e)
             self.assertEqual(a["name"], "push")
-            self.assertRegex(a["text"], r"^main is 3 commits ahead of origin: .*pre-receive hook declined")
-            self.assertAlmostEqual(a["at"], os.path.getmtime(e.repo + "/.git/auto-team/log"), delta=30)
+            self.assertRegex(a["text"], r"^main is 3 commits ahead of origin: .*pre-receive hook declined\)$")
+            self.assertAlmostEqual(a["at"], time.time(), delta=60)
             self.assertRegex(e.team("status", e.repo).stdout, r"(?m)^ +problem: push: main is 3 commits ahead of origin: .*pre-receive hook declined")
-            os.remove(hook)
+            self.reject(bare, on=False)
             self.assertNotIn("pushing main failed", self.land(e, "c1-002"))
-            self.assertIsNone(snap()["alert"])
+            self.assertIsNone(self.alert(e))
             self.assertNotIn("problem:", e.team("status", e.repo).stdout)
             self.assertEqual(e.sh("git", "rev-parse", "main").stdout, e.sh("git", "rev-parse", "origin/main").stdout)
+            e.team("stop", e.repo)
+
+    def test_the_alert_keeps_what_else_is_wrong(self):
+        """An agent's fix hint and the autopilot's failure exist only in the alert: a rejected push must not hide them."""
+        with self.env(FAKE_OMP_IDLE="1") as e:
+            bare = self.team(e)
+            self.reject(bare)
+            self.land(e, "c1-001")
+            for who in ("coder1", "coder2"):
+                with open(f"{e.runs}/omp-app-{who}.failed", "w") as f:
+                    f.write("auth: Invalid API key\n")
+            out = e.team("status", e.repo, "--json").stdout
+            a = json.loads(out)["alert"]
+            both = (r"main is 3 commits ahead of origin: .*pre-receive hook declined.*coder\d: auth: Invalid API key \(and 1 more agents\)",
+                    r"fix the remote.*coder\d: fix the key, then retry")
+            self.assertRegex(a["text"], "^" + both[0])
+            self.assertRegex(a["action"], "^" + both[1])
+            line = next(l for l in e.team("status", e.repo).stdout.splitlines() if l.startswith("  problem: "))
+            view = e.sh(sys.executable, "-B", e.scripts + "/team-ui.py", "--once", "--width", "600", e.write("state.json", out)).stdout
+            for shown in (line, view):
+                self.assertRegex(shown, both[0] + ".*" + both[1])
+            for who in ("coder1", "coder2"):
+                os.remove(f"{e.runs}/omp-app-{who}.failed")
+            with open(e.home + "/.omp/auto-team/app/pilot.log", "w") as f:
+                f.write("[2026-01-01T03:00:00+00:00] planning failed (see above); retrying in about 20 minutes\n")
+            a = self.alert(e)
+            self.assertRegex(a["text"], r"^main is 3 commits ahead of origin: .*; also autopilot: .*planning failed")
+            self.assertRegex(a["action"], r"^fix the remote.*; autopilot: see .*pilot\.log$")
+            e.team("stop", e.repo)
+
+    def test_a_push_counts_as_done_when_git_says_so(self):
+        """origin/main is not a branch every repository tracks: a single-branch clone, a mirror."""
+        with self.env(FAKE_OMP_IDLE="1") as e:
+            bare = self.team(e, fetch="+refs/heads/other:refs/remotes/origin/other")
+            self.assertNotEqual(e.sh("git", "rev-parse", "-q", "--verify", "origin/main", check=False).returncode, 0)
+            self.assertNotIn("pushing main failed", self.land(e, "c1-001"))
+            self.assertEqual(self.record(e), [])
+            self.assertIsNone(self.alert(e))
+            self.assertEqual(e.sh("git", "rev-parse", "main").stdout, e.sh("git", "rev-parse", "main", cwd=bare).stdout)
+            e.team("stop", e.repo)
+
+    def test_a_push_by_hand_ends_the_record_for_good(self):
+        with self.env(FAKE_OMP_IDLE="1") as e:
+            bare = self.team(e)
+            self.reject(bare)
+            self.land(e, "c1-001")
+            self.assertEqual(self.record(e)[1], e.sh("git", "rev-parse", "main").stdout.strip())
+            self.reject(bare, on=False)
+            e.sh("git", "push", "-q", "origin", "main")
+            # A commit on main that nobody tried to push yet must not bring the old reason back.
+            new = e.sh("git", "commit-tree", "main^{tree}", "-p", "main", "-m", "later").stdout.strip()
+            e.sh("git", "update-ref", "refs/heads/main", new)
+            self.assertIsNone(self.alert(e))
+            self.assertEqual(self.record(e), [])
+            e.team("stop", e.repo)
+
+    def test_each_run_of_failures_has_its_own_time(self):
+        with self.env(FAKE_OMP_IDLE="1") as e:
+            bare = self.team(e)
+            path = e.repo + "/.git/auto-team/push-failed"
+
+            def backdate():
+                rec = self.record(e)
+                with open(path, "w") as f:
+                    f.write("\n".join(["1000"] + rec[1:]) + "\n")
+            self.reject(bare)
+            self.land(e, "c1-001")
+            backdate()
+            self.land(e, "c1-002")  # still rejected: the failures began with the first
+            self.assertEqual(self.record(e)[:2], ["1000", e.sh("git", "rev-parse", "main").stdout.strip()])
+            self.reject(bare, on=False)
+            e.sh("git", "push", "-q", "origin", "main")
+            self.reject(bare)
+            self.land(e, "c1-003")  # rejected again after a push that worked: a new failure
+            self.assertAlmostEqual(int(self.record(e)[0]), time.time(), delta=60)
+            self.assertRegex(self.alert(e)["text"], r"^main is 3 commits ahead of origin: ")
+            e.team("stop", e.repo)
+
+    def test_no_answer_is_called_that_and_the_record_ends_with_origin(self):
+        with self.env(FAKE_OMP_IDLE="1") as e:
+            self.team(e)
+            self.no_answer(e, "-q")
+            self.assertIn("pushing main failed", self.land(e, "c1-001"))
+            self.assertRegex(self.alert(e)["text"], r"^main is 3 commits ahead of origin: no answer from origin within 120 s$")
+            rec = e.read(e.repo, ".git/auto-team/push-failed")
+            e.sh("git", "remote", "remove", "origin")
+            self.assertIsNone(self.alert(e))
+            self.assertEqual(self.record(e), [])
+            with open(e.repo + "/.git/auto-team/push-failed", "w") as f:  # as if nobody had looked since
+                f.write(rec)
+            self.assertNotIn("pushing main failed", self.land(e, "c1-002"))
+            self.assertEqual(self.record(e), [])
             e.team("stop", e.repo)
 
 

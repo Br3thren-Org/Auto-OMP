@@ -115,8 +115,8 @@ with status 1 if any line is `FAIL`:
   otherwise: the agents would have nothing to claim.
 - **Coverage:** `warn` for each area with open items that no builder or reviewer has as a lane (or `*`),
   and for each lane in the roster that no backlog item uses, which is usually a typo.
-- **Push:** `git push --dry-run origin main` works. `FAIL` with git's reason if not; `warn` if there is
-  no `origin`.
+- **Push:** `git push --dry-run origin main` works (the repo's `pre-push` hook is not run). `FAIL` with
+  git's reason if not, or if origin doesn't answer within 30 seconds; `warn` if there is no `origin`.
 - **Workflow scope:** when `main` has files under `.github/workflows/` and git pushes to GitHub over
   https with `gh`'s token, that token needs the `workflow` scope, or GitHub rejects every push that
   changes a workflow. `FAIL` with the fix (`gh auth refresh -s workflow`).
@@ -424,7 +424,8 @@ tasks 10/40 done · 2 in progress · 3 queued (1 reviewed) · 2 blocked
 
 The second line is the team's most pressing problem. A push that origin rejects comes first: when a
 landing can't push, the line (and `status`) says how many commits `main` is ahead of origin and quotes
-git's reason, until a later landing's push succeeds. The work is landed locally in the meantime.
+git's reason, followed by whatever else is wrong. It stays until a push succeeds, a later landing's or
+one you make by hand. The work is landed locally in the meantime.
 
 Token counts are measured, for each agent's current session. Cost is omp's own estimate from its price table.
 

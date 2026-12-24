@@ -232,9 +232,8 @@ class Team:
         return tuple(sig) if any(sig) else None
 
     def git_state(self):
-        """Backlog counts, the live batch and, after a failed push, how far main is ahead of origin
-        (None: unknown). These start processes, so at most every 15 s, and only when a branch they
-        read may have moved."""
+        """Backlog counts, the live batch and the push origin refused. These start processes, so at
+        most every 15 s, and only when a branch they read may have moved."""
         if time.time() - self.slow_at < 15:
             return self.slow
         self.slow_at = time.time()
@@ -247,10 +246,28 @@ class Team:
         merges = git(self.repo, "log", "--merges", "--format=%ct", "--invert-grep", "--grep=^Merge main", "main..team/batch").split()
         tasks = {"total": len(items), "done": sum(i["done"] for i in items), "open": sum(not i["done"] for i in items),
                  "blocked": sum(i["blocked"] and not i["done"] for i in items)} if items else None
-        ahead = git(self.repo, "rev-list", "--count", "origin/main..main").strip() if os.path.exists(os.path.join(self.dir, "push-failed")) else ""
-        self.slow = (tasks, {"items": len(merges), "first": int(merges[-1])} if merges else None, int(ahead) if ahead.isdigit() else None)
+        self.slow = (tasks, {"items": len(merges), "first": int(merges[-1])} if merges else None, self.push_failed())
         self.slow_sig = self.refs_sig() if sig is not None and tasks is not None else None
         return self.slow
+
+    def push_failed(self):
+        """The push origin refused (auto-team.sh push_main records it), as (when the failures began,
+        commits main is ahead or None if unknown, git's reason). The record is over, and removed,
+        once origin is gone or has the commit, for instance after a push made by hand."""
+        path = os.path.join(self.dir, "push-failed")
+        rec = route.read(path)
+        if not rec:
+            return None
+        since, sha, why = (rec.split("\n", 2) + ["", ""])[:3]
+        ahead = git(self.repo, "rev-list", "--count", "origin/main..main").strip()
+        if not git(self.repo, "remote", "get-url", "origin") or ahead == "0" or git(self.repo, "rev-list", "--count", f"origin/main..{sha}").strip() == "0":
+            try:
+                if route.read(path) == rec:  # not a newer failure
+                    os.remove(path)
+            except OSError:
+                pass
+            return None
+        return int(since) if since.isdigit() else None, int(ahead) if ahead.isdigit() else None, why
 
     def landing(self):
         """Does someone hold the landing lock? Read from /proc/locks, so looking can't get in the way."""
@@ -338,7 +355,7 @@ class Team:
         return False
 
     def snapshot(self):
-        tasks, batch, ahead = self.git_state()
+        tasks, batch, push = self.git_state()
         claims, queued, building, reviewing, reviewed = self.board()
         landing = self.landing()
         agents = [self.agent(i, a, building, reviewing, batch, landing) for i, a in enumerate(self.agents)]
@@ -356,13 +373,7 @@ class Team:
         else: stage = "waiting"
         bad = sorted((a for a in agents if a["problem"]), key=lambda a: (a["state"] != "retrying", a["since"] or 0))
         alert = None
-        # Agents' problems also show on their own rows; a push that origin refuses shows only here.
-        since, _, why = route.read(self.dir, "push-failed").partition("\n")
-        if since and ahead != 0:
-            n = f"is {ahead} commit{'s' * (ahead != 1)} ahead of origin" if ahead else "could not be pushed to origin"
-            alert = {"agent": "push", "name": "push", "text": omp.clean(f"main {n}: {why}"), "at": int(since) if since.isdigit() else None,
-                     "action": "fix the remote or its credentials (auto-team.sh doctor checks them); the next landing pushes again"}
-        elif bad:
+        if bad:
             a = bad[-1]
             kind = a["problem"].split(":")[0]
             action = "it tries again by itself" if a["state"] == "retrying" else FIX.get(kind, "see its logs, then retry")
@@ -372,6 +383,14 @@ class Team:
             pilot = route.read(self.home, self.name, "pilot.log").splitlines()[-1:]
             if pilot and "failed" in pilot[0]:
                 alert = {"agent": "autopilot", "name": "autopilot", "text": omp.clean(pilot[0]), "at": None, "action": f"see {self.home}/{self.name}/pilot.log"}
+        if push:
+            # A refused push shows nowhere else, so it comes first; what else is wrong follows in the same alert.
+            since, ahead, why = push
+            n = f"is {ahead} commit{'s' * (ahead != 1)} ahead of origin" if ahead else "could not be pushed to origin"
+            text, action = omp.clean(f"main {n}: {why}"), "fix the remote or its credentials (auto-team.sh doctor checks them); the next landing pushes again"
+            if alert:
+                text, action = f"{text}; also {alert['name']}: {alert['text']}", f"{action}; {alert['name']}: {alert['action']}"
+            alert = {"agent": "push", "name": "push", "text": text, "at": since, "action": action}
         sess = [a["session"] for a in self.agents]
         costs = [s.cost for s in sess if s.cost is not None]
         started = route.read(self.home, self.name, "started")
@@ -834,7 +853,7 @@ def main():
     elif a.cmd == "lines":
         snap = team.snapshot()
         if snap["alert"]:  # the team's problem line first, as agent "!"
-            print("!\x1f" + omp.clean("{name}: {text} — {action}".format(**snap["alert"]), 400))
+            print("!\x1f" + omp.clean("{name}: {text} — {action}".format(**snap["alert"]), 1000))
         for x in snap["agents"]:
             print("\x1f".join([str(x["index"]), x["name"], x["kind"], x["state"], omp.clean(x["model"]) or "-", label(x)]))
     elif a.cmd == "watch":

@@ -389,18 +389,22 @@ push_error() {  # stdin: what git push printed
        END { why = ref != "" ? ref : err != "" ? err : last
              gsub(/[[:space:]]+/, " ", why); sub(/^ (! )?/, "", why); sub(/ $/, "", why); print why }'
 }
-# Push main to origin. While origin stays behind, push-failed holds when that began and git's reason,
-# for status and the view: a remote that rejects every push must not go unnoticed for days.
+# Push main to origin. A push that fails is recorded in push-failed for status and the view (when the
+# failures began, the commit that could not be pushed, git's reason): a remote that rejects every
+# push must not go unnoticed for days. The record ends with a push that works or with origin itself.
 push_main() {
-  git remote get-url origin >/dev/null 2>&1 || return 0
-  local f out since=""; f="$(team_dir)/push-failed"
-  out="$(timeout 120 git push -q origin main 2>&1)" || true
+  local f out rc=0 since="" old=""; f="$(team_dir)/push-failed"
+  git remote get-url origin >/dev/null 2>&1 || { rm -f "$f"; return 0; }
+  out="$(timeout 120 git push -q origin main 2>&1)" || rc=$?
   [[ -z $out ]] || tail -3 <<<"$out"
-  if [[ $(git rev-parse main) == "$(git rev-parse origin/main 2>/dev/null)" ]]; then rm -f "$f"; return 0; fi
-  [[ -f $f ]] && read -r since <"$f" || true
-  [[ $since =~ ^[0-9]+$ ]] || since="$(date +%s)"
-  out="$(push_error <<<"$out")"
-  printf '%s\n%s\n' "$since" "${out:-no answer from origin within 120 s}" >"$f"
+  # git's exit status decides: origin/main need not be a branch this repository tracks.
+  if (( rc == 0 )); then rm -f "$f"; return 0; fi
+  if (( rc == 124 )); then out="no answer from origin within 120 s"; else out="$(push_error <<<"$out")"; fi
+  # The time stays that of the first failure until origin has the commit that failed then (a push
+  # made by hand): a failure after that is a new one.
+  [[ -f $f ]] && { read -r since; read -r old; } <"$f" || true
+  if [[ ! $since =~ ^[0-9]+$ ]] || git merge-base --is-ancestor "$old" origin/main 2>/dev/null; then since="$(date +%s)"; fi
+  printf '%s\n%s\n%s\n' "$since" "$(git rev-parse main)" "${out:-git push ended with status $rc}" >"$f"
   echo "auto-team: pushing main failed; it is landed locally and the next landing pushes it"
 }
 accept_item() {  # <item> <verb>: drop the item's claim, queue entry and review lock
@@ -933,6 +937,8 @@ doc() {  # <ok|warn|FAIL> <text>
 # need not be the recorded team's.
 doctor_checks() (  # <repo> <roster file or ""> <run the fast gate: 0|1>
   repo="$1"; roster="$2"; agents=(); stack=0; RVAL=()
+  # The roster's path may be relative to where the command was run.
+  [[ -z $roster ]] || roster="$(realpath "$roster")"
   cd "$repo" || exit 1
   if [[ -n $roster ]]; then
     load_roster "$roster"; roster_settings "$roster"
@@ -945,20 +951,26 @@ doctor_checks() (  # <repo> <roster file or ""> <run the fast gate: 0|1>
   if [[ -z $ref ]]; then
     doc FAIL "backlog: no docs/goals/cycle-N/BACKLOG.md on main, so the agents would have nothing to claim; write one with lines like '- [ ] c1-001 (area, M, P0): Title — acceptance' and commit it on main"
   else
+    seen=0
     while IFS= read -r l; do
       if [[ $l == stack\ * ]]; then stack="${l#stack }"; else doc "${l%% *}" "${l#* }"; fi
+      [[ ${l#* } != backlog:* ]] || seen=1
     done < <(git show "$ref" | python3 -B "$BACKLOG_PY" doctor "${ref#main:}" "${agents[@]}")
+    # No verdict means the helper stopped on the file, and silence must not read as a pass.
+    (( seen )) || doc FAIL "backlog: could not be read: ${ref#main:} on main must be UTF-8 text with '- [ ] <id> (<area>, <size>, <priority>): <title>' lines (the error is above)"
   fi
 
-  # A dry run asks origin whether it would take main, without sending anything.
+  # A dry run asks origin whether it would take main, without sending anything. The repo's pre-push
+  # hook is left out: it is the project's own check and may take longer than the limit.
   if ! url="$(git remote get-url --push origin 2>/dev/null)"; then
     url=""
     doc warn "push: no remote 'origin', so what the team lands stays on this machine (git remote add origin <url>)"
-  elif out="$(GIT_TERMINAL_PROMPT=0 timeout 30 git push --dry-run origin main 2>&1)"; then
+  elif out="$(GIT_TERMINAL_PROMPT=0 timeout 30 git push --dry-run --no-verify origin main 2>&1)"; then
     doc ok "push: 'git push --dry-run origin main' works ($url)"
   else
-    out="$(push_error <<<"$out")"
-    doc FAIL "push: 'git push --dry-run origin main' failed: ${out:-no answer from origin within 30 s}; fix the remote or its credentials, or nothing the team lands leaves this machine"
+    rc=$?
+    if (( rc == 124 )); then out="no answer from origin within 30 s"; else out="$(push_error <<<"$out")"; fi
+    doc FAIL "push: 'git push --dry-run origin main' failed: ${out:-git ended with status $rc}; fix the remote or its credentials, or nothing the team lands leaves this machine"
   fi
   # GitHub refuses a push that adds or changes a workflow file unless the token has the workflow
   # scope, which a dry run doesn't show: from that commit on, every push of main is rejected.
@@ -967,7 +979,7 @@ doctor_checks() (  # <repo> <roster file or ""> <run the fast gate: 0|1>
     if ! type -P gh >/dev/null; then
       doc warn "workflow scope: main has workflow files and git pushes with gh's token, but gh is not on PATH, so the token's scopes were not checked"
     else
-      out="$(gh auth status --hostname github.com 2>&1 | grep -m1 'Token scopes:' || true)"
+      out="$(timeout 15 gh auth status --hostname github.com 2>&1 | grep -m1 'Token scopes:' || true)"
       if [[ -z $out ]]; then
         doc warn "workflow scope: 'gh auth status' shows no token scopes (not logged in, or a token without scopes), so they were not checked"
       elif [[ $out == *workflow* ]]; then
@@ -1024,7 +1036,12 @@ case "$cmd" in
     repo="$(repo_root "$1")"; goal="$2"; spec="${3:-}"
     name="$(basename "$repo")"
     mkdir -p "$TEAM_HOME/$name"
-    [[ $goal != @* || -r ${goal#@} ]] || die "cannot read ${goal#@}"
+    # The goal and the roster are written beside the recorded ones and replace them only once
+    # nothing can refuse the start any more: a refused start leaves a running team as it was.
+    dest="$TEAM_HOME/$name/roster"; new="$dest.new"; newgoal="$TEAM_HOME/$name/goal.md.new"
+    trap 'rm -f "$new" "$newgoal"' EXIT
+    if [[ $goal == @* ]]; then cp "${goal#@}" "$newgoal" || die "cannot read ${goal#@}"
+    else printf '%s\n' "$goal" >"$newgoal"; fi
 
     # Keep the autopilot settings and cycle count across restarts.
     AUTOPLAN=1; MAX_CYCLES=0; CYCLE=0; ROSTER=""
@@ -1034,9 +1051,6 @@ case "$cmd" in
     fi
     AUTOPLAN="${AUTO_TEAM_AUTOPLAN:-${AUTOPLAN:-1}}"; MAX_CYCLES="${AUTO_TEAM_MAX_CYCLES:-${MAX_CYCLES:-0}}"
     REPO="$repo"
-    # The roster is written beside the recorded one and replaces it, like the goal, only once the
-    # checks pass: a refused start leaves a running team as it was.
-    dest="$TEAM_HOME/$name/roster"; new="$dest.new"
     if [[ $spec == @* ]]; then
       roster_check "${spec#@}"
       cp "${spec#@}" "$new"
@@ -1056,21 +1070,18 @@ case "$cmd" in
       fi
       grep '^warn' <<<"$checks" || true
     fi
-    mv "$new" "$dest"; ROSTER="$dest"
-    if [[ $goal == @* ]]; then
-      [[ ${goal#@} -ef $TEAM_HOME/$name/goal.md ]] || cp "${goal#@}" "$TEAM_HOME/$name/goal.md" || die "cannot read ${goal#@}"
-    else printf '%s\n' "$goal" >"$TEAM_HOME/$name/goal.md"; fi
-    save_team
-    load_team "$repo"
-    n="${#IDS[@]}"
-
-    # A solo run on the same checkout would fight the integrator: stop it (its work stays in the tree).
+    load_roster "$new"; n="${#IDS[@]}"
+    # The run on this checkout is stopped just below, so it doesn't count against the budget.
     solo="$(run_name "$repo")"
+    check_budget "$n" "omp:$solo" || die "not enough agent budget for a team of $n (see '$0 budget')"
+    # A solo run on the same checkout would fight the integrator: stop it (its work stays in the tree).
     if live_runs | grep -q " omp:$solo\$"; then
       echo "Stopping the solo run '$solo' (the integrator takes over its checkout and any uncommitted work)."
       "$AUTO_OMP" stop "$repo" >/dev/null
     fi
-    check_budget "$n" || die "not enough agent budget for a team of $n (see '$0 budget')"
+    mv "$new" "$dest"; mv "$newgoal" "$TEAM_HOME/$name/goal.md"; ROSTER="$dest"
+    save_team
+    load_team "$repo"
     install_heavy_slice; install_batch_guard "$repo"
 
     # omp settings for every agent: no subagents, no desktop notifications (nobody is at these
