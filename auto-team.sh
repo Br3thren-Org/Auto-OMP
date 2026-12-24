@@ -74,8 +74,10 @@
 # has completed its goal and the other agents have too (or the board has stayed empty for 10
 # minutes), it stops the team, has auto-plan.sh write and commit the next cycle's goal and backlog
 # (docs/goals/cycle-N/), and restarts the team on it. AUTO_TEAM_MAX_CYCLES caps the cycles.
-# A backlog the team's tools cannot read (still, after the planner's one repair) does not start the
-# team: 'status' shows the first problem, and the team starts once the backlog on main passes.
+# A backlog the team's tools would misread (still, after the planner's one repair: a line they
+# would not see, an id used twice, needs that cannot hold) does not start the team: 'status' shows
+# the first problem, 'doctor <repo>' the lines to fix, and the team starts once the backlog on main
+# passes. Lines that are only out of the planner's format do not hold the team back.
 #
 # Commands the agents use (run inside the repo or a worktree):
 #   todo                          list the items you can claim now, in the order of your lanes
@@ -392,12 +394,14 @@ backlog_ref() {  # [commit]
 }
 # The size of the GOAL.md beside a backlog (<commit>:<path>/BACKLOG.md), or -1 if there is none.
 goal_size() { git cat-file -s "${1%BACKLOG.md}GOAL.md" 2>/dev/null || echo -1; }
-# The lint's lines for the newest backlog on main (in the repo, after load_team). Status 1 on a FAIL.
+# <strict 0|1>: the lint's lines for the newest backlog on main (in the repo, after load_team). Status 1
+# on a FAIL. 0 fails what a plain doctor fails, no more and no less; 1 holds it to the planner's format.
 backlog_lint() {
-  local ref i agents=(); ref="$(backlog_ref)"
+  local ref i gsize agents=(); ref="$(backlog_ref)"
   [[ -n $ref ]] || { echo "FAIL backlog: no docs/goals/cycle-N/BACKLOG.md on main; commit the cycle's BACKLOG.md there"; return 1; }
   for i in "${!IDS[@]}"; do agents+=("${NAMES[i]}:${KINDS[i]}:${LANES[i]}"); done
-  git show "$ref" | python3 -B "$BACKLOG_PY" lint "${ref#main:}" "$(goal_size "$ref")" "${agents[@]}"
+  gsize="$(goal_size "$ref")"; (( $1 || gsize >= 0 )) || gsize=-2  # as doctor_checks passes it
+  git show "$ref" | python3 -B "$BACKLOG_PY" lint "${ref#main:}" "$gsize" "$1" "${agents[@]}"
 }
 backlog() {  # <mode> [args...]: run team-backlog.py on the backlog for the calling agent
   local ref; ref="$(backlog_ref)"
@@ -1300,12 +1304,12 @@ case "$cmd" in
       REPO="$(source "$TEAM_HOME/$name.team"; echo "$REPO")"
       load_team "$REPO"
       install_batch_guard "$REPO"
-      # A plan the team cannot read: wait for the backlog on main to pass, then start on it. Planning
-      # again would take the next cycle number and leave the unreadable one behind.
+      # A plan the team's tools would misread: wait until a plain doctor passes the backlog on main,
+      # then start on it. Planning again would take the next cycle number and leave this one behind.
       pf="$TEAM_HOME/$name/plan-failed"
       if [[ -e $pf ]]; then
         goal="$(head -n 1 "$pf")"
-        if out="$(cd "$REPO" && backlog_lint)"; then
+        if out="$(cd "$REPO" && backlog_lint 0)"; then
           rm -f "$pf"
           sed -i "s/^CYCLE=.*/CYCLE=$((CYCLE + 1))/" "$TEAM_HOME/$name.team"
           note "the backlog beside $goal passes now; starting the team"
@@ -1407,10 +1411,17 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       done
       rc=0; goal="$("$HERE/auto-plan.sh" "$REPO" omp "$TEAM_HOME/$name/goal.md" 2>>"$log")" || rc=$?
       if (( rc == 3 )); then
-        out="$(cd "$REPO" && backlog_lint)" || true
-        { echo "$goal"; grep '^FAIL' <<<"$out" || true; } >"$pf.new"; mv "$pf.new" "$pf"
-        note "the plan beside $goal is not in the team's format after one repair; the team starts when the backlog on main passes ('$SELF doctor $REPO' shows what is wrong)"
-        continue
+        # Still out of the planner's format after its one repair. Only what a plain doctor fails holds
+        # the team back: an idle team costs more than a cycle worked from loosely written lines.
+        if out="$(cd "$REPO" && backlog_lint 0)"; then
+          loose="$(grep -m1 "not in the planner's format" <<<"$out" | sed -e 's/^warn backlog format: //' -e 's/): the team reads.*/)/')" || true
+          [[ -n $loose ]] || loose="some lines are not in the planner's format"
+          note "after one repair $loose in the backlog beside $goal; the team reads what it can, so it starts on this plan (to tidy the lines, see their FAIL lines above in this log)"
+        else
+          { echo "$goal"; grep '^FAIL' <<<"$out" || true; } >"$pf.new"; mv "$pf.new" "$pf"
+          note "after one repair the team's tools would still misread the backlog beside $goal; the team starts when the backlog on main passes ('$SELF doctor $REPO' shows the lines to fix)"
+          continue
+        fi
       elif (( rc )); then
         note "planning failed (see above); retrying in about 20 minutes"
         date +%s >"$TEAM_HOME/$name/started"; sleep 1200

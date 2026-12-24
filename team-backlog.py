@@ -6,12 +6,12 @@
   team-backlog.py doctor <backlog name> <goal size> <strict: 0|1> [<agent>:<kind>:<lanes> ...]
       what auto-team.sh doctor reports about the backlog, one "<ok|warn|FAIL> <text>" line each, then
       "stack <number of open [stack] items>". Without agents (no roster) the lanes aren't checked.
-  team-backlog.py lint <backlog name> <goal size> [<agent>:<kind>:<lanes> ...]
-      the "backlog format" lines alone, held to the planner's format; status 1 if one is FAIL.
+  team-backlog.py lint <backlog name> <goal size> <strict: 0|1> [<agent>:<kind>:<lanes> ...]
+      the "backlog format" lines alone; status 1 if one is FAIL.
       <backlog name> is the backlog's path (docs/goals/cycle-3/BACKLOG.md). <goal size> is the size of
       the GOAL.md beside it, -1 if there is none and -2 if there is none and none is needed. With
-      <strict> 0, doctor fails only what the team would drop or misread: a line in another form than
-      the planner's is a warning.
+      <strict> 0, doctor and lint fail only what the team would drop or misread: a line in another form
+      than the planner's is a warning. With 1 they hold every open item to the planner's format.
   team-backlog.py add <id-prefix> <new item>...     prints the lines to append, with the next free ids
   team-backlog.py wontfix <item> <reason>           prints the backlog with that open item closed
 
@@ -323,7 +323,7 @@ def main():
     if sys.argv[1:2] == ["doctor"]:
         return doctor(sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1", sys.argv[5:])
     if sys.argv[1:2] == ["lint"]:
-        return 0 if lint_lines(sys.stdin.read(), sys.argv[2], int(sys.argv[3]), sys.argv[4:], most=40) else 1
+        return 0 if lint_lines(sys.stdin.read(), sys.argv[2], int(sys.argv[3]), sys.argv[5:], sys.argv[4] == "1", most=40) else 1
     if sys.argv[1] == "add":
         return add(sys.stdin.read(), sys.argv[2], sys.argv[3:])
     if sys.argv[1] == "wontfix":

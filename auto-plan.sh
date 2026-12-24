@@ -138,7 +138,7 @@ team=()
 if [[ -f $roster ]]; then
   mapfile -t team < <(sed -e 's/#.*//' -e '/^[[:space:]]*@/d' "$roster" | awk -F'|' 'NF >= 3 { for (i = 1; i <= 3; i++) gsub(/[[:space:]]/, "", $i); print $1 ":" $2 ":" $3 }')
 fi
-lint() { python3 -B "$HERE/team-backlog.py" lint "$rel/BACKLOG.md" "$(wc -c <"$dir/GOAL.md")" "${team[@]}" <"$dir/BACKLOG.md"; }
+lint() { python3 -B "$HERE/team-backlog.py" lint "$rel/BACKLOG.md" "$(wc -c <"$dir/GOAL.md")" 1 "${team[@]}" <"$dir/BACKLOG.md"; }
 commit_plan() {  # <message>: commit the two files if they differ from HEAD
   [[ -z $(git status --porcelain -- "$rel/GOAL.md" "$rel/BACKLOG.md") ]] && return 0
   git add "$rel/GOAL.md" "$rel/BACKLOG.md" && git commit -q -m "$1" -- "$rel/GOAL.md" "$rel/BACKLOG.md"

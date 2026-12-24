@@ -57,6 +57,20 @@ class PlannedCycle(Case):
             self.assertNotIn("problem: autopilot", self.status(e))
             e.team("stop", e.repo)
 
+    def test_a_plan_only_out_of_the_planners_format_starts_the_team(self):
+        with Env(AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_PLAN=PLAN) as e:
+            self.finished_team(e, GOOD.replace("(core, S, P0): Item 10", "(core, S, P0) [live]: Item 10"))
+            self.pilot(e)
+            e.until(lambda: "Team of 4 running" in self.log(e).split("planning cycle")[-1], 120, "the team to start")
+            log = self.log(e)
+            self.assertIn("FAIL backlog format: line 10: c2-010 has the tag [live]", log)  # the planner was sent it once
+            self.assertRegex(log, r"(?m)^\[[^]]+\] after one repair 1 open item is not in the planner's format \(c2-010\).*the team reads what it can")
+            self.assertFalse(os.path.exists(e.home + "/.omp/auto-team/app/plan-failed"))
+            self.assertEqual(e.read(e.home, ".omp/auto-team/app/goal.md"), "The goal.\n")  # the team is on cycle 2
+            self.assertIn("CYCLE=1\n", e.read(e.home, ".omp/auto-team/app.team"))
+            self.assertNotIn("problem: autopilot", self.status(e))
+            e.team("stop", e.repo)
+
 
 if __name__ == "__main__":
     unittest.main()

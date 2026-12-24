@@ -146,13 +146,18 @@ class Command(unittest.TestCase):
         return r.returncode, r.stdout.splitlines()
 
     def test_lint_holds_a_backlog_to_the_planners_format(self):
-        self.assertEqual(self.run_it(GOOD, "lint", NAME, "100", *AGENTS[:2]),
+        self.assertEqual(self.run_it(GOOD, "lint", NAME, "100", "1", *AGENTS[:2]),
                          (0, [f"ok backlog format: every open item in {NAME} is in the team's format"]))
-        rc, out = self.run_it(GOOD + "- [ ] fix-12 (core): Foreign id, no size, no criterion\n", "lint", NAME, "-1")
+        hand = GOOD + "- [ ] fix-12 (core): Foreign id, no size, no criterion\n"
+        rc, out = self.run_it(hand, "lint", NAME, "-1", "1")
         self.assertEqual(rc, 1)
         self.assertEqual(len(out), 3, out)
         for l in out:
             self.assertRegex(l, r"^FAIL backlog format: (line 2: fix-12 |there is no GOAL\.md )")
+        # At the plain level the same backlog passes, as it does for a plain doctor: the team reads the line.
+        rc, out = self.run_it(hand, "lint", NAME, "-2", "0", *AGENTS[:2])
+        self.assertEqual((rc, len(out)), (0, 1), out)
+        self.assertRegex(out[0], r"^warn backlog format: 1 open item is not in the planner's format \(fix-12\)")
 
     def test_doctor_shows_the_first_failures_and_counts_the_rest(self):
         text = GOOD + "".join(f"  - [ ] c3-{n:03d} (core, S, P0): Indented — it does what it says here\n" for n in range(2, 13))
