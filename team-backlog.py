@@ -6,11 +6,15 @@
   team-backlog.py doctor <backlog name> [<agent>:<kind>:<lanes> ...]
       what auto-team.sh doctor reports about the backlog, one "<ok|warn|FAIL> <text>" line each, then
       "stack <number of open [stack] items>". Without agents (no roster) the lanes aren't checked.
+  team-backlog.py add <id-prefix> <new item>...     prints the lines to append, with the next free ids
+  team-backlog.py wontfix <item> <reason>           prints the backlog with that open item closed
 
 Backlog lines look like
   - [ ] c1-015 (connectors, M, P0) [stack]: Title — needs: c1-012. Acceptance ...
 The first field in the parentheses is the item's area (its module lane). `needs:` lists items that
-must be DONE ([x]) first.
+must be DONE ([x]) first. A new item is a line without its checkbox and id ("connectors, M, P0
+[stack]: Title — Acceptance ..."). An item that will not be done reads
+"- [x] c1-015 WONTFIX(reason) (...": it counts as DONE.
 
 <caller> says what the caller's role lets it take: a `worker` anything but [tester] items, the
 `integrator` only [tester] and [stack] items (builders take the rest), and `solo`, an integrator
@@ -26,6 +30,8 @@ import sys
 ITEM = re.compile(r"^- \[( |x|X)\] ([A-Za-z0-9._-]+)\s*(\(([^)]*)\))?\s*(.*)$")
 ID = re.compile(r"\b[A-Za-z][A-Za-z0-9]*-\d+[a-z]?\b")
 CLAIMABLE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")  # valid_item in auto-team.sh
+NEW = re.compile(r"([A-Za-z0-9_-]+),\s*([SML]),\s*(P[012])( \[(?:stack|tester)\])?:\s*(\S.*?)\s+—\s+(\S.*)")
+STATE = re.compile(r"(?:DONE|WONTFIX|BLOCKED)\(|\[(?:stack|tester)\]")  # what parse() and the lanes look for in a line
 
 
 def parse(text):
@@ -137,9 +143,56 @@ def doctor(name, agents):
     return 0
 
 
+def add(text, prefix, new):
+    """Print a backlog line for each new item, numbered on from the highest id with this prefix."""
+    numbered = re.compile(re.escape(prefix) + r"-(\d+)")
+    n = max((int(m.group(1)) for m in (numbered.match(i["id"]) for i in parse(text)) if m), default=0)
+    lines = []
+    for entry in new:
+        entry = entry.strip()
+        m = NEW.fullmatch(entry)
+        if not m or len(entry.splitlines()) != 1:  # a second line would not belong to the item
+            sys.exit(f"bad item: {entry}\n  an item looks like: core, S, P1: Title — acceptance criterion\n"
+                     "  (an area without spaces, the size S, M or L, the priority P0, P1 or P2, then [stack] or\n"
+                     "  [tester] if it needs one, the title, a long dash between spaces and the criterion)")
+        area, size, prio, tag, title, criterion = m.groups()
+        marker = STATE.search(f"{title} {criterion}")
+        if marker:
+            sys.exit(f'bad item: {entry}\n  "{marker.group()}" in the title or criterion would be read as the item\'s state or lane\n'
+                     "  (done, blocked, live stack, integrator only): word it differently")
+        n += 1
+        lines.append(f"- [ ] {prefix}-{n:03d} ({area}, {size}, {prio}){tag or ''}: {title} — {criterion}")
+    print("\n".join(lines))
+    return 0
+
+
+def wontfix(text, iid, reason):
+    """Print the backlog with the open item marked WONTFIX(<reason>), which parse() reads as done."""
+    reason = reason.strip()
+    if len(reason.splitlines()) != 1:
+        sys.exit("give the reason as one line of text")
+    lines = text.splitlines(keepends=True)
+    for at, line in enumerate(lines):
+        m = ITEM.match(line)
+        if m and m.group(2) == iid:
+            break
+    else:
+        sys.exit(f"{iid} is not in the backlog")
+    if parse(line)[0]["done"]:
+        sys.exit(f"{iid} is already done: {line.strip()[:120]}")
+    lines[at] = line.replace(f"- [ ] {iid}", f"- [x] {iid} WONTFIX({reason})", 1)
+    sys.stdout.write("".join(lines))
+    return 0
+
+
 def main():
     if sys.argv[1:2] == ["doctor"]:
         return doctor(sys.argv[2], sys.argv[3:])
+    if sys.argv[1] == "add":
+        return add(sys.stdin.read(), sys.argv[2], sys.argv[3:])
+    if sys.argv[1] == "wontfix":
+        sys.stdin.reconfigure(newline="")  # the other lines go back out exactly as they came in
+        return wontfix(sys.stdin.read(), *sys.argv[2:4])
     mode, team_dir, me, lanes, caller, cap = sys.argv[1:7]
     cap = int(cap or 0)
     lanes = [l for l in lanes.split(",") if l] or ["*"]
