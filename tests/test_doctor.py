@@ -118,6 +118,16 @@ class Checks(Case):
             self.has(out, "FAIL", r"backlog: .*cycle-1/BACKLOG\.md.* no open item")
             self.assertEqual(rc, 1)
 
+    def test_a_line_the_team_would_not_read_fails(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            self.put(e, "docs/goals/cycle-1/GOAL.md", "The goal.\n")
+            self.has(self.doctor(e)[1], "(ok|warn)", "backlog format: ")
+            self.put(e, "docs/goals/cycle-1/BACKLOG.md", "- [ ] c1-001 (core, S, P0): One — it does what item one says\n  - [ ] c1-002 (core, S, P0): Two — it does what item two says\n")
+            rc, out = self.doctor(e)
+            self.has(out, "FAIL", "backlog format: line 2: the team would not see this item")
+            self.assertEqual(rc, 1)
+
     def test_the_newest_cycle_is_the_one_checked(self):
         with self.env() as e:
             e.git_repo(ITEMS)

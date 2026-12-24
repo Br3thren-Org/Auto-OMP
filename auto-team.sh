@@ -388,6 +388,8 @@ backlog_ref() {  # [commit]
   [[ -n $b ]] && git cat-file -e "$at:$b/BACKLOG.md" 2>/dev/null && echo "$at:$b/BACKLOG.md"
   return 0
 }
+# The size of the GOAL.md beside a backlog (<commit>:<path>/BACKLOG.md), or -1 if there is none.
+goal_size() { git cat-file -s "${1%BACKLOG.md}GOAL.md" 2>/dev/null || echo -1; }
 backlog() {  # <mode> [args...]: run team-backlog.py on the backlog for the calling agent
   local ref; ref="$(backlog_ref)"
   [[ -n $ref ]] || return 2
@@ -1066,11 +1068,13 @@ doctor_checks() (  # <repo> <roster file or ""> <run the fast gate: 0|1>
   if [[ -z $ref ]]; then
     doc FAIL "backlog: no docs/goals/cycle-N/BACKLOG.md on main, so the agents would have nothing to claim; write one with lines like '- [ ] c1-001 (area, M, P0): Title — acceptance' and commit it on main"
   else
-    seen=0
+    # A start may get its goal as text, so a backlog without a GOAL.md is not held against it here (-2),
+    # and neither is a line in another form than the planner's that the team reads all the same (0).
+    seen=0; gsize="$(goal_size "$ref")"; (( gsize >= 0 )) || gsize=-2
     while IFS= read -r l; do
       if [[ $l == stack\ * ]]; then stack="${l#stack }"; else doc "${l%% *}" "${l#* }"; fi
       [[ ${l#* } != backlog:* ]] || seen=1
-    done < <(git show "$ref" | python3 -B "$BACKLOG_PY" doctor "${ref#main:}" "${agents[@]}")
+    done < <(git show "$ref" | python3 -B "$BACKLOG_PY" doctor "${ref#main:}" "$gsize" 0 "${agents[@]}")
     # No verdict means the helper stopped on the file, and silence must not read as a pass.
     (( seen )) || doc FAIL "backlog: could not be read: ${ref#main:} on main must be UTF-8 text with '- [ ] <id> (<area>, <size>, <priority>): <title>' lines (the error is above)"
   fi
