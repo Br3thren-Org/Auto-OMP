@@ -1,278 +1,292 @@
-# Rendered-page review
+# Rendered-page check
 
-Status: draft for review. Nothing here is built. One trial must pass before building starts; see
-"The trial that comes first".
+Status: second draft, for review. Nothing here is built. It replaces the first draft, which had an
+agent look at screenshots; the trial that draft required failed.
 
 ## Problem
 
 Every gate was green while a broken page shipped. On recreationlabs.uk the capabilities page had
 its text squeezed into a column one word wide, because a block was closed in the wrong place. The
-tests passed, the pre-review passed, the item landed. Nobody in the team looks at what a page looks
-like: reviewers read diffs and run `make test`. I found the page by opening it.
+tests passed, the pre-review passed, the item landed. Nothing in the team looks at what a page
+looks like when a browser draws it.
+
+## What the trial showed
+
+The first draft had a `visual` agent read screenshots. Its trial, run on 24 December:
+
+- DeepSeek V4.1 Flash, the only model configured as taking images, passed the broken page both
+  times it was shown ("matches the approved reference").
+- Asked to copy out the text beside "Binaries" from the broken screenshot, it answered "Prebuilt
+  for Linux, macOS, and Windows, with no runtime dependencies", which is nowhere on the page. omp
+  did send the image.
+- The two local models are text-only, and there is no vision projector on the machine.
+
+So no model on dev-box can look. This draft checks the drawn page by measurement instead.
+
+A throwaway script then tried that, with Python's standard library driving Playwright's headless
+Chromium over its debugging pipe:
+
+| Pages | Loads | Findings |
+|---|---|---|
+| capabilities page before the fix, 1440 wide | 1 | 4: "5 words on 5 lines, in a column 22px wide" |
+| capabilities page after the fix, 1440 and 390 wide | 2 | 0 |
+| all 26 pages of the five sites, 1440, 390 and 320 wide, light and dark | 156 | 0 |
+
+The 160 loads took 8 seconds. Two things it taught:
+
+- A third check, "text cut off by its box", fired 16 times on Haptic Labs' cropped honeycomb and
+  page titles, which are the approved design. It is left out.
+- "Squeezed" at 1.6 words a line or fewer fired on a narrow definition list at 320 wide, which is
+  fine. At 1.25 or fewer it fires only on the broken page.
 
 ## Goal
 
-An item that changes what users see cannot land until an agent has looked at screenshots of the
-pages it changed.
+An item that changes what users see cannot land while a page it could affect is drawn wider than
+the window, has text squeezed into a column about one word wide, or differs from the picture the
+operator approved for that page.
 
-It is done when, with the feature on, the commit that broke the capabilities page would have been
-rejected before landing, with the screenshot kept as evidence.
+It is done when, with the check on, the commit that broke the capabilities page would have been
+refused at the landing with the four paragraphs named, and no page of multi-site as it stands is
+refused.
 
-## Decisions already taken
+## Decisions
 
-- **Before landing.** The item waits; it is not an audit after the fact.
-- **A dedicated agent kind, `visual`,** does this as a second review after the code review. It
-  counts against the agent budget like any other agent.
+- **Before landing** (your choice, kept): the check runs where the fast gate runs, so nothing with
+  a finding reaches `main`.
+- **Mechanical** (your choice after the trial).
+- **No `visual` agent kind.** You chose a dedicated kind when an agent was to do the looking.
+  Nothing looks now, so there is nothing for that agent to do. The landing runs the check itself,
+  and no agent is taken from the budget.
 
-## Not in scope
+## What it does not do
 
-- Building or serving the project. Auto-OMP does not know how a project turns a branch into pages.
-  The project supplies one command that does.
-- Mechanical checks: overflow, accessibility rules, contrast, pixel comparison. They belong in the
-  project's gate, where they fail without a model's judgement.
-- multi-site's render command and roster change. They are a separate change in that repository;
-  see "Rollout".
-- A "look" stage in `report`.
+- It does not judge. Wrong colours, awkward spacing, a missing section, two blocks overlapping, text
+  cut off: none of these is found unless the page has an approved picture to differ from.
+- It does not build or serve the project. The project's own command does that.
+- It checks static pages a browser can load from a directory. Pages that need a running backend are
+  out of scope for the checker that ships here; the project's command can still check them its own
+  way.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-  S[submit] --> R[code review: T review, T reviewed]
-  R --> Q{diff touches @render-paths?}
-  Q -->|no| L[land]
-  Q -->|yes| K[T look: render, screenshots]
-  K --> V{visual agent reads every screenshot}
-  V -->|fine| O[T looked] --> L
-  V -->|broken| X[T reject: back to the author]
-  X --> S
+  M[T land: merge the group onto main] --> G[fast gate]
+  G -->|fails| N[narrow down, as today]
+  G -->|passes| Q{diff touches @render-paths?}
+  Q -->|no| L[move main, mark DONE, push]
+  Q -->|yes| R[@render command, same checkout]
+  R -->|exit 0| L
+  R -->|findings| N
 ```
 
-### The roster
+There are three parts: a checker that ships with Auto-OMP, a hook at each landing, and a rule that
+keeps agents from editing what the check relies on.
+
+### 1. The checker: `team-render.py`
+
+Python's standard library and a Chromium or Chrome binary; nothing else. It starts the browser
+headless, talks to it over its debugging pipe, serves each built site from its directory on a
+local port, and loads every page.
+
+```bash
+team-render.py check --site <dir> [--site <dir> ...] [--widths 1440,390] [--schemes light,dark]
+                     [--approved <dir>] [--tolerance 0.5] [--out <dir>]
+team-render.py approve --site <dir> --page /capabilities/ --approved <dir> [--widths ...] [--schemes ...]
+```
+
+- **Pages:** every `.html` file under `--site`, addressed as a browser would (`/capabilities/` for
+  `capabilities/index.html`).
+- **The browser:** `AUTO_TEAM_CHROME` if set, else `chromium`, `chromium-browser`, `google-chrome`
+  or `chrome` on `PATH`, else the newest one in Playwright's cache (`~/.cache/ms-playwright`).
+- **Each page is loaded** at each width and colour scheme, with scripts as the page has them, and
+  measured once its fonts have loaded.
+
+The checks:
+
+1. **Wider than the window.** The document is more than 1 px wider than the window. The finding
+   names the element that reaches furthest right, unless it sits in something that scrolls.
+2. **Squeezed text.** An element's own text of four words or more is drawn on four lines or more
+   with 1.25 words a line or fewer. Tables are left out: a narrow cell is a choice. The finding
+   gives the words, the lines, the column's width and the first words of the text.
+3. **Differs from its approved picture.** Only for a page, width and scheme that has a file in
+   `--approved` (`capabilities--1440--light.png`, as `approve` names them). More than
+   `--tolerance` percent of the pixels differ, or the height differs. The finding gives the share
+   and the rectangle that holds the differences.
+
+Output is one line per finding, written for the agent who must fix it:
 
 ```text
-eye | visual | * | Looks at the rendered pages before they land
-
-@render ops/render.sh
-@render-paths sites/ packages/shared/src/
-@render-max 30
-@route visual strong
+recreation /capabilities/ 1440 light: squeezed text: 13 words on 13 lines in a column 0px wide: li.net > div.net__body > p "Static and dynamic analysis of binaries, inc..."
 ```
 
-- **`visual`** is a new kind. Its lanes are the areas whose items it looks at; `*` is any.
-- **`@render <command>`** is the project's command. `roster_check` refuses a `visual` agent without
-  `@render`, and `@render` without a `visual` agent.
-- **`@render-paths <pathspec>...`** says which items need a look: those whose diff against `main`
-  touches one of these paths. Without the line, every item needs one.
-- **`@render-max N`** is the most screenshots one look may produce (default 30).
-- `@route visual` already works, since routes can name a kind.
+- Exit status 0: no finding. 1: findings. 2: it could not run (no browser, a site directory that
+  is missing or has no page, a page that did not load in 15 seconds).
+- With `--out`, a screenshot of every page that has a finding goes there, and for a picture
+  difference the approved picture beside it. These are for you; no agent is asked to read them.
 
-### The render command's contract
+`approve` writes the approved pictures for one page as the browser draws it now. You run it, look
+at the result, and land it with `land-commit`.
 
-`T look` runs it in the visual agent's worktree, checked out at the item's reviewed commit, in a
-heavy slot, under the gate's time limit (`@gate-timeout`, else 15 minutes). It gets:
+### 2. At the landing
 
-| Variable | Meaning |
-|---|---|
-| `AUTO_TEAM_SHOTS` | an empty directory to write PNG files into |
-| `AUTO_TEAM_BASE` | the commit where the item's branch left `main`, so the command can find what changed |
-| `AUTO_TEAM_ITEM` | the item's id |
+Two roster lines:
 
-- It builds what it must, renders the pages the item changed, and writes one PNG per page, width
-  and colour scheme, named so that the name says which: `capabilities--1440--light.png`.
-- If the project has an approved picture of a page, the command copies it to
-  `$AUTO_TEAM_SHOTS/ref/` under the same file name. The agent is then shown the pair.
-- Exit 0 with no PNG means there is nothing to look at.
-- A non-zero exit means the pages could not be rendered.
-- It must be safe to run several at once in different worktrees, like the gate.
+```text
+@render python3 /work/src/Auto-OMP/team-render.py check --site sites/recreation/dist --approved docs/design/approved
+@render-paths sites/ packages/shared/
+```
 
-The README will say to keep each screenshot to about one or two screens of height and to split
-long pages, because a model reads a tall image poorly.
+- **`@render <command>`** is run by `T land` in the landing checkout, after the fast gate has
+  passed on the merged group, so it can use what the gate built. It runs under the gate's time
+  limit and in the same heavy slot. `AUTO_TEAM_SHOTS` names a directory for its pictures; the
+  example above would add `--out "$AUTO_TEAM_SHOTS"`.
+- **`@render-paths <pathspec>...`** limits it to groups whose merged diff against `main` touches
+  one of these paths. Without the line it runs at every landing.
+- **Exit 0:** the landing goes on.
+- **Exit 1:** treated as the gate failing. `T land` narrows the group down as it does today, lands
+  what passes and names the item at fault, with the findings in the log it points to. The
+  gatekeeper rejects that item with them, and the author gets lines it can act on.
+- **Any other exit, or the time limit:** the check could not run. Nothing lands from those paths,
+  no item is blamed, and the output says so and tells the gatekeeper to tell the integrator. It is
+  recorded in `<git-common-dir>/auto-team/render-failed` and shows as the team's alert, like a push
+  that is refused, until a landing runs the check again and it runs.
 
-### What needs a look
+The same step runs in the two other places that move `main`:
 
-Decided when an item is marked reviewed: `T reviewed` runs
-`git diff --name-only main...HEAD -- <render-paths>`. If anything is listed, the item's queue entry
-gets `look: needed`. The check is repeated on the commit being landed, so a later fix that touches
-a page for the first time is not missed.
+- `T land-batch`, for `[stack]` items in the integrator's live batch. A finding refuses the batch
+  with the findings; the integrator rejects the item at fault as it does for a failing live gate.
+- `land-commit`, for your own commits, unless `--no-gate`.
 
-### `T look`
+### 3. What agents may not change: `@protect`
 
-For visual agents. It takes the oldest reviewed item that needs a look, has none for its current
-commit, is in the agent's lanes and is not being looked at by someone else (a lock like the review
-lock, stale after two hours). Then it:
+A check against approved pictures is worth nothing if the item under check can replace the
+pictures, or the command that compares them.
 
-1. refuses if the worktree has uncommitted changes;
-2. checks out the item's reviewed commit, detached;
-3. runs the render command.
+```text
+@protect docs/design/approved/ ops/auto-omp/
+```
 
-What it prints depends on the result:
+- `T submit` refuses a branch whose diff against `main` touches a protected path, and says which
+  files to take out.
+- `T land` and `T land-batch` refuse such an item too, since a reviewer can add commits.
+- `land-commit` is not bound by it. That is how you change those paths.
+- The agents' goal text gains one line naming the protected paths.
 
-- **Screenshots written:** the item's line with its acceptance criterion, the author's note, the
-  path of every screenshot with its reference beside it if there is one, and the instructions:
-  open every screenshot with the read tool. Look for text or blocks that are collapsed,
-  overlapping, cut off or running off the page; text that cannot be read; content the acceptance
-  criterion asks for that is missing; and differences from the reference. Then `T looked` or
-  `T reject`.
-- **No screenshots:** it records the look itself ("nothing to look at") and the item can land.
-- **More than `@render-max`:** it fails and says the command must render only what changed.
-  The agent tells the integrator; this is the command's fault, not the item's.
-- **The command failed:** it prints the last lines. If the item broke the build, the agent rejects
-  it with them. If not, it tells the integrator.
+This is useful beyond pictures. multi-site already tells agents never to edit `ops/auto-omp/`, and
+nothing enforces it.
 
-### `T looked <item> "<what you saw>"`
+### Evidence
 
-It refuses unless:
-
-- the caller holds the look lock;
-- the screenshots are of the item's current commit;
-- **the caller's session has opened every screenshot.** omp records each tool call with its
-  arguments in the session file. `looked` reads the caller's sessions since the screenshots were
-  written and names any screenshot that has no read call. A claim to have looked, with no look, is
-  the failure this feature exists to stop.
-
-It then adds `looked-by: <agent> <commit>` and the note to the queue entry, drops the lock, logs
-it, and ends the session as `reviewed` does.
-
-### `T reject`
-
-Unchanged, and open to the visual agent. The reason should name the screenshot. The message the
-author gets includes the screenshot directory, so that the author can open the same picture. A
-resubmitted item is reviewed and looked at again: a look is tied to a commit.
-
-### Landing
-
-- `T land` (fast lane) takes a reviewed item only if it needs no look, or has `looked-by` for the
-  commit being landed.
-- The integrator's `T next` and batch merges follow the same rule for `[stack]` items.
-- `T queue` marks entries `[needs look]` or `[looked]`.
-- `T wait` wakes a visual agent when an item needs a look, and no longer wakes the gatekeeper for
-  an item that still needs one.
-
-### A visual agent's loop
-
-1. Inbox, as every agent.
-2. `T look`, and act on what it prints.
-3. With nothing to look at: pre-review a queued item (`T review`), as a reviewer does.
-4. Otherwise `T wait`.
-
-It never claims backlog items. It stops when the backlog is finished and nothing waits for a look
-or a review.
-
-### When no visual agent is running
-
-Items that need a look would wait for ever, and the cycle could not end. So `T look` is also open
-to the integrator, but only while no visual agent is running. This is the rule the integrator
-already follows for build items. Its goal text gains the step.
+- The command's output is in the landing log, as the gate's is.
+- Pictures go to `<git-common-dir>/auto-team/shots/<time>-<items>/`, kept only when there was a
+  finding. The failure message names the directory.
+- At the cycle handover the pilot moves them into the cycle's archive, and deletes the pictures of
+  archives more than three handovers old.
 
 ### `doctor`
 
 With `@render` in the roster:
 
-- FAIL if the command's first word is not an executable file on `main`.
-- FAIL if a visual agent's model does not list `image` among its inputs in
-  `omp models find <id> --json`. warn if that cannot be read, and warn if the integrator's model
-  lacks it.
-- warn if a `@render-paths` entry matches no file on `main`.
-
-### Where the screenshots go
-
-`<git-common-dir>/auto-team/shots/<item>/<commit>/`, outside every worktree.
-
-- A new look of the same item replaces the old screenshots.
-- At the cycle handover the pilot moves them into the cycle's archive with the rest of the board,
-  and deletes the screenshots of archives more than three handovers old.
-- `auto-team.sh shots <repo> [<item>]` lists what there is: item, commit, who looked, how many
-  screenshots, and the directory.
-
-### What the operator sees
-
-- A visual agent's row shows `look <item>` as its state.
-- The tasks line gains "N to look at".
-- Nothing new raises an alert. A visual agent that is failed or blocked already does.
+- FAIL if the command's first word is not a program on `PATH` or a file on `main`.
+- FAIL if the command names `team-render.py` and no browser is found, with the two ways to get
+  one (`npx playwright install chromium`, or `AUTO_TEAM_CHROME`).
+- warn if a `@render-paths` or `@protect` entry matches no file on `main`.
+- With `--gate` or `--handoff`, the command is run after the gate, in the same temporary checkout.
 
 ## The trial that comes first
 
-The whole feature rests on one assumption: that the model can see a broken layout in a screenshot.
-`omp models` says DeepSeek V4.1 Flash takes images. That is a configuration line, not evidence.
+The throwaway script is not the tool. Before the landing hook is built, `team-render.py check`
+itself must pass this, on dev-box:
 
-Before any of this is built:
+1. The capabilities page as built from `ef9ffd4^`, at 1440 wide: exit 1, with a "squeezed text"
+   finding for each of the four capability paragraphs. The script above missed the four main
+   paragraphs because their boxes are 0 px wide; it found only the four "TODO(owner)" lines.
+2. The same page as built from `ef9ffd4`: exit 0.
+3. Every page of the five sites as built from `main`, at 1440, 390 and 320 wide, light and dark:
+   exit 0. A finding there is either a real fault, which I report to you, or a rule that is wrong,
+   which I fix before going on.
+4. The fixed capabilities page against an approved picture made from the reference design
+   (`docs/design/reference/recreation/inner.html`): exit 0. The broken one against the same
+   picture: a "differs" finding.
 
-1. Render the capabilities page from the commit before the fix (`ef9ffd4^`) and from the fix, at
-   1440 wide, light scheme, with the approved reference beside each.
-2. Give each pair to `omp -p` on `deepseek-v4.1-flash:high` with the instructions `T look` would
-   print, five times each.
-3. It passes if the broken page is called broken at least four times in five, with the capability
-   list named, and the fixed page is passed at least four times in five.
-
-If it does not pass, I come back with the result before building: the choices then are another
-model for `@route visual`, or a design that compares against references mechanically.
-
-The trial is ten short one-shot calls. They run outside the team's budget, as the planner does, so
-with the team running there would briefly be 21 sessions. I will run it at a cycle handover unless
-you say it can run alongside.
+If it does not pass, I come back with the result before building the rest.
 
 ## Changes by file
 
 | File | Change |
 |---|---|
-| `auto-team.sh` | kind `visual` (roster check, goal text, advisor focus); `@render`, `@render-paths`, `@render-max`; `look`, `looked`, `shots`; the look rule in `reviewed`, `land`, `next`, `queue`, `wait`; the integrator's fallback; `doctor` lines; the pilot's archive step; the header comment |
-| `omp_session.py` | list the files an agent's sessions have read since a given time |
-| `team-state.py`, `team-ui.py` | the `look` state and the "to look at" count |
-| `README.md` | a section "Looking at pages: the `visual` kind", with the render command's contract and an example |
-| `tests/fakes/omp` | a visual behaviour that reads the screenshots (or, for one test, does not) and calls `looked` or `reject`; `omp models` output with `input` |
+| `team-render.py` (new) | the checker: browser pipe, page server, the three checks, PNG reading and comparing, `check` and `approve` |
+| `auto-team.sh` | `@render`, `@render-paths`, `@protect`; the step in `land`, `land-batch` and `land-commit`; the refusals in `submit`, `land` and `land-batch`; the goal text's line; `doctor` lines; the pilot's archive step; the header comment |
+| `team-state.py` | the alert when the check cannot run |
+| `README.md` | a section "Checking the drawn pages", with the checker's commands and what it cannot see |
+| `tests/test_render.py` (new) | the checker, on small HTML fixtures; skipped with a clear message where no browser is found |
+| `tests/test_render_gate.py` (new) | the landing hook and `@protect`, with a render command that is a small script |
 
 ## Errors
 
-- **The render command hangs:** the time limit ends it, and it counts as failed.
-- **The render command is broken for every item:** each look fails, the visual agent tells the
-  integrator each time, and items pile up needing a look. The tasks line shows the count. Nothing
-  lands from those paths until the command is fixed, which is the chosen behaviour. The operator
-  can remove `@render` from the recorded roster to let them through.
-- **The visual agent dies mid-look:** its lock goes stale after two hours, and the item is offered
-  again.
-- **`main` moves between the look and the landing:** the look stays valid. It is tied to the
-  item's commit, not to `main`. A change that only breaks a page in combination with another item
-  is not caught; that is the same limit the code review has.
+- **No browser:** exit 2 with how to get one. At a landing that is "could not run", not a finding.
+- **A page never finishes loading:** 15 seconds, then exit 2 naming the page.
+- **The command is broken for every landing:** nothing lands from `@render-paths` and the alert
+  shows. Removing `@render` from the recorded roster lets items through again.
+- **A page changes on purpose and has an approved picture:** every landing that touches it is
+  refused until you run `approve` and land the new picture. This is the cost of the third check.
+  Give a page an approved picture only if you want to sign off each change to it.
+- **Fonts or the browser change between machines:** pixel comparison is then unreliable. The
+  pictures must be made on the machine that checks them. `approve` records the browser's version
+  beside the pictures, and `check` reports a different version as "could not run", not as a
+  finding, so a browser update never blames an item.
 
 ## Testing
 
-New `tests/test_look.py`, with a render command that is a small script writing fixed PNG files:
+`tests/test_render.py`, each on a fixture of a few lines of HTML and CSS:
 
-- An item outside `@render-paths` lands without a look.
-- An item inside them does not land after `reviewed`; it lands after `look` and `looked`.
-- `looked` refuses while a screenshot has not been read, and names it.
-- `looked` refuses for screenshots of an older commit, and without the lock.
-- A rejected and resubmitted item needs a new look.
-- No PNG written: the look is recorded and the item lands.
-- More than `@render-max`, and a failing command: no look is recorded, and the output says whose
-  fault it is.
-- The integrator is refused `look` while a visual agent runs, and allowed once it has stopped.
-- `wait` wakes the visual agent for an item needing a look, and does not wake the gatekeeper.
-- `roster_check`: `visual` without `@render`, and `@render` without `visual`.
-- `doctor`: a text-only model for the visual agent is a FAIL.
-- The handover archives the screenshots and prunes old ones.
+- A grid column collapsed to its narrowest: "squeezed text", naming the paragraph. The same markup
+  with the column given room: nothing.
+- A paragraph whose box is 0 px wide with its text spilling out: still found.
+- A long word list in a narrow table cell: nothing.
+- A fixed-width block wider than the window: "wider than the window", naming it. The same block
+  inside something that scrolls: nothing.
+- A page against its own approved picture: nothing. With one block moved: "differs", with the
+  share and the rectangle. With the page made taller: "differs", naming the heights.
+- A page with no approved picture is not compared.
+- Dark scheme: a page whose dark style overflows is found only in dark.
+- Exit 2 for a missing site directory, and for `AUTO_TEAM_CHROME` pointing at nothing.
+- PNG reading: a picture written by the browser and one written by the test agree pixel for pixel.
+
+`tests/test_render_gate.py`, with a render command that is a script reading a file to decide:
+
+- A group outside `@render-paths` lands without the command being run.
+- A group inside them lands when the command exits 0, after the fast gate and in the same checkout.
+- Exit 1: the group is narrowed down, the clean item lands, the other is named with the findings.
+- Exit 3: nothing lands, no item is named as at fault, and `status` shows the alert.
+- `land-batch` and `land-commit` run it; `land-commit --no-gate` does not.
+- `submit` refuses a branch that touches a protected path and names the file; `land` refuses an
+  item whose review branch does; `land-commit` lands a change to one.
+- `doctor`: the FAIL and warn lines above.
+- The handover archives the pictures and prunes old ones.
 
 ## Rollout
 
-- A roster without a `visual` agent behaves exactly as before.
-- For multi-site, after this is merged, two changes in that repository:
-  - `ops/auto-omp/render.sh`: build the sites the item touched, serve them, and screenshot the
-    changed pages with Playwright's Chromium (already on dev-box) at 1440 and 390 wide, light and
-    dark, copying the matching file from `docs/design/reference/` where one exists.
-  - One of the 20 agents becomes `visual`. Which one is your call; I would convert `flex_a`, the
-    floating builder, since the site lanes are the ones that slow down when looks queue up.
+- A roster without `@render` and `@protect` behaves exactly as before.
+- For multi-site, after this is merged, one change in that repository, landed by me with
+  `land-commit` once you have agreed the list of pages:
+  - the roster gains `@render` (all five `sites/*/dist`, widths 1440, 390 and 320, light and
+    dark), `@render-paths sites/ packages/shared/` and `@protect docs/design/approved/ ops/auto-omp/`;
+  - `docs/design/approved/` gains pictures for the pages you want to sign off. I would start with
+    none, so that only the two measured checks run, and add pictures later for pages that have
+    settled.
 - The new roster takes effect at the next cycle's start.
 
 ## Risks
 
-- **The model misses real breaks or rejects good pages.** The trial measures one page. In use, a
-  wrong rejection costs an author a round trip, and a miss is what happens today. The log records
-  every look and rejection, so the rate can be read after a cycle.
-- **Looks become the bottleneck.** Each one is a build plus up to 30 images read. With one visual
-  agent and five site lanes, items may queue. The count is on the tasks line; the remedy is a
-  second visual agent or narrower `@render-paths`.
-- **Reading images costs context.** A visual agent gets a fresh session after every item, like the
-  others, which bounds it.
-- **The read check proves the file was opened, not that it was understood.** It stops the cheapest
-  failure, not every one.
+- **The two measured checks are narrow.** They would have caught the page that started this, and
+  an overflow. They will miss most other ways a page can look wrong.
+- **A rule fires on a design that is meant.** It did in the trial (the definition list at 320
+  wide) until the threshold moved. A new design may trip it again; the team would then be refused
+  at every landing for those paths until the rule or the page changes. The alert and the log say
+  which rule and which element.
+- **`@protect` blocks an agent that has a good reason.** An item that legitimately needs a
+  protected file cannot be finished by the team. It tells the integrator, and you land that part.
+- **The browser is a new thing the checker needs.** It is not needed by a team that does not use
+  `@render`, and `doctor` says so before a start.
