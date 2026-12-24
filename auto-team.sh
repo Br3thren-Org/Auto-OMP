@@ -6,12 +6,18 @@
 # the agent budget (agent-budget.sh).
 #
 #   auto-team.sh start  <repo> <goal-text | @goal-file> [coders | @roster-file]   # default 3 coders
+#   auto-team.sh doctor <repo> [@roster-file] [--gate]   # check the repo and this machine before a start
+#   auto-team.sh list                           # every team on this machine: agents up, cycle, autopilot
 #   auto-team.sh status <repo> [--json]         # agents, models, problems, claims, review queue
 #   auto-team.sh view   <repo> [--grid [N]]     # overview: state, model, problems; opens agents and logs
 #   auto-team.sh attach <repo> [agent]          # one agent (default: the integrator); detach: Ctrl-b d
 #   auto-team.sh logs   <repo> <agent> [--follow]   # its runner log and what its session is doing
 #   auto-team.sh cancel <repo> <agent>          # stop one agent; its claim and branch are kept
 #   auto-team.sh retry  <repo> <agent>          # start a stopped, blocked or failed agent again
+#   auto-team.sh add    <repo> "<area>, S|M|L, P0|P1|P2[ [stack]| [tester]]: <title> — <criterion>"...
+#                                               # new backlog items (or @file, one per line); prints their ids
+#   auto-team.sh wontfix <repo> <item> "<reason>"   # close an open item nobody holds without doing it
+#   auto-team.sh land-commit <repo> <branch-or-commit> [--no-gate]   # land your own work on main
 #   auto-team.sh route  <repo> [<agent> <tier | provider/model | auto>]   # show or override the models
 #   auto-team.sh report <repo> [hours]          # time per stage, calls, retries and tokens per model
 #   auto-team.sh stop   <repo>
@@ -23,7 +29,9 @@
 # Roster file: one agent per line, "name | kind | lanes | role description". '#' starts a comment.
 #   kind:  integrator (exactly one) | builder | reviewer (reviews first) | auditor (audits main)
 #          | gatekeeper (lands reviewed fast-lane items on main; see "Fast lane" below)
-#   lanes: comma-separated backlog areas the agent prefers, or * for any
+#   lanes: comma-separated backlog areas in the order the agent takes them, or * for any. In a list,
+#          * stands for every area not named in it. An agent can claim an item only while no earlier
+#          lane has one it could claim; areas outside its lanes come last.
 #   "@area-cap N" limits how many items of one area are built at once (default: no limit).
 #   "@advisor <kind|*> <model>" pairs each agent of that kind with an omp advisor on <model> that
 #   reviews its work every few turns and steers it ("off" disables advisors for that kind).
@@ -33,12 +41,29 @@
 #   "@model", "@route", "@fallback" and "@escalate-after" choose models per role or item: see team-route.py.
 #   "@context-cap N" makes omp compact an agent's context above N tokens (default 150000; 0: omp's own).
 #   "@fresh off" keeps one long session per agent instead of a fresh session per item.
+#   "@needs <program>..." names the programs the agents need on PATH (doctor checks them).
+#
+# Doctor: prints one line per check, each starting with ok, warn or FAIL and saying how to fix what
+# isn't ok; its exit status is 1 if any line is FAIL. It checks that the newest backlog on main has
+# open items, that the roster's lanes and the backlog's areas match, that main can be pushed to
+# origin (and, on GitHub through gh, that the token may push workflow files), that Docker answers
+# when an open item is tagged [stack], and that every "@needs" program is installed. --gate also
+# runs the fast gate on main, in a temporary worktree. Without a roster file it uses the recorded
+# team's roster. start runs the same checks (without the gate) before anything else and refuses to
+# start on a FAIL; AUTO_TEAM_PREFLIGHT=0 skips them.
 #
 # Fast lane: items not tagged [stack] or [tester] need no live stack, so once reviewed they land on
 # main straight away (T land: merge, fast gate, move main, mark DONE, push, accept), done by the
 # gatekeeper if the roster has one, else by the integrator. Only [stack]/[tester] items wait for the
 # integrator's slow live batches, which land with T land-batch. Nobody checks out main: the fast
 # lane moves it.
+#
+# Steering: add, wontfix and land-commit change main for you while the team runs (or is stopped), the
+# way a landing does: they wait for a landing in progress, commit without a checkout and push. add
+# tells every agent still running, so waiting agents pick the new items up, and warns when the
+# cycle is already ending. land-commit merges your branch or commit onto main in a temporary
+# checkout and runs the fast gate there first (--no-gate skips it); a conflict, a failing gate or
+# an interruption leaves main as it was.
 #
 # Fresh sessions: submit, reviewed, reject, audited and land end the agent's omp session ~20 s later,
 # and its runner starts a new one from the role goal, so every item starts with a small context.
@@ -51,8 +76,10 @@
 # (docs/goals/cycle-N/), and restarts the team on it. AUTO_TEAM_MAX_CYCLES caps the cycles.
 #
 # Commands the agents use (run inside the repo or a worktree):
-#   todo                          list the items you can claim now (yours first)
+#   todo                          list the items you can claim now, in the order of your lanes
 #   claim <item> | release <item> | claims | mine
+#                                 (only the integrator claims [tester] items; while a builder or
+#                                 reviewer is running, it claims only [tester] and [stack] ones)
 #   submit <item> "<note>"        hand the current branch to the integrator
 #   queue | next | accept <item> | reject <item> "<reason>"     integrator: review queue
 #   review | reviewed <item> "<notes>"     pre-review a queued item on review/<item>
@@ -185,7 +212,7 @@ roster_check() {  # <file>: die unless the roster is valid
       builder|reviewer|auditor|gatekeeper) [[ $name != tester ]] || die "roster: only the integrator may be called 'tester'" ;;
       *) die "roster: '$name' has unknown kind '$kind' (integrator, builder, reviewer, auditor or gatekeeper)" ;;
     esac
-    [[ -z $lanes || $lanes =~ ^[*]$|^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ ]] || die "roster: '$name' has bad lanes '$lanes'"
+    [[ -z $lanes || $lanes =~ ^([A-Za-z0-9_-]+|[*])(,([A-Za-z0-9_-]+|[*]))*$ ]] || die "roster: '$name' has bad lanes '$lanes'"
     n=$((n + 1))
   done <"$f"
   (( integ == 1 )) || die "roster: needs exactly one integrator (found $integ)"
@@ -321,23 +348,44 @@ whoami_team() {  # sets ME, MY_KIND, MY_LANES, AREA_CAP for the calling agent
   fi
   return 0
 }
-is_integ() { [[ $MY_KIND == integrator ]] && echo 1 || echo 0; }
+# Whether the roster has agents whose job is the items the integrator leaves alone.
+has_builders() { local k; for k in "${KINDS[@]}"; do [[ $k == builder || $k == reviewer ]] && return 0; done; return 1; }
+# Whether one of them is still at work: its run has not ended (finished its goal or failed) and its
+# tmux session is up. Once none is, nobody but the integrator can take an item that turns up, so the
+# first live one settles it: usually one tmux call.
+builders_running() {
+  local i run
+  for i in "${!KINDS[@]}"; do
+    [[ ${KINDS[i]} == builder || ${KINDS[i]} == reviewer ]] || continue
+    run="$(run_name "$(agent_dir "$REPO" "${IDS[i]}")")"
+    [[ ! -e $RUNS_DIR/$run.done && ! -e $RUNS_DIR/$run.failed ]] || continue
+    if tmux -L "auto-$run" has-session -t "$run" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+# What the caller's role lets it claim, for team-backlog.py: a "worker" anything but [tester] items,
+# the "integrator" only [tester] and [stack] items, and an integrator with nobody to leave the rest
+# to ("solo") anything.
+claimer() {
+  if [[ $MY_KIND != integrator ]]; then echo worker; elif builders_running; then echo integrator; else echo solo; fi
+}
 locked() { local t; t="$(team_dir)"; mkdir -p "$t"; flock "$t/.lock" "$@"; }
 # An id names a claim directory and the branch team/<id>, so it never starts with '-' or '.':
 # "claim --help" is a mistyped command, not an item.
 valid_item() {
   [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad item id: $1 (an id looks like c1-012: 'todo' lists them, 'help' lists the commands)"
 }
-# The newest cycle backlog on main, as a git object name (empty if there is none).
-backlog_ref() {
-  local b; b="$(git ls-tree -d --name-only main docs/goals/ 2>/dev/null | grep '/cycle-[0-9]*$' | sort -V | tail -1)" || true
-  [[ -n $b ]] && git cat-file -e "main:$b/BACKLOG.md" 2>/dev/null && echo "main:$b/BACKLOG.md"
+# The newest cycle backlog on main (or in the commit given), as a git object name (empty if there is none).
+backlog_ref() {  # [commit]
+  local at="${1:-main}" b
+  b="$(git ls-tree -d --name-only "$at" docs/goals/ 2>/dev/null | grep '/cycle-[0-9]*$' | sort -V | tail -1)" || true
+  [[ -n $b ]] && git cat-file -e "$at:$b/BACKLOG.md" 2>/dev/null && echo "$at:$b/BACKLOG.md"
   return 0
 }
 backlog() {  # <mode> [args...]: run team-backlog.py on the backlog for the calling agent
   local ref; ref="$(backlog_ref)"
   [[ -n $ref ]] || return 2
-  git show "$ref" | python3 "$BACKLOG_PY" "$1" "$(team_dir)" "$ME" "$MY_LANES" "$(is_integ)" "${AREA_CAP:-0}" "${@:2}"
+  git show "$ref" | python3 "$BACKLOG_PY" "$1" "$(team_dir)" "$ME" "$MY_LANES" "$(claimer)" "${AREA_CAP:-0}" "${@:2}"
 }
 # An item's backlog line on main (empty if it isn't in the backlog).
 item_line() { local ref; ref="$(backlog_ref)"; [[ -n $ref ]] && git show "$ref" | grep -m1 -E "^- \[.\] ${1//./\\.}( |$)"; return 0; }
@@ -349,29 +397,77 @@ check_no_main_checkout() {
   local w; w="$(main_checkouts | head -1)"
   [[ -z $w ]] || die "main is checked out in $w; switch that checkout to another branch first (the integrator: git switch -C team/batch)"
 }
-# Commit "[x] <item> DONE(<label>)" marks for the items onto main without any checkout.
-# Callers hold the landing lock.
+# Commit a file as the new text of the backlog onto main without any checkout, and remove the file.
+# <commit>:<path> is where the old text was read (backlog_ref "$(git rev-parse main)"): the new
+# commit is built on that commit, and main moves only if it is still there. Otherwise this fails and
+# nothing changes, so a newer main is never overwritten with stale text. Callers hold the landing lock.
+commit_backlog() {  # <commit>:<path> <file> <commit message>
+  local old="${1%%:*}" blob idx tree commit rc=0
+  idx="$(mktemp -u)"
+  blob="$(git hash-object -w "$2")" && GIT_INDEX_FILE="$idx" git read-tree "$old" \
+    && GIT_INDEX_FILE="$idx" git update-index --cacheinfo "100644,$blob,${1#*:}" \
+    && tree="$(GIT_INDEX_FILE="$idx" git write-tree)" \
+    && commit="$(git commit-tree "$tree" -p "$old" -m "$3")" \
+    && git update-ref refs/heads/main "$commit" "$old" || rc=1
+  rm -f "$idx" "$2"
+  return "$rc"
+}
+# Commit "[x] <item> DONE(<label>)" marks for the items onto main. Callers hold the landing lock.
 mark_done() {  # <label> <item>...
   local label="$1"; shift
-  local ref path old tmp blob idx tree commit it
-  ref="$(backlog_ref)"; [[ -n $ref && $# -gt 0 ]] || return 0
-  path="${ref#main:}"; old="$(git rev-parse main)"; tmp="$(mktemp)"
+  local ref tmp it
+  ref="$(backlog_ref "$(git rev-parse main)")"; [[ -n $ref && $# -gt 0 ]] || return 0
+  tmp="$(mktemp)"
   git show "$ref" >"$tmp"
   for it in "$@"; do sed -i -E "s/^- \[ \] ${it//./\\.}( |$)/- [x] $it DONE($label)\1/" "$tmp"; done
   if git show "$ref" | cmp -s - "$tmp"; then rm -f "$tmp"; return 0; fi
-  blob="$(git hash-object -w "$tmp")"; rm -f "$tmp"
-  idx="$(mktemp -u)"
-  GIT_INDEX_FILE="$idx" git read-tree main
-  GIT_INDEX_FILE="$idx" git update-index --cacheinfo "100644,$blob,$path"
-  tree="$(GIT_INDEX_FILE="$idx" git write-tree)"; rm -f "$idx"
-  commit="$(git commit-tree "$tree" -p "$old" -m "chore: mark $* DONE")"
-  git update-ref refs/heads/main "$commit" "$old"
+  commit_backlog "$ref" "$tmp" "chore: mark $* DONE" || die "could not mark $* DONE: main moved although the landing lock was held"
 }
+# The line of git push's output that says why it failed: the ref's "! [rejected]" line when there is
+# one (what follows it only says that the push failed), else the first fatal or error line, else the
+# last line.
+push_error() {  # stdin: what git push printed
+  awk '/^[[:space:]]*$/ || /^hint:/ { next }
+       /^ ! / { ref = $0 }
+       /^(fatal|error):/ && err == "" { err = $0 }
+       { last = $0 }
+       END { why = ref != "" ? ref : err != "" ? err : last
+             gsub(/[[:space:]]+/, " ", why); sub(/^ (! )?/, "", why); sub(/ $/, "", why); print why }'
+}
+# Push main to origin. A push that fails is recorded in push-failed for status and the view (when the
+# failures began, the commit that could not be pushed, git's reason): a remote that rejects every
+# push must not go unnoticed for days. The record ends with a push that works or with origin itself.
 push_main() {
-  git remote get-url origin >/dev/null 2>&1 || return 0
-  timeout 120 git push -q origin main 2>&1 | tail -3 || true
-  [[ $(git rev-parse main) == "$(git rev-parse origin/main 2>/dev/null)" ]] \
-    || echo "auto-team: pushing main failed; it is landed locally and the next landing pushes it"
+  local f out rc=0 since="" old=""; f="$(team_dir)/push-failed"
+  git remote get-url origin >/dev/null 2>&1 || { rm -f "$f"; return 0; }
+  out="$(timeout 120 git push -q origin main 2>&1)" || rc=$?
+  [[ -z $out ]] || tail -3 <<<"$out"
+  # git's exit status decides: origin/main need not be a branch this repository tracks.
+  if (( rc == 0 )); then rm -f "$f"; return 0; fi
+  if (( rc == 124 )); then out="no answer from origin within 120 s"; else out="$(push_error <<<"$out")"; fi
+  # The time stays that of the first failure until origin has the commit that failed then (a push
+  # made by hand): a failure after that is a new one.
+  [[ -f $f ]] && { read -r since; read -r old; } <"$f" || true
+  if [[ ! $since =~ ^[0-9]+$ ]] || git merge-base --is-ancestor "$old" origin/main 2>/dev/null; then since="$(date +%s)"; fi
+  printf '%s\n%s\n%s\n' "$since" "$(git rev-parse main)" "${out:-git push ended with status $rc}" >"$f"
+  echo "auto-team: pushing main failed; it is landed locally and the next landing pushes it"
+}
+# Run the fast gate in the current checkout, its output going to <log>. A timing flake under load
+# fails a different test each run: a failed gate is rerun (GATE_RETRIES times, @gate-retries) before
+# it counts as a failure (status 1, after TRIES runs). A real fault fails every run. A function
+# named after <log> is given the gate command to run (land-commit's gate_apart).
+fast_gate() {  # <log> [<runner>]
+  local limit=(); (( GATE_TIMEOUT > 0 )) && limit=(timeout --kill-after=30 "${GATE_TIMEOUT}m")
+  TRIES=0
+  until "${@:2}" "$SELF" heavy "${limit[@]}" bash -c "$FAST_GATE" >>"$1" 2>&1; do
+    (( ++TRIES > GATE_RETRIES )) && return 1
+    echo "the fast gate failed; rerunning it to rule out a flake ($TRIES of $GATE_RETRIES)" | tee -a "$1"
+  done
+  return 0
+}
+# Append a message to an agent's inbox; its T wait returns on it.
+deliver() {  # <from> <agent id> <message>
+  locked sh -c 'printf "## from %s (%s)\n%s\n\n" "$1" "$(date -Is)" "$2" >>"$3"' _ "$1" "$3" "$(team_dir)/inbox-$2.md"
 }
 accept_item() {  # <item> <verb>: drop the item's claim, queue entry and review lock
   local t f coder; t="$(team_dir)"
@@ -440,16 +536,16 @@ reviewable() {  # queued items the calling agent could pre-review
 }
 
 # ---- role prompts ----
+lanes_text() { if [[ $1 == '*' ]]; then echo "any area"; else echo "${1//\*/any other area}"; fi; }
 team_table() {  # agents with the same kind, lanes and role share a line: every request carries this text
-  local i j lanes names seen=" "
+  local i j names seen=" "
   for i in "${!IDS[@]}"; do
     [[ $seen == *" $i "* ]] && continue
     names="${NAMES[i]}"
     for ((j = i + 1; j < ${#IDS[@]}; j++)); do
       [[ "${KINDS[j]}|${LANES[j]}|${ROLES[j]}" == "${KINDS[i]}|${LANES[i]}|${ROLES[i]}" ]] && { names+=", ${NAMES[j]}"; seen+="$j "; }
     done
-    lanes="${LANES[i]}"; [[ $lanes == '*' ]] && lanes="any area"
-    printf -- '- %s (%s; %s)%s\n' "$names" "${KINDS[i]}" "$lanes" "${ROLES[i]:+: ${ROLES[i]}}"
+    printf -- '- %s (%s; %s)%s\n' "$names" "${KINDS[i]}" "$(lanes_text "${LANES[i]}")" "${ROLES[i]:+: ${ROLES[i]}}"
   done
 }
 
@@ -469,7 +565,15 @@ EOF
 }
 
 integrator_goal() {
-  local repo="$1" n="${#IDS[@]}"
+  local repo="$1" n="${#IDS[@]}" own
+  own="\`T todo\` and claim an item yourself. Items tagged [tester] (and any item that
+   is mainly editing the backlog, progress or blockers files) are yours alone: the others can't do them,
+   so do them before the cycle ends."
+  has_builders && own="\`T todo\` lists what you may claim: only items tagged [tester] or [stack]
+   while a builder or reviewer is still running (\`T claim\` refuses the rest: they take them). Items
+   tagged [tester] are yours alone: the others can't do them, so do them before the cycle ends. For an
+   untagged item that only you can do (one that is mainly editing the backlog, progress or blockers
+   files), tag it [tester] in the backlog first, then claim it."
   cat <<EOF
 # ROLE: integrator (1 of $n agents on this repo; roster name: ${NAMES[0]}${ROLES[0]:+ — ${ROLES[0]}})
 
@@ -522,13 +626,12 @@ $(fast_lane_text)
       a P0 backlog item describing it with the failing output, tagged [stack] if it needs the stack.
       Then land the rest whose gates passed with \`T land-batch\`, and \`T fresh\`. Debugging a live
       failure for hours while a batch waits blocks every dependent item; a builder can fix it instead.
-4. If nothing is queued, \`T todo\` and claim an item yourself. Items tagged [tester] (and any item that
-   is mainly editing the backlog, progress or blockers files) are yours alone: the others can't do them,
-   so do them before the cycle ends. The others implement [stack] items too and leave the live check to
-   you, so after [tester] items, take only stack work that needs hands-on debugging against the running
-   stack. Check \`T queue\` between steps of long work, and start a batch as soon as a few items are
-   waiting, so nobody is blocked. A [stack] item arrives with the live checks it needs in its note: run
-   them in the batch gate, and reject it with the output if they fail.
+4. If nothing is queued, $own
+   The others implement [stack] items too and leave the live check to you, so after [tester] items,
+   take only stack work that needs hands-on debugging against the running stack. Check \`T queue\`
+   between steps of long work, and start a batch as soon as a few items are waiting, so nobody is
+   blocked. A [stack] item arrives with the live checks it needs in its note: run them in the batch
+   gate, and reject it with the output if they fail.
 5. CI (GitHub Actions) belongs to the other agents: don't debug CI yourself. If a run on main fails, note
    the run id and failing job in the progress file so someone can claim the CI item, and keep gating.
 6. If there is nothing to gate, nothing to claim and your inbox is empty, run \`T wait\` (it returns as
@@ -627,10 +730,11 @@ claim_steps() {  # the claim-and-build steps, numbered from $1
   local a="$1"
   cat <<EOF
 $a. \`T todo\` lists the items you can claim now: open, unclaimed, every \`needs:\` item DONE on main, and
-   its area not at the team's cap, highest priority first and your lanes first. Claim the first one in
-   your lanes (\`T claim <item>\`); take one from another lane only when yours has none. \`T claim\`
-   refuses [tester] items, items whose needs aren't DONE and areas at the cap: pick another. It prints
-   the item and, when the repo has one, the brief for its area: work the item as that specialist.
+   its area not at the team's cap, in the order of your lanes and highest priority first within a lane.
+   Claim the first one (\`T claim <item>\`). \`T claim\` refuses an item while an earlier lane of yours
+   has one you could claim (areas outside your lanes come last), [tester] items, items whose needs
+   aren't DONE and areas at the cap: pick another. It prints the item and, when the repo has one, the
+   brief for its area: work the item as that specialist.
    Items tagged [stack] are yours too: write the code, unit tests and any live/integration/e2e tests
    without running containers (run the ones that need no stack yourself), and in the submit note give the integrator the exact live commands to run
    and what they must show. The integrator runs them in its batch gate.
@@ -653,15 +757,14 @@ EOF
 
 worker_goal() {  # <repo> <index into the roster arrays>
   local repo="$1" i="$2" dir id kind lanes
-  id="${IDS[i]}"; kind="${KINDS[i]}"; lanes="${LANES[i]}"; dir="$(agent_dir "$repo" "$id")"
-  [[ $lanes == '*' ]] && lanes="any area"
+  id="${IDS[i]}"; kind="${KINDS[i]}"; lanes="$(lanes_text "${LANES[i]}")"; dir="$(agent_dir "$repo" "$id")"
   cat <<EOF
 # ROLE: $id — $kind (one of ${#IDS[@]} agents on this repo)
 
 ${ROLES[i]:+Your job: ${ROLES[i]}.
 }$(if [[ ${LANES[i]} == '*' ]]; then echo "You are a generalist: you take the highest-priority item in any area, and the brief \`T claim\` prints
 for its area tells you how to work it. Use other modules through their API contracts and the repo map
-rather than reading them wholesale."; else echo "Your lanes (backlog areas): $lanes. Work mainly in your lanes' modules; use other modules through
+rather than reading them wholesale."; else echo "Your lanes (backlog areas, in the order you take them): $lanes. Work mainly in your lanes' modules; use other modules through
 their API contracts and the repo map rather than reading them wholesale."; fi)
 
 You work in the git worktree \`$dir\`. The integrator (${NAMES[0]}) works in \`$repo\` (branch main),
@@ -877,8 +980,11 @@ rate_args() {  # <repo>: needs load_team
 # Run team-state.py on the team (needs load_team).
 state_py() {  # <command> [args...]
   python3 -B "$STATE_PY" "$1" --repo "$REPO" --roster "$ROSTER" --runs "$RUNS_DIR" --home "$TEAM_HOME" \
-    --batch-cap "$BATCH_CAP" --cycle "${CYCLE:-0}" --autopilot "${AUTOPLAN:-1}" "${@:2}"
+    --batch-cap "$BATCH_CAP" --autopilot "${AUTOPLAN:-1}" "${@:2}"
 }
+# The cycle the team is working on: the newest docs/goals/cycle-N on main, the N in its item ids.
+# CYCLE is something else: how many cycles the autopilot has planned, which is what MAX_CYCLES caps.
+cycle_no() { git -C "$REPO" ls-tree -d --name-only main docs/goals/ 2>/dev/null | sed -n 's|.*/cycle-\([0-9]\{1,\}\)$|\1|p' | sort -n | tail -1 || true; }
 find_agent() {  # <agent>: sets WHO (roster index), AGENT_DIR and RUN, or dies
   local i
   for i in "${!IDS[@]}"; do
@@ -888,8 +994,149 @@ find_agent() {  # <agent>: sets WHO (roster index), AGENT_DIR and RUN, or dies
   die "no agent '$1' in this team (agents: ${NAMES[*]})"
 }
 team_log() { echo "[$(date -Is)] $*" >>"$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team/log"; }
+# The operator's steering commands (add, wontfix, land-commit) change main from outside the team,
+# so they do what a landing does: nobody has main checked out, and the landing lock is held until
+# the command ends.
+steer() {  # <repo>
+  load_team "$(repo_root "$1")"; cd "$REPO"
+  local t; t="$(team_dir)"; mkdir -p "$t"
+  check_no_main_checkout
+  exec {lk}>"$t/.land.lock"
+  flock -n "$lk" || { echo "waiting for the landing lock (a landing is in progress)..."; flock "$lk"; }
+}
+# land-commit's gate runs apart from the script: in a session of its own, so that all of it can be
+# stopped; without the landing lock, so that a gate which hangs or leaves a process behind can't
+# block later landings; and as a job the script waits for, because bash acts on a signal at once
+# while it waits for a job, but only after a foreground command has ended.
+gate_apart() {  # <command...>
+  local rc=0
+  setsid "$@" {lk}>&- &
+  GATE_PID=$!
+  wait "$GATE_PID" || rc=$?
+  GATE_PID=""
+  return "$rc"
+}
+# However land-commit ends (also on INT, TERM and HUP), a gate still running is stopped first
+# (TERM, then KILL after 10 s) and then the temporary checkout goes away.
+drop_land_checkout() {
+  trap '' INT TERM HUP  # a second signal must not cut this short
+  local sig i
+  if [[ -n $GATE_PID ]]; then
+    for sig in TERM KILL; do
+      kill -s "$sig" -- "-$GATE_PID" 2>/dev/null || break  # nothing is left of it
+      for ((i = 0; i < 100; i++)); do kill -0 -- "-$GATE_PID" 2>/dev/null || break 2; sleep 0.1; done
+    done
+  fi
+  cd "$REPO" || return 0
+  git worktree remove --force "$LAND_WT" 2>/dev/null || true
+  rm -rf "$LAND_WT"; git worktree prune || true
+}
 
 view_name() { echo "auto-team-view-$(safe "$(basename "$1")")"; }
+
+# ---- doctor ----
+# What has to hold before a team starts. One line per check: "ok", "warn" or "FAIL", what was checked
+# and, when it isn't ok, how to fix it.
+DOCTOR_FAILS=0
+doc() {  # <ok|warn|FAIL> <text>
+  printf '%-4s  %s\n' "$1" "$2"
+  [[ $1 != FAIL ]] || DOCTOR_FAILS=$((DOCTOR_FAILS + 1))
+}
+# Status 1 if a check is FAIL. The body is a subshell: it changes directory and loads a roster that
+# need not be the recorded team's.
+doctor_checks() (  # <repo> <roster file or ""> <run the fast gate: 0|1>
+  repo="$1"; roster="$2"; agents=(); stack=0; RVAL=()
+  # The roster's path may be relative to where the command was run.
+  [[ -z $roster ]] || roster="$(realpath "$roster")"
+  cd "$repo" || exit 1
+  if [[ -n $roster ]]; then
+    load_roster "$roster"; roster_settings "$roster"
+    for i in "${!IDS[@]}"; do agents+=("${NAMES[i]}:${KINDS[i]}:${LANES[i]}"); done
+  else
+    doc warn "roster: none given and no team is recorded for this repo, so lanes and @needs were not checked (pass @roster-file)"
+  fi
+
+  ref="$(backlog_ref)"
+  if [[ -z $ref ]]; then
+    doc FAIL "backlog: no docs/goals/cycle-N/BACKLOG.md on main, so the agents would have nothing to claim; write one with lines like '- [ ] c1-001 (area, M, P0): Title — acceptance' and commit it on main"
+  else
+    seen=0
+    while IFS= read -r l; do
+      if [[ $l == stack\ * ]]; then stack="${l#stack }"; else doc "${l%% *}" "${l#* }"; fi
+      [[ ${l#* } != backlog:* ]] || seen=1
+    done < <(git show "$ref" | python3 -B "$BACKLOG_PY" doctor "${ref#main:}" "${agents[@]}")
+    # No verdict means the helper stopped on the file, and silence must not read as a pass.
+    (( seen )) || doc FAIL "backlog: could not be read: ${ref#main:} on main must be UTF-8 text with '- [ ] <id> (<area>, <size>, <priority>): <title>' lines (the error is above)"
+  fi
+
+  # A dry run asks origin whether it would take main, without sending anything. The repo's pre-push
+  # hook is left out: it is the project's own check and may take longer than the limit.
+  if ! url="$(git remote get-url --push origin 2>/dev/null)"; then
+    url=""
+    doc warn "push: no remote 'origin', so what the team lands stays on this machine (git remote add origin <url>)"
+  elif out="$(GIT_TERMINAL_PROMPT=0 timeout 30 git push --dry-run --no-verify origin main 2>&1)"; then
+    doc ok "push: 'git push --dry-run origin main' works ($url)"
+  else
+    rc=$?
+    if (( rc == 124 )); then out="no answer from origin within 30 s"; else out="$(push_error <<<"$out")"; fi
+    doc FAIL "push: 'git push --dry-run origin main' failed: ${out:-git ended with status $rc}; fix the remote or its credentials, or nothing the team lands leaves this machine"
+  fi
+  # GitHub refuses a push that adds or changes a workflow file unless the token has the workflow
+  # scope, which a dry run doesn't show: from that commit on, every push of main is rejected.
+  if [[ $url =~ ^https://([^/@]*@)?github\.com/ && -n $(git ls-tree --name-only main .github/workflows/ 2>/dev/null) \
+        && $(git config --get-urlmatch credential.helper "$url" 2>/dev/null) == *"gh auth git-credential"* ]]; then
+    if ! type -P gh >/dev/null; then
+      doc warn "workflow scope: main has workflow files and git pushes with gh's token, but gh is not on PATH, so the token's scopes were not checked"
+    else
+      out="$(timeout 15 gh auth status --hostname github.com 2>&1 | grep -m1 'Token scopes:' || true)"
+      if [[ -z $out ]]; then
+        doc warn "workflow scope: 'gh auth status' shows no token scopes (not logged in, or a token without scopes), so they were not checked"
+      elif [[ $out == *workflow* ]]; then
+        doc ok "workflow scope: gh's token may push main's workflow files"
+      else
+        doc FAIL "workflow scope: main has files under .github/workflows/ and gh's token lacks the 'workflow' scope, so GitHub rejects every push that carries a change to them; run: gh auth refresh -s workflow"
+      fi
+    fi
+  fi
+
+  if (( stack > 0 )); then
+    if out="$(timeout 10 docker info 2>&1)"; then
+      doc ok "docker: 'docker info' works (open [stack] items: $stack)"
+    else
+      out="$(grep -v '^[[:space:]]*$' <<<"$out" | tail -1 || true)"
+      doc FAIL "docker: open items tagged [stack]: $stack, and 'docker info' failed: ${out:-no answer within 10 s}; start Docker, or give this user access to it"
+    fi
+  fi
+
+  if [[ -n $roster ]]; then
+    needs="${RVAL[needs]:-}"; read -ra tools <<<"${needs%%#*}" || true
+    for tool in "${tools[@]}"; do
+      if type -P "$tool" >/dev/null; then doc ok "tools: $tool is on PATH"
+      else doc FAIL "tools: '$tool' (@needs in the roster) is not on PATH; install it before the start, or every agent that misses it installs its own"; fi
+    done
+  fi
+
+  if (( $3 )); then
+    gate="${RVAL[fast-gate]:-make test}"
+    # A worktree of its own: the main checkout may be mid-edit, and the gate must see what main has.
+    wt="$(mktemp -d)"
+    trap 'git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"' EXIT
+    if ! out="$(git worktree add -q --detach "$wt" main 2>&1)"; then
+      doc FAIL "gate: could not check out main in a temporary worktree: $(tail -1 <<<"$out")"
+    else
+      if [[ -f $repo/.env ]]; then cp "$repo/.env" "$wt/.env"; fi
+      if out="$(cd "$wt" && timeout --kill-after=30 15m nice -n 10 bash -c "$gate" 2>&1)"; then
+        doc ok "gate: '$gate' passes on main"
+      else
+        rc=$?; why="failed"
+        if (( rc == 124 || rc == 137 )); then why="ran longer than 15 minutes"; fi
+        doc FAIL "gate: '$gate' $why on main; fix main first, because every landing runs this gate. Its last lines:"
+        tail -5 <<<"$out" | sed 's/^/      /'
+      fi
+    fi
+  fi
+  (( DOCTOR_FAILS == 0 ))
+)
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
@@ -898,9 +1145,12 @@ case "$cmd" in
     repo="$(repo_root "$1")"; goal="$2"; spec="${3:-}"
     name="$(basename "$repo")"
     mkdir -p "$TEAM_HOME/$name"
-    if [[ $goal == @* ]]; then
-      [[ ${goal#@} -ef $TEAM_HOME/$name/goal.md ]] || cp "${goal#@}" "$TEAM_HOME/$name/goal.md" || die "cannot read ${goal#@}"
-    else printf '%s\n' "$goal" >"$TEAM_HOME/$name/goal.md"; fi
+    # The goal and the roster are written beside the recorded ones and replace them only once
+    # nothing can refuse the start any more: a refused start leaves a running team as it was.
+    dest="$TEAM_HOME/$name/roster"; new="$dest.new"; newgoal="$TEAM_HOME/$name/goal.md.new"
+    trap 'rm -f "$new" "$newgoal"' EXIT
+    if [[ $goal == @* ]]; then cp "${goal#@}" "$newgoal" || die "cannot read ${goal#@}"
+    else printf '%s\n' "$goal" >"$newgoal"; fi
 
     # Keep the autopilot settings and cycle count across restarts.
     AUTOPLAN=1; MAX_CYCLES=0; CYCLE=0; ROSTER=""
@@ -910,30 +1160,37 @@ case "$cmd" in
     fi
     AUTOPLAN="${AUTO_TEAM_AUTOPLAN:-${AUTOPLAN:-1}}"; MAX_CYCLES="${AUTO_TEAM_MAX_CYCLES:-${MAX_CYCLES:-0}}"
     REPO="$repo"
-    dest="$TEAM_HOME/$name/roster"
     if [[ $spec == @* ]]; then
       roster_check "${spec#@}"
-      [[ ${spec#@} -ef $dest ]] || cp "${spec#@}" "$dest"
+      cp "${spec#@}" "$new"
     elif [[ -n $spec ]]; then
       [[ $spec =~ ^[1-9][0-9]?$ ]] || die "the third argument is a number of coders (1-99) or @roster-file"
-      gen_roster "$spec" "$dest"
+      gen_roster "$spec" "$new"
     elif [[ -z $ROSTER || ! -f $ROSTER ]]; then
-      gen_roster "${CODERS:-3}" "$dest"
-    elif [[ ! $ROSTER -ef $dest ]]; then
-      cp "$ROSTER" "$dest"
+      gen_roster "${CODERS:-3}" "$new"
+    else
+      cp "$ROSTER" "$new"
     fi
-    ROSTER="$dest"; roster_check "$ROSTER"
-    save_team
-    load_team "$repo"
-    n="${#IDS[@]}"
-
-    # A solo run on the same checkout would fight the integrator: stop it (its work stays in the tree).
+    roster_check "$new"
+    if [[ ${AUTO_TEAM_PREFLIGHT:-1} != 0 ]]; then
+      if ! checks="$(doctor_checks "$repo" "$new" 0)"; then
+        printf '%s\n' "$checks" >&2
+        die "not starting the team: fix each FAIL above ('$0 doctor $repo' runs the checks again), or set AUTO_TEAM_PREFLIGHT=0 to start anyway"
+      fi
+      grep '^warn' <<<"$checks" || true
+    fi
+    load_roster "$new"; n="${#IDS[@]}"
+    # The run on this checkout is stopped just below, so it doesn't count against the budget.
     solo="$(run_name "$repo")"
+    check_budget "$n" "omp:$solo" || die "not enough agent budget for a team of $n (see '$0 budget')"
+    # A solo run on the same checkout would fight the integrator: stop it (its work stays in the tree).
     if live_runs | grep -q " omp:$solo\$"; then
       echo "Stopping the solo run '$solo' (the integrator takes over its checkout and any uncommitted work)."
       "$AUTO_OMP" stop "$repo" >/dev/null
     fi
-    check_budget "$n" || die "not enough agent budget for a team of $n (see '$0 budget')"
+    mv "$new" "$dest"; mv "$newgoal" "$TEAM_HOME/$name/goal.md"; ROSTER="$dest"
+    save_team
+    load_team "$repo"
     install_heavy_slice; install_batch_guard "$repo"
 
     # omp settings for every agent: no subagents, no desktop notifications (nobody is at these
@@ -1121,8 +1378,22 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       fi
       sed -i "s/^CYCLE=.*/CYCLE=$((CYCLE + 1))/" "$TEAM_HOME/$name.team"
       note "planned cycle $((CYCLE + 1)): $goal; restarting the team"
-      "$SELF" start "$REPO" "@$goal" "@$ROSTER" >>"$log" 2>&1 || note "team restart failed"
+      # Without the checks: a remote that is down for a minute must not end an unattended run.
+      AUTO_TEAM_PREFLIGHT=0 "$SELF" start "$REPO" "@$goal" "@$ROSTER" >>"$log" 2>&1 || note "team restart failed"
     done
+    ;;
+  doctor)
+    [[ $# -ge 1 ]] || die "usage: $0 doctor <repo> [@roster-file] [--gate]"
+    repo="$(repo_root "$1")"; roster=""; gate=0
+    for a in "${@:2}"; do
+      case "$a" in
+        --gate) gate=1 ;;
+        @*) roster="${a#@}"; roster_check "$roster" ;;
+        *) die "usage: $0 doctor <repo> [@roster-file] [--gate]" ;;
+      esac
+    done
+    if [[ -z $roster && -f $(team_file "$repo") ]]; then load_team "$repo"; roster="$ROSTER"; fi
+    doctor_checks "$repo" "$roster" "$gate" || exit 1
     ;;
   stop|resume)
     [[ $# -ge 1 ]] || die "usage: $0 $cmd <repo>"
@@ -1146,8 +1417,11 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     load_team "$(repo_root "$1")"
     if [[ ${2:-} == --json ]]; then state_py show; exit; fi
     echo "agents in use: $(live_runs | awk '{s+=$1} END {print s+0}') of $AGENT_BUDGET   team size: ${#IDS[@]}"
-    echo "autopilot: $( if [[ ${AUTOPLAN:-1} == 1 ]]; then systemctl --user is-active "$(pilot_unit "$(basename "$REPO")")" || true; else echo off; fi)   cycle: ${CYCLE:-0}$( (( ${MAX_CYCLES:-0} > 0 )) && echo " of $MAX_CYCLES")"
+    n="$(cycle_no)"
+    echo "autopilot: $( if [[ ${AUTOPLAN:-1} == 1 ]]; then systemctl --user is-active "$(pilot_unit "$(basename "$REPO")")" || true; else echo off; fi)   cycle: ${n:-none}$( (( ${MAX_CYCLES:-0} > 0 )) && echo "   (the autopilot has planned ${CYCLE:-0} of at most $MAX_CYCLES)")"
     while IFS=$'\x1f' read -r i name kind st model label; do
+      # The team's problem line (the one the view shows) comes first, as agent "!".
+      if [[ $i == '!' ]]; then echo "  problem: $name"; continue; fi
       case "$st" in off) up=stopped ;; done) up=finished ;; blocked|failed) up="${st^^}" ;; *) up=running ;; esac
       printf '  %-12s %-10s %-8s %-7s %-28s %s\n' "$name" "$kind" "$up" \
         "$("$AUTO_OMP" goal-state "$(agent_dir "$REPO" "${IDS[i]}")")" "$model" "$label"
@@ -1160,6 +1434,24 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     for f in "$(team_dir)"/inbox-*.md; do [[ -e $f ]] && echo "--- unread: $(basename "$f" .md) ---" && head -c 2000 "$f"; done
     echo "--- recent ---"; tail -n 8 "$(team_dir)/log" 2>/dev/null || true
     ;;
+  list)  # every team recorded on this host, one per line
+    found=0
+    for f in "$TEAM_HOME"/*.team; do
+      [[ -e $f ]] || continue
+      found=1; name="$(basename "$f" .team)"
+      (
+        load_team "$name"; up=0
+        for id in "${IDS[@]}"; do
+          r="$(run_name "$(agent_dir "$REPO" "$id")")"
+          if tmux -L "auto-$r" has-session -t "$r" 2>/dev/null; then up=$((up + 1)); fi
+        done
+        if [[ ${AUTOPLAN:-1} == 1 ]]; then pilot="$(systemctl --user is-active "$(pilot_unit "$name")" 2>/dev/null || true)"; else pilot=off; fi
+        n="$(cycle_no)"
+        printf '%-20s %-6s %-8s cycle:%-5s autopilot:%-9s %s\n' "$name" "$up/${#IDS[@]}" "$( (( up )) && echo running || echo stopped)" "${n:--}" "${pilot:-unknown}" "$REPO"
+      ) || echo "$name: can't be read ($f)"
+    done
+    [[ $found == 1 ]] || echo "no teams recorded"
+    ;;
   view)
     [[ $# -ge 1 ]] || die "usage: $0 view <repo> [--grid [tiles per page, 1-$GRID_MAX]]"
     if [[ ${2:-} == --grid && -n ${3:-} ]]; then
@@ -1168,10 +1460,12 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     load_team "$(repo_root "$1")"; v="$(view_name "$REPO")"; me="$(printf '%q' "$SELF")"
     # tmux expands # in the commands it runs, so a # in a path has to be doubled.
     esc() { printf '%s' "${1//#/##}"; }
+    updater="__names $(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$REPO") $v\$"  # its command line, for pkill and pgrep
+    start_updater() { tmux -L "$v" run-shell -b "$(esc "$(printf '%q ' "$SELF" __names "$REPO" "$v")") >/dev/null 2>&1"; }
     if [[ $(tmux -L "$v" show -gqv @agents 2>/dev/null) != "${IDS[*]}" ]]; then
       tmux -L "$v" kill-server 2>/dev/null || true
       # An updater from before (it may be an older version) would take the new view for its own.
-      pkill -f "__names $(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"$REPO") $v\$" 2>/dev/null || true
+      pkill -f "$updater" 2>/dev/null || true
       state="$TEAM_HOME/$(basename "$REPO")/state.json"
       rm -f "$state"  # the long-lived updater writes the first snapshot; don't show an old one or take two
       # Its own server without the user's tmux.conf: the settings below can't touch other sessions,
@@ -1179,6 +1473,11 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       ui="$(printf '%q ' python3 -B "$UI_PY" "$state" "$SELF" "$REPO" "$v")"
       tmux -L "$v" -f /dev/null new-session -d -s view -n overview -x "$(tput cols 2>/dev/null || echo 120)" -y "$(tput lines 2>/dev/null || echo 40)" \
         "$ui"
+      # The overview is the way back from every other window, so it must outlive its program. The
+      # window stays when the program ends, and the updater starts the program again, or builds the
+      # window again from @overview if it was closed. (Not tmux's pane-died hook: tmux 3.4 can miss
+      # that its child has ended until another one does.)
+      tmux -L "$v" set -g @overview "$ui" \; set -w -t view:=overview remain-on-exit on
       ui_cmd() { esc "$me __ui $(printf '%q' "$REPO") $v $1"; }
       base="#[bg=colour236 fg=colour250]"
       button() { printf '#[range=user|%s]#[bg=%s fg=colour231] %s #[norange]%s ' "$1" "$2" "$3" "$base"; }
@@ -1188,7 +1487,10 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       top+="#{?#{&&:#{==:#{window_name},grid},#{!=:#{window_zoomed_flag},1}},${tiles},}$(button help colour240 '? Help')"
       top+="#{?#{e|>=:#{client_width},#{?#{==:#{window_name},grid},220,170}},#[fg=colour220]#{@rate}${base}  #[fg=colour213]#{@adv}${base},}"
       top+="#[align=right]$(button close colour88 '✕ Close view')"
-      tmux -L "$v" set -g prefix C-a \; unbind C-b \; bind C-a send-prefix \; set -g mouse on \; set -s escape-time 10 \
+      # assume-paste-time 0: tmux takes keys that arrive within a millisecond of each other for a paste
+      # and skips their bindings, and a slow connection delivers typed keys in such bursts. Ctrl-a then
+      # did nothing but leave the next key to be read as a command.
+      tmux -L "$v" set -g prefix C-a \; unbind C-b \; bind C-a send-prefix \; set -g mouse on \; set -s escape-time 10 \; set -g assume-paste-time 0 \
         \; set -g status on \; set -g status-position top \; set -g status-style "bg=colour236 fg=colour250" \
         \; set -g pane-border-format ' #[bold]#{pane_title}#[nobold] #[fg=#{?#{@col},#{@col},colour250}]#{@doing}#[default] ' \
         \; set -g pane-active-border-style fg=green \; set -g allow-rename off \
@@ -1206,9 +1508,10 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       # Ctrl-a then: o overview, g grid, ? help, + - t tiles per page, n p pages. d detaches (tmux's own).
       # Going to a window that is open is tmux's own work: starting us for it would hold the key up
       # while we read the roster. Only a grid that isn't built yet needs us.
-      tmux -L "$v" bind o select-window -t view:=overview
-      tmux -L "$v" bind '?' select-window -t view:=overview '\;' send-keys -t view:=overview '?'
-      tmux -L "$v" bind g if -F '#{W:#{?#{==:#{window_name},grid},1,}}' 'select-window -t view:=grid' "run-shell \"$(ui_cmd grid)\""
+      has() { printf '#{W:#{?#{==:#{window_name},%s},1,}}' "$1"; }  # a format that is true if the view has that window
+      tmux -L "$v" bind o if -F "$(has overview)" 'select-window -t view:=overview' "run-shell \"$(ui_cmd overview)\""
+      tmux -L "$v" bind '?' if -F "$(has overview)" 'select-window -t view:=overview ; send-keys -t view:=overview ?' "run-shell \"$(ui_cmd help)\""
+      tmux -L "$v" bind g if -F "$(has grid)" 'select-window -t view:=grid' "run-shell \"$(ui_cmd grid)\""
       for k in "+ size more" "= size more" "- size less"; do tmux -L "$v" bind "${k%% *}" run-shell "$(ui_cmd "${k#* }")"; done
       tmux -L "$v" bind t command-prompt -N -p "Tiles per page (1-$GRID_MAX):" "run-shell \"$(ui_cmd "size '%%'")\""
       for k in "n next" "p prev"; do
@@ -1216,7 +1519,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       done
       # Click a tile in the grid: enlarge it. Anywhere else the click goes to the program in the pane.
       tmux -L "$v" bind -n MouseDown1Pane if -F '#{||:#{==:#{window_panes},1},#{||:#{window_zoomed_flag},#{!=:#{window_name},grid}}}' 'select-pane -t = ; send-keys -M' 'select-pane -t = ; resize-pane -Z'
-      tmux -L "$v" bind -n MouseDown1Status if -F '#{==:#{mouse_status_range},overview}' 'select-window -t view:=overview' \
+      tmux -L "$v" bind -n MouseDown1Status if -F "#{&&:#{==:#{mouse_status_range},overview},$(has overview)}" 'select-window -t view:=overview' \
         "run-shell \"$(ui_cmd click) '#{mouse_status_range}' '#{client_name}'\""
       # The grid's agent buttons need more status rows. A window change sets the rows at once, as fit
       # last laid them out (@grid_rows), so nothing moves afterwards and no other window starts us. The
@@ -1224,7 +1527,9 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       tmux -L "$v" set-hook -g session-window-changed \
         "if -F '#{==:#{window_name},grid}' 'set -gF status \"#{?@grid_rows,#{@grid_rows},on}\" ; run-shell \"#{@layout}\"' 'set -g status on'"
       for h in client-resized client-attached; do tmux -L "$v" set-hook -g "$h" 'run-shell "#{@layout}"'; done
-      tmux -L "$v" run-shell -b "$(esc "$(printf '%q ' "$SELF" __names "$REPO" "$v")") >/dev/null 2>&1"
+      start_updater
+    elif ! pgrep -f "$updater" >/dev/null; then
+      start_updater  # it keeps the overview alive as well as current, so a view without one is half a view
     fi
     if [[ ${2:-} == --grid ]]; then "$SELF" __ui "$REPO" "$v" ${3:+size} "${3:-grid}"; fi
     exec env -u TMUX tmux -L "$v" attach -t view
@@ -1239,10 +1544,21 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
   __ui)  # <repo> <view server> <action> [agent | click range] [client]: what the view's keys and buttons do
     load_team "$1"; v="$2"; act="${3:-}"; arg="${4:-}"; client="${5:-}"
     vt() { tmux -L "$v" "$@"; }
-    # Each mirror attaches to one agent's own tmux server and re-attaches if that drops.
-    mirror() {  # <roster index>
+    # Each mirror attaches to one agent's own tmux server and re-attaches if that drops. An agent's
+    # screen has one size, and its grid tile decides it. The mirror in the agent's own window ("own")
+    # attaches without a say in it; the updater gives it the say while that window is the one in front.
+    mirror() {  # <roster index> [own]
       local r; r="$(run_name "$(agent_dir "$REPO" "${IDS[$1]}")")"
-      printf 'while :; do env -u TMUX tmux -L %q attach -t %q 2>/dev/null || { clear; echo "%s is not running. Ctrl-a o: overview"; sleep 5; }; done' "auto-$r" "$r" "${NAMES[$1]}"
+      printf 'while :; do env -u TMUX tmux -L %q attach%s -t %q 2>/dev/null || { clear; echo "%s is not running. Ctrl-a o: overview"; sleep 5; }; done' \
+        "auto-$r" "${2:+ -f ignore-size}" "$r" "${NAMES[$1]}"
+    }
+    overview() {  # go to the overview; if its window was closed, the updater is building it again
+      local i
+      for i in {1..25}; do
+        if vt select-window -t view:=overview 2>/dev/null; then return 0; fi
+        sleep 0.2
+      done
+      die "the overview is gone and nothing has built it again: close this view (✕) and run '$0 view $REPO'"
     }
     # The grid shows `per` tiles on each of `pages` pages; tile t of page p is agent p * per + t.
     n="${#IDS[@]}"; most=$(( n < GRID_MAX ? n : GRID_MAX ))
@@ -1318,9 +1634,9 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       [[ $act != click ]] || act="$arg"
     fi
     case "$act" in
-      overview) vt select-window -t view:=overview ;;
-      help) vt select-window -t view:=overview; vt send-keys -t view:=overview '?' ;;
-      open) find_agent "$arg"; window "${NAMES[WHO]}" "$(mirror "$WHO")" ;;
+      overview) overview ;;
+      help) overview; vt send-keys -t view:=overview '?' ;;
+      open) find_agent "$arg"; window "${NAMES[WHO]}" "$(mirror "$WHO" own)" ;;
       logs) find_agent "$arg"; window "logs-${NAMES[WHO]}" "$(printf '%q ' "$SELF" logs "$REPO" "${IDS[WHO]}" --follow)" ;;
       detach)
         [[ -n $client ]] || client="$(vt list-clients -F '#{client_activity} #{client_tty} #{client_name}' | awk '$2 != "" {print $1, $3}' | sort -n | tail -1 | cut -d' ' -f2-)"
@@ -1441,6 +1757,111 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       echo "in use: $(live_runs | awk '{s+=$1} END {print s+0}')"
     fi
     ;;
+  add)
+    [[ $# -ge 2 ]] || die "usage: $0 add <repo> \"<area>, S|M|L, P0|P1|P2[ [stack]| [tester]]: <title> — <criterion>\"... (or @file, one item per line)"
+    new=()
+    for a in "${@:2}"; do
+      if [[ $a == @* ]]; then
+        [[ -f ${a#@} && -r ${a#@} ]] || die "cannot read ${a#@}"
+        while IFS= read -r line || [[ -n $line ]]; do trim "$line"; [[ -z $TRIM ]] || new+=("$TRIM"); done <"${a#@}"
+      else new+=("$a"); fi
+    done
+    (( ${#new[@]} > 0 )) || die "no items to add in ${*:2}"
+    # Every item is checked before waiting for a landing, and before anything changes.
+    python3 -B "$BACKLOG_PY" add c0 "${new[@]}" </dev/null >/dev/null || exit 1
+    steer "$1"
+    ref="$(backlog_ref "$(git rev-parse main)")"
+    [[ -n $ref ]] || die "no docs/goals/cycle-*/BACKLOG.md on main to add to: commit one first (auto-plan.sh writes a cycle's)"
+    path="${ref#*:}"; cycle="${path#docs/goals/cycle-}"; cycle="${cycle%%/*}"
+    tmp="$(mktemp)"; git show "$ref" >"$tmp"
+    [[ -z $(tail -c1 "$tmp") ]] || echo >>"$tmp"  # the last line had no newline
+    # The integrator files items on team/batch before they reach main: number past those too.
+    lines="$({ cat "$tmp"; git show "team/batch:$path" 2>/dev/null || true; } | python3 -B "$BACKLOG_PY" add "c$cycle" "${new[@]}")" \
+      || { rm -f "$tmp"; exit 1; }
+    printf '%s\n' "$lines" >>"$tmp"
+    mapfile -t ids < <(cut -d' ' -f4 <<<"$lines")
+    commit_backlog "$ref" "$tmp" "chore: add ${ids[*]} to the backlog" \
+      || die "main moved while the backlog was being changed, so nothing was added; run it again"
+    team_log "operator added ${ids[*]}"
+    push_main
+    # Not to an agent whose run has ended: nobody reads its inbox, and an unread inbox keeps the
+    # autopilot from handing over to the next cycle.
+    for id in "${IDS[@]}"; do
+      st="$RUNS_DIR/$(run_name "$(agent_dir "$REPO" "$id")")"
+      [[ -e $st.done || -e $st.failed ]] && continue
+      deliver operator "$id" "The operator added ${ids[*]} to the backlog ($path on main). T todo lists what you can claim now."
+    done
+    echo "added to $path on main ($(git rev-parse --short main)): ${ids[*]}"
+    if [[ $("$AUTO_OMP" goal-state "$REPO") == complete ]]; then
+      { echo "auto-team: warning: the integrator has completed this cycle's goal, so the cycle is ending and ${ids[*]} will most likely not be built in it."
+        if [[ ${AUTOPLAN:-1} == 1 ]] && (( ${MAX_CYCLES:-0} == 0 || ${CYCLE:-0} < ${MAX_CYCLES:-0} )); then
+          echo "  The planner reads this backlog when it plans the next cycle and may take open items up, but it chooses freely"
+          echo "  and nothing carries them over: check the next cycle's backlog and add them again if they are missing."
+        else
+          echo "  The autopilot is off or at its last cycle, so no next cycle is planned: they stay open in $path."
+        fi; } >&2
+    fi
+    ;;
+  wontfix)
+    [[ $# -eq 3 ]] || die "usage: $0 wontfix <repo> <item> \"<reason>\""
+    valid_item "$2"
+    steer "$1"; t="$(team_dir)"
+    ref="$(backlog_ref "$(git rev-parse main)")"
+    [[ -n $ref ]] || die "no docs/goals/cycle-*/BACKLOG.md on main"
+    tmp="$(mktemp)"
+    git show "$ref" | python3 -B "$BACKLOG_PY" wontfix "$2" "$3" >"$tmp" || { rm -f "$tmp"; exit 1; }
+    # Work in progress is not thrown away behind its holder's back. The item's claim is held while
+    # main changes: an agent's claim either came first and is respected, or fails now and finds the
+    # item closed when it tries again (T claim checks the backlog once more after taking a claim).
+    mkdir -p "$t/claims"; HELD="$t/claims/$2"
+    mkdir "$HELD" 2>/dev/null \
+      || { rm -f "$tmp"; die "$2 is claimed by $(cat "$HELD/owner" 2>/dev/null || echo someone): it has to be released first (or let it land)"; }
+    trap 'rm -rf "$HELD"' EXIT; echo operator >"$HELD/owner"
+    f="$(find "$t/ready" -type f -name "*-$2" 2>/dev/null | sort | head -1 || true)"  # there may be no queue yet
+    [[ -z $f ]] || { rm -f "$tmp"; die "$2 was handed in by $(sed -n 's/^coder: //p' "$f") and is queued for review: it has to be rejected first (or let it land)"; }
+    commit_backlog "$ref" "$tmp" "chore: mark $2 WONTFIX" \
+      || die "main moved while the backlog was being changed, so $2 is as it was; run it again"
+    team_log "operator marked $2 WONTFIX: $3"
+    push_main
+    echo "$2 is WONTFIX on main ($(git rev-parse --short main)); nobody can claim it now"
+    ;;
+  land-commit)
+    gate=1; revs=()
+    for a in "${@:2}"; do if [[ $a == --no-gate ]]; then gate=0; else revs+=("$a"); fi; done
+    [[ $# -ge 2 && ${#revs[@]} -eq 1 ]] || die "usage: $0 land-commit <repo> <branch-or-commit> [--no-gate]"
+    steer "$1"; name="${revs[0]}"
+    rev="$(git rev-parse -q --verify "$name^{commit}")" || die "no branch or commit '$name' in $REPO (fetch it into this repo first)"
+    base="$(git rev-parse main)"
+    if git merge-base --is-ancestor "$rev" "$base"; then
+      echo "$name is already on main ($(git rev-parse --short "$base")); nothing to land"; exit 0
+    fi
+    log="$(team_dir)/land-$(date +%s).log"
+    # Beside the repo like the agents' worktrees; the dot keeps it apart from any agent's name.
+    LAND_WT="$(mktemp -d "$REPO-land.XXXXXX")"; GATE_PID=""
+    trap drop_land_checkout EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    git worktree add -q --detach "$LAND_WT" "$base"
+    cd "$LAND_WT"
+    if ! git merge -q --no-ff --no-edit -m "merge $name (operator)" "$rev" >"$log" 2>&1; then
+      tail -n 40 "$log"
+      echo "CONFLICT: $name conflicts with main ($(git rev-parse --short "$base")), which is left as it was. Merge main into it, resolve, then land it again."
+      exit 1
+    fi
+    [[ -f $REPO/.env && ! -e .env ]] && cp "$REPO/.env" .env  # what every agent's worktree gets
+    if (( gate )); then
+      echo "merged $name onto main ($(git rev-parse --short "$base")); running the fast gate: $FAST_GATE"
+      if ! fast_gate "$log" gate_apart; then
+        tail -n 40 "$log"
+        echo "FAILED: the fast gate failed $TRIES times with $name, so main is left as it was (full log: $log)"
+        exit 1
+      fi
+    fi
+    [[ $(git rev-parse main) == "$base" ]] || die "main moved during the landing although the lock was held; run it again"
+    git update-ref refs/heads/main HEAD "$base" || die "could not move main"
+    team_log "operator landed $name ($(git rev-parse --short "$rev")) on main$( (( gate )) || echo " without the gate")"
+    push_main
+    echo "landed $name on main ($(git rev-parse --short main))$( (( gate )) && echo "; gate log: $log" || echo " without the gate")"
+    ;;
 
   # ---- agent-facing commands ----
   todo)
@@ -1454,6 +1875,9 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     if [[ -n $(backlog_ref) ]]; then area="$(backlog check "$1")" || exit 1; fi
     if mkdir "$t/claims/$1" 2>/dev/null; then
       echo "$ME" >"$t/claims/$1/owner"; echo "${area:--}" >"$t/claims/$1/area"
+      # The backlog can change between the check above and the claim (the operator's wontfix): check
+      # again now that the claim is held, and give it back if the item can no longer be claimed.
+      if [[ -n $(backlog_ref) ]]; then backlog check "$1" >/dev/null || { rm -rf "${t:?}/claims/$1"; exit 1; }; fi
       echo "[$(date -Is)] $ME claimed $1" >>"$t/log"
       echo "claimed $1"
       if [[ $ME != tester ]]; then
@@ -1531,7 +1955,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
     without() { local x="$1" i; shift; for i in "$@"; do [[ $i == "$x" ]] || printf '%s\n' "$i"; done; }
     # attempt <item>...: 0 landed, 1 gate failed (FAILLOG), 2 a merge conflict (CONFLICT)
     attempt() {
-      local base item tries=0 log
+      local base item log
       base="$(git rev-parse main)"
       git switch -q --detach "$base"
       for item in "$@"; do
@@ -1542,15 +1966,8 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       done
       log="$t/land-$(date +%s).log"
       echo "merged $* onto main ($(git rev-parse --short "$base")); running the fast gate: $FAST_GATE"
-      # A timing flake under load fails a different test each run: rerun a failed gate (GATE_RETRIES
-      # times, @gate-retries) before calling it a failure. A real fault fails every run.
-      local limit=(); (( GATE_TIMEOUT > 0 )) && limit=(timeout --kill-after=30 "${GATE_TIMEOUT}m")
-      until "$SELF" heavy "${limit[@]}" bash -c "$FAST_GATE" >>"$log" 2>&1; do
-        (( ++tries > GATE_RETRIES )) && break
-        echo "the fast gate failed; rerunning it to rule out a flake ($tries of $GATE_RETRIES)" | tee -a "$log"
-      done
-      if (( tries > GATE_RETRIES )); then
-        echo "the fast gate failed $tries times with $* (log: $log)"
+      if ! fast_gate "$log"; then
+        echo "the fast gate failed $TRIES times with $* (log: $log)"
         git switch -q --detach "$base"; FAILLOG="$log"; return 1
       fi
       [[ $(git rev-parse main) == "$base" ]] || die "main moved during the landing although the lock was held; run T land again"
@@ -1676,7 +2093,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
   next)
     t="$(team_dir)"
     f="$(find "$t/ready" -type f 2>/dev/null | sort | head -1)"
-    if [[ -z $f ]]; then echo "review queue is empty: claim an item yourself"; else cat "$f"; fi
+    if [[ -z $f ]]; then echo "review queue is empty: T todo lists what you can claim"; else cat "$f"; fi
     ;;
   accept|reject)
     [[ $# -ge 1 ]] || die "usage: $0 $cmd <item> [\"<reason>\"]"
@@ -1758,7 +2175,7 @@ EOF
     [[ $1 == tester || $1 == integrator ]] && to=tester
     for i in "${!IDS[@]}"; do if [[ $1 == "${IDS[i]}" || $1 == "${NAMES[i]}" ]]; then to="${IDS[i]}"; fi; done
     [[ -n $to ]] || die "no agent '$1' (agents: ${NAMES[*]:-tester})"
-    locked sh -c 'printf "## from %s (%s)\n%s\n\n" "$1" "$(date -Is)" "$2" >>"$3"' _ "$ME" "$2" "$t/inbox-$to.md"
+    deliver "$ME" "$to" "$2"
     echo "[$(date -Is)] $ME told $to" >>"$t/log"
     echo "sent to $1"
     ;;

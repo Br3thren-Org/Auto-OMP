@@ -90,11 +90,16 @@ reviewers and auditors, described by a roster file (or just a number of coders).
 ```bash
 ./auto-team.sh start  ~/code/my-app @GOAL.md @team.roster   # a team from a roster file
 ./auto-team.sh start  ~/code/my-app @GOAL.md 3              # an integrator ("tester") + 3 coders
+./auto-team.sh doctor ~/code/my-app @team.roster            # check the repo and this machine first
+./auto-team.sh list                            # every team on this machine: agents up, cycle, autopilot
 ./auto-team.sh status ~/code/my-app            # every agent's state, claims, review queue, recent log
 ./auto-team.sh view   ~/code/my-app            # the overview: state, model and problem of every agent
 ./auto-team.sh logs   ~/code/my-app backend_a --follow   # what one agent is doing, as text
 ./auto-team.sh cancel ~/code/my-app backend_a  # stop one agent (its claim and branch are kept)
 ./auto-team.sh retry  ~/code/my-app backend_a  # start a stopped, blocked or failed agent again
+./auto-team.sh add    ~/code/my-app "api, S, P1: Title — criterion"   # new backlog items, see "Steering"
+./auto-team.sh wontfix ~/code/my-app c8-031 "why"   # close an open item without doing it
+./auto-team.sh land-commit ~/code/my-app hotfix/login   # land your own branch or commit on main
 ./auto-team.sh route  ~/code/my-app            # which model each agent's next session gets, and why
 ./auto-team.sh report ~/code/my-app 24         # the last 24 h: time per stage, calls, retries, tokens
 ./auto-team.sh attach ~/code/my-app backend_a  # one agent (default: the integrator)
@@ -103,6 +108,35 @@ reviewers and auditors, described by a roster file (or just a number of coders).
 ```
 
 Without a third argument, `start` reuses the team's last roster (or 3 coders for a new team).
+
+### Before you start: doctor
+
+`doctor <repo> [@roster-file] [--gate]` checks what a team needs before it costs anything. It prints
+one line per check, starting with `ok`, `warn` or `FAIL` and saying how to fix what isn't ok, and exits
+with status 1 if any line is `FAIL`:
+
+- **Backlog:** the newest `docs/goals/cycle-N/BACKLOG.md` on `main` exists and has an open item. `FAIL`
+  otherwise: the agents would have nothing to claim.
+- **Coverage:** `warn` for each area with open items that no builder or reviewer has as a lane (or `*`),
+  and for each lane in the roster that no backlog item uses, which is usually a typo.
+- **Push:** `git push --dry-run origin main` works (the repo's `pre-push` hook is not run). `FAIL` with
+  git's reason if not, or if origin doesn't answer within 30 seconds; `warn` if there is no `origin`.
+- **Workflow scope:** when `main` has files under `.github/workflows/` and git pushes to GitHub over
+  https with `gh`'s token, that token needs the `workflow` scope, or GitHub rejects every push that
+  changes a workflow. `FAIL` with the fix (`gh auth refresh -s workflow`).
+- **Docker:** when an open item is tagged `[stack]`, `docker info` must answer. `FAIL` otherwise.
+- **Tools:** every program on the roster's `@needs` line is on `PATH`. One `FAIL` per missing program.
+- **Gate** (only with `--gate`): the fast gate passes on `main`. It runs in a temporary worktree, not
+  in your checkout, so it must not depend on files git doesn't track (other than `.env`, which is
+  copied in). `FAIL` with its last 5 lines if it fails or runs longer than 15 minutes.
+
+Without a roster file it uses the roster of the team recorded for the repo; with neither, it skips the
+lane and `@needs` checks and says so. It also works while the team runs.
+
+`start` runs the same checks (without the gate) before it records or launches anything. On a `FAIL` it
+prints the lines and starts nothing (a team that is already running keeps its goal and roster);
+warnings are printed and the team starts. `AUTO_TEAM_PREFLIGHT=0` skips the checks. The autopilot's
+own restarts always skip them, so a remote that is down for a minute can't end an unattended run.
 
 ### The roster
 
@@ -122,8 +156,10 @@ critic    | auditor    | *             | Audits merged work against the spec and
 - **kind:**
   - `integrator`: exactly one. It works in the main checkout on `main`, is the only agent that runs the
     container stack, edits the backlog, progress and blockers files, tags and pushes, and gates the
-    others' work in batches. It also does the items tagged `[tester]`.
-  - `builder`: claims backlog items, preferring its lanes, and implements them on `team/<item>`
+    others' work in batches. It also does the items tagged `[tester]`, and of the rest it claims
+    only `[stack]` items while builders are running: everything else is left to them (see
+    "Claiming work").
+  - `builder`: claims backlog items in the order of its lanes and implements them on `team/<item>`
     branches. When nothing is claimable it pre-reviews queued work.
   - `reviewer`: pre-reviews queued work first and builds only when there is nothing to review.
   - `auditor`: checks what was gated onto main since its last audit (tests, acceptance criteria, spec
@@ -131,8 +167,11 @@ critic    | auditor    | *             | Audits merged work against the spec and
     backlog items. When there is nothing to audit it reviews or builds.
   - `gatekeeper`: runs the fast lane (below): lands reviewed items that need no live stack on main,
     and reviews items itself when none are reviewed yet. Optional; at most one is useful.
-- **lanes:** the backlog areas the agent prefers (the first field in an item's parentheses, e.g.
-  `(core, M, P0)`), or `*` for any. Agents take another lane's items only when theirs has none.
+- **lanes:** the backlog areas the agent works in (the first field in an item's parentheses, e.g.
+  `(core, M, P0)`), in the order it takes them, or `*` for any. The order counts: `backend` above
+  gets an `auth` item only when there is no `core` item it could claim, and an item from any other
+  area only when `core` and `auth` both have none. In a list, `*` stands for every area not named
+  in it, so `core,*` means "core first, then anything" and `*,docs` means "docs last".
 - **role:** a sentence that goes into the agent's prompt, together with its lanes.
 - **Settings** (optional lines): `@fast-gate <command>` (the fast lane's gate, default `make test`),
   `@gate-retries N` (reruns of a failed fast gate before it counts as failed, default 1),
@@ -140,6 +179,8 @@ critic    | auditor    | *             | Audits merged work against the spec and
   `@gate-timeout N` (end a fast gate that runs longer than N minutes and count it as failed, default 0: no limit),
   `@batch-cap N` (minutes the integrator's live batch may stay open, default 60),
   `@context-cap N` (default 150000), `@fresh off`, plus `@advisor` lines (below).
+- **`@needs <program>...`** (optional): the programs the agents need on `PATH`, e.g. `@needs uv node docker`.
+  `doctor` and `start` fail when one is missing, instead of every agent installing its own copy.
 - **`@area-cap N`** (optional): at most N items of one area may be in progress at once, which keeps
   agents from colliding in the same module. Submitted items no longer count.
 
@@ -232,18 +273,32 @@ The role prompts assume a few conventions. Adapt your repo to them, or edit the 
   then land through the fast lane instead of waiting for a live batch.
 - **A backlog** in `docs/goals/cycle-N/BACKLOG.md` (the planner writes this layout), with lines like
   `- [ ] c1-015 (connectors, M, P0) [stack]: Title — needs: c1-012. Acceptance criterion`, plus
-  progress and blockers files that only the integrator edits. Without that backlog the team still
-  runs, but `todo`, lanes, `needs:` and the area cap have nothing to work from.
+  progress and blockers files that only the integrator edits. `todo`, lanes, `needs:` and the area cap
+  all work from that backlog, so `start` refuses to start a team without one (see
+  [doctor](#before-you-start-doctor)).
 - **Branch `main`** is the integration branch.
 
 ### Claiming work
 
 - `T todo` (where `T` is `auto-team.sh`) lists the items an agent can claim now: open, unclaimed,
-  every `needs:` item already DONE (`[x]`) on main, and its area under the cap. It lists them in
-  backlog order, the agent's own lanes first.
+  every `needs:` item already DONE (`[x]`) on main, and its area under the cap. It lists them in the
+  order of the agent's lanes, backlog order within a lane: the first row is always one the agent may
+  claim, and the rows of later lanes and other areas are marked as not claimable yet.
 - `T claim` enforces the same rules. It refuses an item whose `needs:` aren't DONE, an area at its
   cap, and `[tester]` items to anyone but the integrator. Without the `[tester]` tag, a builder could
   claim an item only the integrator can finish, and the cycle would never end.
+- **Lanes are enforced, in roster order.** `T claim` refuses an item while an earlier lane of the
+  agent has one it could claim right now, and names that item. With lanes `shared,platform`, a
+  `platform` item is refused until no `shared` item is claimable (all claimed, done, blocked, waiting
+  on `needs:` or at the cap), and an item from any other area until `platform` has none either.
+  Agents with lanes `*` take any item. Work that isn't in the backlog (an ad hoc fix) can always be
+  claimed.
+- **The integrator claims only `[tester]` and `[stack]` items.** `T claim` refuses it every other
+  backlog item and its `T todo` doesn't list them: builders take those, and the integrator's time
+  goes to gating. An untagged item that only the integrator can do has to be tagged `[tester]`
+  first. The rule holds while a builder or reviewer is running. Once none is (the roster has none,
+  or they have all finished, failed or been cancelled), the integrator may claim anything, so an
+  item that turns up late still gets done.
 - Items are marked DONE on main the moment they land (`T land` / `T land-batch` do it), because that
   is what makes their dependants claimable.
 - `T claim` prints the item's backlog line and, if the repo has one, `docs/goals/roles/<area>.md`: a
@@ -328,6 +383,68 @@ The **live lane**, `[stack]` and `[tester]` items, is gated in batches because l
 One integrator gates the live lane for the whole team. With most items in the fast lane, batches stay
 small, and dependants of fast items unlock within minutes instead of waiting hours for a live gate.
 
+### Steering a running team
+
+Three commands let you change course without stopping the team, editing the backlog by hand or
+checking out main. Each one waits for a landing in progress, commits straight onto main, pushes it
+and leaves a line in the team log (`status` shows the latest). They work on a stopped team too, and
+like a landing they refuse while some checkout has main checked out.
+
+**Add work.** An item is a backlog line without its checkbox and id: the area, the size (`S`, `M` or
+`L`), the priority (`P0`, `P1` or `P2`), `[stack]` or `[tester]` if it needs the live stack or the
+integrator, then the title, a long dash and the acceptance criterion (which may start with
+`needs: <ids>.`). Give several items, or `@file` with one item per line.
+
+```bash
+./auto-team.sh add ~/code/my-app \
+  "api, M, P1: Rate-limit the login endpoint — a sixth attempt within a minute gets a 429" \
+  "web, S, P2 [stack]: Say when to retry — needs: c8-012. The login form shows the wait"
+# added to docs/goals/cycle-8/BACKLOG.md on main (3f2a9c1): c8-050 c8-051
+```
+
+The items go at the end of the newest cycle's backlog with the next free ids, which the command
+prints; items the integrator has filed on `team/batch` that haven't landed yet count as taken. If
+one item is malformed, none is added. A title or criterion can't contain `DONE(`, `WONTFIX(`,
+`BLOCKED(`, `[stack]` or `[tester]`, because the team would read those as the item's state or lane.
+Every agent still running gets a message, so agents sitting in `T wait` wake up and find the items
+in `T todo`.
+
+Late in a cycle, mind the warning: once the integrator has completed the cycle's goal, the items
+are still added but will most likely not be built in that cycle. The planner of the next cycle reads
+the old backlog and may take open items up, but it chooses freely and nothing carries them over, so
+check the next backlog and add them again if they are missing.
+
+**Drop work.** `wontfix` closes an open item with your reason. It counts as DONE from then on:
+nobody can claim it, and items that `needs:` it are no longer held back.
+
+```bash
+./auto-team.sh wontfix ~/code/my-app c8-031 "replaced by c8-050"
+```
+
+It refuses an item somebody has claimed or handed in for review, and names who: that work has to be
+released or rejected first, or left to land. An agent claiming the item at the same moment either
+gets there first, and `wontfix` refuses, or is refused itself.
+
+**Land your own work.** `land-commit` takes a branch or commit that is in the repo (fetch it there
+if you work in a clone of your own), merges it onto main, runs the team's fast gate on the result
+and, if it passes, moves main there.
+
+```bash
+./auto-team.sh land-commit ~/code/my-app hotfix/login
+./auto-team.sh land-commit ~/code/my-app 4be7d20 --no-gate   # you have already tested it
+```
+
+On a merge conflict or a failing gate it prints the end of the output, exits 1 and leaves main as it
+was. The merge and the gate happen in a temporary checkout beside the repo (`<repo>-land.*`, with
+the repo's `.env`). It is a fresh checkout: a gate that relies on installed dependencies or build
+output has to produce them itself, or you test the merge yourself and pass `--no-gate`.
+
+The checkout is removed when the command ends, also when it fails or is interrupted (Ctrl-c, `kill`,
+a dropped SSH connection): the gate is stopped first, and main stays as it was. Only a `kill -9` or
+a power loss leaves it behind, possibly with the gate still running in it. That blocks nothing;
+stop the gate if it runs, then remove the checkout with
+`git -C <repo> worktree remove --force <repo>-land.XXXXXX`.
+
 ### Fresh sessions and context size
 
 A long-lived agent accumulates its whole history: after a day, contexts of 300k-700k tokens are
@@ -358,7 +475,7 @@ normal on a 1M-token model, every turn re-reads them, and old history causes dri
 
   | Command | Used by | Does |
   | --- | --- | --- |
-  | `todo` | everyone | list the items you can claim now, your lanes first |
+  | `todo` | everyone | list the items you can claim now, in the order of your lanes |
   | `claim <item>` / `release <item>` / `claims` | everyone | take, give back or list items |
   | `submit <item> "<note>"` | everyone but the integrator | queue a branch for the integrator (must be `team/<item>`, ahead of main) |
   | `mine` | everyone | your claims, and which are still in progress |
@@ -389,6 +506,13 @@ tasks 10/40 done · 2 in progress · 3 queued (1 reviewed) · 2 blocked
 > coder1 BLOCKED  c4-015  31m  fake/balanced   auth: Invalid API key
 ```
 
+`cycle` is the cycle the team is working on: the N of the newest `docs/goals/cycle-N`, as in its item ids.
+
+The second line is the team's most pressing problem. A push that origin rejects comes first: when a
+landing can't push, the line (and `status`) says how many commits `main` is ahead of origin and quotes
+git's reason, followed by whatever else is wrong. It stays until a push succeeds, a later landing's or
+one you make by hand. The work is landed locally in the meantime.
+
 Token counts are measured, for each agent's current session. Cost is omp's own estimate from its price table.
 
 | Key | Does |
@@ -406,6 +530,13 @@ Token counts are measured, for each agent's current session. Cost is omp's own e
 | Ctrl-a + / Ctrl-a - | one more / one fewer tile per page of the grid |
 | Ctrl-a t | type the number of tiles per page, 1 to 32 |
 | Ctrl-a n / Ctrl-a p | the grid's next / previous page |
+
+An agent's screen has one size. While you have an agent's own window open in front, its screen is the size
+of that window; otherwise it is the size of its tile in the grid, so the grid shows each screen whole. The
+change takes a moment when you move between the two.
+
+The overview is always there to come back to: if its program ends it starts again within a few seconds,
+and if its window is closed it is built again.
 
 The top bar has the same as buttons. **BLOCKED** means the agent's calls keep failing with an error that
 retrying can't fix (a refused key, billing, an unknown model): fix the cause, then press r. **FAILED** means
