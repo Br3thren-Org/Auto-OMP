@@ -16,7 +16,8 @@ class Plan(unittest.TestCase):
             f.write(roster)
         os.makedirs(e.tmp + "/bin")
         e.write("bin/omp", f'#!/bin/bash\nprintf "%s" "${{@: -1}}" >"{e.tmp}/prompt"\nd=docs/goals/cycle-2; mkdir -p $d; echo g >$d/GOAL.md\n'
-                           'for i in {1..10}; do echo "- [ ] c2-$i (core, S, P0): x"; done >$d/BACKLOG.md\n')
+                           'for i in 1 2 3 4 5 6 7 8 9; do echo "- [ ] c2-00$i (core, S, P0): Item $i — it does what item $i says"; done >$d/BACKLOG.md\n'
+                           'echo "- [ ] c2-010 (core, S, P0): Item 10 — it does what item 10 says" >>$d/BACKLOG.md\n')
         os.chmod(e.tmp + "/bin/omp", 0o755)
         e.sh(e.scripts + "/auto-plan.sh", e.repo, "omp", PATH=f"{e.tmp}/bin:{e.env['PATH']}")
         return e.read(e.tmp, "prompt")
@@ -31,6 +32,46 @@ class Plan(unittest.TestCase):
         with Env() as e:
             p = self.plan(e, ROSTER.replace("@fast-gate true\n", ""))
             self.assertIn("split that part into its own [stack] item.\n", p)
+
+    def planner(self, e, script):
+        """auto-plan.sh with a planner that runs <script> on each call; returns (status, stdout, prompts)."""
+        e.git_repo(["c1-001 (core, S, P0): x — it does what it says here"])
+        d = e.home + "/.omp/auto-team/app"
+        os.makedirs(d)
+        with open(d + "/roster", "w") as f:
+            f.write(ROSTER)
+        os.makedirs(e.tmp + "/bin")
+        e.write("bin/omp", f'#!/bin/bash\nn=$(cat "{e.tmp}/n" 2>/dev/null || echo 0); n=$((n + 1)); echo $n >"{e.tmp}/n"\n'
+                           f'printf "%s" "${{@: -1}}" >"{e.tmp}/prompt-$n"\nd=docs/goals/cycle-2; mkdir -p $d; echo g >$d/GOAL.md\n{script}\n')
+        os.chmod(e.tmp + "/bin/omp", 0o755)
+        r = e.sh(e.scripts + "/auto-plan.sh", e.repo, "omp", PATH=f"{e.tmp}/bin:{e.env['PATH']}", check=False)
+        n = int(e.read(e.tmp, "n") or 0)
+        return r.returncode, r.stdout, [e.read(e.tmp, f"prompt-{i}") for i in range(1, n + 1)]
+
+    GOOD = 'for i in 1 2 3 4 5 6 7 8 9; do echo "- [ ] c2-00$i (core, S, P0): Item $i — it does what item $i says"; done >$d/BACKLOG.md; ' \
+           'echo "- [ ] c2-010 (core, S, P0): Item 10 — it does what item 10 says" >>$d/BACKLOG.md'
+    BAD = GOOD + '; echo "  - [ ] c2-011 (core, S, P0): Indented — it does what item 11 says" >>$d/BACKLOG.md'
+
+    def test_a_backlog_the_team_cannot_read_goes_back_to_the_planner_once(self):
+        with Env() as e:
+            rc, out, prompts = self.planner(e, f'if [[ $n == 1 ]]; then {self.BAD}; else {self.GOOD}; fi')
+            self.assertEqual((rc, len(prompts)), (0, 2), out)
+            self.assertIn("line 11: the team would not see this item", prompts[1])
+            self.assertIn("docs/goals/cycle-2/BACKLOG.md", prompts[1])
+            self.assertNotIn("Indented", e.sh("git", "show", "HEAD:docs/goals/cycle-2/BACKLOG.md").stdout)  # the repair is committed
+            self.assertEqual(e.sh("git", "status", "--porcelain", "docs").stdout, "")
+
+    def test_a_backlog_still_wrong_after_the_repair_is_reported_and_not_planned_a_third_time(self):
+        with Env() as e:
+            rc, out, prompts = self.planner(e, self.BAD)
+            self.assertEqual((rc, len(prompts)), (3, 2))
+            self.assertTrue(out.strip().endswith("docs/goals/cycle-2/GOAL.md"), out)
+
+    def test_the_prompt_says_lanes_are_an_order(self):
+        with Env() as e:
+            p = self.plan(e, ROSTER.replace("coder1 | builder | *", "coder1 | builder | core,*"))
+            self.assertIn("agents take items in their own lanes first", p)
+            self.assertNotIn("agents prefer items", p)
 
 
 if __name__ == "__main__":
