@@ -919,8 +919,9 @@ normal on a 1M-token model, every turn re-reads them, and old history causes dri
 
 - **One item per session.** `submit`, `reviewed`, `reject`, `audited` and `land` end the agent's omp
   session about 20 s later, and its runner starts a fresh one from the role goal. Claims, branches, the
-  worktree and the inbox carry over, and `T mine` shows a fresh session any unfinished claim. The
-  integrator runs `T fresh` itself after each batch. `@fresh off` in the roster (or
+  worktree and the inbox carry over, and `T mine` shows a fresh session any unfinished claim or
+  review; `T review` hands it that review again before any other, and hands a session that is about to
+  end none. The integrator runs `T fresh` itself after each batch. `@fresh off` in the roster (or
   `AUTO_TEAM_FRESH=0`) turns this off.
 - **A context cap.** The team's omp overlay sets `compaction.thresholdTokens` to `@context-cap`
   (default 150000), so a long item compacts instead of growing without limit.
