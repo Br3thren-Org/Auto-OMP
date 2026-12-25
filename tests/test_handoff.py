@@ -304,7 +304,8 @@ class Handover(Case):
             e.until(lambda: "Team of 4 running" in self.log(e), 60, "the team to start")
             self.assertIn("PHASE=team", e.read(e.home, ".omp/auto-team/app.team"))
             self.assertEqual(self.state(e), "")
-            self.assertIn("docs/goals/cycle-1/GOAL.md", self.log(e))
+            # The pilot says what it started the team on in its next line, once the start has returned.
+            e.until(lambda: "docs/goals/cycle-1/GOAL.md" in self.log(e), 30, "the pilot to name the goal the team started on")
             # The fake integrator does not do what a real one does first: leave main, which the fast lane moves.
             e.sh("git", "switch", "-q", "-c", "team/batch")
             e.until(lambda: "DONE(" in e.sh("git", "show", "main:docs/goals/cycle-1/BACKLOG.md").stdout, 90, "the team to land an item")
@@ -349,6 +350,25 @@ class Handover(Case):
             self.assertRegex(self.log(e), r"(?m)^\[[^]]+\] the checks did not pass.*repair 1 of 2")
             e.team("stop", e.repo)
 
+    def test_the_page_check_is_part_of_the_work(self):
+        """The architect is told of the roster's @render command, and is sent back with what it found."""
+        # The first page has a finding; the repair takes it away.
+        script = f"if [[ -e $HOME/tries ]]; then git rm -qf bad.html; git commit -qm 'fix the page'; else touch $HOME/tries; echo x >bad.html; {WRITE}; fi"
+        check = "@render seq 1 9; [[ ! -e bad.html ]] || { echo 'app /bad.html: squeezed text'; exit 1; }\n"
+        with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT=script) as e:
+            self.run_architect(e, roster=ROSTER + check + "@handoff-check test -f README.md\n")
+            goal = e.read(e.home, ".omp/auto-team/app/architect.md")
+            self.assertIn("7. The page check, `seq 1 9; ", goal)
+            self.assertIn("8. `test -f README.md` exits 0", goal)
+            e.until(lambda: os.path.exists(e.home + "/.omp/auto-team/app/repair.md"), 60, "the repair")
+            repair = e.read(e.home, ".omp/auto-team/app/repair.md")
+            self.assertRegex(repair, r"(?m)^FAIL +page check: found problems on main")
+            self.assertRegex(repair, r"## The last lines of the page check\n\n```text\n1\n2\n(?s:.*)9\napp /bad\.html: squeezed text\n```")
+            self.assertNotIn("The last lines of the handoff check", repair)
+            e.until(lambda: "Team of 4 running" in self.log(e), 60, "the team to start after the repair")
+            self.assertRegex(self.log(e), r"(?m)^ok +page check: ")
+            e.team("stop", e.repo)
+
     def test_an_architect_that_wrote_nothing_is_sent_back(self):
         with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT="true") as e:
             self.bare_repo(e)
@@ -374,6 +394,14 @@ class Handover(Case):
             self.assertNotIn("Team of 4 running", self.log(e))
             self.assertEqual(e.read(e.home, ".omp/auto-team/app/handoff-repairs").strip(), "1")
             self.assertIn("architect " + e.repo + " --resume", e.team("resume", e.repo).stdout)  # 'resume' is not the way on
+
+    def test_the_status_says_why_the_page_check_failed_however_long_its_command_is(self):
+        long = "@render : " + "x" * 250 + "; echo 'the site was never built'; exit 3\n"
+        with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT=WRITE) as e:
+            self.run_architect(e, roster=ROSTER + long + "@handoff-repairs 0\n")
+            e.until(lambda: self.state(e).startswith("failed: "), 60, "the handoff to give up")
+            self.assertIn("problem: architect: the handoff gave up: page check: could not run on main: the site was never built (status 3); ", self.status(e))
+            e.team("stop", e.repo)
 
     def test_resume_after_giving_up(self):
         with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT=f'if [[ -e $HOME/fixed ]]; then git rm -rqf docs; {WRITE}; else {WRONG}; fi') as e:

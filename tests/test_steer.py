@@ -319,6 +319,26 @@ class Steer(unittest.TestCase):
                 self.assertEqual(self.tip(e), before)
                 self.assertEqual(self.checkouts(e), held)
 
+    def test_land_commit_ends_a_gate_that_ignores_being_told_to_stop(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            pidfile = os.path.join(e.tmp, "gate.pid")
+            gate = e.write("gate.sh", f"trap '' TERM\necho $$ >{pidfile}\nexec sleep 300\n")
+            self.start(e, ROSTER.replace("@fast-gate true", f"@fast-gate bash {gate}") + "@gate-timeout 5\n")
+            self.work(e, "op/fix", "fix.txt", "fixed\n")
+            p = subprocess.Popen([e.scripts + "/auto-team.sh", "land-commit", e.repo, "op/fix"], cwd=e.repo, env=e.env, start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                e.until(lambda: e.read(pidfile).strip(), 20, "the gate to start")
+                p.send_signal(signal.SIGTERM)
+                self.assertNotEqual(p.wait(30), 0)
+                self.assertFalse(os.path.exists(f"/proc/{e.read(pidfile).strip()}"), "the gate is still running")
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                for pid in e.read(pidfile).split():  # only if it is still our sleep
+                    if e.read(f"/proc/{pid}/cmdline") == "sleep\0" + "300\0":
+                        os.kill(int(pid), signal.SIGKILL)
+
     def test_land_commit_leaves_main_on_a_merge_conflict(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.start(e)

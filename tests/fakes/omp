@@ -8,6 +8,8 @@ to $FAKE_OMP_CALLS as "<time> <agent> <model> <what>". FAKE_OMP_THINK is the tim
 `omp -p ... <prompt>` is the planner: it runs $FAKE_OMP_PLAN in bash where it stands, with the prompt
 in $FAKE_OMP_PROMPT, and exits with its status. A goal that is no team agent's (no "# ROLE:" line) is
 the architect's when $FAKE_OMP_ARCHITECT is set: it runs that in bash where it stands, then completes.
+The gatekeeper rejects the item $FAKE_OMP_REJECT once. For the item $FAKE_OMP_MAIN_MOVES, main moves (an
+empty commit) between each agent's rebase and its first hand-in (`T submit`, `T reviewed`), so T refuses it.
 """
 import json, os, re, select, subprocess, sys, time, uuid
 
@@ -76,6 +78,20 @@ def call(intent, cmd=None):
     return r.stdout + r.stderr
 
 
+def hand_in(intent, work, item, cmd):
+    """One call does the work, rebases on main and hands the item in with cmd. When main moved after the rebase T refuses it:
+    then, as a real agent would, further calls rebase and hand in again, without the work. Returns the last output."""
+    mark, move = f"{home}/moved-{item}-{agent}", ""
+    if os.environ.get("FAKE_OMP_MAIN_MOVES") == item and not os.path.exists(mark):
+        open(mark, "w").close()
+        move = f"git update-ref refs/heads/main $(git commit-tree -p main -m 'main moves under {agent}' 'main^{{tree}}') && "
+    o = call(intent, f"{work} && git rebase -q main && {move}{cmd}")
+    for _ in range(5):
+        if "rebase on main first" not in (o or ""): break
+        o = call(f"Handing in {item} again", f"git rebase -q main && {cmd}")
+    return o
+
+
 text = opt("--goal", "")
 if cont:
     text = next((json.loads(l)["message"]["content"] for l in open(path) if '"role":"user"' in l), "")
@@ -120,7 +136,7 @@ def play():
                         open(f"{home}/rejected-{i}", "w").close()
                         o = call(f"Rejecting {i}", f'{T} reject {i} "the acceptance test fails"')
                     else:
-                        o = call(f"Reviewed {i}", f"git switch -q -c review/{i} team/{i} && git rebase -q main && {T} reviewed {i} ok")
+                        o = hand_in(f"Reviewed {i}", f"git switch -q -c review/{i} team/{i}", i, f"{T} reviewed {i} ok")
                     if ending(o): time.sleep(1e6)
                 else: call("Waiting for team work", f"AUTO_TEAM_WAIT=5 {T} wait")
             continue
@@ -132,8 +148,8 @@ def play():
             o = call(f"Claiming {item}", f"{T} claim {item}")
             if ending(o): time.sleep(1e6)
             if not re.search(r"^claimed ", o, re.M): continue
-        o = call(f"Building {item}", f"(git switch -q team/{item} 2>/dev/null || git switch -q -c team/{item} main) && echo $RANDOM >>{item}.txt"
-                 f" && git add -A && git commit -qm 'feat({item})' && git rebase -q main && {T} submit {item} done")
+        o = hand_in(f"Building {item}", f"(git switch -q team/{item} 2>/dev/null || git switch -q -c team/{item} main) && echo $RANDOM >>{item}.txt"
+                    f" && git add -A && git commit -qm 'feat({item})'", item, f"{T} submit {item} done")
         if ending(o): time.sleep(1e6)
 
 
