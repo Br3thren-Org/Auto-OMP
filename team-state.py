@@ -212,7 +212,7 @@ class Team:
         self.repo, self.runs, self.name = a.repo, a.runs, os.path.basename(a.repo)
         self.home, self.cap, self.autopilot = a.home, a.batch_cap, a.autopilot
         self.roster = route.load(a.roster)[0]
-        self.roster_path, self.roster_sig, self.render, self.render_paths = a.roster, None, False, ""
+        self.roster_path, self.roster_sig, self.render, self.paths = a.roster, None, False, {}
         self.dir = os.path.join(git(a.repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip(), "auto-team")
         self.agents = []
         for ag in self.roster["agents"]:
@@ -220,10 +220,10 @@ class Team:
             self.agents.append({**ag, "dir": d, "run": "omp-" + safe(os.path.basename(d)), "session": Session(d)})
         self.slow_at, self.slow, self.slow_sig = 0, (None, None, None, None), None
 
-    def render_lines(self):
-        """Whether the roster has a page check (@render) and what it is for (@render-paths: every
-        such line, as auto-team.sh reads them). The operator changes the roster while a view runs,
-        so it is read again when the file has changed."""
+    def roster_lines(self):
+        """Whether the roster has a page check (@render), and the paths it is for (@render-paths) and
+        those only the operator changes (@protect): every such line, as auto-team.sh reads them. The
+        operator changes the roster while a view runs, so it is read again when the file has changed."""
         try:
             st = os.stat(self.roster_path)
             sig = (st.st_mtime_ns, st.st_size, st.st_ino)
@@ -232,8 +232,8 @@ class Team:
         if sig != self.roster_sig:
             self.roster_sig, lines = sig, route.read(self.roster_path)
             self.render = bool(re.search(r"(?m)^[ \t]*@render[ \t]+\S", lines))
-            self.render_paths = " ".join(re.findall(r"(?m)^[ \t]*@render-paths[ \t]+(.*\S)", lines))
-        return self.render, self.render_paths
+            self.paths = {k: " ".join(re.findall(rf"(?m)^[ \t]*@{k}[ \t]+(.*\S)", lines)) for k in ("render-paths", "protect")}
+        return self.render, self.paths
 
     def refs_sig(self):
         """Cheap change test for what git_state reads; None means it can't be trusted."""
@@ -373,6 +373,14 @@ class Team:
                 return True
         return False
 
+    @staticmethod
+    def joined(first, alert):
+        """The alert <first>, followed by the one there was, if any: each says what nothing else shows."""
+        if alert:
+            first["text"] = f"{first['text']}; also {alert['name']}: {alert['text']}"
+            first["action"] = f"{first['action']}; {alert['name']}: {alert['action']}"
+        return first
+
     def snapshot(self):
         tasks, batch, cycle, push = self.git_state()
         claims, queued, building, reviewing, reviewed = self.board()
@@ -409,14 +417,23 @@ class Team:
         # The page check could not run (auto-team.sh render_check: when that began, the command, why,
         # what was being landed). It is read every time, so the alert ends with the check that runs.
         # Without an @render line nothing waits for the check: a record left from before says nothing.
-        wanted, paths = self.render_lines()
+        wanted, paths = self.roster_lines()
         render = route.read(self.dir, "render-failed").splitlines() if wanted else []
         if render:
             what = f" for {render[3]}" if len(render) > 3 else ""
-            alert = {"agent": "page check", "name": "page check", "at": int(render[0]) if render[0].isdigit() else None,
-                     "text": omp.clean(f"could not run{what}: " + (render[2] if len(render) > 2 else "see the landing's log"), 400),
-                     "action": f"fix the @render command (auto-team.sh doctor {self.repo} --gate runs it); until it runs, "
-                               f"nothing that touches {paths or 'the repository'} lands"}
+            alert = self.joined({"agent": "page check", "name": "page check", "at": int(render[0]) if render[0].isdigit() else None,
+                                 "text": omp.clean(f"could not run{what}: " + (render[2] if len(render) > 2 else "see the landing's log"), 400),
+                                 "action": f"fix the @render command (auto-team.sh doctor {self.repo} --gate runs it); until it runs, "
+                                           f"nothing that touches {paths['render-paths'] or 'the repository'} lands"}, alert)
+        # A line of the roster that git does not take (auto-team.sh line_refused: since when, the paths,
+        # git's reason). It is over once the roster has another line there.
+        for setting, until in (("render-paths", "the page check runs at every landing, whatever it changes"),
+                               ("protect", "no T submit, T reviewed or landing goes through")):
+            refused = route.read(self.dir, "refused-" + setting).splitlines()
+            if len(refused) > 1 and refused[1] == paths[setting] and (wanted or setting == "protect"):
+                alert = self.joined({"agent": "roster", "name": "roster", "at": int(refused[0]) if refused[0].isdigit() else None,
+                                     "text": omp.clean(f"git does not take the @{setting} line ({refused[1]}): {' '.join(refused[2:])}", 400),
+                                     "action": f"correct that line in {self.roster_path} (auto-team.sh doctor {self.repo} says which path it is); until then {until}"}, alert)
         plan = route.read(self.home, self.name, "plan-failed").splitlines()
         if plan:
             n = re.search(r"cycle-(\d+)", plan[0])
@@ -446,10 +463,8 @@ class Team:
             # A refused push shows nowhere else, so it comes first; what else is wrong follows in the same alert.
             since, ahead, why = push
             n = f"is {ahead} commit{'s' * (ahead != 1)} ahead of origin" if ahead else "could not be pushed to origin"
-            text, action = omp.clean(f"main {n}: {why}"), "fix the remote or its credentials (auto-team.sh doctor checks them); the next landing pushes again"
-            if alert:
-                text, action = f"{text}; also {alert['name']}: {alert['text']}", f"{action}; {alert['name']}: {alert['action']}"
-            alert = {"agent": "push", "name": "push", "text": text, "at": since, "action": action}
+            alert = self.joined({"agent": "push", "name": "push", "text": omp.clean(f"main {n}: {why}"), "at": since,
+                                 "action": "fix the remote or its credentials (auto-team.sh doctor checks them); the next landing pushes again"}, alert)
         sess = [a["session"] for a in self.agents]
         costs = [s.cost for s in sess if s.cost is not None]
         started = route.read(self.home, self.name, "started")
