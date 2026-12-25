@@ -87,7 +87,8 @@ WIDEST, TALLEST, MOST = 16384, 200000, 1 << 28  # px wide, px tall and pixels in
 PICTURE = re.compile(r"(.+)--([1-9]\d*)--(light|dark)\.png")  # an approved picture's file: the page, the width, the scheme
 DIFFERS = "differs from its approved picture"
 FINDING = "{site} {page} {width} {scheme}: {check}: {what}: {where} \"{text}\""
-GET_ONE = "Get one with `npx playwright install chromium`, or name one with AUTO_TEAM_CHROME=<path to a Chromium or Chrome>."
+# No message has a backtick: agents pass these lines on in a shell command.
+GET_ONE = "Get one with: npx playwright install chromium. Or name one with AUTO_TEAM_CHROME=<path to a Chromium or Chrome>."
 # The browser's own font settings: the user's settings, and the user's fonts, each by the name it really has. What
 # is learnt of a directory of fonts is kept in ~/.cache under the directory's name, so a name that changed with
 # every run would have the fonts read again each time and leave one more file there.
@@ -483,7 +484,7 @@ class Browser:
             said = [l.strip() for l in f if l.strip()][-1:]
         said = f" Its last words: {said[0][:300]}" if said else ""
         if not self.product:
-            return CannotRun(f"the browser {self.path} ended as it started.{said} Run `{self.path} --version` to see whether it runs here, or use another. {GET_ONE}")
+            return CannotRun(f"the browser {self.path} ended as it started.{said} Run {self.path} --version to see whether it runs here, or use another. {GET_ONE}")
         return CannotRun(f"the browser ended before it answered ({self.path}).{said} Nothing after this was checked. "
                          "Run the check again; if it ends on the same page again, look at what that page does.")
 
@@ -863,13 +864,14 @@ def percent(text):
 
 
 class Arguments(argparse.ArgumentParser):
-    """A command line that cannot be read ends the run with status 2, what is wrong with it and the usage."""
+    """A command line that cannot be read ends the run with status 2, the usage and what is wrong with it. That
+    comes last, on one line: a landing gives the last line printed as the reason why the check could not run."""
 
     def format_help(self):
         return __doc__
 
     def error(self, message):
-        self.exit(2, f"team-render: {message}\n\n{__doc__}")
+        self.exit(2, f"{__doc__}\nteam-render: {' '.join(message.split())}\n")
 
 
 def checked(browser, args, name, d, base, page, width, scheme):
@@ -1036,7 +1038,11 @@ def main(argv=None):
     which = approves.add_mutually_exclusive_group(required=True)
     which.add_argument("--page")
     which.add_argument("--all", action="store_true")
-    args = p.parse_args(argv)
+    args, stray = p.parse_known_args(argv)
+    if stray:
+        each = "" if args.command == "browser" or stray[0].startswith("-") else \
+            "each site needs its own --site (the shell turns --site sites/*/dist into one --site and stray words): "
+        p.error(f"{each}unrecognized arguments: {' '.join(stray)}")
     if args.command == "approve" and args.all and (args.widths or args.schemes):
         p.error("--all makes each picture again at the width and in the scheme of its name: leave out --widths and --schemes")
     if args.command != "browser":

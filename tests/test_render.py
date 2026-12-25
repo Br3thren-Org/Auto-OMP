@@ -980,6 +980,7 @@ class Check(unittest.TestCase):
             self.assertEqual((status, out), (2, []), err)
             for words in (named, *HOW):
                 self.assertIn(words, err)
+            self.assertNotIn("`", err)  # the line is passed on in a shell command
 
     def test_browser_says_which_one_is_used(self):
         """`team-render.py browser`, which doctor asks before a team starts: the path and the version, or how to get one."""
@@ -1231,6 +1232,16 @@ class Check(unittest.TestCase):
             status, out, err = self.check(*args)
             self.assertEqual((status, out), (2, []), args)
             self.assertIn(USAGE, err)
+            # A landing gives the last line as the reason, so that is where it says what is wrong.
+            self.assertTrue(err.splitlines()[-1].startswith("team-render: "), err)
+        # What a pattern becomes in the shell: one --site and stray words.
+        status, out, err = self.check("--site", d, d + "-b", d + "-c")
+        self.assertEqual((status, out), (2, []))
+        last = err.splitlines()[-1]
+        self.assertTrue(last.startswith("team-render: each site needs its own --site"), last)
+        self.assertTrue(last.endswith(f"unrecognized arguments: {d}-b {d}-c"), last)
+        self.assertTrue(self.check("--site", d, "--colour", "red")[2].endswith("\nteam-render: unrecognized arguments: --colour red\n"))
+        self.assertTrue(self.tool("browser", d)[2].endswith(f"\nteam-render: unrecognized arguments: {d}\n"))
         r = self.env.sh(sys.executable, "-B", SCRIPT, "measure", "--site", d, check=False)
         self.assertEqual((r.returncode, r.stdout), (2, ""))
         self.assertIn(USAGE, r.stderr)
