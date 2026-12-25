@@ -271,6 +271,44 @@ class Steer(unittest.TestCase):
             self.assertIn("already on main", e.team("land-commit", e.repo, "op/fix").stdout)
             self.assertEqual(self.git(e, "rev-parse", "main^1"), before)
 
+    def test_land_commit_is_refused_to_an_agent(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e, ROSTER)
+            self.work(e, "op/fix", "fix.txt", "fixed\n")
+            before, held = self.tip(e), self.checkouts(e)
+            out = os.path.join(e.tmp, "out")
+            for run in ("omp-app", "omp-app-coder1"):  # the integrator and a builder, each from its own session
+                for flag in ("", " --no-gate"):
+                    with self.subTest(run=run, flag=flag):
+                        e.tmux(f"auto-{run}", "new-window", "-d", "-t", run,
+                               f"{e.scripts}/auto-team.sh land-commit {e.repo} op/fix{flag} >{out} 2>&1; echo status $? >>{out}")
+                        e.until(lambda: os.path.exists(out) and "status " in e.read(out), 30, "the command to end")
+                        said = e.read(out)
+                        os.remove(out)
+                        self.assertIn("status 1", said)
+                        self.assertIn("land-commit is the operator's", said)
+                        self.assertIn("T land-batch", said)
+                        self.assertIn("T submit", said)
+                        self.assertEqual(self.tip(e), before)
+                        self.assertEqual(self.checkouts(e), held)
+            # The operator's own tmux, and the team's view, are not an agent's session.
+            e.team("land-commit", e.repo, "op/fix", TMUX="/tmp/tmux-1000/default,1,0")
+            self.assertEqual(self.git(e, "show", "main:fix.txt"), "fixed")
+            self.work(e, "op/more", "more.txt", "more\n")
+            e.team("land-commit", e.repo, "op/more", TMUX="/tmp/tmux-1000/auto-team-view-app,1,0")
+            self.assertEqual(self.git(e, "show", "main:more.txt"), "more")
+
+    def test_the_integrator_lands_its_notes_without_an_item(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e, ROSTER)
+            e.sh("git", "switch", "-q", "-C", "team/batch", "main")
+            with open(e.repo + "/NOTES.md", "w") as f:
+                f.write("progress\n")
+            e.sh("git", "add", "NOTES.md")
+            e.sh("git", "commit", "-q", "-m", "docs: progress")
+            e.team("land-batch", TMUX="/tmp/tmux-1000/auto-omp-app,1,0")
+            self.assertEqual(self.git(e, "show", "main:NOTES.md"), "progress")
+
     def test_land_commit_leaves_main_when_the_gate_fails(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.start(e, ROSTER.replace("@fast-gate true", "@fast-gate echo the gate says no; false"))

@@ -20,7 +20,7 @@
 #   auto-team.sh add    <repo> "<area>, S|M|L, P0|P1|P2[ [stack]| [tester]]: <title> — <criterion>"...
 #                                               # new backlog items (or @file, one per line); prints their ids
 #   auto-team.sh wontfix <repo> <item> "<reason>"   # close an open item nobody holds without doing it
-#   auto-team.sh land-commit <repo> <branch-or-commit> [--no-gate]   # land your own work on main
+#   auto-team.sh land-commit <repo> <branch-or-commit> [--no-gate]   # the operator's own work, onto main (refused to agents)
 #   auto-team.sh route  <repo> [<agent> <tier | provider/model | auto>]   # show or override the models
 #   auto-team.sh report <repo> [hours]          # time per stage, calls, retries and tokens per model
 #   auto-team.sh stop   <repo>
@@ -103,7 +103,9 @@
 # tells every agent still running, so waiting agents pick the new items up, and warns when the
 # cycle is already ending. land-commit merges your branch or commit onto main in a temporary
 # checkout and runs the fast gate, then the page check ("@render"), there first (--no-gate skips
-# both); a conflict, a failing gate or check, or an interruption leaves main as it was.
+# both); a conflict, a failing gate or check, or an interruption leaves main as it was. It goes round
+# the team's review and @protect, so it is refused in an agent's session: agents land with T submit
+# and T land-batch.
 #
 # Fresh sessions: submit, reviewed, reject, audited and land end the agent's omp session ~20 s later,
 # and its runner starts a new one from the role goal, so every item starts with a small context.
@@ -980,7 +982,8 @@ $(host_rule)
 $(leaked_key_integrator)$(protect_text integrator)
 
 Only you edit the backlog, progress and blockers files and tag milestones (\`T land\` and \`T land-batch\`
-mark items DONE for you). Subagents are disabled:
+mark items DONE for you). Commit your edits to them on team/batch and land them with \`T land-batch\`,
+which needs no item for that; \`land-commit\` is the operator's and is refused. Subagents are disabled:
 the plan allows $n agents in total and the team uses all of them. Never stop to ask questions.
 Stop only when the backlog is finished, the queue is empty and the project's Definition of Done is met.
 EOF
@@ -1332,6 +1335,9 @@ find_agent() {  # <agent>: sets WHO (roster index), AGENT_DIR and RUN, or dies
   die "no agent '$1' in this team (agents: ${NAMES[*]})"
 }
 team_log() { echo "[$(date -Is)] $*" >>"$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team/log"; }
+# Whether an agent is calling: each one runs in a tmux server of its own, which auto-omp.sh names
+# after its run (run_name), and what it starts inherits that. The view's server has another name.
+by_agent() { [[ ${TMUX:-} == */auto-omp-* ]]; }
 # The operator's steering commands (add, wontfix, land-commit) change main from outside the team,
 # so they do what a landing does: nobody has main checked out, and the landing lock is held until
 # the command ends.
@@ -2772,6 +2778,7 @@ EOF
     gate=1; revs=()
     for a in "${@:2}"; do if [[ $a == --no-gate ]]; then gate=0; else revs+=("$a"); fi; done
     [[ $# -ge 2 && ${#revs[@]} -eq 1 ]] || die "usage: $0 land-commit <repo> <branch-or-commit> [--no-gate]"
+    ! by_agent || die "land-commit is the operator's and is refused to agents: it goes round the team's review. Nothing was landed. Integrator: commit on team/batch, then T land-batch (it takes a batch of notes without an item, too). Everyone else: commit on the item's branch, then T submit. If it can't land that way, T tell the integrator why, or note it in the blockers file."
     steer "$1"; name="${revs[0]}"; forget_records "$(team_dir)"
     rev="$(git rev-parse -q --verify "$name^{commit}")" || die "no branch or commit '$name' in $REPO (fetch it into this repo first)"
     base="$(git rev-parse main)"

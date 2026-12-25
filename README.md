@@ -893,6 +893,8 @@ gets there first, and `wontfix` refuses, or is refused itself.
 **Land your own work.** `land-commit` takes a branch or commit that is in the repo (fetch it there
 if you work in a clone of your own), merges it onto main, runs the team's fast gate on the result (and
 its page check, if the roster has one) and, if it passes, moves main there. `--no-gate` skips both.
+It goes round the team's review and `@protect`, so it is refused in an agent's session: agents land
+with `T submit`, and the integrator with `T land-batch`.
 
 ```bash
 ./auto-team.sh land-commit ~/code/my-app hotfix/login
