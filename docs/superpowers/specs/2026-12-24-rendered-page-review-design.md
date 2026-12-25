@@ -166,9 +166,13 @@ Two roster lines:
 ```
 
 - **`@render <command>`** is run by `T land` in the landing checkout, after the fast gate has
-  passed on the merged group, so it can use what the gate built. It has a heavy slot and the whole
-  `@gate-timeout` of its own, so a landing can take up to twice the limit, plus 30 seconds for a
-  command that ignores being told to stop. `AUTO_TEAM_SHOTS` names a directory for its pictures; the
+  passed on the merged group, so it can use what the gate built. Each run of it has a heavy slot and
+  the whole `@gate-timeout` of its own (off by default), plus 30 seconds if it ignores being told to
+  stop. So has each run of the gate, which is run again up to `@gate-retries` times, and a landing
+  repeats both while it looks for the item at fault: there is no upper bound on its time. The shell
+  around the command holds the slot and the landing lock, not the command: a process it leaves behind
+  holds up nothing, and one that outlives a killed `T land` keeps the next landing out until it ends.
+  `AUTO_TEAM_SHOTS` names a directory for its pictures; the
   example above would add `--out "$AUTO_TEAM_SHOTS"`. What it leaves in the landing checkout is taken
   away, except files git ignores, and `main` moves to the merge that was checked, whatever the command
   commits.
@@ -179,12 +183,14 @@ Two roster lines:
   what passes and names the item at fault, with the findings in the log it points to. The
   gatekeeper rejects that item with them, and the author gets lines it can act on.
 - **Any other exit, or the time limit:** the check could not run. Nothing lands from those paths;
-  items in the same landing that don't touch them still land. No item is blamed, and the output says
-  so and tells the gatekeeper to tell the integrator. Only the command's own exit 1 is a finding: a
+  items in the same landing that don't touch them still land. For 10 minutes after such a run
+  `T land` fills its group with those first, so that waiting items can't fill every group, and
+  `T wait` doesn't wake the gatekeeper for the waiting ones alone. No item is blamed, and the output says
+  so and gives the gatekeeper the command that tells the integrator. Only the command's own exit 1 is a finding: a
   failure of what runs it (the slot, systemd) is "could not run" too. It is recorded in
   `<git-common-dir>/auto-team/render-failed` and shows as the team's alert, like a push that is
-  refused, until the check runs again at a landing or in `doctor --gate`, or `@render` leaves the
-  roster.
+  refused and followed by whatever else is wrong, until the check runs again at a landing or in
+  `doctor --gate`, or `@render` leaves the roster.
 
 The same step runs in the two other places that move `main`:
 
@@ -207,13 +213,15 @@ pictures, or the command that compares them.
   commits.
 - `T land` checks what each item's merge changes, not its branch: git can carry an edit into a file
   that has since moved under a protected path. Such an item is left out (`PROTECTED`, with the
-  `T reject` line to run) and the others land. `T land-batch` refuses the batch.
+  `T reject` line to run) and the others land. One that does so only together with another item of its
+  group is tried alone. `T land-batch` refuses the batch.
 - `land-commit` is not bound by it. That is how you change those paths. The architect and the
   autopilot's planner, which commit to `main` directly, are not bound either.
 - The paths are git's pathspecs, read from the top of the repository and split at spaces. Several
   lines add up.
 - A line git refuses stops `T submit`, `T reviewed` and every landing, since nothing then says which
-  protected files are changed.
+  protected files are changed. It is recorded and shows as the team's alert until the roster has
+  another line there. The same goes for `@render-paths`, where the check then runs at every landing.
 - The agents' goal text names the protected paths.
 
 This is useful beyond pictures. multi-site already tells agents never to edit `ops/auto-omp/`, and
@@ -224,24 +232,30 @@ nothing enforces it.
 - The command's output is in the landing log, as the gate's is.
 - Pictures go to `<git-common-dir>/auto-team/shots/<time>-<items>/`, kept only when there was a
   finding. The failure message names the directory.
-- At the cycle handover the pilot moves them into the cycle's archive, and deletes the pictures of
-  every archive but the three newest.
+- At the cycle handover the pilot moves them into the cycle's archive. Of the archives that have
+  pictures the three newest keep them: a handover made again after a failed planning has none and
+  pushes none out. What can't be deleted is named in the pilot's log, and the handover goes on.
 
 ### `doctor`
 
 With `@render` in the roster:
 
-- FAIL if the command's first word is not a program on `PATH` or an executable file on `main`.
-  Settings before it (`NAME=value`) are skipped, and a word with quotes or variables is left to
+- All of this is done as the team's landings do it, in every mode: with the agents' `PATH`, and without
+  an `AUTO_TEAM_CHROME` that only the caller's shell has. What only that shell has gets a warn line of
+  its own. The fast gate keeps the caller's environment with `--gate`.
+- FAIL if the command's first word is not a program on that `PATH` or an executable file on `main`.
+  Settings before it (`NAME=value`) are applied, and a word with quotes or variables is left to
   `--gate`, which runs it.
 - FAIL if the command names `team-render.py` and no browser starts, with the two ways to get
   one (`npx playwright install chromium`, or `AUTO_TEAM_CHROME`).
+- The FAIL lines give the outcome and the reason before the command, because `status` shows only the
+  start of one after a handoff has given up.
 - With `--gate` or `--handoff`, the command is run after the gate, in the same temporary checkout,
   with the gate's time limit again. Its pictures are not kept. It blames and lands nothing. If it
   runs, with or without a finding, and is the command the team's roster has, it ends the
   `render-failed` record; if it can't run, the record stays as the landing made it.
-- With `--handoff` it runs with the agents' `PATH` and its output is kept in `handoff-render.log`. The
-  architect is told of the check in its goal, and is sent back with that output when it fails.
+- With `--handoff` its output is kept in `handoff-render.log`. The architect is told of the check in its
+  goal, and is sent back with that output when it fails.
 
 With `@render-paths` or `@protect` in the roster:
 
@@ -270,7 +284,7 @@ the landing hook was built, and passed all four:
 |---|---|
 | `team-render.py` (new) | the checker: browser pipe, page server, the three checks, PNG reading and comparing, `check`, `approve` and `browser` |
 | `auto-team.sh` | `@render`, `@render-paths`, `@protect`; the step in `land`, `land-batch` and `land-commit`; the refusals in `submit`, `reviewed`, `land` and `land-batch`; the goal texts, the architect's included; `doctor` lines; the pilot's archive step; the header comment |
-| `team-state.py` | the alert when the check cannot run |
+| `team-state.py` | the alerts when the check cannot run and when git refuses a path of the roster |
 | `README.md` | a section "Checking the drawn pages", with the checker's commands and what it cannot see |
 | `tests/test_render.py` (new) | the checker, on small HTML fixtures; skipped with a clear message where no browser is found |
 | `tests/test_render_gate.py` (new) | the landing hook and `@protect`, with a render command that is a small script |
@@ -282,6 +296,8 @@ the landing hook was built, and passed all four:
 - **A page never finishes loading:** 15 seconds, then exit 2 naming the page.
 - **The command is broken for every landing:** nothing lands from `@render-paths` and the alert
   shows. Removing `@render` from the recorded roster lets items through again.
+- **A finding is already on `main`** (after `land-commit --no-gate`): it fails every landing on those
+  paths until it is fixed on `main`.
 - **A page changes on purpose and has an approved picture:** the item is refused until you approve
   the new look. Page and picture have to land together, since either alone differs from the other: you
   run `approve` on a branch made from the item's and land that with `land-commit`. This is the cost
@@ -289,7 +305,8 @@ the landing hook was built, and passed all four:
 - **Fonts or the browser change between machines:** pixel comparison is then unreliable. The
   pictures must be made on the machine that checks them. `approve` records the browser's version
   beside the pictures, and `check` reports a different version as "could not run", not as a
-  finding, so a browser update never blames an item.
+  finding, so a browser update never blames an item. The newest browser in Playwright's cache changes
+  when anybody installs one, so the `@render` line should name the browser once pictures are approved.
 
 ## Testing
 

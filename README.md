@@ -254,8 +254,8 @@ When the team has started there is no `phase:` line any more. An architect whose
 shows as any agent's does (`problem: lead: auth: Invalid API key — fix the key, then retry`, with
 `BLOCKED` on its row) while the phase stays `working`: fix the cause, then `resume <repo>`.
 `~/.omp/auto-team/<repo>/pilot.log` has every line the checks printed each time they ran, and
-`handoff-gate.log` and `handoff-check.log` beside it all that the gate and the check printed the
-last time.
+`handoff-gate.log`, `handoff-render.log` and `handoff-check.log` beside it all that the gate, the page
+check and the handoff check printed the last time.
 
 **After it gave up**, `status` shows the first failing check (and, when several fail, how many and
 which) and the way on:
@@ -317,9 +317,12 @@ what isn't ok, and exits with status 1 if any line is `FAIL`:
 - **Docker:** when an open item is tagged `[stack]`, `docker info` must answer. `FAIL` otherwise.
 - **Tools:** every program on the roster's `@needs` line is on `PATH`. One `FAIL` per missing program.
 - **Render** (only with `@render`, see "Checking the drawn pages"): the command's first word is a
-  program on `PATH` or an executable file on `main`, and if the command is `team-render.py`, a browser
-  starts. `FAIL` otherwise, with how to get a browser. It also reads the `@render-paths`: `warn` for
-  one that matches no file on `main`, `FAIL` for one git refuses.
+  program on the agents' `PATH` (settings before it, such as `PATH=/opt/tools:$PATH`, count) or an
+  executable file on `main`, and if the command is `team-render.py`, a browser starts. `FAIL`
+  otherwise, with how to get a browser. The agents have neither your `PATH` nor the
+  `AUTO_TEAM_CHROME` of your shell, so neither counts here: a program or a browser that only your
+  shell finds gets a `warn` line of its own, with what to write in the roster. It also reads the
+  `@render-paths`: `warn` for one that matches no file on `main`, `FAIL` for one git refuses.
 - **Protect** (only with `@protect`): the same for its paths. A path that git refuses, such as one
   that starts with `/`, is a `FAIL` because it stops every `T submit`, `T reviewed` and landing. One
   that matches nothing is a `warn`: a typo protects nothing, but its files may be still to come.
@@ -328,10 +331,11 @@ what isn't ok, and exits with status 1 if any line is `FAIL`:
   copied in). `FAIL` with its last 5 lines if it fails or runs longer than `@gate-timeout` minutes (15
   if the roster sets none).
 - **Page check** (only with `--gate` and `@render`): the `@render` command finds nothing on `main`. It
-  runs after the gate in the same worktree, with a CPU slot and the whole time limit of its own.
-  `FAIL` with its last 5 lines if it found something or could not run. It lands nothing, blames nobody
-  and keeps no pictures. If the team's status says that the page check could not run, a run that
-  works here ends that.
+  runs after the gate in the same worktree, with a CPU slot and the whole time limit of its own, and
+  as at the team's landings: with the `PATH` the agents get (`~/.local/bin:/usr/local/bin:/usr/bin:/bin`)
+  and without your shell's `AUTO_TEAM_CHROME`. `FAIL` with its last 5 lines if it found something or
+  could not run. It lands nothing, blames nobody and keeps no pictures. If the team's status says that
+  the page check could not run, a run that works here ends that.
 
 `--handoff` checks a repo that a team is to start on with nobody reading the backlog first. It is
 what the pilot runs on an architect's work, and you (or the architect) can run it at any time: it
@@ -344,8 +348,8 @@ starts and stops nothing. It is `--gate`, and:
   pass for work that was never written.
 - **Backlog format** holds every open item to the planner's format: each line that isn't in it is a
   `FAIL` instead of the one warning, and so is a backlog without a `GOAL.md` beside it.
-- **Gate** and **page check** run with the `PATH` the agents get, not yours, so a gate that passes
-  only from your login shell fails here as it would for the team.
+- **Gate** runs with the `PATH` the agents get, not yours, as the page check always does, so a gate
+  that passes only from your login shell fails here as it would for the team.
 - **Handoff check:** the roster's `@handoff-check` command exits 0 on `main`, in the gate's
   worktree and time limit. `FAIL` with its last 5 lines if not, and if its file was changed since
   `architect` was run (the line names the commit to restore it from).
@@ -645,6 +649,7 @@ For a static site that `npm run build` builds into `sites/recreation/dist`:
 
 ```text
 @fast-gate npm test && npm run build
+@gate-timeout 20
 @render python3 /home/you/Auto-OMP/team-render.py check --site sites/recreation/dist --approved docs/design/approved --out "$AUTO_TEAM_SHOTS"
 @render-paths sites/ docs/design/approved/
 @protect docs/design/approved/
@@ -655,6 +660,12 @@ For a static site that `npm run build` builds into `sites/recreation/dist`:
   found something, and what it printed is the evidence. Anything else, or running past
   `@gate-timeout`: it could not run. A command that ends with 1 for another reason blames an item for
   it, so write `(npm run build || exit 2) && python3 ...` if it builds something first.
+- **Several sites** need a `--site` each: `--site sites/recreation/dist --site sites/haptic/dist`. A
+  pattern doesn't work: the shell turns `--site sites/*/dist` into one `--site` and stray words, and
+  the check can't run.
+- **`@gate-timeout <minutes>`** is off by default, and without it a command that hangs holds up every
+  landing for good, with nothing in `status`. Set it well above what the gate takes when the machine is
+  busy: it ends a run of the gate, or of the check, that takes longer.
 - **`@render-paths <path>...`** runs it only for landings that change one of these paths. Without the
   line it runs at every landing.
 - **`@protect <path>...`** names files that only you may change. A check against approved pictures is
@@ -681,6 +692,12 @@ Four things surprise:
 - `docs/**/*.png` does not cover `docs/top.png`. `:(glob)docs/**/*.png` does.
 - A `#` starts no comment on these lines: `@protect ops/ # scripts` also protects `scripts`.
 
+`doctor` and `start` refuse a path that git doesn't take. If one gets into the roster of a running
+team, `status` and the view say so (`problem: roster: git does not take the @protect line ...`) from the
+first time an agent runs into it until you have corrected the line. Until then such an `@protect`
+line stops every `T submit`, `T reviewed` and landing, and such an `@render-paths` line has the check run
+at every landing.
+
 **Which browser.** The checker uses `AUTO_TEAM_CHROME`, else a Chromium or Chrome on `PATH`, else the
 newest one Playwright downloaded. The agents don't get your shell's variables, so if you need
 `AUTO_TEAM_CHROME`, put it in the roster: `@render AUTO_TEAM_CHROME=/opt/chromium/chrome python3 ...`.
@@ -689,6 +706,11 @@ newest one Playwright downloaded. The agents don't get your shell's variables, s
 ```text
 /home/you/.cache/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell HeadlessChrome/159.0.8154.6
 ```
+
+Name the browser in the `@render` line once you have approved pictures, and approve with the same one:
+`AUTO_TEAM_CHROME=<that path> python3 ~/Auto-OMP/team-render.py approve ...`. The newest browser in
+Playwright's cache changes when anybody, an agent too, installs a newer one, and approved pictures are
+only compared with pages drawn by the browser that made them.
 
 #### Running it by hand
 
@@ -782,13 +804,21 @@ At `T land-batch` the integrator gets the findings and `main` stays where it is:
 auto-team: the page check found problems with team/batch, so main is not moved (full log: /home/you/code/my-app/.git/auto-team/land-batch-1798157771.log; its pictures: /home/you/code/my-app/.git/auto-team/shots/1798157771-c1-002): reject the item at fault (T reject <item> "<the finding>") and take it out of the batch (git revert -m 1 <its merge>), or fix it on the batch, then T land-batch again.
 ```
 
+A finding that is already on `main`, for instance after `land-commit --no-gate`, fails every landing that
+changes `@render-paths` until it is fixed on `main`.
+
 **A check that could not run blames nobody.** No browser, a site that wasn't built, a page that didn't
 load within 15 seconds, the time limit: the items that change `@render-paths` stay in the queue, and
-the others in the same landing still land. The gatekeeper passes the line on to the integrator:
+the others in the same landing still land. The gatekeeper runs the command at the end of the line,
+which tells the integrator:
 
 ```text
-PAGE CHECK COULD NOT RUN: team-render: the browser /opt/chromium/chrome is not there or cannot be run, so no page can be drawn. Get one with `npx playwright install chromium`, or name one with AUTO_TEAM_CHROME=<path to a Chromium or Chrome>. (status 2). Held back: c1-003. Nothing is wrong with them: tell lead (T tell lead "<this line>"), and run T land again once it is fixed.
+PAGE CHECK COULD NOT RUN: team-render: the browser /opt/chromium/chrome is not there or cannot be run, so no page can be drawn. Get one with: npx playwright install chromium. Or name one with AUTO_TEAM_CHROME=<path to a Chromium or Chrome>. (status 2). Held back: c1-003. Nothing is wrong with them: leave them queued, a T land takes them once the check runs. Pass this on once: T tell lead 'the page check could not run: team-render: the browser /opt/chromium/chrome is not there or cannot be run, so no page can be drawn. Get one with: npx playwright install chromium. Or name one with AUTO_TEAM_CHROME=<path to a Chromium or Chrome>. (status 2). Held back: c1-003. Nothing is wrong with them.'
 ```
+
+For 10 minutes after each check that could not run, `T land` fills its group with the items that need no
+check, however many older ones are waiting for it, and `T wait` doesn't wake the gatekeeper for those
+alone. After that, or when nothing else is left to land, they are tried again.
 
 `status` and the view show it to you as the team's problem. Fix the cause and run
 `doctor <repo> --gate`: once the check runs there, the problem line goes and the next `T land` takes
@@ -796,7 +826,7 @@ the items. A landing whose check runs ends it too. To let work through without t
 `@render` line out of the team's roster (`~/.omp/auto-team/<repo>/roster`).
 
 ```text
-  problem: page check: could not run for c1-002: team-render: the browser /opt/chromium/chrome is not there or cannot be run, so no page can be drawn. Get one with `npx playwright install chromium`, or name one with AUTO_TEAM_CHROME=<path to a Chromium or Chrome>. (status 2) — fix the @render command (auto-team.sh doctor /home/you/code/my-app --gate runs it); until it runs, nothing that touches sites/ docs/design/approved/ lands
+  problem: page check: could not run for c1-002: team-render: the browser /opt/chromium/chrome is not there or cannot be run, so no page can be drawn. Get one with: npx playwright install chromium. Or name one with AUTO_TEAM_CHROME=<path to a Chromium or Chrome>. (status 2) — fix the @render command (auto-team.sh doctor /home/you/code/my-app --gate runs it); until it runs, nothing that touches sites/ docs/design/approved/ lands
 ```
 
 **What was built before it.** At `T land` and `land-commit` the fast gate has just run in the same
@@ -807,14 +837,16 @@ change your pages, build in the command: `@render (npm run build || exit 2) && p
 **Where the pictures are.** With `--out "$AUTO_TEAM_SHOTS"`, the pages with a finding are kept in
 `.git/auto-team/shots/<time>-<items>/`, next to the approved picture they differ from
 (`...--approved.png`). They are for you; no agent is asked to look at them. When the autopilot plans
-the next cycle it moves them to `.git/auto-team/archive/<time>/shots/`, and only the three newest
-archives keep theirs.
+the next cycle it moves them to `.git/auto-team/archive/<time>/shots/`. Of the archives that have
+pictures, the three newest keep them. What can't be deleted (a command that runs as root made it) is
+named in `pilot.log`, for you to delete.
 
 **How long it takes.** On our machine, 31 pages at three widths in light and dark (186 page loads) took
 8 to 11 seconds, and the same pages at two widths, each compared with an approved picture (124
-pictures), 20 to 22. The check waits for a CPU slot of its own and has the whole `@gate-timeout` to
-itself, so a landing can take up to twice that limit, plus 30 seconds if the command ignores being
-told to stop.
+pictures), 20 to 22. How long a landing takes has no fixed limit: each run of the gate and each run of
+the check waits for a CPU slot and then has the whole `@gate-timeout` to itself (and 30 seconds more if
+it ignores being told to stop), a gate that fails is run again up to `@gate-retries` times, and
+`T land` repeats both for each smaller group while it looks for the item at fault.
 
 ### Steering a running team
 
@@ -945,7 +977,8 @@ The second line is the team's most pressing problem. A push that origin rejects 
 landing can't push, the line (and `status`) says how many commits `main` is ahead of origin and quotes
 git's reason, followed by whatever else is wrong. It stays until a push succeeds, a later landing's or
 one you make by hand. The work is landed locally in the meantime.
-A [page check](#checking-the-drawn-pages) that could not run shows there too.
+A [page check](#checking-the-drawn-pages) that could not run shows there too, and so does a line of the
+roster that git refuses, each followed by whatever else is wrong.
 
 Token counts are measured, for each agent's current session. Cost is omp's own estimate from its price table.
 
@@ -1059,7 +1092,7 @@ status 3; with fewer than 10 open items it is no plan (status 1), whatever else 
   for 10 minutes. The second case stops an agent that keeps its goal open with nothing left to do from
   blocking the next cycle. The handover:
   1. stop the team and archive the old claims, queue, review locks and inboxes, and the page check's
-     pictures (the three newest archives keep theirs)
+     pictures (the three newest archives that have some keep them)
   2. put the checkouts back on main
   3. plan the next cycle and restart the team on it
 
