@@ -13,6 +13,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_handoff  # noqa: E402
 from harness import ROSTER, Env  # noqa: E402
 
 ITEMS = [f"c1-00{i} (core, S, P0): Item {i} — works" for i in range(1, 5)]
@@ -400,6 +401,31 @@ class RenderGate(Case):
             self.assertEqual(len(self.calls(e)), 1)
             self.assertEqual(self.record(e), [])
 
+    def test_doctor_runs_it_and_ends_the_alert(self):
+        """What the alert tells the operator to run: `doctor <repo> --gate`, on the recorded team's roster."""
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e)
+            self.commit(e, e.repo, {"site/index.html": "x\n"}, "a page")
+            e.sh("git", "branch", "-f", "main", "team/batch")
+            self.queue(e, "c1-001", {"site/a.html": "a\n"})
+            self.set(e, "render-exit", "3\n")
+            self.set(e, "render-says", "no browser was found\n")
+            self.set(e, "render-shot")
+            self.assertIn("PAGE CHECK COULD NOT RUN", self.land(e).stdout)
+            alert, record, before = self.alert(e), self.record(e), self.tip(e)
+            command = re.search(r"auto-team\.sh (doctor \S+ --gate) runs it", alert["action"])[1].split()
+            # Not fixed yet: the alert stays as the landing made it, and nobody is blamed.
+            r = e.team(*command, check=False)
+            self.assertRegex(r.stdout, r"(?m)^FAIL +page check: .* could not run on main: no browser was found \(status 3\); ")
+            self.assertEqual((r.returncode, self.alert(e), self.record(e)), (1, alert, record))
+            self.set(e, "render-exit", "0\n")
+            r = e.team(*command, check=False)
+            self.assertRegex(r.stdout, r"(?m)^ok +page check: ")
+            self.assertEqual((r.returncode, self.alert(e), self.record(e)), (0, None, []))
+            # It landed nothing and left no pictures; the item is still reviewed and lands next.
+            self.assertEqual((self.tip(e), list(self.queued(e)), self.shots(e)), (before, ["c1-001"], []))
+            self.assertIn("LANDED: c1-001", self.land(e).stdout)
+
     def test_a_process_the_command_leaves_behind_does_not_hold_the_landing_lock(self):
         with Env(FAKE_OMP_IDLE="1", AUTO_TEAM_HEAVY_SLOTS="8") as e:  # each sleeper keeps a slot of T heavy
             try:
@@ -685,6 +711,40 @@ class RenderGate(Case):
             r = self.land(e)
             self.assertIn("LANDED: c1-001 c1-003", r.stdout)
             self.assertEqual(len(self.calls(e)), 2)
+
+    def test_the_handover_archives_the_pictures_and_keeps_three(self):
+        # The planner fails, so each pilot archives the cycle, plans, and then waits: one handover each.
+        with test_handoff.Env(AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_PLAN="false") as e:
+            pilots = test_handoff.PlannedCycle()
+            pilots.finished_team(e, "")
+            there, log = e.repo + "/.git/auto-team", e.home + "/.omp/auto-team/app/pilot.log"
+
+            def handover(n):
+                """The pilot's <n>th handover: the archives there are, the newest last."""
+                with open(e.home + "/.omp/auto-team/app/started", "w") as f:
+                    f.write("0")
+                p = pilots.pilot(e)
+                e.until(lambda: e.read(log).count("planning failed") == n, 120, f"handover {n}")
+                test_handoff.end(p)
+                return sorted(os.listdir(there + "/archive"))
+            # A team that never had a page check: no pictures, nothing made for them and nothing said.
+            first, = handover(1)
+            self.assertNotIn("shots", os.listdir(f"{there}/archive/{first}"))
+            self.assertIn("claims", os.listdir(f"{there}/archive/{first}"))
+            self.assertNotIn("shots", e.read(log))
+            for n in range(2, 6):
+                os.makedirs(f"{there}/shots/{n}-c1-001")
+                with open(f"{there}/shots/{n}-c1-001/page.png", "w") as f:
+                    f.write(f"picture {n}\n")
+                archives = handover(n)
+                self.assertEqual(len(archives), n)
+                self.assertFalse(os.path.exists(there + "/shots"))
+                self.assertEqual(e.read(there, "archive", archives[-1], f"shots/{n}-c1-001/page.png"), f"picture {n}\n")
+            # The three newest have theirs; of the others only the pictures are gone.
+            self.assertEqual([a for a in archives if os.path.exists(f"{there}/archive/{a}/shots")], archives[-3:])
+            for a in archives:
+                self.assertIn("claims", os.listdir(f"{there}/archive/{a}"))
+            e.team("stop", e.repo)
 
     def test_land_commit_is_checked_unless_told_not_to(self):
         with Env(FAKE_OMP_IDLE="1") as e:

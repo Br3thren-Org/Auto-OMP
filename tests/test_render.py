@@ -4,6 +4,7 @@ import http.server
 import importlib
 import os
 import random
+import re
 import shlex
 import shutil
 import signal
@@ -979,6 +980,24 @@ class Check(unittest.TestCase):
             self.assertEqual((status, out), (2, []), err)
             for words in (named, *HOW):
                 self.assertIn(words, err)
+
+    def test_browser_says_which_one_is_used(self):
+        """`team-render.py browser`, which doctor asks before a team starts: the path and the version, or how to get one."""
+        nothing = tempfile.mkdtemp(dir=self.env.tmp)
+        for named, env in (("/nonexistent", {"AUTO_TEAM_CHROME": "/nonexistent"}), ("", {"AUTO_TEAM_CHROME": "", "PATH": nothing})):
+            status, out, err = self.tool("browser", **env)
+            self.assertEqual((status, out), (2, []), err)
+            for words in (named, *HOW):
+                self.assertIn(words, err)
+        # One that is there and does not start is none either.
+        status, out, err = self.tool("browser", AUTO_TEAM_CHROME=shutil.which("true"))
+        self.assertEqual((status, out), (2, []), err)
+        self.assertEqual(self.tool("browser", "--site", nothing)[0], 2)
+        if BROWSER:
+            status, (line,), err = self.tool("browser")
+            self.assertEqual((status, err), (0, ""))
+            self.assertRegex(line, rf"^{re.escape(BROWSER)} \S+/[\d.]+$")
+        self.gone()
 
     def test_what_the_machine_refuses_is_reported(self):
         full, busy = OSError(28, "No space left on device"), OSError(98, "Address already in use")

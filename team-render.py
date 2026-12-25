@@ -15,6 +15,10 @@
       exit status 0: written; 2: it could not run (stderr says why and what to do). Nothing is written unless
       every picture asked for could be taken, and the files are printed once all of them are written.
 
+  team-render.py browser
+      starts the browser the other two would use, ends it, and prints its path and version
+      exit status 0: it starts; 2: there is none, or it does not start (stderr says how to get one)
+
 The checks:
   wider than the window    the page can be scrolled sideways; <where> is what reaches furthest past the right edge
   squeezed text            an element's own text of four words or more drawn on four lines or more with 1.25
@@ -1010,11 +1014,18 @@ def approve(args):
     return 0
 
 
+def which_browser(_):
+    """Prints the path and version of the browser that check and approve use, once it has started: 0."""
+    with start() as browser:
+        say(f"{browser.path} {browser.version()}", "the browser starts, but its name could not be printed ({why}).")
+    return 0
+
+
 def main(argv=None):
     """Runs the command line and returns the exit status."""
     p = Arguments(prog="team-render.py", allow_abbrev=False)
     commands = p.add_subparsers(dest="command", required=True)
-    checks, approves = (commands.add_parser(name, allow_abbrev=False) for name in ("check", "approve"))
+    checks, approves, _ = (commands.add_parser(name, allow_abbrev=False) for name in ("check", "approve", "browser"))
     for c in (checks, approves):
         c.add_argument("--site", action="append", required=True)
         c.add_argument("--widths", type=widths)
@@ -1028,9 +1039,10 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.command == "approve" and args.all and (args.widths or args.schemes):
         p.error("--all makes each picture again at the width and in the scheme of its name: leave out --widths and --schemes")
-    args.widths, args.schemes = args.widths or widths(WIDTHS), args.schemes or list(SCHEMES)
+    if args.command != "browser":
+        args.widths, args.schemes = args.widths or widths(WIDTHS), args.schemes or list(SCHEMES)
     try:
-        return (check if args.command == "check" else approve)(args)
+        return {"check": check, "approve": approve, "browser": which_browser}[args.command](args)
     except CannotRun as e:
         print(f"team-render: {e}", file=sys.stderr)
     except Exception as e:  # a fault here must not read as a finding: Python's own status for it is 1

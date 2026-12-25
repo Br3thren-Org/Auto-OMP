@@ -42,12 +42,13 @@
 #   "@fast-gate <command>" is the fast lane's gate (default "make test").
 #   "@gate-timeout N" ends a fast gate that runs longer than N minutes (default 0: no limit).
 #   "@render <command>" is the project's page check. It runs at every landing (T land, T land-batch,
-#   land-commit) after the fast gate, in the same checkout, CPU slot and time limit, with
-#   AUTO_TEAM_SHOTS naming a directory for its pictures (kept in .git/auto-team/shots/ only for a
-#   finding). Exit 0: the landing goes on. Exit 1: it found something and printed it, which counts
-#   as a failed gate. Any other status, or the time limit: it could not run, so nothing that needs
-#   the check lands, no item is blamed, and status shows why until a landing's check runs again
-#   (or the line is taken out of the roster).
+#   land-commit) after the fast gate, in the same checkout, with a CPU slot and "@gate-timeout"
+#   minutes of its own, and with AUTO_TEAM_SHOTS naming a directory for its pictures (kept in
+#   .git/auto-team/shots/ only for a finding). Exit 0: the landing goes on. Exit 1: it found
+#   something and printed it, which counts as a failed gate. Any other status, or the time limit: it
+#   could not run, so nothing that needs the check lands, no item is blamed, and status shows why
+#   until a landing's check or 'doctor <repo> --gate' runs it again (or the line is taken out of the
+#   roster). team-render.py is a checker for built static sites that can be the command.
 #   "@render-paths <pathspec>..." runs it only for landings that change one of these paths.
 #   "@protect <pathspec>..." names what only you change (approved pictures, deploy scripts): T submit
 #   and T reviewed refuse a branch that adds, changes or removes a file there, T land leaves out an
@@ -70,18 +71,22 @@
 # isn't ok; its exit status is 1 if any line is FAIL. It checks that the newest backlog on main has
 # open items, that the roster's lanes and the backlog's areas match, that main can be pushed to
 # origin (and, on GitHub through gh, that the token may push workflow files), that Docker answers
-# when an open item is tagged [stack], and that every "@needs" program is installed. --gate also
-# runs the fast gate on main, in a temporary worktree, for at most "@gate-timeout" minutes (15 if
-# the roster sets none). Without a roster file it uses the recorded team's roster. start runs the
-# same checks (without the gate) before anything else and refuses to start on a FAIL;
-# AUTO_TEAM_PREFLIGHT=0 skips them.
+# when an open item is tagged [stack], and that every "@needs" program is installed. With "@render"
+# it checks that the command's program is there (on PATH, or a file on main) and, if the command is
+# team-render.py, that a browser starts; and with "@render-paths" and "@protect" that git takes each
+# path (FAIL) and that it names a file on main (warn). --gate also runs the fast gate on main, in a
+# temporary worktree, for at most "@gate-timeout" minutes (15 if the roster sets none), and then the
+# "@render" command there, for as long again; its pictures are not kept. A page check that runs ends
+# the problem line of one that could not. Without a roster file doctor uses the recorded team's
+# roster. start runs the same checks (without the gate and the page check) before anything else and
+# refuses to start on a FAIL; AUTO_TEAM_PREFLIGHT=0 skips them.
 # --handoff checks a repo that was prepared for a team to start on by itself. It is --gate, and:
 # the main checkout must be on main with nothing uncommitted or untracked; the backlog must have a
-# GOAL.md beside it and every open item in the planner's format; the gate runs with the PATH the
-# agents get, not yours; and the roster's "@handoff-check" command must pass on main too, in the
-# same worktree and time limit. A change to that command's own file since the repo was handed over
-# for preparing is a FAIL too. All that the gate and the check print is kept in
-# ~/.omp/auto-team/<name>/handoff-gate.log and handoff-check.log.
+# GOAL.md beside it and every open item in the planner's format; the gate and the page check run
+# with the PATH the agents get, not yours; and the roster's "@handoff-check" command must pass on
+# main too, in the same worktree and time limit. A change to that command's own file since the repo
+# was handed over for preparing is a FAIL too. All that the three print is kept in
+# ~/.omp/auto-team/<name>/handoff-gate.log, handoff-render.log and handoff-check.log.
 #
 # Fast lane: items not tagged [stack] or [tester] need no live stack, so once reviewed they land on
 # main straight away (T land: merge, fast gate, move main, mark DONE, push, accept), done by the
@@ -104,7 +109,9 @@
 # Autopilot (on unless AUTO_TEAM_AUTOPLAN=0): a pilot service watches the team. When the integrator
 # has completed its goal and the other agents have too (or the board has stayed empty for 10
 # minutes), it stops the team, has auto-plan.sh write and commit the next cycle's goal and backlog
-# (docs/goals/cycle-N/), and restarts the team on it. AUTO_TEAM_MAX_CYCLES caps the cycles.
+# (docs/goals/cycle-N/), and restarts the team on it. AUTO_TEAM_MAX_CYCLES caps the cycles. The old
+# cycle's claims, queue and inboxes go into .git/auto-team/archive/<time>/, and the page check's
+# pictures with them; only the three newest archives keep their pictures.
 # A backlog the team's tools would misread (still, after the planner's one repair: a line they
 # would not see, an id used twice, needs that cannot hold) does not start the team: 'status' shows
 # the first problem, 'doctor <repo>' the lines to fix, and the team starts once the backlog on main
@@ -116,13 +123,13 @@
 # Architect: for a repo with no backlog yet. 'architect' starts one agent in the main checkout on
 # your brief, followed by what its work is checked for: the next free cycle's GOAL.md and BACKLOG.md
 # on main, in the planner's format and the roster's lanes, with enough items to start on, the fast
-# gate passing and a clean tree. No other agent runs meanwhile. It refuses while a team or a solo
-# run is live on the repo, and when the roster's team would not fit the agent budget. When the
-# architect's goal is complete the pilot (it runs for this with the autopilot off too) runs
-# 'doctor <repo> --handoff', which for this also fails a newest backlog on main that is not the
-# cycle the architect was told to write. If nothing fails it stops the architect and starts the team
-# on the new cycle; with --hold it waits for your 'start'. On a FAIL it starts the architect again
-# on the output, "@handoff-repairs" times at most. After that nothing starts, 'status' shows the
+# gate and the page check passing and a clean tree. No other agent runs meanwhile. It refuses while
+# a team or a solo run is live on the repo, and when the roster's team would not fit the agent
+# budget. When the architect's goal is complete the pilot (it runs for this with the autopilot off
+# too) runs 'doctor <repo> --handoff', which for this also fails a newest backlog on main that is
+# not the cycle the architect was told to write. If nothing fails it stops the architect and starts
+# the team on the new cycle; with --hold it waits for your 'start'. On a FAIL it starts the architect
+# again on the output, "@handoff-repairs" times at most. After that nothing starts, 'status' shows the
 # check that failed, and 'architect <repo> --resume' has the checks run again and, if they still
 # fail, the architect sent back once more. 'status' and the view show all of this as it happens,
 # and the pilot's log (~/.omp/auto-team/<name>/pilot.log) keeps what the checks printed. The roster
@@ -619,11 +626,12 @@ unlocked() { ( exec {lk}>&-; "$@" ); }  # <command...>
 # not run: any other status of its own, its death by a signal, the time limit, or a wrapper that
 # ended before the command did. RENDER_WHY then says why, and render-failed keeps it for status and
 # the view (when that began, the command, why, <name>) until a check runs again and ends with 0 or 1.
-# It needs RENDER, GATE_TIMEOUT and a checkout of the repository to stand in, no more, so doctor
-# can call it too.
+# It needs RENDER, GATE_TIMEOUT and a checkout of the repository to stand in, no more. doctor calls
+# it too, with RENDER_DIR a temporary directory that takes the team's place: its run is no landing,
+# so its pictures and a record of its own are not for the team.
 render_check() {  # <log> <name> [<runner...>]
   local limit=() t f st from rc=0 own="" last how since="" began
-  t="$(team_dir)"; f="$t/render-failed"; st="$t/render-status.$$"; RENDER_WHY=""; began="$(date +%s)"
+  t="${RENDER_DIR:-$(team_dir)}"; f="$t/render-failed"; st="$t/render-status.$$"; RENDER_WHY=""; began="$(date +%s)"
   RENDER_SHOTS="$t/shots/$began-${2:0:120}"; [[ ! -e $RENDER_SHOTS ]] || RENDER_SHOTS+=".$$"
   (( GATE_TIMEOUT > 0 )) && limit=(timeout --kill-after=30 "${GATE_TIMEOUT}m")
   mkdir -p "$RENDER_SHOTS"; rm -f "$st"; from="$(( $(stat -c %s "$1" 2>/dev/null || echo 0) + 1 ))"
@@ -1270,10 +1278,10 @@ steer() {  # <repo>
   exec {lk}>"$t/.land.lock"
   flock -n "$lk" || { echo "waiting for the landing lock (a landing is in progress)..."; flock "$lk"; }
 }
-# land-commit's gate runs apart from the script: in a session of its own, so that all of it can be
-# stopped; without the landing lock, so that a gate which hangs or leaves a process behind can't
-# block later landings; and as a job the script waits for, because bash acts on a signal at once
-# while it waits for a job, but only after a foreground command has ended.
+# land-commit's gate and doctor's page check run apart from the script: in a session of their own, so
+# that all of it can be stopped; without the landing lock, so that a gate which hangs or leaves a
+# process behind can't block later landings; and as a job the script waits for, because bash acts on
+# a signal at once while it waits for a job, but only after a foreground command has ended.
 gate_apart() {  # <command...>
   local rc=0
   setsid "$@" {lk}>&- &
@@ -1282,17 +1290,19 @@ gate_apart() {  # <command...>
   GATE_PID=""
   return "$rc"
 }
-# However land-commit ends (also on INT, TERM and HUP), a gate still running is stopped first
-# (TERM, then KILL after 10 s) and then the temporary checkout goes away.
+end_apart() {  # stop what gate_apart still runs, if anything: TERM, then KILL after 10 s
+  local sig i
+  [[ -n $GATE_PID ]] || return 0
+  for sig in TERM KILL; do
+    kill -s "$sig" -- "-$GATE_PID" 2>/dev/null || break  # nothing is left of it
+    for ((i = 0; i < 100; i++)); do kill -0 -- "-$GATE_PID" 2>/dev/null || break 2; sleep 0.1; done
+  done
+}
+# However land-commit ends (also on INT, TERM and HUP), a gate still running is stopped first and
+# then the temporary checkout goes away.
 drop_land_checkout() {
   trap '' INT TERM HUP  # a second signal must not cut this short
-  local sig i
-  if [[ -n $GATE_PID ]]; then
-    for sig in TERM KILL; do
-      kill -s "$sig" -- "-$GATE_PID" 2>/dev/null || break  # nothing is left of it
-      for ((i = 0; i < 100; i++)); do kill -0 -- "-$GATE_PID" 2>/dev/null || break 2; sleep 0.1; done
-    done
-  fi
+  end_apart
   cd "$REPO" || return 0
   git worktree remove --force "$LAND_WT" 2>/dev/null || true
   rm -rf "$LAND_WT"; git worktree prune || true
@@ -1315,14 +1325,17 @@ lanes_of_team() {  # the lanes the roster names, each once, in the roster's orde
 # architect carries this text and it is told nothing else, so each point is one that doctor --handoff
 # holds its work to, in the words team-backlog.py reads a backlog by.
 architect_goal() {  # <brief file> <out file> <cycle to write>
-  local k="$3" i workers=0 items=items lanes area limit check=""
+  local k="$3" i workers=0 items=items lanes area limit check="" n=7
   lanes="$(lanes_of_team)"
   for i in "${KINDS[@]}"; do [[ $i == builder || $i == reviewer ]] && workers=$((workers + 1)); done
   (( workers > 1 )) || { workers=1; items=item; }
   limit="$((10#${GATE_TIMEOUT:-0}))"; (( limit > 0 )) || limit=15
   if [[ -n $lanes ]]; then area="The area of an item is one of the team's lanes: $lanes. Agents take items in their own lanes first."
   else area="The area of an item is a name you choose, one per module (letters, digits, - or _): every agent"$'\n'"   of this team takes any area."; fi
-  [[ -z ${RVAL[handoff-check]:-} ]] || check=$'\n'"7. \`${RVAL[handoff-check]}\` exits 0 in that fresh checkout, within the same time. Never edit that command or its file."
+  if [[ -n $RENDER ]]; then
+    check+=$'\n'"$n. The page check, \`$RENDER\`, runs in that fresh checkout after the gate, with as much time"$'\n'"   again, and exits 0: it draws the project's pages and prints what is wrong with them."; n=$((n + 1))
+  fi
+  [[ -z ${RVAL[handoff-check]:-} ]] || check+=$'\n'"$n. \`${RVAL[handoff-check]}\` exits 0 in that fresh checkout, within the same time. Never edit that command or its file."
   { printf '%s\n' "$(<"$1")"; cat <<EOF
 
 # What follows you
@@ -1369,7 +1382,7 @@ EOF
 # What the architect is sent back with when doctor --handoff fails its work. Its first goal file
 # stays the contract: main has moved since, so that text is not written again.
 repair_goal() {  # <attempt> <of> <doctor output>
-  local st f; st="$TEAM_HOME/$(basename "$REPO")"
+  local st f kept; st="$TEAM_HOME/$(basename "$REPO")"
   cat <<EOF
 # Goal: finish the architect's work so that the handoff checks pass
 
@@ -1389,10 +1402,11 @@ commit with explicit paths, push if there is a remote, and stop.
 $(grep -E '^(FAIL|warn|      )' <<<"$3" | head -n 60)
 \`\`\`
 EOF
-  # More of what the gate and the project's check printed than their FAIL lines carry, for the one that failed.
-  for f in gate "handoff check"; do
-    if grep -q "^FAIL *$f:" <<<"$3" && [[ -s $st/handoff-${f##* }.log ]]; then
-      printf "\n## The last lines of the %s\n\n\`\`\`text\n%s\n\`\`\`\n" "$f" "$(tail -n 60 "$st/handoff-${f##* }.log")"
+  # More of what the gate and the two checks printed than their FAIL lines carry, for each that failed.
+  for f in gate "page check" "handoff check"; do
+    kept="$st/handoff-${f##* }.log"; [[ $f != "page check" ]] || kept="$st/handoff-render.log"
+    if grep -q "^FAIL *$f:" <<<"$3" && [[ -s $kept ]]; then
+      printf "\n## The last lines of the %s\n\n\`\`\`text\n%s\n\`\`\`\n" "$f" "$(tail -n 60 "$kept")"
     fi
   done
 }
@@ -1413,6 +1427,106 @@ DOCTOR_FAILS=0
 doc() {  # <ok|warn|FAIL> <text>
   printf '%-4s  %s\n' "$1" "$2"
   [[ $1 != FAIL ]] || DOCTOR_FAILS=$((DOCTOR_FAILS + 1))
+}
+# The paths of a roster line, each as git takes it at a landing: FAIL for one it refuses, warn for
+# one that names no file on main. Status 1 if it printed a line. (git diff and not git ls-tree, which
+# reads no patterns; from the empty tree, so that every file on main is a change.)
+doctor_paths() {  # <check> <setting> <what a path that git refuses does>
+  local entry paths i none why rc said=0
+  none="$(git hash-object -t tree /dev/null)"; read -ra paths <<<"${RVAL[$2]:-}"
+  for i in "${!paths[@]}"; do
+    entry="${paths[i]}"; rc=0
+    if [[ $entry == \#* ]]; then
+      doc warn "$1: '${paths[*]:i}' on the roster's @$2 line is read as paths: a # starts no comment there; take it out"
+      return 1
+    elif [[ $entry == /* ]]; then
+      # git takes the full path of a file in the checkout it runs in, but the agents have checkouts of their own.
+      rc=128; why="it starts at the root of this machine"
+    else
+      why="$(git diff --quiet "$none" main -- "$entry" 2>&1)" || rc=$?
+      [[ -z $why ]] || why="$(push_error <<<"$why")"
+    fi
+    if (( rc > 1 )); then
+      doc FAIL "$1: git does not take '$entry' on the roster's @$2 line ($why), so $3; write each path from the top of the repository, like docs/design/"
+      said=1
+    elif (( rc == 0 )); then
+      doc warn "$1: '$entry' on the roster's @$2 line matches no file on main; correct it, unless its files are still to come (a first approved picture)"
+      said=1
+    fi
+  done
+  return "$said"
+}
+# The roster's @render command as far as it can be told without running it, and its @render-paths.
+doctor_render() {
+  local command="${RVAL[render]}" rest sets="" word why="" with="" out rc=0
+  local set='^[A-Za-z_][A-Za-z0-9_]*=([^[:space:]"'\'']|"[^"]*"|'\''[^'\'']*'\'')*[[:space:]]+'
+  # What stands before the command is its environment (AUTO_TEAM_CHROME=/opt/chromium python3 ...).
+  rest="$command"; while [[ $rest =~ $set ]]; do sets+="${BASH_REMATCH[0]}"; rest="${rest:${#BASH_REMATCH[0]}}"; done
+  read -r word _ <<<"$rest"
+  if [[ ! $word =~ ^[A-Za-z0-9_@%+.,:/-]+$ ]]; then
+    :  # quotes, a variable, a group: what the shell makes of it shows only when it runs (--gate)
+  elif [[ $word == */* && $word != /* ]]; then
+    case "$(git ls-tree main -- "${word#./}" 2>/dev/null)" in
+      100755\ *|120000\ *) ;;
+      100644\ *) why="$word is on main but may not be run; name what runs it first (bash $word), or make it executable (git update-index --chmod=+x $word) and commit that" ;;
+      *) why="main has no file $word; commit it there, or correct the line" ;;
+    esac
+  elif ! type -P "$word" >/dev/null && [[ ! $(type -t "$word") =~ ^(builtin|keyword)$ ]]; then
+    if [[ $word == /* ]]; then why="there is no program $word"; else why="there is no program $word on PATH"; fi
+    why+="; install it, or correct the line"
+  fi
+  if [[ -n $why ]]; then
+    why="the roster's @render command '$command' cannot start: $why"
+  elif [[ $command == *team-render.py* ]]; then
+    out="$(bash -c "$sets"'python3 -B "$0" browser' "$HERE/team-render.py" 2>&1)" || rc=$?
+    # It ends its browser when it is interrupted, and then exits by itself, which bash takes for no interruption.
+    (( rc <= 128 )) || exit "$rc"
+    if (( rc == 0 )); then
+      with=", and draws with $out"
+      [[ -z ${AUTO_TEAM_CHROME:-} || $sets == *AUTO_TEAM_CHROME=* ]] \
+        || with+=" (your shell's AUTO_TEAM_CHROME names it; the agents get it only if the @render line begins with AUTO_TEAM_CHROME=$AUTO_TEAM_CHROME)"
+    else
+      why="'$command' has no browser to draw with: ${out#team-render: }"
+    fi
+  fi
+  [[ -z $why ]] || doc FAIL "render: $why"
+  if doctor_paths render render-paths "the page check runs at every landing, whatever it changes" && [[ -z $why ]]; then
+    doc ok "render: '$command' runs at every landing${RVAL[render-paths]:+ that changes ${RVAL[render-paths]}}$with"
+  fi
+}
+doctor_protect() {  # the roster's @protect paths
+  local paths n
+  doctor_paths protect protect "no T submit, no T reviewed and no landing of the team goes through" || return 0
+  read -ra paths <<<"${RVAL[protect]}"
+  n="$(git diff --name-only --no-renames "$(git hash-object -t tree /dev/null)" main -- "${paths[@]}" | wc -l)"
+  doc ok "protect: only you change ${RVAL[protect]} ($n file$( (( n == 1 )) || echo s) on main)"
+}
+# Run the roster's page check on main, in the worktree where the gate has just run, as a landing does
+# but for the landing: nothing is blamed or landed, and its pictures go with <temporary directory>.
+# A run that works ends the record of one that could not (render-failed), if it was the command the
+# team's landings run; one that could not run leaves the record as the landing made it.
+doctor_page_check() {  # <worktree> <temporary directory> <the gate failed: 0 | 1> <how it ran, for the FAIL lines> <file to keep its output in, or ""> [<runner...>]
+  local log="$2/log" rc=0 record live what kept="" cleared=""
+  record="$(team_dir)/render-failed"; live="$TEAM_HOME/$(basename "$repo")/roster"
+  RENDER="${RVAL[render]}"; GATE_TIMEOUT="$limit"; RENDER_DIR="$2"
+  what="${RVAL[render-paths]:+ that changes ${RVAL[render-paths]}}"
+  : >"$log"
+  cd "$1" || return 0
+  leaving_nothing render_check "$log" main gate_apart "${@:6}" || rc=$?
+  cd "$repo" || return 0
+  if [[ -n $5 ]]; then cp "$log" "$5"; kept=" All it printed is in $5."; fi
+  if (( rc < 2 )) && [[ -e $record ]] && [[ ! -f $live || $(roster_value "$live" render) == "$RENDER" ]]; then
+    rm -f "$record"; cleared="; status no longer shows that it could not run"
+  fi
+  if (( rc == 0 )); then doc ok "page check: '$RENDER' finds nothing on main$cleared"; return 0; fi
+  (( ! $3 )) || kept=" The gate failed before it: if the check uses what the gate builds, look there first.$kept"
+  [[ ! -s $log ]] || kept+=" Its last lines:"
+  if (( rc == 1 )); then
+    doc FAIL "page check: '$RENDER' found problems on main$4$cleared; fix main first, because every landing$what is refused while they are there.$kept"
+  else
+    doc FAIL "page check: '$RENDER' could not run on main$4: $RENDER_WHY; until it runs, no landing$what goes through.$kept"
+  fi
+  tail -5 "$log" | sed 's/^/      /'
 }
 # Status 1 if a check is FAIL. The body is a subshell: it changes directory and loads a roster that
 # need not be the recorded team's.
@@ -1523,6 +1637,8 @@ doctor_checks() (  # <repo> <roster file or ""> <none | gate | handoff: also run
       if type -P "$tool" >/dev/null; then doc ok "tools: $tool is on PATH"
       else doc FAIL "tools: '$tool' (@needs in the roster) is not on PATH; install it before the start, or every agent that misses it installs its own"; fi
     done
+    [[ -z ${RVAL[render]:-} ]] || doctor_render
+    [[ -z ${RVAL[protect]:-} ]] || doctor_protect
   fi
 
   if [[ $mode != none ]]; then
@@ -1531,15 +1647,16 @@ doctor_checks() (  # <repo> <roster file or ""> <none | gate | handoff: also run
     # A handoff starts a team nobody watches, so its commands get the PATH the agents' units run
     # with, whoever runs doctor: a gate that passes only from a login shell fails for the team.
     # All they print is kept, for whoever has to fix what they fail.
-    run=(bash -c); with=""; kept=""
+    as=(); with=""; kept=""
     if [[ $mode == handoff ]]; then
-      run=(env "PATH=${AGENT_PATH//%h/$HOME}" bash -c); with=" with the agents' PATH (${AGENT_PATH//%h/$HOME})"
-      mkdir -p "$st"; rm -f "$st/handoff-gate.log" "$st/handoff-check.log"
+      as=(env "PATH=${AGENT_PATH//%h/$HOME}"); with=" with the agents' PATH (${AGENT_PATH//%h/$HOME})"
+      mkdir -p "$st"; rm -f "$st"/handoff-{gate,render,check}.log
       kept=" All it printed is in $st/handoff-gate.log."
     fi
+    run=("${as[@]}" bash -c); gate_failed=0
     # A worktree of its own: the main checkout may be mid-edit, and the gate must see what main has.
-    wt="$(mktemp -d)"
-    trap 'git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"' EXIT
+    wt="$(mktemp -d)"; tmp=""; GATE_PID=""
+    trap 'trap "" INT TERM HUP; end_apart; cd "$repo"; git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt" ${tmp:+"$tmp"}' EXIT
     if ! out="$(git worktree add -q --detach "$wt" main 2>&1)"; then
       doc FAIL "gate: could not check out main in a temporary worktree: $(tail -1 <<<"$out")"
     else
@@ -1547,12 +1664,20 @@ doctor_checks() (  # <repo> <roster file or ""> <none | gate | handoff: also run
       if out="$(cd "$wt" && timeout --kill-after=30 "${limit}m" nice -n 10 "${run[@]}" "$gate" 2>&1)"; then
         doc ok "gate: '$gate' passes on main"
       else
-        rc=$?; why="failed"
+        rc=$?; why="failed"; gate_failed=1
         if (( rc == 124 || rc == 137 )); then why="ran longer than $limit minutes"; fi
         doc FAIL "gate: '$gate' $why on main$with; fix main first, because every landing runs this gate.$kept Its last lines:"
         tail -5 <<<"$out" | sed 's/^/      /'
       fi
       [[ $mode != handoff ]] || printf '%s\n' "$out" >"$st/handoff-gate.log"
+      if [[ -n ${RVAL[render]:-} ]]; then
+        # Interrupted, it is stopped at once and leaves nothing: these end the subshell, and that runs the trap above.
+        trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+        tmp="$(mktemp -d)"; exec {lk}</dev/null  # no landing lock is held here for gate_apart to close
+        page_log=""; [[ $mode != handoff ]] || page_log="$st/handoff-render.log"
+        doctor_page_check "$wt" "$tmp" "$gate_failed" "$with" "$page_log" "${as[@]}"
+        trap - INT TERM HUP
+      fi
       # The project's own check, where the gate ran. Its file is the operator's: a check changed
       # by the one whose work it checks proves nothing.
       if [[ $mode == handoff && -n ${RVAL[handoff-check]:-} ]]; then
@@ -1987,8 +2112,11 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       # Archive the old cycle's coordination state and put every checkout back on main.
       t="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team"
       a="$t/archive/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$a" "$t/claims" "$t/ready"
-      mv "$t/claims" "$t/ready" "$t/reviewing" "$t/rejects" "$a"/ 2>/dev/null || true
+      mv "$t/claims" "$t/ready" "$t/reviewing" "$t/rejects" "$t/shots" "$a"/ 2>/dev/null || true
       mv "$t"/inbox-*.md "$a"/ 2>/dev/null || true
+      # The page check's pictures are large: only the three newest archives keep theirs.
+      archives=("$t"/archive/*/)
+      for ((i = 0; i < ${#archives[@]} - 3; i++)); do rm -rf "${archives[i]}shots"; done
       mkdir -p "$t/claims" "$t/ready"
       if [[ -z $(git -C "$REPO" status --porcelain --untracked-files=no) ]]; then
         git -C "$REPO" switch -q main 2>>"$log" || true

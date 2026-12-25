@@ -1,8 +1,11 @@
 """auto-team.sh doctor: what is checked before a team starts, that `start` runs the same checks,
 and that a push the remote rejects shows up in the team's status."""
+import fcntl
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -457,6 +460,254 @@ class Handoff(Case):
             rc, out = self.doctor(e, "--handoff")
             self.has(out, "ok", "cycle: ")
             self.assertEqual(rc, 0, out)
+
+
+class PageCheck(Case):
+    """What doctor says about the roster's @render, @render-paths and @protect lines, and --gate and --handoff running the command."""
+    # Its browser: it answers the one question `team-render.py browser` asks, what it calls itself, and stays until it is ended.
+    BROWSER = r"""IFS= read -r -d '' asked <&3
+[[ $asked =~ \"id\":\ *([0-9]+) ]] && printf '{"id":%s,"result":{"product":"FakeChrome/1.2.3"}}\0' "${BASH_REMATCH[1]}" >&4
+read -r -d '' asked <&3"""
+    # The command. It says where it ran and what it was given, uses what the gate built, and then does what files in $HOME say.
+    CHECK = """echo "$PWD $AUTO_TEAM_SHOTS" >>"$HOME/check-ran"
+echo picture >"$AUTO_TEAM_SHOTS/page.png"
+cat built.txt
+echo drawn >>built.txt; echo drawn >>check.sh; echo drawn >drawn.txt
+git add drawn.txt; git commit -qm "the check's own commit"
+[[ ! -e $HOME/check-says ]] || cat "$HOME/check-says"
+[[ ! -e $HOME/check-waits ]] || { echo $$ >"$HOME/check-pid"; exec sleep 300; }
+exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
+"""
+    GATED = ROSTER.replace("@fast-gate true", '@fast-gate pwd >"$HOME/gate-ran"; echo built >built.txt')
+    RENDER = GATED + "@render bash check.sh --all\n@render-paths site/\n"
+    FINDING = 'app /bad.html 390 light: squeezed text: 4 words on 4 lines in a column 9 px wide: main > p "Four words drawn here"'
+
+    def said(self, out, check):
+        """The lines about one check, as (severity, text)."""
+        return [(l.split()[0], l.split(": ", 1)[1]) for l in out.splitlines() if l[6:].startswith(check + ": ")]
+
+    def set(self, e, name, text):
+        with open(os.path.join(e.home, name), "w") as f:
+            f.write(text)
+
+    def repo(self, e, **files):
+        """A repository with a page and the command on main; the runs' temporary files go where the test can see them."""
+        e.git_repo(ITEMS)
+        for path, text in {"site/index.html": "x\n", "check.sh": self.CHECK, **files}.items():
+            self.put(e, path, text)
+        e.env["TMPDIR"] = os.path.join(e.tmp, "tmp")
+        os.mkdir(e.env["TMPDIR"])
+
+    def nothing_left(self, e):
+        """No worktree, no temporary file, no pictures and no record of a doctor's run."""
+        self.assertEqual(len(e.sh("git", "worktree", "list").stdout.splitlines()), 1)
+        self.assertEqual(os.listdir(e.env["TMPDIR"]), [])
+        there = os.path.join(e.repo, ".git/auto-team")
+        self.assertEqual(sorted(set(os.listdir(there) if os.path.isdir(there) else []) - {"slots", ".land.lock"}), [])
+
+    def test_a_roster_without_the_lines_is_told_nothing_of_them(self):
+        with self.env() as e:
+            self.repo(e)
+            for flag in ((), ("--gate",), ("--handoff",)):
+                _, out = self.doctor(e, *flag)
+                self.hasnt(out, "(render|protect|page check):")
+            self.assertFalse(os.path.exists(e.repo + "/.git/auto-team"))
+
+    def test_the_command_must_be_there_to_run(self):
+        with self.env() as e:
+            self.repo(e, **{"tools/plain.sh": "true\n", "tools/run.sh": "true\n"})
+            os.chmod(e.repo + "/tools/run.sh", 0o755)
+            e.sh("git", "commit", "-qam", "one can be run")
+            e.sh("git", "branch", "-f", "main", "HEAD")
+            os.makedirs(e.repo + "/new")
+            shutil.copy(e.repo + "/tools/run.sh", e.repo + "/new/run.sh")  # in the checkout, not on main
+            for command, wrong in (
+                    ("no-such-checker --all", "there is no program no-such-checker on PATH"),
+                    ("/no/such/checker", "there is no program /no/such/checker"),
+                    ("new/run.sh", "main has no file new/run.sh"),
+                    ("tools", "there is no program tools on PATH"),
+                    ("tools/plain.sh", "tools/plain.sh is on main but may not be run"),
+                    ("A=1 B='x y' no-such-checker", "there is no program no-such-checker on PATH"),
+                    ("tools/run.sh --all", None), ("./tools/run.sh", None), ("bash no-such-file.sh", None), (shutil.which("env") + " true", None),
+                    ("cd site && bash ../check.sh", None), ("A=1 B='x y' python3 -c 1", None),
+                    ('"$HOME/check" --all', None)):  # only running it can tell
+                with self.subTest(command):
+                    rc, out = self.doctor(e, roster=ROSTER + f"@render {command}\n")
+                    (severity, text), = self.said(out, "render")
+                    self.assertEqual((severity, rc), ("FAIL", 1) if wrong else ("ok", 0), out)
+                    self.assertIn(command, text)
+                    self.assertIn(wrong or "at every landing", text)
+
+    def test_the_browser_must_start(self):
+        with self.env() as e:
+            self.repo(e)
+            self.fake(e, "browser", self.BROWSER)
+            command = "python3 /opt/auto-omp/team-render.py check --site site"
+            rc, out = self.doctor(e, roster=ROSTER + f"@render {command}\n@render-paths site/\n", AUTO_TEAM_CHROME=e.bin + "/browser")
+            (severity, text), = self.said(out, "render")
+            self.assertEqual((severity, rc), ("ok", 0), out)
+            for words in (f"'{command}' runs at every landing that changes site/", e.bin + "/browser FakeChrome/1.2.3", "only if the @render line begins with AUTO_TEAM_CHROME="):
+                self.assertIn(words, text)
+            # The command's own setting counts, as it does at a landing.
+            named = f"@render AUTO_TEAM_CHROME={e.bin}/browser {command}\n"
+            (severity, text), = self.said(self.doctor(e, roster=ROSTER + named, AUTO_TEAM_CHROME="/nonexistent")[1], "render")
+            self.assertEqual(severity, "ok", text)
+            self.assertNotIn("begins with", text)
+            rc, out = self.doctor(e, roster=ROSTER + f"@render {command}\n", AUTO_TEAM_CHROME="/nonexistent")
+            (severity, text), = self.said(out, "render")
+            self.assertEqual((severity, rc), ("FAIL", 1), out)
+            for words in ("the browser /nonexistent is not there", "npx playwright install chromium", "AUTO_TEAM_CHROME=<path"):
+                self.assertIn(words, text)
+            self.assertEqual(os.listdir(e.env["TMPDIR"]), [])
+            # No browser is asked for by a command of the project's own.
+            (severity, _), = self.said(self.doctor(e, roster=self.RENDER, AUTO_TEAM_CHROME="/nonexistent")[1], "render")
+            self.assertEqual(severity, "ok")
+
+    def test_paths_that_name_nothing_warn_and_those_git_refuses_fail(self):
+        with self.env() as e:
+            self.repo(e, **{"docs/approved/a.png": "a\n", "docs/approved/b.png": "b\n", "docs/my dir/c.png": "c\n", "ops/x.sh": "x\n"})
+            for setting, check in (("protect", "protect"), ("render-paths", "render")):
+                for paths, bad in (
+                        ("docs/approved/ ops/", []), ("docs/*.png ops/x.sh", []), ("docs/my?dir/*", []), (":(glob)docs/**/*.png", []),
+                        ("docs/desing/ ops/ docs/top.png", [("warn", "docs/desing/"), ("warn", "docs/top.png")]),
+                        ("docs/my dir/", [("warn", "docs/my"), ("warn", "dir/")]),
+                        ("ops/ # the scripts", [("warn", "# the scripts")]),
+                        ("ops/ /docs/approved/", [("FAIL", "/docs/approved/")]),
+                        (e.repo + "/ops/", [("FAIL", e.repo + "/ops/")]),  # git takes it here, and in no other checkout
+                        ("../ops ops/", [("FAIL", "../ops")]), (":(nonsense)ops/", [("FAIL", ":(nonsense)ops/")])):
+                    with self.subTest(setting=setting, paths=paths):
+                        rc, out = self.doctor(e, roster=ROSTER + ("@render bash check.sh\n" if check == "render" else "") + f"@{setting} {paths}\n")
+                        said = self.said(out, check)
+                        self.assertEqual([s for s, _ in said], [s for s, _ in bad] or ["ok"], out)
+                        for (_, text), (_, path) in zip(said, bad):
+                            self.assertIn(f"'{path}'", text)
+                            self.assertIn("@" + setting, text)
+                        self.assertEqual(rc, int(("FAIL" in dict(bad))), out)
+            # Several lines add up, and the line says how much they cover.
+            _, out = self.doctor(e, roster=ROSTER + "@protect docs/approved/\n@protect ops/\n")
+            self.assertIn("3 files", self.said(out, "protect")[0][1])
+            # start does not start a team that could land nothing.
+            r = e.team("start", e.repo, "Build it", "@" + e.write("roster", ROSTER + "@protect /ops/\n"), check=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertRegex(r.stderr, r"(?m)^FAIL +protect: .*'/ops/'.*T submit")
+
+    def test_gate_runs_the_command_after_the_gate_where_it_ran(self):
+        with self.env() as e:
+            self.repo(e)
+            self.assertEqual(self.said(self.doctor(e, roster=self.RENDER)[1], "page check"), [])  # only with --gate
+            before = e.sh("git", "rev-parse", "main").stdout
+            os.makedirs(e.repo + "/.git/auto-team")
+            with open(e.repo + "/.git/auto-team/.land.lock", "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)  # a landing is in progress: doctor does not wait for it
+                rc, out = self.doctor(e, "--gate", roster=self.RENDER)
+            self.assertEqual(self.said(out, "page check"), [("ok", "'bash check.sh --all' finds nothing on main")], out)
+            self.assertEqual(rc, 0, out)
+            self.assertLess(out.index("  gate: "), out.index("  page check: "))
+            (where, shots), = [l.split() for l in e.read(e.home, "check-ran").splitlines()]
+            self.assertEqual(where, e.read(e.home, "gate-ran").strip())
+            self.assertFalse(shots.startswith(e.repo), shots)
+            self.assertEqual(e.sh("git", "rev-parse", "main").stdout, before)
+            self.nothing_left(e)
+
+    def test_gate_reports_findings_and_what_could_not_run(self):
+        with self.env() as e:
+            self.repo(e)
+            self.set(e, "check-says", "".join(f"line {i}\n" for i in range(1, 5)) + self.FINDING + "\n")
+            self.set(e, "check-exit", "1\n")
+            rc, out = self.doctor(e, "--gate", roster=self.RENDER)
+            (severity, text), = self.said(out, "page check")
+            self.assertEqual((severity, rc), ("FAIL", 1), out)
+            self.assertRegex(text, r"^'bash check\.sh --all' found problems on main; .*site/.* Its last lines:$")
+            self.assertTrue(out.endswith("".join(f"      {l}\n" for l in ("line 1", "line 2", "line 3", "line 4", self.FINDING))), out)
+            self.nothing_left(e)
+            self.set(e, "check-exit", "2\n")
+            self.set(e, "check-says", "no browser here: install one\n")
+            rc, out = self.doctor(e, "--gate", roster=self.RENDER)
+            (severity, text), = self.said(out, "page check")
+            self.assertEqual((severity, rc), ("FAIL", 1), out)
+            self.assertRegex(text, r"^'bash check\.sh --all' could not run on main: no browser here: install one \(status 2\); .*site/")
+            self.nothing_left(e)
+            # The limit is the gate's, 15 minutes where the roster sets none; here they are seconds.
+            self.fake(e, "timeout", f'echo "$*" >>"$HOME/limits"\na=(); for x; do [[ $x =~ ^[0-9]+m$ ]] && x=1s; a+=("$x"); done\nexec {shutil.which("timeout")} "${{a[@]}}"')
+            self.set(e, "check-waits", "")
+            self.has(self.doctor(e, "--gate", roster=self.RENDER)[1], "FAIL", "page check: 'bash check.sh --all' could not run on main: it ran longer than 15 minutes; ")
+            self.has(self.doctor(e, "--gate", roster=self.RENDER + "@gate-timeout 7\n")[1], "FAIL", "page check: .* could not run on main: it ran longer than 7 minutes; ")
+            self.nothing_left(e)
+            # What the gate did not build cannot be checked: the line says which to look at first.
+            rc, out = self.doctor(e, "--gate", roster=self.RENDER.replace("echo built >built.txt", "false"))
+            self.assertIn("The gate failed before it", self.said(out, "page check")[0][1])
+
+    def test_a_run_that_works_ends_the_record_of_one_that_could_not(self):
+        with self.env() as e:
+            self.repo(e)
+            record, home = e.repo + "/.git/auto-team/render-failed", e.home + "/.omp/auto-team/app"
+            text = "1000\nbash old.sh\nno browser was found (status 2)\nc1-001\n"
+            os.makedirs(os.path.dirname(record))
+            os.makedirs(home)
+
+            def run(status, live=self.RENDER):
+                """doctor --gate with a command that ends so, for a team whose recorded roster is <live>: (the record then, the line)."""
+                for path, what in ((record, text), (home + "/roster", live), (e.home + "/check-exit", f"{status}\n")):
+                    with open(path, "w") as f:
+                        f.write(what)
+                (_, line), = self.said(self.doctor(e, "--gate", roster=self.RENDER)[1], "page check")
+                return e.read(record), line
+            after, line = run(0)
+            self.assertEqual(after, "")
+            self.assertIn("status no longer shows that it could not run", line)
+            self.assertEqual(run(1)[0], "")  # it ran, and found something: that is no longer "could not run"
+            self.assertEqual(run(2)[0], text)  # as the landing left it: when it began, and for what
+            # A roster that is only being tried out says nothing about the command the landings run.
+            self.assertEqual(run(0, ROSTER + "@render bash other.sh\n")[0], text)
+
+    def test_an_interrupted_run_leaves_nothing(self):
+        with self.env() as e:
+            self.repo(e)
+            self.set(e, "check-waits", "")
+            self.fake(e, "browser", 'echo $$ >"$HOME/check-pid"; exec sleep 300')  # one that starts and never answers
+            pid, gate = e.home + "/check-pid", e.home + "/gate-ran"
+            browser = self.GATED + "@render python3 team-render.py check --site site\n"
+            for sig, roster in ((signal.SIGINT, self.RENDER), (signal.SIGTERM, self.RENDER), (signal.SIGHUP, self.RENDER), (signal.SIGINT, browser), (signal.SIGTERM, browser)):
+                with self.subTest(sig=sig, roster=roster):
+                    p = subprocess.Popen([e.scripts + "/auto-team.sh", "doctor", e.repo, "@" + e.write("roster", roster), "--gate"], cwd=e.repo, start_new_session=True,
+                                         env={**e.env, "AUTO_TEAM_CHROME": e.bin + "/browser"}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    e.until(lambda: e.read(pid).strip(), 60, "the page check, or its browser, to run")
+                    check = e.read(pid).strip()
+                    os.killpg(p.pid, sig)  # what Ctrl-c and a closed terminal do; the check is in a session of its own
+                    self.assertNotEqual(p.wait(30), 0)
+                    e.until(lambda: not os.path.exists(f"/proc/{check}"), 15, "the page check to be stopped")
+                    e.until(lambda: not os.listdir(e.env["TMPDIR"]), 15, "the temporary files to go")
+                    self.nothing_left(e)
+                    self.assertEqual(os.path.exists(gate), roster == self.RENDER)  # nothing is run after an interruption
+                    os.remove(pid)
+                    if roster == self.RENDER:
+                        os.remove(gate)
+
+    def test_handoff_runs_it_as_the_team_would(self):
+        with self.env() as e:
+            self.repo(e, **{"docs/goals/cycle-1/GOAL.md": "The goal.\n"})
+            e.sh("git", "switch", "-q", "main")
+            roster = self.RENDER + "@handoff-check test ! -e drawn.txt && git diff --quiet\n"  # what the page check left is not there
+            log = ".omp/auto-team/app/handoff-render.log"
+            rc, out = self.doctor(e, "--handoff", roster=roster)
+            self.assertEqual(self.said(out, "page check"), [("ok", "'bash check.sh --all' finds nothing on main")], out)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual([l[6:].split(":")[0] for l in out.splitlines()][-3:], ["gate", "page check", "handoff check"])
+            self.assertEqual(e.read(e.home, log), "built\n")
+            self.nothing_left(e)
+            # With the PATH the agents get, and all it printed kept.
+            self.fake(e, "only-in-my-shell", "exit 0")
+            mine = self.RENDER.replace("@render bash check.sh --all", "@render seq 1 9; only-in-my-shell")
+            self.assertEqual(self.said(self.doctor(e, "--gate", roster=mine)[1], "page check")[0][0], "ok")
+            rc, out = self.doctor(e, "--handoff", roster=mine)
+            (severity, text), = self.said(out, "page check")
+            self.assertEqual((severity, rc), ("FAIL", 1), out)
+            self.assertRegex(text, r"could not run on main with the agents' PATH \(.*only-in-my-shell.*\(status 127\); ")
+            self.assertIn(e.home + "/" + log, text)
+            kept = e.read(e.home, log)
+            self.assertTrue(kept.startswith("1\n2\n3\n"), kept)
+            self.assertIn("only-in-my-shell", kept)
+            self.nothing_left(e)
 
 
 class Start(Case):
