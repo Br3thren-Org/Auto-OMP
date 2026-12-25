@@ -277,6 +277,64 @@ class Team(unittest.TestCase):
                 e.sh(T, "reject", "c1-001", why, cwd=e.repo)
                 self.assertRegex(e.team("route", e.repo).stdout, rf"coder1 .* {model} ")
 
+    def queued(self, e):
+        """Two items of coder1's in the review queue. Returns T and the gatekeeper's worktree."""
+        self.start(e, ROSTER)
+        T = e.scripts + "/auto-team.sh"
+        for i in ("c1-001", "c1-002"):
+            e.sh(T, "claim", i, cwd=e.repo + "-coder1")
+            e.sh("bash", "-c", f"git switch -q -c team/{i} main && echo x >{i} && git add {i} && git commit -qm {i}", cwd=e.repo + "-coder1")
+            e.sh(T, "submit", i, "n", cwd=e.repo + "-coder1")
+        return T, e.repo + "-keeper"
+
+    def test_a_review_taken_by_an_earlier_session_is_carried_on(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            T, k = self.queued(e)
+            self.assertIn("reviewing c1-001 ---", e.sh(T, "review", cwd=k).stdout)
+            # The next session knows nothing of it: T mine tells, and T review hands out that one, not another.
+            self.assertRegex(e.sh(T, "mine", cwd=k).stdout, r"(?m)^c1-001 +UNFINISHED REVIEW: .*T review")
+            again = e.sh(T, "review", cwd=k).stdout
+            self.assertIn("reviewing c1-001 ---", again)
+            self.assertIn("You took this review before", again)
+            self.assertEqual(os.listdir(e.repo + "/.git/auto-team/reviewing"), ["c1-001"])
+            self.assertIn("reviewing c1-002 ---", e.sh(T, "review", cwd=e.repo + "-coder2").stdout)  # others get the next one
+            e.sh("git", "switch", "-q", "-c", "review/c1-001", "team/c1-001", cwd=k)
+            e.sh(T, "reviewed", "c1-001", "ok", cwd=k)
+            self.assertNotIn("c1-001", e.sh(T, "mine", cwd=k).stdout)
+            self.assertIn("nothing to review", e.sh(T, "review", cwd=k).stdout)
+
+    def test_several_reviews_left_behind_come_back_one_by_one(self):
+        # What an agent can hold from the time when each T review took another one.
+        with Env(FAKE_OMP_IDLE="1") as e:
+            T, k = self.queued(e)
+            for i in ("c1-001", "c1-002"):
+                os.makedirs(e.repo + f"/.git/auto-team/reviewing/{i}")
+                with open(e.repo + f"/.git/auto-team/reviewing/{i}/owner", "w") as f:
+                    f.write("keeper\n")
+            self.assertEqual(e.sh(T, "mine", cwd=k).stdout.count("UNFINISHED REVIEW"), 2)
+            self.assertIn("reviewing c1-001 ---", e.sh(T, "review", cwd=k).stdout)
+            e.sh(T, "reject", "c1-001", "it does not work", cwd=k)
+            self.assertIn("reviewing c1-002 ---", e.sh(T, "review", cwd=k).stdout)
+            self.assertIn("nothing to review", e.sh(T, "review", cwd=e.repo + "-coder2").stdout)
+
+    def test_a_session_that_is_ending_takes_no_review(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            T, k = self.queued(e)
+            def session(name, script):  # commands of one omp session of the gatekeeper's, in its tmux server
+                e.write(name + ".sh", script + "\necho finished\n")
+                e.write(name + ".py", "import subprocess\nopen('/proc/self/comm', 'w').write('omp')\n"
+                        f"subprocess.run(['bash', '{e.tmp}/{name}.sh'], stdout=open('{e.tmp}/{name}.out', 'w'), stderr=subprocess.STDOUT)\n")
+                e.tmux("auto-omp-app-keeper", "new-window", "-d", "-t", "omp-app-keeper", "-c", k, f"{sys.executable} {e.tmp}/{name}.py")
+                e.until(lambda: "finished" in e.read(e.tmp, name + ".out"), 30, "the session's commands")
+                return e.read(e.tmp, name + ".out")
+            first = session("one", f"{T} review; git switch -q -c review/c1-001 team/c1-001; {T} reviewed c1-001 ok; echo ==; {T} review")
+            before, after = first.split("==\n")
+            self.assertIn("This session ends in 20 s", before)
+            self.assertIn("This session is ending", after)
+            self.assertNotIn("c1-002", after)
+            self.assertEqual(os.listdir(e.repo + "/.git/auto-team/reviewing"), [])
+            self.assertIn("reviewing c1-002 ---", session("two", f"{T} review"))
+
     def test_hung_gate_hits_its_deadline(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.start(e, ROSTER.replace("@fast-gate true", "@fast-gate sleep 60") + "@gate-timeout 1\n@gate-retries 0\n")

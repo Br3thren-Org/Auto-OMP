@@ -769,23 +769,29 @@ accept_item() {  # <item> <verb>: drop the item's claim, queue entry and review 
   rm -rf "${t:?}/claims/$1" "${t:?}/reviewing/$1" "${t:?}/rejects/$1"; [[ -n $f ]] && rm -f "$f"
   echo "[$(date -Is)] $(me) $2 $1${coder:+ from $coder}" >>"$t/log"
 }
-# End this agent's omp session shortly; its runner (auto-omp.sh) starts a fresh session from the
-# role goal because the run's .started marker is gone.
-fresh_session() {  # [delay]
-  local top run st pid comm=""
-  top="$(git rev-parse --show-toplevel)"; run="$(run_name "$top")"
-  st="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}/$run"
-  [[ -e $st.dir ]] || { echo "(not running under auto-omp: no fresh session)"; return 1; }
-  # The session is the topmost omp process above this shell (omp's helpers are called omp too).
-  local p=$$ top_omp=""
+# The calling session's process: the topmost omp above this shell (omp's helpers are called omp too).
+session_pid() {
+  local p=$$ top=""
   while p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"; [[ -n $p && $p -gt 1 ]]; do
-    comm="$(ps -o comm= -p "$p" 2>/dev/null)"; [[ $comm == omp ]] && top_omp="$p"
+    [[ $(ps -o comm= -p "$p" 2>/dev/null) != omp ]] || top="$p"
   done
-  pid="$top_omp"
+  echo "$top"
+}
+run_state() { echo "$RUNS_DIR/$(run_name "$(git rev-parse --show-toplevel)")"; }  # the caller's run: its files' path without the ending
+# End this agent's omp session shortly; its runner (auto-omp.sh) starts a fresh session from the
+# role goal because the run's .started marker is gone. .ending names the session that is going.
+fresh_session() {  # [delay]
+  local st pid; st="$(run_state)"
+  [[ -e $st.dir ]] || { echo "(not running under auto-omp: no fresh session)"; return 1; }
+  pid="$(session_pid)"
   [[ -n $pid ]] || { echo "(no omp process above this shell: no fresh session)"; return 1; }
-  rm -f "$st.started"
+  rm -f "$st.started"; echo "$pid" >"$st.ending"
   setsid bash -c "sleep ${1:-20}; kill -TERM $pid" </dev/null >/dev/null 2>&1 &
   echo "This session ends in ${1:-20} s; a fresh one starts from your role goal (your claims, branches and inbox carry over). Start nothing new now."
+}
+session_ending() {  # whether fresh_session has already set the end of the calling session
+  local st; st="$(run_state)"
+  [[ -e $st.ending && $(<"$st.ending") == "$(session_pid)" ]]
 }
 maybe_fresh() {  # automatic fresh session after finishing an item (never for the integrator)
   whoami_team
@@ -826,6 +832,15 @@ reviewable() {  # queued items the calling agent could pre-review
     n=$((n + 1))
   done
   echo "$n"
+}
+
+unfinished_reviews() {  # <agent id>: the queued items it took with T review and hasn't handed in, oldest first
+  local t f item; t="$(team_dir)"
+  for f in "$t"/ready/*; do
+    if [[ ! -e $f ]] || grep -q '^reviewed-by:' "$f"; then continue; fi
+    item="$(sed -n 's/^item: //p' "$f")"
+    [[ $(cat "$t/reviewing/$item/owner" 2>/dev/null) != "$1" ]] || echo "$item"
+  done
 }
 
 # ---- role prompts ----
@@ -1121,7 +1136,8 @@ $(worker_rules)
 Loop:
 1. \`T inbox\`: if an item was rejected, fix it on its branch first and resubmit it; act on other messages.
    Then \`T mine\`: a claim of yours that isn't queued is unfinished work from an earlier session; switch
-   to its branch \`team/<item>\` and finish it before claiming anything new.
+   to its branch \`team/<item>\` and finish it before claiming anything new. An unfinished review it lists
+   comes first too: \`T review\` hands you that one again.
 EOF
   case "$kind" in
     builder)
@@ -2869,6 +2885,9 @@ EOF
       else st="IN PROGRESS: finish it on branch team/$item"; fi
       printf '%-12s %s\n' "$item" "$st"
     done
+    for item in $(unfinished_reviews "$who"); do
+      found=1; printf '%-12s %s\n' "$item" "UNFINISHED REVIEW: nobody else can review it while it is yours. Finish it before claiming anything new; T review shows it again"
+    done
     [[ $found == 1 ]] || echo "(no claims: T todo)"
     ;;
   fresh)
@@ -3229,20 +3248,30 @@ EOF
   review)
     t="$(team_dir)"; who="$(me)"
     [[ $who != tester ]] || die "review is for the other agents; the integrator uses next"
+    # Work taken now would lie there until the next session finds it.
+    if session_ending; then echo "This session is ending, so it gets no review: your next session takes one."; exit 0; fi
     mkdir -p "$t/reviewing"
     find "$t/reviewing" -mindepth 1 -maxdepth 1 -type d -mmin +120 -exec rm -rf {} +  # stale locks
+    # One it took before, in a session that ended, comes before any other.
+    mine="$(unfinished_reviews "$who")"; mine="${mine%%$'\n'*}"; again=""
     for f in $(find "$t/ready" -type f 2>/dev/null | sort); do
       grep -q '^reviewed-by:' "$f" && continue
       item="$(sed -n 's/^item: //p' "$f")"
-      [[ $(sed -n 's/^coder: //p' "$f") == "$who" ]] && continue
-      mkdir "$t/reviewing/$item" 2>/dev/null || continue
-      echo "$who" >"$t/reviewing/$item/owner"
-      echo "[$(date -Is)] $who reviewing $item" >>"$t/log"
+      if [[ -n $mine ]]; then
+        [[ $item == "$mine" ]] || continue
+        touch "$t/reviewing/$item"  # taken up again: the two hours start over
+        again=$'\n'"You took this review before and have not handed it in. If you already made review/$item for it, switch to that branch and go on from there."
+      else
+        [[ $(sed -n 's/^coder: //p' "$f") == "$who" ]] && continue
+        mkdir "$t/reviewing/$item" 2>/dev/null || continue
+        echo "$who" >"$t/reviewing/$item/owner"
+        echo "[$(date -Is)] $who reviewing $item" >>"$t/log"
+      fi
       cat "$f"
       branch="$(sed -n 's/^branch: //p' "$f")"
       cat <<EOF
 
---- you are reviewing $item ---
+--- you are reviewing $item ---$again
 1. Commit or stash anything in your worktree, then: git switch -c review/$item $branch && git rebase main
    (resolve any conflicts so the item still does what its note says).
 2. $SELF heavy make test must be green. Check the change against $item's acceptance criterion in the
