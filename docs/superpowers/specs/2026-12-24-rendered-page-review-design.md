@@ -1,7 +1,8 @@
 # Rendered-page check
 
-Status: second draft, for review. Nothing here is built. It replaces the first draft, which had an
-agent look at screenshots; the trial that draft required failed.
+Status: built on `feat/page-check`, and not yet used by a real team; the rollout to multi-site is
+still to come. The text describes what was built. The first draft had an agent look at screenshots;
+the trial that draft required failed.
 
 ## Problem
 
@@ -21,7 +22,7 @@ The first draft had a `visual` agent read screenshots. Its trial, run on 24 Dece
   did send the image.
 - The two local models are text-only, and there is no vision projector on the machine.
 
-So no model on dev-box can look. This draft checks the drawn page by measurement instead.
+So no model on dev-box can look. The drawn page is checked by measurement instead.
 
 A throwaway script then tried that, with Python's standard library driving Playwright's headless
 Chromium over its debugging pipe:
@@ -93,40 +94,67 @@ local port, and loads every page.
 team-render.py check --site <dir> [--site <dir> ...] [--widths 1440,390] [--schemes light,dark]
                      [--approved <dir>] [--tolerance 0.5] [--out <dir>]
 team-render.py approve --site <dir> --page /capabilities/ --approved <dir> [--widths ...] [--schemes ...]
+team-render.py approve --site <dir> [--site <dir> ...] --all --approved <dir>
+team-render.py browser
 ```
 
 - **Pages:** every `.html` file under `--site`, addressed as a browser would (`/capabilities/` for
   `capabilities/index.html`).
-- **The browser:** `AUTO_TEAM_CHROME` if set, else `chromium`, `chromium-browser`, `google-chrome`
-  or `chrome` on `PATH`, else the newest one in Playwright's cache (`~/.cache/ms-playwright`).
+- **Sites:** a site is named after its directory, or after the one above it if that is `dist`;
+  `--site <dir>=<name>` gives it another name. Two sites of one name are refused.
+- **The browser:** `AUTO_TEAM_CHROME` if set, else `chromium`, `chromium-browser`, `google-chrome`,
+  `google-chrome-stable` or `chrome` on `PATH`, else the newest one in Playwright's cache
+  (`~/.cache/ms-playwright`). `browser` starts it and prints its path and version. All it writes goes
+  into a temporary directory that is removed, and nothing of it is left running, also when the check
+  is interrupted.
 - **Each page is loaded** at each width and colour scheme, with scripts as the page has them, and
-  measured once its fonts have loaded.
+  measured once its fonts and images have loaded, also the images it puts off until they are
+  scrolled to.
+- **A page that sends the browser elsewhere** is not followed. It is measured as it stood, or not at
+  all if it left before it had loaded.
 
 The checks:
 
-1. **Wider than the window.** The document is more than 1 px wider than the window. The finding
-   names the element that reaches furthest right, unless it sits in something that scrolls.
+1. **Wider than the window.** The page can be scrolled sideways: the document is more than 1 px wider
+   than the window, and its root doesn't cut that off (`overflow-x: hidden` or `clip` on `html` or
+   `body`). The finding names the element that reaches furthest right, leaving out what is fixed to
+   the window or sits in something that scrolls or cuts it off.
 2. **Squeezed text.** An element's own text of four words or more is drawn on four lines or more
-   with 1.25 words a line or fewer. Tables are left out: a narrow cell is a choice. The finding
-   gives the words, the lines, the column's width and the first words of the text.
+   with 1.25 words a line or fewer. Lines the author broke (`<br>`, newlines that are kept) don't
+   count towards the four. Two pieces of text are on one line when they overlap by more than half
+   the height of the smaller. Text that is cut off, off the page or transparent isn't measured, and
+   tables are left out: a narrow cell is a choice. The finding gives the words, the lines, the
+   column's width and the first words of the text.
 3. **Differs from its approved picture.** Only for a page, width and scheme that has a file in
-   `--approved` (`capabilities--1440--light.png`, as `approve` names them). More than
-   `--tolerance` percent of the pixels differ, or the height differs. The finding gives the share
-   and the rectangle that holds the differences.
+   `--approved`: `<approved>/<site>/<page>--<width>--<scheme>.png`, as in
+   `recreation/capabilities--1440--light.png`. Pictures are kept per site because every site has an
+   `index`. More than `--tolerance` percent of the pixels differ, or the height or width differs, or
+   the page now leaves for another before it has loaded. The finding gives the share and the
+   rectangle that holds the differences, or the two sizes, and names the picture.
 
 Output is one line per finding, written for the agent who must fix it:
 
 ```text
-recreation /capabilities/ 1440 light: squeezed text: 13 words on 13 lines in a column 0px wide: li.net > div.net__body > p "Static and dynamic analysis of binaries, inc..."
+recreation /capabilities/ 1440 light: squeezed text: 13 words on 13 lines in a column 0 px wide: li.net > div.net__body.prose > p "Static and dynamic analysis of binaries, incl..."
 ```
 
 - Exit status 0: no finding. 1: findings. 2: it could not run (no browser, a site directory that
-  is missing or has no page, a page that did not load in 15 seconds).
+  is missing or has no page, a page that did not load in 15 seconds, approved pictures made by another
+  browser, a fault in the checker itself).
 - With `--out`, a screenshot of every page that has a finding goes there, and for a picture
   difference the approved picture beside it. These are for you; no agent is asked to read them.
 
-`approve` writes the approved pictures for one page as the browser draws it now. You run it, look
-at the result, and land it with `land-commit`.
+`approve` writes the approved pictures for one page as the browser draws it now, and the browser's
+version into `<approved>/BROWSER`. You run it, look at the result, and land it with `land-commit`.
+`--all` makes every picture there is of the sites given again, which is what a browser update needs;
+`approve` never leaves pictures of two browsers together. Nothing is written unless every picture
+asked for could be taken.
+
+A picture is of the whole page at rest: animations and transitions are taken to their end, endless
+ones are taken off, and the text cursor isn't drawn. Motion a script drives, video and animated
+images are not brought to rest, so a page with one of these should have no approved picture. Neither
+can a page that leaves before it has loaded, one drawn more than 16384 px wide, 200000 px tall or
+268435456 pixels in all, or two pages that would share a file name (`/a/` and `/a.html`).
 
 ### 2. At the landing
 
@@ -138,24 +166,31 @@ Two roster lines:
 ```
 
 - **`@render <command>`** is run by `T land` in the landing checkout, after the fast gate has
-  passed on the merged group, so it can use what the gate built. It runs under the gate's time
-  limit and in the same heavy slot. `AUTO_TEAM_SHOTS` names a directory for its pictures; the
-  example above would add `--out "$AUTO_TEAM_SHOTS"`.
+  passed on the merged group, so it can use what the gate built. It has a heavy slot and the whole
+  `@gate-timeout` of its own, so a landing can take up to twice the limit, plus 30 seconds for a
+  command that ignores being told to stop. `AUTO_TEAM_SHOTS` names a directory for its pictures; the
+  example above would add `--out "$AUTO_TEAM_SHOTS"`. What it leaves in the landing checkout is taken
+  away, except files git ignores, and `main` moves to the merge that was checked, whatever the command
+  commits.
 - **`@render-paths <pathspec>...`** limits it to groups whose merged diff against `main` touches
-  one of these paths. Without the line it runs at every landing.
+  one of these paths. Without the line it runs at every landing. Several lines add up.
 - **Exit 0:** the landing goes on.
 - **Exit 1:** treated as the gate failing. `T land` narrows the group down as it does today, lands
   what passes and names the item at fault, with the findings in the log it points to. The
   gatekeeper rejects that item with them, and the author gets lines it can act on.
-- **Any other exit, or the time limit:** the check could not run. Nothing lands from those paths,
-  no item is blamed, and the output says so and tells the gatekeeper to tell the integrator. It is
-  recorded in `<git-common-dir>/auto-team/render-failed` and shows as the team's alert, like a push
-  that is refused, until a landing runs the check again and it runs.
+- **Any other exit, or the time limit:** the check could not run. Nothing lands from those paths;
+  items in the same landing that don't touch them still land. No item is blamed, and the output says
+  so and tells the gatekeeper to tell the integrator. Only the command's own exit 1 is a finding: a
+  failure of what runs it (the slot, systemd) is "could not run" too. It is recorded in
+  `<git-common-dir>/auto-team/render-failed` and shows as the team's alert, like a push that is
+  refused, until the check runs again at a landing or in `doctor --gate`, or `@render` leaves the
+  roster.
 
 The same step runs in the two other places that move `main`:
 
 - `T land-batch`, for `[stack]` items in the integrator's live batch. A finding refuses the batch
   with the findings; the integrator rejects the item at fault as it does for a failing live gate.
+  Nothing is built just before it, so a command that needs a build has to run it.
 - `land-commit`, for your own commits, unless `--no-gate`.
 
 ### 3. What agents may not change: `@protect`
@@ -168,10 +203,18 @@ pictures, or the command that compares them.
 ```
 
 - `T submit` refuses a branch whose diff against `main` touches a protected path, and says which
-  files to take out.
-- `T land` and `T land-batch` refuse such an item too, since a reviewer can add commits.
-- `land-commit` is not bound by it. That is how you change those paths.
-- The agents' goal text gains one line naming the protected paths.
+  files to take out and how. `T reviewed` refuses a review branch that does, since a reviewer can add
+  commits.
+- `T land` checks what each item's merge changes, not its branch: git can carry an edit into a file
+  that has since moved under a protected path. Such an item is left out (`PROTECTED`, with the
+  `T reject` line to run) and the others land. `T land-batch` refuses the batch.
+- `land-commit` is not bound by it. That is how you change those paths. The architect and the
+  autopilot's planner, which commit to `main` directly, are not bound either.
+- The paths are git's pathspecs, read from the top of the repository and split at spaces. Several
+  lines add up.
+- A line git refuses stops `T submit`, `T reviewed` and every landing, since nothing then says which
+  protected files are changed.
+- The agents' goal text names the protected paths.
 
 This is useful beyond pictures. multi-site already tells agents never to edit `ops/auto-omp/`, and
 nothing enforces it.
@@ -182,46 +225,56 @@ nothing enforces it.
 - Pictures go to `<git-common-dir>/auto-team/shots/<time>-<items>/`, kept only when there was a
   finding. The failure message names the directory.
 - At the cycle handover the pilot moves them into the cycle's archive, and deletes the pictures of
-  archives more than three handovers old.
+  every archive but the three newest.
 
 ### `doctor`
 
 With `@render` in the roster:
 
-- FAIL if the command's first word is not a program on `PATH` or a file on `main`.
-- FAIL if the command names `team-render.py` and no browser is found, with the two ways to get
+- FAIL if the command's first word is not a program on `PATH` or an executable file on `main`.
+  Settings before it (`NAME=value`) are skipped, and a word with quotes or variables is left to
+  `--gate`, which runs it.
+- FAIL if the command names `team-render.py` and no browser starts, with the two ways to get
   one (`npx playwright install chromium`, or `AUTO_TEAM_CHROME`).
-- warn if a `@render-paths` or `@protect` entry matches no file on `main`.
-- With `--gate` or `--handoff`, the command is run after the gate, in the same temporary checkout.
+- With `--gate` or `--handoff`, the command is run after the gate, in the same temporary checkout,
+  with the gate's time limit again. Its pictures are not kept. It blames and lands nothing. If it
+  runs, with or without a finding, and is the command the team's roster has, it ends the
+  `render-failed` record; if it can't run, the record stays as the landing made it.
+- With `--handoff` it runs with the agents' `PATH` and its output is kept in `handoff-render.log`. The
+  architect is told of the check in its goal, and is sent back with that output when it fails.
 
-## The trial that comes first
+With `@render-paths` or `@protect` in the roster:
 
-The throwaway script is not the tool. Before the landing hook is built, `team-render.py check`
-itself must pass this, on dev-box:
+- warn if an entry matches no file on `main`: it may be a typo, or name files still to come.
+- FAIL if git refuses an entry, such as one that starts at the root of the machine.
+
+## The trial of the checker
+
+The throwaway script is not the tool. `team-render.py check` itself had to pass this on dev-box before
+the landing hook was built, and passed all four:
 
 1. The capabilities page as built from `ef9ffd4^`, at 1440 wide: exit 1, with a "squeezed text"
    finding for each of the four capability paragraphs. The script above missed the four main
    paragraphs because their boxes are 0 px wide; it found only the four "TODO(owner)" lines.
 2. The same page as built from `ef9ffd4`: exit 0.
-3. Every page of the five sites as built from `main`, at 1440, 390 and 320 wide, light and dark:
-   exit 0. A finding there is either a real fault, which I report to you, or a rule that is wrong,
-   which I fix before going on.
+3. Every page of the five sites as built from `main` (31 pages), at 1440, 390 and 320 wide, light and
+   dark: exit 0, in about 8 seconds. With all of them approved at 1440 and 390 (124 pictures), three
+   checks in a row gave exit 0, about 20 seconds each.
 4. The fixed capabilities page against an approved picture made from the reference design
    (`docs/design/reference/recreation/inner.html`): exit 0. The broken one against the same
    picture: a "differs" finding.
-
-If it does not pass, I come back with the result before building the rest.
 
 ## Changes by file
 
 | File | Change |
 |---|---|
-| `team-render.py` (new) | the checker: browser pipe, page server, the three checks, PNG reading and comparing, `check` and `approve` |
-| `auto-team.sh` | `@render`, `@render-paths`, `@protect`; the step in `land`, `land-batch` and `land-commit`; the refusals in `submit`, `land` and `land-batch`; the goal text's line; `doctor` lines; the pilot's archive step; the header comment |
+| `team-render.py` (new) | the checker: browser pipe, page server, the three checks, PNG reading and comparing, `check`, `approve` and `browser` |
+| `auto-team.sh` | `@render`, `@render-paths`, `@protect`; the step in `land`, `land-batch` and `land-commit`; the refusals in `submit`, `reviewed`, `land` and `land-batch`; the goal texts, the architect's included; `doctor` lines; the pilot's archive step; the header comment |
 | `team-state.py` | the alert when the check cannot run |
 | `README.md` | a section "Checking the drawn pages", with the checker's commands and what it cannot see |
 | `tests/test_render.py` (new) | the checker, on small HTML fixtures; skipped with a clear message where no browser is found |
 | `tests/test_render_gate.py` (new) | the landing hook and `@protect`, with a render command that is a small script |
+| `tests/test_doctor.py`, `tests/test_handoff.py` | the `doctor` lines and runs; the architect sent back by the page check |
 
 ## Errors
 
@@ -229,9 +282,10 @@ If it does not pass, I come back with the result before building the rest.
 - **A page never finishes loading:** 15 seconds, then exit 2 naming the page.
 - **The command is broken for every landing:** nothing lands from `@render-paths` and the alert
   shows. Removing `@render` from the recorded roster lets items through again.
-- **A page changes on purpose and has an approved picture:** every landing that touches it is
-  refused until you run `approve` and land the new picture. This is the cost of the third check.
-  Give a page an approved picture only if you want to sign off each change to it.
+- **A page changes on purpose and has an approved picture:** the item is refused until you approve
+  the new look. Page and picture have to land together, since either alone differs from the other: you
+  run `approve` on a branch made from the item's and land that with `land-commit`. This is the cost
+  of the third check. Give a page an approved picture only if you want to sign off each change to it.
 - **Fonts or the browser change between machines:** pixel comparison is then unreliable. The
   pictures must be made on the machine that checks them. `approve` records the browser's version
   beside the pictures, and `check` reports a different version as "could not run", not as a
@@ -259,11 +313,13 @@ If it does not pass, I come back with the result before building the rest.
 - A group outside `@render-paths` lands without the command being run.
 - A group inside them lands when the command exits 0, after the fast gate and in the same checkout.
 - Exit 1: the group is narrowed down, the clean item lands, the other is named with the findings.
-- Exit 3: nothing lands, no item is named as at fault, and `status` shows the alert.
+- Exit 3: nothing that touches the paths lands and the rest does, no item is named as at fault, and
+  `status` shows the alert.
 - `land-batch` and `land-commit` run it; `land-commit --no-gate` does not.
-- `submit` refuses a branch that touches a protected path and names the file; `land` refuses an
-  item whose review branch does; `land-commit` lands a change to one.
-- `doctor`: the FAIL and warn lines above.
+- `submit` and `reviewed` refuse a branch that touches a protected path and name the file; `land`
+  leaves out an item whose merge does; `land-commit` lands a change to one.
+- `doctor`: the FAIL and warn lines above; `--gate` with a clean run, findings, a check that could not
+  run and an interruption; the alert that a run ends (`tests/test_doctor.py` has most of these).
 - The handover archives the pictures and prunes old ones.
 
 ## Rollout
