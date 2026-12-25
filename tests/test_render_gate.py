@@ -530,7 +530,7 @@ class RenderGate(Case):
             command = re.search(r"auto-team\.sh (doctor \S+ --gate) runs it", alert["action"])[1].split()
             # Not fixed yet: the alert stays as the landing made it, and nobody is blamed.
             r = e.team(*command, check=False)
-            self.assertRegex(r.stdout, r"(?m)^FAIL +page check: .* could not run on main: no browser was found \(status 3\); ")
+            self.assertRegex(r.stdout, r"(?m)^FAIL +page check: could not run on main: no browser was found \(status 3\); ")
             self.assertEqual((r.returncode, self.alert(e), self.record(e)), (1, alert, record))
             self.set(e, "render-exit", "0\n")
             r = e.team(*command, check=False)
@@ -985,9 +985,25 @@ class RenderGate(Case):
                 self.assertFalse(os.path.exists(there + "/shots"))
                 self.assertEqual(e.read(there, "archive", archives[-1], f"shots/{n}-c1-001/page.png"), f"picture {n}\n")
             # The three newest have theirs; of the others only the pictures are gone.
-            self.assertEqual([a for a in archives if os.path.exists(f"{there}/archive/{a}/shots")], archives[-3:])
+            with_pictures = lambda: [a for a in archives if os.path.exists(f"{there}/archive/{a}/shots")]
+            self.assertEqual(with_pictures(), archives[-3:])
             for a in archives:
                 self.assertIn("claims", os.listdir(f"{there}/archive/{a}"))
+            # A handover that is made again, because planning failed, has no pictures: it pushes none out.
+            kept = with_pictures()
+            for n in (6, 7):
+                archives = handover(n)
+            self.assertEqual(with_pictures(), kept)
+            # Pictures that cannot be deleted (a command that ran as root made them) end nothing.
+            stuck = f"{there}/archive/{kept[0]}/shots"
+            os.chmod(f"{stuck}/3-c1-001", 0o555)
+            try:
+                os.makedirs(f"{there}/shots/8-c1-001")
+                archives = handover(8)
+                self.assertRegex(e.read(log), rf"(?m)^\[[^]]+\] could not delete .*{re.escape(stuck)}")
+                self.assertEqual(with_pictures(), kept + archives[-1:])
+            finally:
+                os.chmod(f"{stuck}/3-c1-001", 0o755)
             e.team("stop", e.repo)
 
     def test_land_commit_is_checked_unless_told_not_to(self):

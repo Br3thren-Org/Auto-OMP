@@ -74,19 +74,21 @@
 # open items, that the roster's lanes and the backlog's areas match, that main can be pushed to
 # origin (and, on GitHub through gh, that the token may push workflow files), that Docker answers
 # when an open item is tagged [stack], and that every "@needs" program is installed. With "@render"
-# it checks that the command's program is there (on PATH, or a file on main) and, if the command is
-# team-render.py, that a browser starts; and with "@render-paths" and "@protect" that git takes each
-# path (FAIL) and that it names a file on main (warn). --gate also runs the fast gate on main, in a
-# temporary worktree, for at most "@gate-timeout" minutes (15 if the roster sets none), and then the
-# "@render" command there, for as long again; its pictures are not kept. A page check that runs ends
-# the problem line of one that could not. Without a roster file doctor uses the recorded team's
+# it checks that the command's program is there (on the agents' PATH, or a file on main) and, if the
+# command is team-render.py, that a browser starts; and with "@render-paths" and "@protect" that git
+# takes each path (FAIL) and that it names a file on main (warn). --gate also runs the fast gate on
+# main, in a temporary worktree, for at most "@gate-timeout" minutes (15 if the roster sets none), and
+# then the "@render" command there, for as long again; its pictures are not kept. A page check that
+# runs ends the problem line of one that could not. What concerns "@render" is always done as the
+# agents would do it: with their PATH, and without the AUTO_TEAM_CHROME of your shell; what only your
+# shell has is said in a warn line. Without a roster file doctor uses the recorded team's
 # roster. start runs the same checks (without the gate and the page check) before anything else and
 # refuses to start on a FAIL; AUTO_TEAM_PREFLIGHT=0 skips them.
 # --handoff checks a repo that was prepared for a team to start on by itself. It is --gate, and:
 # the main checkout must be on main with nothing uncommitted or untracked; the backlog must have a
-# GOAL.md beside it and every open item in the planner's format; the gate and the page check run
-# with the PATH the agents get, not yours; and the roster's "@handoff-check" command must pass on
-# main too, in the same worktree and time limit. A change to that command's own file since the repo
+# GOAL.md beside it and every open item in the planner's format; the gate runs with the PATH the
+# agents get too, not yours; and the roster's "@handoff-check" command must pass on main with it, in
+# the same worktree and time limit. A change to that command's own file since the repo
 # was handed over for preparing is a FAIL too. All that the three print is kept in
 # ~/.omp/auto-team/<name>/handoff-gate.log, handoff-render.log and handoff-check.log.
 #
@@ -1519,13 +1521,30 @@ doctor_paths() {  # <check> <setting> <what a path that git refuses does>
   done
   return "$said"
 }
-# The roster's @render command as far as it can be told without running it, and its @render-paths.
+# Ask team-render.py which browser it draws with, as the @render command would run: ASKED is the
+# status and SAID the browser's path and version, or why there is none.
+# shellcheck disable=SC2016
+ask_browser() {  # <the settings before the command> [<runner...>]
+  local got=""
+  # It ends its browser when it is interrupted, and then exits by itself, which bash takes for no
+  # interruption: doctor's own traps tell that from a signal that only the question had.
+  trap 'got=130' INT; trap 'got=143' TERM; trap 'got=129' HUP
+  ASKED=0; SAID="$("${@:2}" bash -c "$1"'python3 -B "$0" browser' "$HERE/team-render.py" 2>&1)" || ASKED=$?
+  trap - INT TERM HUP
+  [[ -z $got ]] || exit "$got"
+  (( ASKED <= 128 )) || SAID="team-render.py was ended by signal $((ASKED - 128)) before it could say (out of memory, most likely)"
+}
+# The roster's @render command as far as it can be told without running it, and its @render-paths. It
+# is looked at as the team's landings run it, whoever runs doctor: with the agents' PATH, and without
+# an AUTO_TEAM_CHROME that only the caller's shell has. What only that shell has gets a line of its own.
+# shellcheck disable=SC2016
 doctor_render() {
-  local command="${RVAL[render]}" rest sets="" word why="" with="" out rc=0
+  local command="${RVAL[render]}" rest sets="" word why="" with="" mine="" own path="${AGENT_PATH//%h/$HOME}" as
   local set='^[A-Za-z_][A-Za-z0-9_]*=([^[:space:]"'\'']|"[^"]*"|'\''[^'\'']*'\'')*[[:space:]]+'
   # What stands before the command is its environment (AUTO_TEAM_CHROME=/opt/chromium python3 ...).
   rest="$command"; while [[ $rest =~ $set ]]; do sets+="${BASH_REMATCH[0]}"; rest="${rest:${#BASH_REMATCH[0]}}"; done
   read -r word _ <<<"$rest"
+  as=(env -u AUTO_TEAM_CHROME "PATH=$path")
   if [[ ! $word =~ ^[A-Za-z0-9_@%+.,:/-]+$ ]]; then
     :  # quotes, a variable, a group: what the shell makes of it shows only when it runs (--gate)
   elif [[ $word == */* && $word != /* ]]; then
@@ -1534,25 +1553,32 @@ doctor_render() {
       100644\ *) why="$word is on main but may not be run; name what runs it first (bash $word), or make it executable (git update-index --chmod=+x $word) and commit that" ;;
       *) why="main has no file $word; commit it there, or correct the line" ;;
     esac
-  elif ! type -P "$word" >/dev/null && [[ ! $(type -t "$word") =~ ^(builtin|keyword)$ ]]; then
-    if [[ $word == /* ]]; then why="there is no program $word"; else why="there is no program $word on PATH"; fi
+  elif [[ ! $(type -t "$word") =~ ^(builtin|keyword)$ ]] && ! "${as[@]}" bash -c "$sets"'type -P -- "$0"' "$word" >/dev/null 2>&1; then
+    if [[ $word == /* ]]; then why="there is no program $word"
+    else
+      why="there is no program $word on the agents' PATH ($path)${sets:+ with the settings before it}"
+      if own="$(bash -c "$sets"'type -P -- "$0"' "$word" 2>/dev/null)"; then
+        mine="your shell finds $word at $own, on a PATH the agents do not have; install it where they look, or give its directory in the line (@render PATH=${own%/*}:\$PATH $word ...)"
+      fi
+    fi
     why+="; install it, or correct the line"
   fi
+  # What is wrong comes before the command: a handoff that gives up on this line shows only its start.
   if [[ -n $why ]]; then
-    why="the roster's @render command '$command' cannot start: $why"
+    why="cannot start: $why"
   elif [[ $command == *team-render.py* ]]; then
-    out="$(bash -c "$sets"'python3 -B "$0" browser' "$HERE/team-render.py" 2>&1)" || rc=$?
-    # It ends its browser when it is interrupted, and then exits by itself, which bash takes for no interruption.
-    (( rc <= 128 )) || exit "$rc"
-    if (( rc == 0 )); then
-      with=", and draws with $out"
-      [[ -z ${AUTO_TEAM_CHROME:-} || $sets == *AUTO_TEAM_CHROME=* ]] \
-        || with+=" (your shell's AUTO_TEAM_CHROME names it; the agents get it only if the @render line begins with AUTO_TEAM_CHROME=$AUTO_TEAM_CHROME)"
-    else
-      why="'$command' has no browser to draw with: ${out#team-render: }"
+    ask_browser "$sets" "${as[@]}"
+    if (( ASKED == 0 )); then with=", and draws with $SAID"; else why="no browser to draw with: ${SAID#team-render: }"; fi
+    if [[ $sets == *AUTO_TEAM_CHROME=* ]]; then :
+    elif (( ASKED == 0 )); then
+      [[ -z ${AUTO_TEAM_CHROME:-} ]] || mine="your shell's AUTO_TEAM_CHROME ($AUTO_TEAM_CHROME) is not used by the team's check, which draws with $SAID; to have it used, begin the @render line with AUTO_TEAM_CHROME=$(printf '%q' "$AUTO_TEAM_CHROME")"
+    elif [[ -n ${AUTO_TEAM_CHROME:-} || $PATH != "$path" ]]; then
+      ask_browser "$sets"
+      (( ASKED )) || mine="only your shell finds a browser that starts ($SAID): the agents have neither its PATH nor its AUTO_TEAM_CHROME; begin the @render line with AUTO_TEAM_CHROME=$(printf '%q' "${SAID% *}")"
     fi
   fi
-  [[ -z $why ]] || doc FAIL "render: $why"
+  [[ -z $why ]] || doc FAIL "render: ${why%.}. The roster's @render command is '$command'"
+  [[ -z $mine ]] || doc warn "render: $mine"
   if doctor_paths render render-paths "the page check runs at every landing, whatever it changes" && [[ -z $why ]]; then
     doc ok "render: '$command' runs at every landing${RVAL[render-paths]:+ that changes ${RVAL[render-paths]}}$with"
   fi
@@ -1566,28 +1592,32 @@ doctor_protect() {  # the roster's @protect paths
 }
 # Run the roster's page check on main, in the worktree where the gate has just run, as a landing does
 # but for the landing: nothing is blamed or landed, and its pictures go with <temporary directory>.
+# It has the agents' PATH, and no AUTO_TEAM_CHROME of the caller's shell, as at the team's landings.
 # A run that works ends the record of one that could not (render-failed), if it was the command the
 # team's landings run; one that could not run leaves the record as the landing made it.
-doctor_page_check() {  # <worktree> <temporary directory> <the gate failed: 0 | 1> <how it ran, for the FAIL lines> <file to keep its output in, or ""> [<runner...>]
-  local log="$2/log" rc=0 record live what kept="" cleared=""
+doctor_page_check() {  # <worktree> <temporary directory> <the gate failed: 0 | 1> <file to keep its output in, or "">
+  local log="$2/log" rc=0 record live what kept="" cleared="" path="${AGENT_PATH//%h/$HOME}" ran
   record="$(team_dir)/render-failed"; live="$TEAM_HOME/$(basename "$repo")/roster"
   RENDER="${RVAL[render]}"; GATE_TIMEOUT="$limit"; RENDER_DIR="$2"
   what="${RVAL[render-paths]:+ that changes ${RVAL[render-paths]}}"
   : >"$log"
   cd "$1" || return 0
-  leaving_nothing render_check "$log" main gate_apart "${@:6}" || rc=$?
+  leaving_nothing render_check "$log" main gate_apart env -u AUTO_TEAM_CHROME "PATH=$path" || rc=$?
   cd "$repo" || return 0
-  if [[ -n $5 ]]; then cp "$log" "$5"; kept=" All it printed is in $5."; fi
+  if [[ -n $4 ]]; then cp "$log" "$4"; kept=" All it printed is in $4."; fi
   if (( rc < 2 )) && [[ -e $record ]] && [[ ! -f $live || $(roster_value "$live" render) == "$RENDER" ]]; then
     rm -f "$record"; cleared="; status no longer shows that it could not run"
   fi
   if (( rc == 0 )); then doc ok "page check: '$RENDER' finds nothing on main$cleared"; return 0; fi
   (( ! $3 )) || kept=" The gate failed before it: if the check uses what the gate builds, look there first.$kept"
   [[ ! -s $log ]] || kept+=" Its last lines:"
+  # The outcome and the reason come before the command, as in doctor_render.
+  ran="It ran '$RENDER' with the agents' PATH ($path)"
+  if [[ -n ${AUTO_TEAM_CHROME:-} ]]; then ran+=" and without your shell's AUTO_TEAM_CHROME."; else ran+="."; fi
   if (( rc == 1 )); then
-    doc FAIL "page check: '$RENDER' found problems on main$4$cleared; fix main first, because every landing$what is refused while they are there.$kept"
+    doc FAIL "page check: found problems on main$cleared; fix main first, because every landing$what is refused while they are there. $ran$kept"
   else
-    doc FAIL "page check: '$RENDER' could not run on main$4: $RENDER_WHY; until it runs, no landing$what goes through.$kept"
+    doc FAIL "page check: could not run on main: $RENDER_WHY; until it runs, no landing$what goes through. $ran$kept"
   fi
   tail -5 "$log" | sed 's/^/      /'
 }
@@ -1708,7 +1738,8 @@ doctor_checks() (  # <repo> <roster file or ""> <none | gate | handoff: also run
     gate="${RVAL[fast-gate]:-make test}"; st="$TEAM_HOME/$(basename "$repo")"
     limit="$((10#${RNUM[gate-timeout]:-0}))"; (( limit > 0 )) || limit=15
     # A handoff starts a team nobody watches, so its commands get the PATH the agents' units run
-    # with, whoever runs doctor: a gate that passes only from a login shell fails for the team.
+    # with, whoever runs doctor: a gate that passes only from a login shell fails for the team. (The
+    # page check has that PATH in either mode: it is what ends the team's alert.)
     # All they print is kept, for whoever has to fix what they fail.
     as=(); with=""; kept=""
     if [[ $mode == handoff ]]; then
@@ -1738,7 +1769,7 @@ doctor_checks() (  # <repo> <roster file or ""> <none | gate | handoff: also run
         trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
         tmp="$(mktemp -d)"; exec {lk}</dev/null  # no landing lock is held here for gate_apart to close
         page_log=""; [[ $mode != handoff ]] || page_log="$st/handoff-render.log"
-        doctor_page_check "$wt" "$tmp" "$gate_failed" "$with" "$page_log" "${as[@]}"
+        doctor_page_check "$wt" "$tmp" "$gate_failed" "$page_log"
         trap - INT TERM HUP
       fi
       # The project's own check, where the gate ran. Its file is the operator's: a check changed
@@ -2177,9 +2208,13 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       a="$t/archive/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$a" "$t/claims" "$t/ready"
       mv "$t/claims" "$t/ready" "$t/reviewing" "$t/rejects" "$t/shots" "$a"/ 2>/dev/null || true
       mv "$t"/inbox-*.md "$a"/ 2>/dev/null || true
-      # The page check's pictures are large: only the three newest archives keep theirs.
-      archives=("$t"/archive/*/)
-      for ((i = 0; i < ${#archives[@]} - 3; i++)); do rm -rf "${archives[i]}shots"; done
+      # The page check's pictures are large: of the archives that have some, the three newest keep them.
+      # (A handover made again after a failed planning archives none, and must not push out the last.)
+      archives=("$t"/archive/*/shots/)
+      # What cannot be deleted (a command that ran as root made it) is no reason to plan nothing.
+      for ((i = 0; i < ${#archives[@]} - 3; i++)); do
+        rm -rf "${archives[i]%/}" 2>>"$log" || note "could not delete all of the page check's old pictures in ${archives[i]%/} (the reason is above); delete that directory by hand. The handover goes on"
+      done
       mkdir -p "$t/claims" "$t/ready"
       if [[ -z $(git -C "$REPO" status --porcelain --untracked-files=no) ]]; then
         git -C "$REPO" switch -q main 2>>"$log" || true

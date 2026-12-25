@@ -498,6 +498,15 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
         e.env["TMPDIR"] = os.path.join(e.tmp, "tmp")
         os.mkdir(e.env["TMPDIR"])
 
+    def agents_have(self, e, name, script):
+        """A program in the first directory of the agents' PATH, which is not on the caller's."""
+        d = os.path.join(e.home, ".local/bin")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, name), "w") as f:
+            f.write("#!/bin/bash\n" + script + "\n")
+        os.chmod(os.path.join(d, name), 0o755)
+        return os.path.join(d, name)
+
     def nothing_left(self, e):
         """No worktree, no temporary file, no pictures and no record of a doctor's run."""
         self.assertEqual(len(e.sh("git", "worktree", "list").stdout.splitlines()), 1)
@@ -522,12 +531,14 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
             os.makedirs(e.repo + "/new")
             shutil.copy(e.repo + "/tools/run.sh", e.repo + "/new/run.sh")  # in the checkout, not on main
             for command, wrong in (
-                    ("no-such-checker --all", "there is no program no-such-checker on PATH"),
+                    ("no-such-checker --all", "there is no program no-such-checker on the agents' PATH"),
                     ("/no/such/checker", "there is no program /no/such/checker"),
                     ("new/run.sh", "main has no file new/run.sh"),
-                    ("tools", "there is no program tools on PATH"),
+                    ("tools", "there is no program tools on the agents' PATH"),
                     ("tools/plain.sh", "tools/plain.sh is on main but may not be run"),
-                    ("A=1 B='x y' no-such-checker", "there is no program no-such-checker on PATH"),
+                    ("A=1 B='x y' no-such-checker", "there is no program no-such-checker on the agents' PATH"),
+                    (f"PATH={e.repo}/new no-such-checker", "there is no program no-such-checker on the agents' PATH"),
+                    (f"PATH={e.repo}/new:$PATH run.sh --all", None), (f"A=1 PATH={e.repo}/new run.sh", None),
                     ("tools/run.sh --all", None), ("./tools/run.sh", None), ("bash no-such-file.sh", None), (shutil.which("env") + " true", None),
                     ("cd site && bash ../check.sh", None), ("A=1 B='x y' python3 -c 1", None),
                     ('"$HOME/check" --all', None)):  # only running it can tell
@@ -537,28 +548,68 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
                     self.assertEqual((severity, rc), ("FAIL", 1) if wrong else ("ok", 0), out)
                     self.assertIn(command, text)
                     self.assertIn(wrong or "at every landing", text)
+                    if wrong:  # what is wrong comes first: a long command would push it out of the status
+                        self.assertLess(text.index(wrong), text.index(f"'{command}'"))
+
+    def test_a_program_only_the_caller_has_is_said_apart(self):
+        with self.env() as e:
+            self.repo(e)
+            self.fake(e, "only-mine", "exit 0")
+            roster = ROSTER + "@render only-mine --all\n"
+            for flag in ((), ("--gate",)):
+                rc, out = self.doctor(e, *flag, roster=roster)
+                (fail, why), (warn, mine) = self.said(out, "render")
+                self.assertEqual((fail, warn, rc), ("FAIL", "warn", 1), out)
+                self.assertIn("there is no program only-mine on the agents' PATH", why)
+                self.assertIn(f"your shell finds only-mine at {e.bin}/only-mine", mine)
+            # The other way round nothing is wrong: the team has it.
+            self.agents_have(e, "only-theirs", "exit 0")
+            rc, out = self.doctor(e, "--gate", roster=ROSTER + "@render only-theirs\n")
+            self.assertEqual([s for s, _ in self.said(out, "render") + self.said(out, "page check")], ["ok", "ok"], out)
 
     def test_the_browser_must_start(self):
         with self.env() as e:
             self.repo(e)
             self.fake(e, "browser", self.BROWSER)
             command = "python3 /opt/auto-omp/team-render.py check --site site"
-            rc, out = self.doctor(e, roster=ROSTER + f"@render {command}\n@render-paths site/\n", AUTO_TEAM_CHROME=e.bin + "/browser")
-            (severity, text), = self.said(out, "render")
-            self.assertEqual((severity, rc), ("ok", 0), out)
-            for words in (f"'{command}' runs at every landing that changes site/", e.bin + "/browser FakeChrome/1.2.3", "only if the @render line begins with AUTO_TEAM_CHROME="):
-                self.assertIn(words, text)
+            plain, named = f"@render {command}\n@render-paths site/\n", f"@render AUTO_TEAM_CHROME={e.bin}/browser {command}\n"
+            # The agents' browser is the one that is asked for, not the one the caller's shell names.
+            theirs = self.agents_have(e, "chromium", self.BROWSER)
+            rc, out = self.doctor(e, roster=ROSTER + plain)
+            self.assertEqual((self.said(out, "render"), rc), ([("ok", f"'{command}' runs at every landing that changes site/, and draws with {theirs} FakeChrome/1.2.3")], 0), out)
+            rc, out = self.doctor(e, roster=ROSTER + plain, AUTO_TEAM_CHROME=e.bin + "/browser")
+            (warn, mine), (ok, text) = self.said(out, "render")
+            self.assertEqual((warn, ok, rc), ("warn", "ok", 0), out)
+            self.assertIn(theirs + " FakeChrome/1.2.3", text)
+            self.assertNotIn("your shell", text)
+            self.assertIn(f"your shell's AUTO_TEAM_CHROME ({e.bin}/browser) is not used by the team's check", mine)
             # The command's own setting counts, as it does at a landing.
-            named = f"@render AUTO_TEAM_CHROME={e.bin}/browser {command}\n"
             (severity, text), = self.said(self.doctor(e, roster=ROSTER + named, AUTO_TEAM_CHROME="/nonexistent")[1], "render")
             self.assertEqual(severity, "ok", text)
-            self.assertNotIn("begins with", text)
-            rc, out = self.doctor(e, roster=ROSTER + f"@render {command}\n", AUTO_TEAM_CHROME="/nonexistent")
+            self.assertIn(e.bin + "/browser FakeChrome/1.2.3", text)
+            rc, out = self.doctor(e, roster=ROSTER + f"@render AUTO_TEAM_CHROME=/nonexistent {command}\n")
             (severity, text), = self.said(out, "render")
             self.assertEqual((severity, rc), ("FAIL", 1), out)
             for words in ("the browser /nonexistent is not there", "npx playwright install chromium", "AUTO_TEAM_CHROME=<path"):
                 self.assertIn(words, text)
+            self.assertLess(text.index("is not there"), text.index(command))
+            # A browser that only the caller's shell has is none for the team, with --gate too.
+            self.agents_have(e, "chromium", "exit 1")
+            for flag in ((), ("--gate",)):
+                rc, out = self.doctor(e, *flag, roster=ROSTER + plain, AUTO_TEAM_CHROME=e.bin + "/browser")
+                (fail, why), (warn, mine) = self.said(out, "render")
+                self.assertEqual((fail, warn, rc), ("FAIL", "warn", 1), out)
+                self.assertIn(theirs, why)
+                self.assertIn(f"only your shell finds a browser that starts ({e.bin}/browser FakeChrome/1.2.3)", mine)
+                self.assertIn(f"begin the @render line with AUTO_TEAM_CHROME={e.bin}/browser", mine)
             self.assertEqual(os.listdir(e.env["TMPDIR"]), [])
+            # Ended by a signal that nobody sent to doctor (out of memory), the question is a FAIL and not the end of the checks.
+            self.agents_have(e, "python3", "kill -KILL $$")
+            rc, out = self.doctor(e, roster=ROSTER + "@protect site/\n" + plain)
+            (severity, text), = self.said(out, "render")
+            self.assertEqual((severity, rc), ("FAIL", 1), out)
+            self.assertIn("ended by signal 9", text)
+            self.has(out, "ok", "protect: ")
             # No browser is asked for by a command of the project's own.
             (severity, _), = self.said(self.doctor(e, roster=self.RENDER, AUTO_TEAM_CHROME="/nonexistent")[1], "render")
             self.assertEqual(severity, "ok")
@@ -617,7 +668,7 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
             rc, out = self.doctor(e, "--gate", roster=self.RENDER)
             (severity, text), = self.said(out, "page check")
             self.assertEqual((severity, rc), ("FAIL", 1), out)
-            self.assertRegex(text, r"^'bash check\.sh --all' found problems on main; .*site/.* Its last lines:$")
+            self.assertRegex(text, r"^found problems on main; .*site/.* It ran 'bash check\.sh --all' with the agents' PATH .* Its last lines:$")
             self.assertTrue(out.endswith("".join(f"      {l}\n" for l in ("line 1", "line 2", "line 3", "line 4", self.FINDING))), out)
             self.nothing_left(e)
             self.set(e, "check-exit", "2\n")
@@ -625,13 +676,14 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
             rc, out = self.doctor(e, "--gate", roster=self.RENDER)
             (severity, text), = self.said(out, "page check")
             self.assertEqual((severity, rc), ("FAIL", 1), out)
-            self.assertRegex(text, r"^'bash check\.sh --all' could not run on main: no browser here: install one \(status 2\); .*site/")
+            self.assertRegex(text, r"^could not run on main: no browser here: install one \(status 2\); .*site/.* It ran 'bash check\.sh --all' with ")
             self.nothing_left(e)
             # The limit is the gate's, 15 minutes where the roster sets none; here they are seconds.
             self.fake(e, "timeout", f'echo "$*" >>"$HOME/limits"\na=(); for x; do [[ $x =~ ^[0-9]+m$ ]] && x=1s; a+=("$x"); done\nexec {shutil.which("timeout")} "${{a[@]}}"')
             self.set(e, "check-waits", "")
-            self.has(self.doctor(e, "--gate", roster=self.RENDER)[1], "FAIL", "page check: 'bash check.sh --all' could not run on main: it ran longer than 15 minutes; ")
-            self.has(self.doctor(e, "--gate", roster=self.RENDER + "@gate-timeout 7\n")[1], "FAIL", "page check: .* could not run on main: it ran longer than 7 minutes; ")
+            self.agents_have(e, "timeout", f'exec {e.bin}/timeout "$@"')
+            self.has(self.doctor(e, "--gate", roster=self.RENDER)[1], "FAIL", "page check: could not run on main: it ran longer than 15 minutes; ")
+            self.has(self.doctor(e, "--gate", roster=self.RENDER + "@gate-timeout 7\n")[1], "FAIL", "page check: could not run on main: it ran longer than 7 minutes; ")
             self.nothing_left(e)
             # What the gate did not build cannot be checked: the line says which to look at first.
             rc, out = self.doctor(e, "--gate", roster=self.RENDER.replace("echo built >built.txt", "false"))
@@ -659,6 +711,12 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
             self.assertEqual(run(2)[0], text)  # as the landing left it: when it began, and for what
             # A roster that is only being tried out says nothing about the command the landings run.
             self.assertEqual(run(0, ROSTER + "@render bash other.sh\n")[0], text)
+            # Nor does a run that works only with what the caller's shell has.
+            self.put(e, "check.sh", '[[ -n $AUTO_TEAM_CHROME ]] || { echo "no browser was found"; exit 2; }\n')
+            e.env["AUTO_TEAM_CHROME"] = "/opt/chromium/chrome"
+            after, line = run(0)
+            self.assertEqual(after, text)
+            self.assertRegex(line, r"^could not run on main: no browser was found \(status 2\); ")
 
     def test_an_interrupted_run_leaves_nothing(self):
         with self.env() as e:
@@ -666,11 +724,11 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
             self.set(e, "check-waits", "")
             self.fake(e, "browser", 'echo $$ >"$HOME/check-pid"; exec sleep 300')  # one that starts and never answers
             pid, gate = e.home + "/check-pid", e.home + "/gate-ran"
-            browser = self.GATED + "@render python3 team-render.py check --site site\n"
+            browser = self.GATED + f"@render AUTO_TEAM_CHROME={e.bin}/browser python3 team-render.py check --site site\n"
             for sig, roster in ((signal.SIGINT, self.RENDER), (signal.SIGTERM, self.RENDER), (signal.SIGHUP, self.RENDER), (signal.SIGINT, browser), (signal.SIGTERM, browser)):
                 with self.subTest(sig=sig, roster=roster):
                     p = subprocess.Popen([e.scripts + "/auto-team.sh", "doctor", e.repo, "@" + e.write("roster", roster), "--gate"], cwd=e.repo, start_new_session=True,
-                                         env={**e.env, "AUTO_TEAM_CHROME": e.bin + "/browser"}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                         env=e.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     e.until(lambda: e.read(pid).strip(), 60, "the page check, or its browser, to run")
                     check = e.read(pid).strip()
                     os.killpg(p.pid, sig)  # what Ctrl-c and a closed terminal do; the check is in a session of its own
@@ -695,14 +753,16 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
             self.assertEqual([l[6:].split(":")[0] for l in out.splitlines()][-3:], ["gate", "page check", "handoff check"])
             self.assertEqual(e.read(e.home, log), "built\n")
             self.nothing_left(e)
-            # With the PATH the agents get, and all it printed kept.
+            # With the PATH the agents get, whichever way it is run, and here all it printed is kept. The
+            # fast gate has the caller's own with --gate.
             self.fake(e, "only-in-my-shell", "exit 0")
-            mine = self.RENDER.replace("@render bash check.sh --all", "@render seq 1 9; only-in-my-shell")
-            self.assertEqual(self.said(self.doctor(e, "--gate", roster=mine)[1], "page check")[0][0], "ok")
-            rc, out = self.doctor(e, "--handoff", roster=mine)
-            (severity, text), = self.said(out, "page check")
-            self.assertEqual((severity, rc), ("FAIL", 1), out)
-            self.assertRegex(text, r"could not run on main with the agents' PATH \(.*only-in-my-shell.*\(status 127\); ")
+            mine = self.RENDER.replace("@render bash check.sh --all", "@render seq 1 9; only-in-my-shell").replace("@fast-gate ", "@fast-gate only-in-my-shell || exit 1; ")
+            for flag, gate in (("--gate", "ok"), ("--handoff", "FAIL")):
+                rc, out = self.doctor(e, flag, roster=mine)
+                (severity, text), = self.said(out, "page check")
+                self.assertEqual((severity, rc), ("FAIL", 1), out)
+                self.assertRegex(text, r"^could not run on main: .*only-in-my-shell.*\(status 127\); .* with the agents' PATH \(")
+                self.assertEqual(self.said(out, "gate")[0][0], gate, out)
             self.assertIn(e.home + "/" + log, text)
             kept = e.read(e.home, log)
             self.assertTrue(kept.startswith("1\n2\n3\n"), kept)
