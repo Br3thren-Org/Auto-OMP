@@ -34,6 +34,10 @@
 # Agent budget: a run counts as AUTO_OMP_AGENTS agents (default 4: main agent +
 # 3 subagents) and won't start if live runs would exceed AUTO_AGENT_BUDGET (4).
 # AUTO_OMP_CONFIG=<file> passes an extra omp config overlay (--config) to the run.
+#
+# Tool habits (both off by default): AUTO_OMP_REMIND=general or =<file> ends the goal with a short card and
+# repeats it every AUTO_OMP_REMIND_EVERY tool results (default 15) while the agent works (remind.ts);
+# AUTO_OMP_LOOKUPS=strict refuses cat, grep, find and the like in bash in favour of omp's own tools.
 set -euo pipefail
 
 STATE_DIR="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}"
@@ -43,6 +47,8 @@ SELF="$(realpath "$0")"
 # shellcheck source=agent-budget.sh
 source "$(dirname "$SELF")/agent-budget.sh"
 SESSION_PY="$(dirname "$SELF")/omp_session.py"
+REMIND_EXT="$(dirname "$SELF")/remind.ts"; GENERAL_CARD="$(dirname "$SELF")/remind-card.md"
+STRICT_LOOKUPS="$(dirname "$SELF")/strict-lookups.yml"
 
 die() { echo "auto-omp: $*" >&2; exit 1; }
 
@@ -184,8 +190,14 @@ run_loop() {
     printf '%s\n' "$1" >"$s.failed"; event "$name" failed reason "$1"
     echo "[$(date -Is)] FAILED: $1. Fix it, then resume this run." | tee -a "$log"
   }
-  local extra=() how code started ran quick=0 wait_s max="${MAX_RESTARTS:-10}" MODEL TIER REASON WANTED
+  local extra=() habits=() how code started ran quick=0 wait_s max="${MAX_RESTARTS:-10}" MODEL TIER REASON WANTED
   [[ -n ${OMP_CONFIG:-} ]] && extra+=(--config "$OMP_CONFIG")
+  # Before the operator's overlay, which has the last word.
+  [[ ${LOOKUPS:-} != strict ]] || habits+=(--config "$STRICT_LOOKUPS")
+  if [[ -n ${REMIND_EVERY:-} ]]; then
+    export OMP_REMIND_CARD="$s.card.md" OMP_REMIND_EVERY="$REMIND_EVERY"
+    habits+=(-e "$REMIND_EXT")
+  fi
   while true; do
     how=new; [[ -e $s.started ]] && how=continue
     choose_model "$name" "$how" "${extra[@]}" || { fail "$REASON"; break; }
@@ -194,11 +206,11 @@ run_loop() {
     set +e
     if [[ $how == continue ]]; then
       echo "[$(date -Is)] resuming omp (--continue) on ${MODEL:-its default model}" >>"$log"
-      "$OMP_BIN" --continue --approval-mode "$APPROVAL_MODE" ${MODEL:+--model "$MODEL"} "${extra[@]}"
+      "$OMP_BIN" --continue --approval-mode "$APPROVAL_MODE" ${MODEL:+--model "$MODEL"} "${habits[@]}" "${extra[@]}"
     else
       echo "[$(date -Is)] starting omp with goal on ${MODEL:-its default model} ($REASON)" >>"$log"
       touch "$s.started"
-      "$OMP_BIN" --goal "$(cat "$s.goal.md")" --approval-mode "$APPROVAL_MODE" ${MODEL:+--model "$MODEL"} "${extra[@]}"
+      "$OMP_BIN" --goal "$(cat "$s.goal.md")" --approval-mode "$APPROVAL_MODE" ${MODEL:+--model "$MODEL"} "${habits[@]}" "${extra[@]}"
     fi
     code=$?
     set -e
@@ -253,12 +265,26 @@ case "$cmd" in
     if [[ -n ${AUTO_OMP_CONFIG:-} ]]; then
       omp_config="$(realpath "$AUTO_OMP_CONFIG")" || die "no such config overlay: $AUTO_OMP_CONFIG"
     fi
+    card="${AUTO_OMP_REMIND:-}"; every=""
+    if [[ -n $card ]]; then
+      [[ $card != general ]] || card="$GENERAL_CARD"
+      grep -q '[^[:space:]]' "$card" 2>/dev/null || die "AUTO_OMP_REMIND: no such card, or nothing in it: $card (it takes a file, or 'general')"
+      every="${AUTO_OMP_REMIND_EVERY:-15}"
+      [[ $every =~ ^[1-9][0-9]*$ ]] || die "AUTO_OMP_REMIND_EVERY must be a number of tool results, 1 or more"
+    fi
+    [[ -z ${AUTO_OMP_LOOKUPS:-} || $AUTO_OMP_LOOKUPS == strict ]] || die "AUTO_OMP_LOOKUPS must be 'strict', or unset"
     mkdir -p "$STATE_DIR"
     s="$STATE_DIR/$name"
     if [[ $goal == @* ]]; then
       cp "${goal#@}" "$s.goal.md" || die "cannot read goal file ${goal#@}"
     else
       printf '%s\n' "$goal" >"$s.goal.md"
+    fi
+    # The run keeps its own copy: sessions it starts later must not depend on the file still being there.
+    rm -f "$s.card.md"
+    if [[ -n $card ]]; then
+      cp "$card" "$s.card.md"
+      { echo; cat "$s.card.md"; } >>"$s.goal.md"
     fi
     printf '%s\n' "$dir" >"$s.dir"
     {
@@ -273,6 +299,8 @@ case "$cmd" in
       printf 'WATCH_SECONDS=%q\n' "${AUTO_OMP_WATCH_SECONDS:-60}"
       printf 'FIXED_MODEL=%q\n' "${AUTO_OMP_MODEL:-}"
       printf 'ROUTER=%q\n' "${AUTO_OMP_ROUTER:-}"
+      printf 'REMIND_EVERY=%q\n' "$every"
+      printf 'LOOKUPS=%q\n' "${AUTO_OMP_LOOKUPS:-}"
     } >"$s.env"
     rm -f "$s.started" "$s.done" "$s.failed" "$s.blocked" "$s.route" "$s.rerouted"
     install_unit
