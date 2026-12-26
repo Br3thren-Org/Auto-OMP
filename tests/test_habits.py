@@ -198,16 +198,35 @@ class Team(Case):
             self.assertEqual(rc, 0, out)
             self.assertRegex(out, r"(?m)^warn +reminder: .*@remind")
 
-    def test_a_missing_card_refuses_the_start_without_the_checks_too(self):
+    def test_a_missing_card_refuses_a_start_by_hand(self):
         with self.env() as e:
             e.git_repo(ITEMS)
             for argv in (("start", e.repo, "The goal"), ("architect", e.repo, "Prepare it")):
-                r = e.team(*argv, self.roster(e, "@remind ops/none.md\n"), check=False, AUTO_TEAM_PREFLIGHT="0", AUTO_OMP_AGENTS="1")
+                r = e.team(*argv, self.roster(e, "@remind ops/none.md\n"), check=False, AUTO_OMP_AGENTS="1")
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn("ops/none.md", r.stderr)
                 self.assertFalse(os.path.exists(e.home + "/.omp/auto-team/app.team"))
             time.sleep(1)
             self.assertEqual(e.read(e.started), "")
+
+    def test_a_start_without_the_checks_leaves_out_every_setting_that_makes_no_sense(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            r = e.team("start", e.repo, "The goal", self.roster(e, "@remind ops/none.md\n@lookups yes\n"), AUTO_TEAM_PREFLIGHT="0")
+            self.assertRegex(r.stdout, r"(?m)^warn +habits: .*ops/none\.md.*@lookups")
+            for s in self.starts(e, 4):
+                self.assertEqual((s["card"], self.values(s, "--config")), (None, [e.home + "/.omp/auto-team/app/omp.yml"]))
+            e.team("stop", e.repo)
+            self.assertNotIn("habits: ", e.team("status", e.repo).stdout)  # nothing runs without it now
+
+    def test_a_wrong_interval_keeps_the_card_at_the_usual_one(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            e.team("start", e.repo, "The goal", self.roster(e, "@remind general\n@remind-every often\n"), AUTO_TEAM_PREFLIGHT="0")
+            for s in self.starts(e, 4):
+                self.assertEqual((s["card"].strip(), s["every"]), (GENERAL, "15"))
+            self.assertRegex(e.team("status", e.repo).stdout, r"problem: .*habits: .*@remind-every")
+            e.team("stop", e.repo)
 
 
 @unittest.skipUnless(NODE, "needs a node that loads TypeScript to run the card's extension")

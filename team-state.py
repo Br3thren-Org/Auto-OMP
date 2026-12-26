@@ -459,6 +459,13 @@ class Team:
             alert = {"agent": "architect", "name": "architect", "at": None, "text": omp.clean("the handoff gave up: " + arch[8:]),
                      "action": f"fix it ({self.home}/{self.name}/pilot.log has what the checks printed), then: auto-team.sh architect {self.repo} --resume"
                                f" (auto-team.sh doctor {self.repo} --handoff runs the checks)"}
+        # A roster line about the agents' tool habits that the team's start had to leave out (auto-team.sh
+        # habits_or_without). The team works without it, so it comes after whatever else is wrong.
+        off = route.read(self.home, self.name, "habits-off").strip()
+        if off and stage not in ("stopped", "finished"):
+            left_out = {"agent": "habits", "name": "habits", "at": None, "text": omp.clean("the team runs without it: " + off, 400),
+                        "action": f"put that right (the card, or the line in {self.roster_path}); it counts from the next start"}
+            alert = self.joined(alert, left_out) if alert else left_out
         if push:
             # A refused push shows nowhere else, so it comes first; what else is wrong follows in the same alert.
             since, ahead, why = push

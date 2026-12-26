@@ -17,6 +17,9 @@ crashes, logouts and reboots.
 | `team-ui.py` | Helper: the overview screen `view` opens |
 | `team-grid.py` | Helper: even layouts for the view's grid, 1 to 32 tiles |
 | `team-sys.py` | Helper: the host's CPU, memory, GPUs, disk, network and busiest processes, for the overview's system panel |
+| `team-rate.py` | Helper: tokens per second from omp's session files, for `rate` and the view's monitors |
+| `remind.ts`, `remind-card.md` | The reminder card: the omp extension that repeats it, and the general card |
+| `strict-lookups.yml` | The omp config overlay behind strict lookups |
 | `omp_session.py` | Helper: reads omp's session files (goal state, failing calls) |
 
 They are bash scripts (plus small Python helpers, standard library only) with no install step: clone the repo and run them from its directory.
@@ -365,8 +368,8 @@ lane and `@needs` checks and says so. It also works while the team runs.
 `start` runs the same checks (without the gate and the page check) before it records or launches
 anything. On a `FAIL` it prints the lines and starts nothing (a team that is already running keeps
 its goal and roster); warnings are printed and the team starts. `AUTO_TEAM_PREFLIGHT=0` skips the
-checks. The autopilot's own restarts always skip them, so a remote that is down for a minute can't
-end an unattended run.
+checks. The autopilot's own restarts always skip them, so a remote that is down for a minute, or a
+reminder card that is gone, can't end an unattended run.
 
 ### The roster
 
@@ -972,6 +975,14 @@ They take effect at the next start of the team or run. The architect gets them a
 planner and Claude Code runs (`auto-claude.sh`) do not. `doctor` says which are on, and fails a card that
 is missing or empty. A run keeps a copy of its card, so a changed card also counts from the next start. The
 agents can edit a card in the repo: name it in `@protect` if only you should.
+
+A `start` by hand refuses a roster whose card is missing or whose setting makes no sense. The autopilot
+starts its next cycle anyway, and so do you with `AUTO_TEAM_PREFLIGHT=0`: that line is left out, and
+`status` and the view say so until a start has nothing to leave out:
+
+```text
+  problem: habits: the team runs without it: @remind: no such card, or nothing in it: /home/you/code/my-app/ops/card.md (it takes 'general', or a file in the repo) — put that right (the card, or the line in /home/you/.omp/auto-team/my-app/roster); it counts from the next start
+```
 
 ### How it runs
 

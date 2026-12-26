@@ -64,6 +64,10 @@
 #   "@model", "@route", "@fallback" and "@escalate-after" choose models per role or item: see team-route.py.
 #   "@context-cap N" makes omp compact an agent's context above N tokens (default 150000; 0: omp's own).
 #   "@fresh off" keeps one long session per agent instead of a fresh session per item.
+#   "@remind general" (or "@remind <file>", from the top of the repo) ends every agent's goal with a short
+#   card and repeats it every "@remind-every N" tool results (default 15) while the agent works; the
+#   general card is about using omp's own tools. "@lookups strict" refuses cat, grep, find and the like
+#   in bash in favour of omp's read, grep and glob. Both are off by default.
 #   "@needs <program>..." names the programs the agents need on PATH (doctor checks them).
 #   "@handoff-check <command>" is the project's own check of a repo prepared for a team: it must
 #   exit 0 on main (doctor --handoff runs it). "@handoff-repairs N" is how many times the agent
@@ -311,7 +315,8 @@ roster_settings() {  # <file>
   done <"$1"
 }
 # The tool habits the roster just read turns on, as auto-omp.sh takes them: sets CARD (empty, general or the
-# card's path), CARD_EVERY and LOOKUPS. Returns 1 with the reason in HABITS_WHY when a line makes no sense.
+# card's path), CARD_EVERY and LOOKUPS. When a line makes no sense it returns 1 with the reason in HABITS_WHY,
+# and that line counts as not there, for a start that has to go on (habits_or_without).
 habit_settings() {  # <repo>, which a card's relative path starts from
   local v
   HABITS_WHY=""
@@ -326,13 +331,24 @@ habit_settings() {  # <repo>, which a card's relative path starts from
   esac
   [[ $LOOKUPS != off ]] || LOOKUPS=""
   if [[ -n $CARD && $CARD != general ]] && ! grep -q '[^[:space:]]' "$CARD" 2>/dev/null; then
-    HABITS_WHY="@remind: no such card, or nothing in it: $CARD (it takes 'general', or a file in the repo)"
-  elif [[ ! $CARD_EVERY =~ ^[1-9][0-9]*$ ]]; then
-    HABITS_WHY="@remind-every takes a number of tool results, 1 or more, not '$CARD_EVERY'"
-  elif [[ -n $LOOKUPS && $LOOKUPS != strict ]]; then
-    HABITS_WHY="@lookups takes 'strict' or 'off', not '$LOOKUPS'"
+    HABITS_WHY+="; @remind: no such card, or nothing in it: $CARD (it takes 'general', or a file in the repo)"; CARD=""
   fi
+  if [[ ! $CARD_EVERY =~ ^[1-9][0-9]*$ ]]; then
+    HABITS_WHY+="; @remind-every takes a number of tool results, 1 or more, not '$CARD_EVERY'"; CARD_EVERY=15
+  fi
+  if [[ -n $LOOKUPS && $LOOKUPS != strict ]]; then
+    HABITS_WHY+="; @lookups takes 'strict' or 'off', not '$LOOKUPS'"; LOOKUPS=""
+  fi
+  HABITS_WHY="${HABITS_WHY#; }"
   [[ -z $HABITS_WHY ]]
+}
+# For a start that nothing but a real obstacle may stop (the autopilot's): what makes no sense is left out,
+# said here and kept in habits-off, from which status shows it until a start has nothing to leave out.
+habits_or_without() {  # <repo>
+  local f; f="$TEAM_HOME/$(basename "$1")/habits-off"
+  if habit_settings "$1"; then rm -f "$f"; return; fi
+  printf '%s\n' "$HABITS_WHY" >"$f"
+  echo "warn  habits: $HABITS_WHY; starting without it"
 }
 roster_check() {  # <file>: die unless the roster is valid
   local f="$1" n=0 integ=0 line name kind lanes seen=" "
@@ -1347,7 +1363,7 @@ write_all_advisors() {  # <repo>: needs load_team
 
 start_worker() {  # <dir> <goal file>
   local id="${1#"$REPO"}"; id="${id#-}"
-  habit_settings "$REPO" || die "roster: $HABITS_WHY"
+  habit_settings "$REPO" || true  # the start has said what it leaves out
   AUTO_OMP_REMIND="$CARD" AUTO_OMP_REMIND_EVERY="$CARD_EVERY" AUTO_OMP_LOOKUPS="$LOOKUPS" \
   AUTO_OMP_ROUTER="$(printf '%q ' "$SELF" __route "$REPO" "${id:-tester}")" \
   AUTO_OMP_AGENTS=1 AUTO_OMP_CONFIG="$TEAM_HOME/$(basename "$REPO")/omp.yml" "$AUTO_OMP" start "$1" "@$2" 2>&1 | grep "^Started" || true
@@ -1525,7 +1541,7 @@ EOF
 }
 start_architect() {  # <goal file>: a new solo run on it, in place of any that is there
   local st since; st="$TEAM_HOME/$(basename "$REPO")"
-  habit_settings "$REPO" || { echo "auto-team: roster: $HABITS_WHY" >&2; return 1; }
+  habits_or_without "$REPO"
   "$AUTO_OMP" stop "$REPO" >/dev/null 2>&1 || true
   sleep 1; since="$(date +%s)"  # a session written from now on is this run's
   # Each session asks the roster for its model, as a team agent's does, so "@fallback" holds here too.
@@ -1905,7 +1921,6 @@ case "$cmd" in
       grep '^warn' <<<"$checks" || true
     fi
     load_roster "$new"; n="${#IDS[@]}"
-    roster_settings "$new"; habit_settings "$repo" || die "roster: $HABITS_WHY"
     # The run on this checkout is stopped just below, so it doesn't count against the budget.
     solo="$(run_name "$repo")"
     check_budget "$n" "omp:$solo" || die "not enough agent budget for a team of $n (see '$0 budget')"
@@ -1927,6 +1942,7 @@ case "$cmd" in
     # (the pilot writes plan-failed through plan-failed.new, which would bring it back).
     rm -f "$TEAM_HOME/$name"/{architect,handoff-since,handoff-repairs,handoff-seal,handoff-cycle,plan-failed,plan-failed.new}
     load_team "$repo"
+    habits_or_without "$repo"
     install_heavy_slice; install_batch_guard "$repo"
 
     # omp settings for every agent: no subagents, no desktop notifications (nobody is at these
