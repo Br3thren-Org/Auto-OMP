@@ -310,6 +310,30 @@ roster_settings() {  # <file>
     if [[ ${RVAL[$key]} =~ ^[0-9]+ ]]; then RNUM[$key]="${BASH_REMATCH[0]}"; fi
   done <"$1"
 }
+# The tool habits the roster just read turns on, as auto-omp.sh takes them: sets CARD (empty, general or the
+# card's path), CARD_EVERY and LOOKUPS. Returns 1 with the reason in HABITS_WHY when a line makes no sense.
+habit_settings() {  # <repo>, which a card's relative path starts from
+  local v
+  HABITS_WHY=""
+  v="${RVAL[remind]:-}"; trim "${v%%[[:space:]]#*}"; CARD="$TRIM"
+  v="${RVAL[remind-every]:-15}"; trim "${v%%[[:space:]]#*}"; CARD_EVERY="$TRIM"
+  v="${RVAL[lookups]:-}"; trim "${v%%[[:space:]]#*}"; LOOKUPS="$TRIM"
+  case "$CARD" in
+    off) CARD="" ;;
+    ''|general|/*) ;;
+    \~/*) CARD="$HOME/${CARD#\~/}" ;;
+    *) CARD="$1/$CARD" ;;
+  esac
+  [[ $LOOKUPS != off ]] || LOOKUPS=""
+  if [[ -n $CARD && $CARD != general ]] && ! grep -q '[^[:space:]]' "$CARD" 2>/dev/null; then
+    HABITS_WHY="@remind: no such card, or nothing in it: $CARD (it takes 'general', or a file in the repo)"
+  elif [[ ! $CARD_EVERY =~ ^[1-9][0-9]*$ ]]; then
+    HABITS_WHY="@remind-every takes a number of tool results, 1 or more, not '$CARD_EVERY'"
+  elif [[ -n $LOOKUPS && $LOOKUPS != strict ]]; then
+    HABITS_WHY="@lookups takes 'strict' or 'off', not '$LOOKUPS'"
+  fi
+  [[ -z $HABITS_WHY ]]
+}
 roster_check() {  # <file>: die unless the roster is valid
   local f="$1" n=0 integ=0 line name kind lanes seen=" "
   [[ -f $f ]] || die "no roster file: $f"
@@ -1323,6 +1347,8 @@ write_all_advisors() {  # <repo>: needs load_team
 
 start_worker() {  # <dir> <goal file>
   local id="${1#"$REPO"}"; id="${id#-}"
+  habit_settings "$REPO" || die "roster: $HABITS_WHY"
+  AUTO_OMP_REMIND="$CARD" AUTO_OMP_REMIND_EVERY="$CARD_EVERY" AUTO_OMP_LOOKUPS="$LOOKUPS" \
   AUTO_OMP_ROUTER="$(printf '%q ' "$SELF" __route "$REPO" "${id:-tester}")" \
   AUTO_OMP_AGENTS=1 AUTO_OMP_CONFIG="$TEAM_HOME/$(basename "$REPO")/omp.yml" "$AUTO_OMP" start "$1" "@$2" 2>&1 | grep "^Started" || true
 }
@@ -1499,9 +1525,11 @@ EOF
 }
 start_architect() {  # <goal file>: a new solo run on it, in place of any that is there
   local st since; st="$TEAM_HOME/$(basename "$REPO")"
+  habit_settings "$REPO" || { echo "auto-team: roster: $HABITS_WHY" >&2; return 1; }
   "$AUTO_OMP" stop "$REPO" >/dev/null 2>&1 || true
   sleep 1; since="$(date +%s)"  # a session written from now on is this run's
   # Each session asks the roster for its model, as a team agent's does, so "@fallback" holds here too.
+  AUTO_OMP_REMIND="$CARD" AUTO_OMP_REMIND_EVERY="$CARD_EVERY" AUTO_OMP_LOOKUPS="$LOOKUPS" \
   AUTO_OMP_ROUTER="$(printf '%q ' "$SELF" __route "$REPO" architect)" "$AUTO_OMP" start "$REPO" "@$1" >/dev/null || return 1
   # Only now: after a start that was refused, the run before stays the one the pilot reads.
   echo "$since" >"$st/handoff-since"
@@ -1611,6 +1639,17 @@ doctor_protect() {  # the roster's @protect paths
   read -ra paths <<<"${RVAL[protect]}"
   n="$(git diff --name-only --no-renames "$(git hash-object -t tree /dev/null)" main -- "${paths[@]}" | wc -l)"
   doc ok "protect: only you change ${RVAL[protect]} ($n file$( (( n == 1 )) || echo s) on main)"
+}
+doctor_habits() {  # the roster's @remind and @lookups
+  local what="the general card"
+  if ! habit_settings "$1"; then doc FAIL "habits: $HABITS_WHY"; return; fi
+  if [[ -n $CARD ]]; then
+    [[ $CARD == general ]] || what="$CARD"
+    doc ok "reminder: $what ends every agent's goal and comes back every $CARD_EVERY tool results"
+  elif [[ -n ${RVAL[remind-every]:-} ]]; then
+    doc warn "reminder: @remind-every does nothing without an @remind line"
+  fi
+  [[ -z $LOOKUPS ]] || doc ok "lookups: cat, grep, find and the like are refused in bash in favour of omp's read, grep and glob"
 }
 # Run the roster's page check on main, in the worktree where the gate has just run, as a landing does
 # but for the landing: nothing is blamed or landed, and its pictures go with <temporary directory>.
@@ -1754,6 +1793,7 @@ doctor_checks() (  # <repo> <roster file or ""> <none | gate | handoff: also run
     done
     [[ -z ${RVAL[render]:-} ]] || doctor_render
     [[ -z ${RVAL[protect]:-} ]] || doctor_protect
+    doctor_habits "$repo"
   fi
 
   if [[ $mode != none ]]; then
@@ -1865,6 +1905,7 @@ case "$cmd" in
       grep '^warn' <<<"$checks" || true
     fi
     load_roster "$new"; n="${#IDS[@]}"
+    roster_settings "$new"; habit_settings "$repo" || die "roster: $HABITS_WHY"
     # The run on this checkout is stopped just below, so it doesn't count against the budget.
     solo="$(run_name "$repo")"
     check_budget "$n" "omp:$solo" || die "not enough agent budget for a team of $n (see '$0 budget')"
@@ -1964,6 +2005,7 @@ case "$cmd" in
     elif [[ -n $ROSTER && -f $ROSTER ]]; then cp "$ROSTER" "$new"
     else gen_roster "${CODERS:-3}" "$new"; fi
     roster_check "$new"; load_roster "$new"
+    roster_settings "$new"; habit_settings "$repo" || die "roster: $HABITS_WHY"
     # Nothing may be running on this repository: the architect works in the main checkout.
     live="$(live_runs)"
     for id in "${IDS[@]}"; do

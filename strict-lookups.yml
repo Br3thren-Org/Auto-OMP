@@ -1,0 +1,15 @@
+# Strict lookups, an omp config overlay (auto-omp.sh passes it when AUTO_OMP_LOOKUPS=strict): a shell command
+# that only looks something up is refused with the name of the tool made for it. omp adds its built-in rules
+# after these, and never applies a rule to a filter behind a pipe ("make test | tail -5").
+bashInterceptor:
+  enabled: true
+  patterns:
+    - pattern: '^\s*(cd\s+\S+\s*(&&|;)\s*)?(cat|head|tail|nl|sed\s+-n)\s(?![^\n]*(<<|>))'
+      tool: read
+      message: "Read files with the read tool (path:10-80 for a range). Ask for several files in one message, as parallel calls."
+    - pattern: '^\s*(cd\s+\S+\s*(&&|;)\s*)?(grep|rg)\s'
+      tool: grep
+      message: "Search with the grep tool. Ask for several searches in one message, as parallel calls."
+    - pattern: '^\s*(cd\s+\S+\s*(&&|;)\s*)?(find|ls)(\s|$)'
+      tool: glob
+      message: "Find files with the glob tool, or read a directory with the read tool."
