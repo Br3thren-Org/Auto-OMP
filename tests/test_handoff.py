@@ -76,12 +76,12 @@ class Case(unittest.TestCase):
 
 
 class PlannedCycle(Case):
-    def finished_team(self, e, backlog):
+    def finished_team(self, e, backlog, roster=ROSTER):
         """A team whose one item is done, so the pilot plans cycle 2 with a planner that writes <backlog>."""
         e.git_repo(["c1-001 (core, S, P0): Only — it does what the only item says"])
         with open(e.home + "/next-backlog", "w") as f:
             f.write(backlog)
-        e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+        e.team("start", e.repo, "x", "@" + e.write("roster", roster))
         e.until(lambda: "DONE(" in e.sh("git", "show", "main:docs/goals/cycle-1/BACKLOG.md").stdout, 90, "the item to land")
         with open(e.home + "/.omp/auto-team/app/started", "w") as f:
             f.write("0")  # not a fresh team any more
@@ -117,6 +117,33 @@ class PlannedCycle(Case):
             self.assertEqual(e.read(e.home, ".omp/auto-team/app/goal.md"), "The goal.\n")  # the team is on cycle 2
             self.assertIn("CYCLE=1\n", e.read(e.home, ".omp/auto-team/app.team"))
             self.assertNotIn("problem: autopilot", self.status(e))
+            e.team("stop", e.repo)
+
+    def test_a_card_gone_by_the_next_cycle_does_not_stop_the_team(self):
+        with Env(AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_PLAN=PLAN) as e:
+            card = e.home + "/card.md"
+            with open(card, "w") as f:
+                f.write("Use the deploy skill.\n")
+            self.finished_team(e, GOOD, ROSTER + "@remind ~/card.md\n@lookups strict\n")
+            self.assertNotIn("habits: ", self.status(e))
+            os.remove(card)
+            self.pilot(e)
+            e.until(lambda: "Team of 4 running" in self.log(e).split("planning cycle")[-1], 120, "the team to start")
+            self.assertFalse(os.path.exists(e.home + "/.omp/auto-team/app/start-failed"))
+            # The rest of the roster still holds; only the card is left out, and the status says so.
+            env = e.read(e.runs, "omp-app-coder1.env")
+            self.assertIn("REMIND_EVERY=''", env)
+            self.assertIn("LOOKUPS=strict", env)
+            self.assertNotIn("deploy skill", e.read(e.runs, "omp-app-coder1.goal.md"))
+            self.assertRegex(self.status(e), r"problem: .*habits: the team runs without it: @remind: no such card.*card\.md")
+            self.assertRegex(self.log(e), r"(?m)^warn +habits: .*card\.md")
+            # With the card back, the next start takes it and ends the problem line.
+            with open(card, "w") as f:
+                f.write("Use the deploy skill.\n")
+            e.team("stop", e.repo)
+            e.team("start", e.repo, "x", AUTO_TEAM_PREFLIGHT="0")
+            self.assertIn("deploy skill", e.read(e.runs, "omp-app-coder1.goal.md"))
+            self.assertNotIn("habits: ", self.status(e))
             e.team("stop", e.repo)
 
     def test_a_planned_cycle_the_team_did_not_start_on_is_not_planned_over(self):
