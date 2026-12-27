@@ -100,9 +100,9 @@ builders called `coder1`, `coder2`, ...
 ## Claiming work
 
 - `T todo` lists the items an agent can claim now: open, unclaimed, every `needs:` item already DONE
-  (`[x]`) on main, and its area under the cap. It lists them in the order of the agent's lanes, backlog
-  order within a lane: the first row is always one the agent may claim, and the rows of later lanes and
-  other areas are marked as not claimable yet.
+  (`[x]`) on main, and its area under the cap. It lists them in the order of the agent's lanes, and
+  within a lane by priority (`P0` first), then in backlog order: the first row is always one the
+  agent may claim, and the rows of later lanes and other areas are marked as not claimable yet.
 - `T claim` enforces the same rules. It refuses an item whose `needs:` aren't DONE, an area at its
   cap, and `[tester]` items to anyone but the integrator. Without the `[tester]` tag, a builder could
   claim an item only the integrator can finish, and the cycle would never end.
@@ -181,7 +181,7 @@ normal on a 1M-token model, every turn re-reads them, and old history causes dri
 
   | Command | Used by | Does |
   | --- | --- | --- |
-  | `todo` | everyone | list the items you can claim now, in the order of your lanes |
+  | `todo` | everyone | list the items you can claim now, in the order of your lanes, urgent ones first |
   | `claim <item>` / `release <item>` / `claims` | everyone | take, give back or list items |
   | `submit <item> "<note>"` | everyone but the integrator | queue a branch for the integrator (must be `team/<item>`, ahead of main) |
   | `mine` | everyone | your claims, and which are still in progress |

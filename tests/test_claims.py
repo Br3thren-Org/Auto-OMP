@@ -108,6 +108,20 @@ class Claims(unittest.TestCase):
         for iid in ("c1-003", "c1-001", "c1-002"):
             self.granted(e, "coder1", iid)
 
+    def test_urgent_items_come_first_within_a_lane(self):
+        e = self.team("coder1 | builder | shared,platform | Coder\ncoder2 | builder | * | Coder\n",
+                      ["c1-001 (shared, S, P2): Later — works", "c1-002 (platform, S, P0): Other lane — works",
+                       "c1-003 (shared, S, P1): Soon — works", "c1-004 (shared, S, P1): Soon too — works"])
+        self.backlog(e, lambda text: text + "- [ ] c1-005 (shared, S): No priority — works\n")
+        self.assertEqual(self.todo(e, "coder1")[1], ["c1-003", "c1-004", "c1-001", "c1-005", "c1-002"])
+        self.assertEqual(self.todo(e, "coder2")[1], ["c1-002", "c1-003", "c1-004", "c1-001", "c1-005"])
+        # what the operator adds goes to the end of the file, and to the front of its lane if it is urgent
+        e.team("add", e.repo, "shared, S, P0: Urgent — works as asked")
+        self.assertEqual(self.todo(e, "coder1")[1][:2], ["c1-006", "c1-003"])
+        self.assertEqual(self.todo(e, "coder2")[1][:3], ["c1-002", "c1-006", "c1-003"])
+        self.refused(e, "coder1", "c1-002", "take c1-006 first")
+        self.granted(e, "coder1", "c1-001")  # within its lane an agent may still pick
+
     def test_a_star_in_the_lanes_is_every_other_area(self):
         e = self.team("coder1 | builder | shared,* | Coder\ncoder2 | builder | *,docs | Coder\n",
                       [item(1, "docs"), item(2, "platform"), item(3, "shared")])
