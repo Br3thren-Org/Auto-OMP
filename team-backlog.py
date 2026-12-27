@@ -64,11 +64,13 @@ def parse(text):
         parts = [p.strip() for p in (meta or "").split(",")]
         area = re.sub(r"\s*\[.*", "", parts[0]) if parts and parts[0] else "-"
         info = " ".join(re.sub(r"\[.*?\]", "", p).strip() for p in parts[1:]).strip()
+        prio = re.search(r"\bP\d\b", info)
         title = re.sub(r"^(\[[a-z]+\]\s*)*:?\s*", "", rest)
         title = re.split(r"\s+—\s+", title, maxsplit=1)[0]
         done = mark in "xX" or bool(closed) or bool(CLOSED.search(rest))
         items.append({
             "id": iid, "area": area, "info": info, "title": title, "needs": needs_of(line), "done": done,
+            "prio": prio.group() if prio else "P9",  # none given: last
             "blocked": "BLOCKED(" in rest, "tester": "[tester]" in line, "stack": "[stack]" in line,
         })
     return items
@@ -343,7 +345,8 @@ def main():
     full = set() if caller != "worker" else busy_areas(items, claims, queued, me, cap)
     lanes_text = ", ".join("any other area" if l == "*" else l for l in lanes)
 
-    # What the caller could claim right now, its first lane first, backlog order within a lane.
+    # What the caller could claim right now, its first lane first, and within a lane
+    # the highest priority first, then backlog order (`add` puts new items at the end of the file).
     open_items = [i for i in items if not i["done"]]
     rows, waiting, blocked, held = [], 0, 0, 0
     for it in open_items:
@@ -361,7 +364,7 @@ def main():
             waiting += 1
         else:
             rows.append(it)
-    rows.sort(key=rank)
+    rows.sort(key=lambda it: (rank(it), it["prio"]))
 
     if mode == "check":
         iid = sys.argv[7]

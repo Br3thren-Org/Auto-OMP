@@ -150,7 +150,7 @@
 # architect's part by hand.
 #
 # Commands the agents use (run inside the repo or a worktree):
-#   todo                          list the items you can claim now, in the order of your lanes
+#   todo                          list the items you can claim now, in the order of your lanes, urgent ones first
 #   claim <item> | release <item> | claims | mine
 #                                 (only the integrator claims [tester] items; while a builder or
 #                                 reviewer is running, it claims only [tester] and [stack] ones)

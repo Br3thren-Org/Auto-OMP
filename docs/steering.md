@@ -19,7 +19,8 @@ integrator, then the title, a long dash and the acceptance criterion (which may 
 
 The items go at the end of the newest cycle's backlog with the next free ids, which the command
 prints; items the integrator has filed on `team/batch` that haven't landed yet count as taken. If
-one item is malformed, none is added. A title or criterion can't contain `DONE(`, `WONTFIX(`,
+one item is malformed, none is added. Agents are shown a `P0` item before the `P1` and `P2` items of
+its area, wherever it is in the file, so give urgent work `P0`. A title or criterion can't contain `DONE(`, `WONTFIX(`,
 `BLOCKED(`, `[stack]` or `[tester]`, because the team would read those as the item's state or lane.
 Every agent still running gets a message, so agents sitting in `T wait` wake up and find the items
 in `T todo`.
