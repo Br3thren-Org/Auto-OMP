@@ -249,10 +249,10 @@ has the reason.
 | `not found on PATH. Install what is missing, then open a new window` | Run the commands it lists, then open a new window. |
 | `is a script, and a goal would not arrive whole through it` | omp was installed another way, and that omp is found first. Remove it with the tool that installed it, for example `npm uninstall -g @oh-my-pi/pi-coding-agent`. Then install omp with the command from [step 3](#install) and open a new window. |
 | `already running` | This project has a run. `attach` to it, or `stop` it first. |
-| `belongs to another project` | Another folder's run has the same name. Rename this project's folder, or [remove the other run](#removing-a-run). |
+| `belongs to another project` | Another folder's run has the same name. Rename this project's folder, or use the path it shows, if that is the same folder. Or [remove the other run](#removing-a-run). |
 | `Auto-OMP is no longer at` | You moved Auto-OMP. Enter the `resume` command it shows. |
 | `agent budget: 4 of 4 agents already in use` | Another run is going. Stop it, or [allow more agents](#settings). |
-| `the run is set up but did not start` | Windows starts it only while you are logged in at the PC. Remote Desktop counts, SSH does not. It starts at your next logon. |
+| `the run is set up but did not start` | Windows starts it only while you are logged in at the PC. Remote Desktop counts, SSH does not. It starts at your next logon. If you are logged in there, most likely `pwsh` is not on your account's `PATH`, as with a portable PowerShell: add its folder to that `PATH`, then `resume` the run. |
 | `FAILED: config: model ... isn't available` | `AUTO_OMP_MODEL` names a model omp doesn't have. `omp models` lists them. Set the right one and `start` again: `resume` keeps the old one. |
 | `FAILED: restarts: omp exited 10 times in a row` | omp doesn't work. Run it by hand, as below, and see what it says. |
 | `BLOCKED: ...` | The model's provider refuses: a wrong key, a bill, an unknown model. Run omp by hand, as below, and put it right. |

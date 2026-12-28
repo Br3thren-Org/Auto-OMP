@@ -139,7 +139,8 @@ $env:AUTO_OMP_MODEL = 'provider/model'
 
 - `AUTO_OMP_ALLOW_SUDO` is about `sudo`, `gsudo` and `runas` there.
 - `AUTO_AGENT_BUDGET` and `AUTO_OMP_LOG_DIR` are not kept with the run. Set them the same in every window
-  you use, or put the budget in the file `~\.config\auto-omp\budget`.
+  you use, or put the budget in the file `~\.config\auto-omp\budget`. Two runs need
+  different names even with different `AUTO_OMP_LOG_DIR` folders, because the task is named after the run.
 - An API key set with `$env:` does not reach the run ([what does](windows.md#settings)).
 - There are no teams, no planner and no Claude Code runs, so Windows has no roster and none of the variables
   that begin with `AUTO_TEAM_`, `AUTO_PLAN_` or `AUTO_CLAUDE_`.

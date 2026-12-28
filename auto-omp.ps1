@@ -102,7 +102,8 @@ function Assert-OwnRun($name, $project) {
   Stop-WithError @"
 the run '$name' belongs to another project: $owner
 A run is named after its project's folder, and only A-Z, a-z, 0-9, - and _ count in that name, upper and lower case alike.
-Give this project's folder another name. Or, if you no longer want the other run, remove it with these commands:
+Give this project's folder another name, or use that path, if it is the same folder.
+Or, if you no longer want the other run, remove it with these commands:
   $(Get-Hint stop $owner)
   schtasks /delete /tn '$(Get-TaskName $name)' /f
   Get-ChildItem -LiteralPath $(Get-Literal $StateDir) -Filter '$name.*' | Remove-Item
@@ -294,12 +295,13 @@ function Get-TaskName($name) { "\Auto-OMP\$name" }
 function Get-Quoted($path) { '"' + ($path -replace '\\$', '\\') + '"' }
 
 # cmd starts pwsh, because it looks for it at every logon: an update of PowerShell can remove the path it has today.
-# In quotes cmd leaves all of a path alone but %NAME%, so each % stands outside of them.
+# In quotes cmd leaves all of a path alone but %NAME%, so each % stands outside of them. The backslashes before it are doubled
+# then, because they come before a quote.
 function Get-TaskXml($name) {
   $e = { param($t) [Security.SecurityElement]::Escape($t) }
   $me = & $e ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
   $command = & $e (Join-Path ([Environment]::SystemDirectory) 'cmd.exe')
-  $script, $state = $PSCommandPath, $StateDir | ForEach-Object { (Get-Quoted $_) -replace '%', '"^%"' }
+  $script, $state = $PSCommandPath, $StateDir | ForEach-Object { (Get-Quoted $_) -replace '(\\*)%', '$1$1"^%"' }
   $arguments = & $e "/d /s /c `"pwsh -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $script __launch $name $state`""
   @"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -331,7 +333,7 @@ function Get-Task($name) {
   $task = ([xml]$xml.Trim()).Task
   [pscustomobject]@{
     Enabled = $task.Settings.Enabled -ne 'false'  # left out: enabled
-    Script  = ($task.Actions.Exec.Arguments -replace '"\^%"', '%') -match '-File "(.+)" __launch ' ? $Matches[1] : ''
+    Script  = ($task.Actions.Exec.Arguments -replace '(\\*)\1"\^%"', '$1%') -match '-File "(.+)" __launch ' ? $Matches[1] : ''
   }
 }
 
@@ -356,7 +358,7 @@ function Start-Run($name) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   while (-not ((Test-Live $name) -or (Test-Path -LiteralPath "$s.done") -or (Test-Path -LiteralPath "$s.failed"))) {
     if ($clock.Elapsed.TotalSeconds -gt 20) {
-      Stop-WithError "the run is set up but did not start: Windows starts it only while $env:USERNAME is logged in at this machine (a Remote Desktop session counts, SSH does not). It starts at the next logon."
+      Stop-WithError "the run is set up but did not start: Windows starts it only while $env:USERNAME is logged in at this machine (a Remote Desktop session counts, SSH does not). It starts at the next logon. If you are logged in there, most likely pwsh is not on your account's PATH, as with a portable PowerShell: add its folder to that PATH, then resume this run"
     }
     Start-Sleep -Milliseconds 250
   }
@@ -724,3 +726,4 @@ switch ($command) {
     exit 1
   }
 }
+exit 0  # or a window is left with the exit code of the last program that ran here

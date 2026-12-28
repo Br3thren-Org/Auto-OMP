@@ -229,6 +229,7 @@ class Runner(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertIn("the run is set up but did not start: Windows starts it only while", r.stderr)
             self.assertIn("It starts at the next logon.", r.stderr)
+            self.assertIn("pwsh is not on your account's PATH", r.stderr)
             self.assertIn("<Enabled>true</Enabled>", e.task(RUN))
 
     def test_a_run_that_cannot_start_says_why(self):
@@ -676,7 +677,7 @@ class Runner(unittest.TestCase):
         with WinEnv() as e:
             self.started(e)
             self.window(e)
-            self.enter(e, f"& .\\auto-omp.ps1 attach '{e.project}'")
+            self.enter(e, f"cmd /c exit 7; & .\\auto-omp.ps1 attach '{e.project}'")
             self.shows(e, "fake omp at work")
             self.enter(e, "steer it")
             e.until(e.typed, 20, "what was typed")
@@ -710,6 +711,7 @@ class Runner(unittest.TestCase):
         """start and <commands> for <project> are refused, because its run is <owner>'s, and change nothing. Returns what start says."""
         said = self.refused(e, project, "Another goal")
         self.assertIn("belongs to another project: " + owner, said)
+        self.assertIn("or use that path, if it is the same folder", said)
         tasks = [c for c in e.schtasks() if c[0] != "/query"]
         for command in commands:
             with self.subTest(command):
@@ -772,9 +774,9 @@ class Runner(unittest.TestCase):
 
     def test_resume_repairs_a_run_after_auto_omp_was_moved(self):
         with WinEnv() as e:
-            state = os.path.join(e.home, "my state (1) & 50%OS%")
+            state = os.path.join(e.home, "%my state (1) & 50%OS%")
             e.env["AUTO_OMP_LOG_DIR"], e.runs = state, state
-            old = e.clone("it's a & b (x) 100%PATH% \u0395\u03bb")
+            old = e.clone("%OS%\\it's a & b (x) 100%PATH% \u0395\u03bb")
             self.started(e)
             self.assertNotIn("no longer at", e.omp("status", e.project).stdout + e.omp("list").stdout)
             e.mux(RUN, "kill-server")
@@ -784,7 +786,7 @@ class Runner(unittest.TestCase):
             e.script = os.path.join(new, "auto-omp.ps1")
             # PowerShell writes a short name in the script's path (RUNNER~1) out.
             tmp = os.path.realpath(e.tmp)
-            gone, script = (os.path.join(tmp, os.path.basename(folder), "auto-omp.ps1") for folder in (old, new))
+            gone, script = (os.path.join(tmp, os.path.relpath(folder, e.tmp), "auto-omp.ps1") for folder in (old, new))
             said = f"Auto-OMP is no longer at {gone}, so this run does not start at logon. To repair it: & '{script}' resume '{e.project}'"
             status = e.omp("status", e.project).stdout
             self.assertRegex(status, "starts at logon: +no\n")
@@ -855,6 +857,17 @@ class Runner(unittest.TestCase):
             self.assertFalse(e.live(RUN))
             e.omp("stop", e.project)
             self.assertIn("won't start at logon", e.omp("stop", e.project, FAKE_REFUSE="/change").stdout)  # it is off already
+
+    def test_a_command_that_worked_leaves_exit_code_0(self):
+        with WinEnv() as e:
+            self.window(e)
+            codes = {}
+            for command in ("start", "list", "status", "goal-state", "resume", "stop"):
+                words = {"start": f"'{e.project}' 'Build it'", "list": ""}.get(command, f"'{e.project}'")
+                self.enter(e, f"cmd /c exit 7; & .\\auto-omp.ps1 {command} {words}; \"{command} left $LASTEXITCODE\"")
+                left = e.until(lambda: re.search(rf"{command} left (\d+)", e.mux("window", "capture-pane", "-p", "-t", "window").stdout), 40, command)
+                codes[command] = left[1]
+            self.assertEqual(set(codes.values()), {"0"}, codes)
 
     def test_help_quotes_the_goal_file(self):
         with WinEnv() as e:
