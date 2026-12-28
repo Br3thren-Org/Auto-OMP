@@ -1,6 +1,7 @@
 """What landing does that no other test covers."""
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -273,6 +274,103 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
                 self.assertEqual(err, f"auto-team: cannot remove {checkout}/shut/x/f: Permission denied\n")
                 self.assertEqual(e.sh("git", "worktree", "list").stdout, before)
                 e.sh("bash", "-c", 'chmod -R u+w "$0" && rm -r "$0"', checkout)
+
+    def hand_in(self, e, who, n):
+        """An item built by who and reviewed by the gatekeeper."""
+        T, i = f"{e.scripts}/auto-team.sh", f"c1-00{n}"
+        e.sh("bash", "-c", f'git switch -q -c team/{i} main && echo {n} >{n} && git add {n} && git commit -qm {n} && "$0" submit {i} x', T, cwd=f"{e.repo}-{who}")
+        e.sh("bash", "-c", f'"$0" review && git switch -q -c review/{i} team/{i} && "$0" reviewed {i} ok', T, cwd=f"{e.repo}-keeper")
+
+    def on_main(self, e, name):
+        """A commit on main that adds a file. Returns it."""
+        e.sh("bash", "-c", 'git switch -q --detach main && echo theirs >"$0" && git add "$0" && git commit -qm "$0" && git update-ref refs/heads/main HEAD && git switch -q team/batch', name)
+        return e.sh("git", "rev-parse", "main").stdout
+
+    def test_a_landing_says_what_it_does_while_it_does_it(self):
+        e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@fast-gate while [ ! -e $HOME/go ]; do sleep 0.1; done\n", [item(1, "core")])
+        self.hand_in(e, "coder1", 1)
+        p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "land"], cwd=f"{e.repo}-keeper", env=e.env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.kill)
+        self.addCleanup(e.write, "h/go", "")  # else a gate that outlives a failed test runs for ever
+        self.assertTrue(select.select([p.stdout], [], [], 15)[0], "nothing said while the gate runs")
+        self.assertIn("running the fast gate", p.stdout.readline())
+        e.write("h/go", "")
+        self.assertIn("LANDED: c1-001", p.communicate(timeout=30)[0])
+
+    def test_two_landings_at_once_go_one_after_the_other_whichever_program_runs(self):
+        old = os.environ.get("OLD_TEAM") or None
+        e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@fast-gate echo in >>$HOME/gates; sleep 2; echo out >>$HOME/gates\n",
+                      [item(1, "core"), item(2, "core")])
+        self.hand_in(e, "coder1", 1)
+        self.hand_in(e, "coder1", 2)
+        new = f"{e.scripts}/auto-team.sh"
+        ps = [subprocess.Popen([T, "land", "--only", i], cwd=where, env=e.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              for T, i, where in ((old or new, "c1-001", f"{e.repo}-keeper"), (new, "c1-002", e.repo))]
+        out = [p.communicate(timeout=60)[0] for p in ps]
+        self.assertEqual([p.returncode for p in ps], [0, 0], out)
+        self.assertEqual(e.read(e.home, "gates").split(), ["in", "out"] * 2)
+        self.assertEqual(sum("waiting for the landing lock" in o for o in out), 1, out)
+        self.assertEqual(e.sh("git", "show", "main:1", "main:2").stdout, "1\n2\n")
+
+    def test_a_landing_that_cannot_go_to_main_leaves_main_alone(self):
+        # Merged onto whatever the checkout is at, the item would land without what main has gained since.
+        e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@fast-gate true\n", [item(1, "core")])
+        self.hand_in(e, "coder1", 1)
+        main = self.on_main(e, "notes")
+        with open(f"{e.repo}-keeper/notes", "w") as f:
+            f.write("mine\n")
+        r = self.run_as(e, "keeper", "land")
+        self.assertEqual(e.sh("git", "rev-parse", "main").stdout, main, r.stdout)
+        self.assertEqual((r.returncode, r.stdout, e.read(f"{e.repo}-keeper/notes")), (1, "", "mine\n"))
+        self.assertRegex(r.stderr, r"(?s)would be overwritten by checkout:\s+notes\n.*\nauto-team: this checkout cannot go to \w+: git's error above says .*run T land again\.\n\Z")
+        self.assertEqual(os.listdir(f"{e.repo}/.git/auto-team/ready")[0].partition("-")[2], "c1-001")
+        os.remove(f"{e.repo}-keeper/notes")
+        self.assertIn("LANDED: c1-001", self.run_as(e, "keeper", "land").stdout)
+        self.assertEqual(e.sh("git", "show", "main:1", "main:notes").stdout, "1\ntheirs\n")
+
+    def test_a_landing_ends_when_the_gate_or_the_check_leaves_the_checkout_stuck(self):
+        stick = ': >"$(git rev-parse --absolute-git-dir)/index.lock"'
+        for gate, stuck in ((f"@fast-gate {stick}; false\n@gate-retries 0\n", "the fast gate failed 1 times with c1-001 c1-002"),
+                            (f"@fast-gate true\n@render {stick}\n", "the fast gate passed; running the page check")):
+            with self.subTest(gate):
+                e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n" + gate, [item(1, "core"), item(2, "core")])
+                self.hand_in(e, "coder1", 1)
+                self.hand_in(e, "coder1", 2)
+                main = e.sh("git", "rev-parse", "main").stdout
+                r = self.run_as(e, "keeper", "land")
+                self.assertEqual((r.returncode, e.sh("git", "rev-parse", "main").stdout), (1, main), r.stdout)
+                self.assertIn(stuck, r.stdout.splitlines()[-1])
+                self.assertRegex(r.stderr, r"(?s)index\.lock.*\nauto-team: this checkout cannot go to ")
+                self.assertEqual(len(os.listdir(f"{e.repo}/.git/auto-team/ready")), 2)
+
+    def test_main_moves_only_to_a_commit_that_has_all_of_it(self):
+        with Env() as e:
+            e.git_repo([item(1, "core")])
+            old = e.sh("git", "rev-parse", "main").stdout.strip()
+            main = self.on_main(e, "notes").strip()
+            code = "import sys\nsys.path.insert(0, sys.argv[1])\nfrom autoteam import gitrepo\ntry:\n    gitrepo.move_main(*sys.argv[2:], 'it')\nexcept gitrepo.Stop as e:\n    print(e)"
+            self.assertIn("does not have all of main", e.sh(sys.executable, "-c", code, ROOT, main, old).stdout)
+            self.assertEqual(e.sh("git", "rev-parse", "main").stdout.strip(), main)
+
+    def test_an_item_named_twice_that_conflicts_is_named_once(self):
+        e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@fast-gate true\n", [item(1, "core")])
+        self.hand_in(e, "coder1", 1)
+        self.on_main(e, "1")
+        r = e.sh("timeout", "20", f"{e.scripts}/auto-team.sh", "land", "c1-001", "c1-001", cwd=f"{e.repo}-keeper", check=False)
+        self.assertEqual((r.returncode, r.stdout.count("CONFLICT: c1-001 conflicts with main")), (1, 1), r.stdout[:2000])
+
+    def test_a_landing_does_not_wait_for_what_a_hook_leaves_behind(self):
+        e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@fast-gate true\n", [item(1, "core")])
+        self.hand_in(e, "coder1", 1)
+        for name in ("post-checkout", "post-merge"):
+            self.hook(e, name, f'sleep 60 & echo $! >>"$HOME/{name}"')
+        self.addCleanup(lambda: subprocess.run(["kill", *e.read(e.home, "post-checkout").split(), *e.read(e.home, "post-merge").split()], stderr=subprocess.DEVNULL))
+        begun = time.monotonic()
+        with open(f"{e.tmp}/said", "w") as out:  # not a pipe: it would wait for them itself
+            status = subprocess.run([f"{e.scripts}/auto-team.sh", "land"], cwd=f"{e.repo}-keeper", env=e.env, stdout=out, stderr=out, timeout=50).returncode
+        self.assertEqual(status, 0, e.read(e.tmp, "said"))
+        self.assertLess(time.monotonic() - begun, 40)
+        self.assertTrue(e.read(e.home, "post-checkout") and e.read(e.home, "post-merge"))
 
 
 class Gates(unittest.TestCase):

@@ -133,6 +133,17 @@ class Board:
             drop(path)
             drop(self.path("reviewing", item))
 
+    def accept(self, item, who, verb):
+        """Drop the item's claim, its rejections, its queue entry if it has one, and the lock of its review."""
+        self.release(item)
+        drop(self.path("rejects", item))
+        with lock(self.path(".lock")):
+            entry = self.entry(item)
+            if entry:
+                drop(entry.path)
+            drop(self.path("reviewing", item))
+        self.log(f"{who} {verb} {item}" + (f" from {entry.coder}" if entry and entry.coder else ""))
+
     def claims(self):
         """(item, owner, area) of every claim, in name order."""
         top = self.path("claims")

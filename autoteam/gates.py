@@ -13,7 +13,7 @@ import time
 from typing import NamedTuple
 
 from .board import clear, drop, read, write
-from .gitrepo import Stop, git, push_error
+from .gitrepo import Stop, git, land_from, push_error, short
 from .system import limited, shell
 from .texts import SELF, q, some_of
 
@@ -211,6 +211,31 @@ def render_check(team, directory, log, name, run):
     return Checked(2, why, "")
 
 
+PASSED = Checked(0, "", "")
+
+
+def pictures(shots):
+    """What follows the name of a log."""
+    return f"; its pictures: {shots}" if shots else ""
+
+
+def landing_log(team):
+    return f"{team.dir}/land-{int(time.time())}.log"
+
+
+def gate_and_check(team, log, what, name, base, merge, run, tidy=lambda check: check()):
+    """Run the fast gate on what has been merged onto main in the current checkout (from base to merge), and after it
+    the page check, if that is for the change. Returns how often the gate failed, and how the check went. name: the
+    check's, for its pictures and its record. tidy(check) runs the check (leaving_nothing, for a checkout that is used
+    again)."""
+    print(f"merged {what} onto main ({short(base)}); running the fast gate: {team.fast_gate}")
+    tries = fast_gate(team, log, run)
+    if tries or not render_wanted(team, base, merge):
+        return tries, PASSED
+    print(f"the fast gate passed; running the page check: {team.render}")
+    return 0, tidy(lambda: render_check(team, team.dir, log, name, run))
+
+
 def last_words(log, start):
     """The last line that says something of what was added to a log since it was start bytes long, as one line of plain
     text. heavy's own line about waiting for a slot doesn't count."""
@@ -237,7 +262,7 @@ def leaving_nothing(check):
     the agent's own (notes, a .env the project forgot to ignore), and the integrator lands from the main checkout."""
     at, had = git("rev-parse", "HEAD").stdout.strip(), untracked()
     result = check()
-    git("switch", "-q", "--discard-changes", "--detach", at, errors=None)
+    land_from(at, "--discard-changes")
     for f in untracked() - had:
         try:
             os.remove(f)  # not drop: a link to a directory is one of these files, and a repository (sub/) stays

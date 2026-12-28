@@ -5,7 +5,7 @@ import re
 import sys
 import time
 
-from .board import Board, drop, read, write
+from .board import Board, read, write
 from .gates import protected_found, render_needed, render_waits
 from .gitrepo import Stop, at_top, batch_age, batch_size, git, here, main_backlog, valid_item
 from .life import maybe_fresh, reroute, session_ending
@@ -271,11 +271,8 @@ def accept(item):
     valid_item(item)
     h = here()
     board = Board(h.team_dir)
-    entry = queued(board, item)
-    board.release(item)
-    drop(board.path("rejects", item))
-    board.log(f"{h.me} accepted {item} from {entry.coder}")
-    board.dequeue(item, entry.path)
+    queued(board, item)
+    board.accept(item, h.me, "accepted")
     print(f"{item} accepted")
 
 

@@ -64,7 +64,16 @@ def at_top():
     h = here()
     if h.top:
         os.chdir(h.top)
+        os.environ["PWD"] = h.top  # as a shell's cd does: the project's hooks may look there
     return h
+
+
+def short(commit):
+    return git("rev-parse", "--short", commit, check=True).stdout.rstrip("\n")
+
+
+def main_now():
+    return short("main")
 
 
 def newest_backlog(at):
@@ -144,6 +153,37 @@ def commit_backlog(ref, text, message):
         except subprocess.CalledProcessError:
             return False
     return True
+
+
+def mark_done(label, items):
+    """Commit "[x] <item> DONE(<label>)" marks for the items onto main. Callers hold the landing lock."""
+    ref = backlog_ref(git("rev-parse", "main", errors=None).stdout.rstrip("\n"))
+    if not ref or not items:
+        return
+    text = marked = git("show", ref, check=True).stdout
+    for i in items:
+        marked = re.sub(rf"^- \[ \] {re.escape(i)}(?= |$)", f"- [x] {i} DONE({label})", marked, flags=re.M)
+    if marked != text and not commit_backlog(ref, marked, f"chore: mark {' '.join(items)} DONE"):
+        raise Stop(f"could not mark {' '.join(items)} DONE: main moved although the landing lock was held")
+
+
+def land_from(commit, *options):
+    """Take the landing's checkout to a commit, on no branch. If git refuses (a file is in the way), the landing ends:
+    what is merged next would be merged onto something else than main, and main would lose what it has gained."""
+    if git("switch", "-q", *options, "--detach", commit, errors=None).returncode:
+        raise Stop(f"this checkout cannot go to {short(commit)}: git's error above says what is in the way. Nothing lands from here "
+                   "until that is out of the way: then run T land again.")
+
+
+def move_main(base, commit, command):
+    """Move main from base to a commit that has all of it: whatever went wrong before, main loses nothing. Callers hold
+    the landing lock. command: what to run again if somebody has moved main all the same."""
+    if git("merge-base", "--is-ancestor", base, commit, errors=None).returncode:
+        raise Stop(f"{short(commit)}, which was to land, does not have all of main ({short(base)}): nothing landed; run {command} again")
+    if git("rev-parse", "main", check=True).stdout.rstrip("\n") != base:
+        raise Stop(f"main moved during the landing although the lock was held; run {command} again")
+    if git("update-ref", "refs/heads/main", commit, base, errors=None).returncode:
+        raise Stop("could not move main")
 
 
 def push_main(team_dir):
