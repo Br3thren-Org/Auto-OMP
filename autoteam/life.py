@@ -69,8 +69,7 @@ def reroute(team):
     it may have got, so it can't go round in circles."""
     if not may_end(team) or not team.roster or not {"model", "route"} & team.roster.values.keys():
         return False
-    h = here()
-    run = f"{RUNS_DIR}/{run_name(h.top)}"
+    h, run = here(), run_state()
     # Only if the runner asks the roster (runs started before routing existed don't), and once per target:
     # a session that still isn't on it is worked as it is, not ended again.
     if not os.path.isfile(f"{run}.route") or not re.search(r"^ROUTER=.*__route", read(f"{run}.env"), re.M):

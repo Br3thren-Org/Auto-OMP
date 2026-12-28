@@ -1,4 +1,5 @@
 """Git: running it, where the caller stands, and the backlog on main."""
+import functools
 import os
 import re
 import subprocess
@@ -37,6 +38,7 @@ class Here:
         return "tester" if self.top == self.main else os.path.basename(self.top).removeprefix(os.path.basename(self.main) + "-")
 
 
+@functools.cache  # a command stands in one place
 def here():
     # The common directory comes first: git prints it before it fails for want of a work tree.
     r = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"], capture_output=True)

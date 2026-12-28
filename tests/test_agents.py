@@ -116,6 +116,21 @@ class Agents(TeamCase, unittest.TestCase):
             got = subprocess.run([f"{e.scripts}/auto-team.sh", "inbox"], cwd=f"{e.repo}-coder1", env={**e.env, "LC_ALL": locale}, capture_output=True).stdout
             self.assertEqual(got.split(b"\n", 1)[1], said + b"\n\n")
 
+    def test_every_message_arrives_once_whichever_programs_send_and_read(self):
+        e = self.team("coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n", [item(1, "core")])
+        new = f"{e.scripts}/auto-team.sh"
+        programs = (new, os.environ.get("OLD_TEAM") or new)
+        send = 'for i in {1..8}; do "$0" tell coder1 "message $1-$i" >/dev/null || exit; done'
+        # The second of two readers may find the inbox gone: bash's then shows cat's error, with status 0.
+        read = 'for i in {1..12}; do "$0" inbox || exit; done'
+        ps = [subprocess.Popen(["bash", "-c", what, t, str(n)], cwd=cwd, env=e.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+              for n, (what, t, cwd) in enumerate([(send, t, d) for t in programs for d in (e.repo, f"{e.repo}-coder2")] +
+                                                 [(read, t, f"{e.repo}-coder1") for t in programs])]
+        got = "".join(p.communicate()[0] for p in ps)
+        self.assertEqual([p.returncode for p in ps], [0] * 6)
+        got += self.run_as(e, "coder1", "inbox").stdout
+        self.assertEqual(sorted(re.findall(r"(?m)^message (\S+)$", got)), sorted(f"{n}-{i}" for n in range(4) for i in range(1, 9)))
+
     def test_a_claim_without_a_recorded_team_shows_the_item(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
         os.remove(os.path.join(e.home, ".omp/auto-team/app.team"))
@@ -132,11 +147,14 @@ class Agents(TeamCase, unittest.TestCase):
             with open(f"{run}.{end}", "w") as f:
                 f.write(text)
         # Two processes called omp, one above the other, as omp and its helpers are. The upper one reads the commands'
-        # output to its end and stays: whatever ends the session later must not hold that output open.
+        # output to its end and stays: whatever ends the session later must not hold that output open. A TERM that
+        # comes before the output is written counts only then, however long the commands take.
         named = "import subprocess, sys, time\nopen('/proc/self/comm', 'w').write('omp')\n"
         lower = e.write("lower.py", named + "subprocess.run(['bash', '-c', '\"$0\" inbox; echo \"= $?\"; \"$0\" claim c1-001; echo \"= $?\"', sys.argv[1]])\n")
-        upper = e.write("upper.py", named + "said = subprocess.run([sys.executable, *sys.argv[1:3]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout\n"
-                                            "open(sys.argv[3], 'wb').write(said)\ntime.sleep(60)\n")
+        upper = e.write("upper.py", named + "import os, signal\ncame = []\nsignal.signal(signal.SIGTERM, lambda *_: came.append(1))\n"
+                                            "said = subprocess.run([sys.executable, *sys.argv[1:3]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout\n"
+                                            "open(sys.argv[3], 'wb').write(said)\nsignal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+                                            "if came:\n    os.kill(os.getpid(), signal.SIGTERM)\ntime.sleep(60)\n")
         start = time.monotonic()
         p = subprocess.Popen([sys.executable, upper, lower, f"{e.scripts}/auto-team.sh", out], cwd=f"{e.repo}-coder1", env=e.env)
         self.addCleanup(p.kill)
