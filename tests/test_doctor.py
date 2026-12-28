@@ -39,6 +39,15 @@ class Case(unittest.TestCase):
             f.write("#!/bin/bash\n" + script + "\n")
         os.chmod(p, 0o755)
 
+    def agents_have(self, e, name, script):
+        """A program in the first directory of the agents' PATH, which is not on the caller's."""
+        d = os.path.join(e.home, ".local/bin")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, name), "w") as f:
+            f.write("#!/bin/bash\n" + script + "\n")
+        os.chmod(os.path.join(d, name), 0o755)
+        return os.path.join(d, name)
+
     def path_without(self, prog):
         """PATH where every directory that has <prog> is replaced by links to all its other programs."""
         out = []
@@ -292,6 +301,39 @@ class Checks(Case):
             rc, out = self.doctor(e, roster=ROSTER + "@needs git bash\n")
             self.assertEqual((rc, out.count("FAIL")), (0, 0), out)
 
+    def test_the_agents_python_must_be_new_enough(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            # The agents' python3 counts, not the caller's: only theirs is old here.
+            python = 'exec %s -c \'import sys; sys.version_info = %s; exec(sys.argv[1])\' "$2"'
+            for version, severity in (((3, 9, 21), "FAIL"), ((2, 7, 18), "FAIL"), ((3, 10, 0), "ok"), ((3, 12, 3), "ok")):
+                with self.subTest(version):
+                    theirs = self.agents_have(e, "python3", python % (sys.executable, version))
+                    rc, out = self.doctor(e)
+                    self.has(out, severity, "python: .*" + ".".join(map(str, version)))
+                    self.assertIn(theirs, out)
+                    self.assertEqual(rc, int(severity == "FAIL"), out)
+                    if severity == "FAIL":
+                        self.has(out, "FAIL", r"python: .*3\.10 or later.*~/\.local/bin/python3")
+            self.agents_have(e, "python3", "exit 3")
+            rc, out = self.doctor(e)
+            self.has(out, "FAIL", r"python: .*does not run \(status 3\)")
+            self.assertEqual(rc, 1)
+
+    def test_agents_without_a_python(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            # The agents' PATH is fixed and ends in /usr/bin: a copy of the scripts gives them one without a python3.
+            scripts = os.path.join(e.tmp, "scripts")
+            shutil.copytree(e.scripts, scripts, ignore=shutil.ignore_patterns(".git", "tests", "docs"))
+            budget = e.read(scripts, "agent-budget.sh")
+            with open(scripts + "/agent-budget.sh", "w") as f:
+                f.write(budget.replace("%h/.local/bin:/usr/local/bin:/usr/bin:/bin", "%h/.local/bin"))
+            e.scripts = scripts
+            rc, out = self.doctor(e)
+            self.has(out, "FAIL", rf"python: there is no python3 on the agents' PATH \({e.home}/\.local/bin\)")
+            self.assertEqual(rc, 1, out)
+
     def test_the_gate_runs_on_main_outside_the_checkout(self):
         with self.env() as e:
             e.git_repo(ITEMS)
@@ -497,15 +539,6 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
             self.put(e, path, text)
         e.env["TMPDIR"] = os.path.join(e.tmp, "tmp")
         os.mkdir(e.env["TMPDIR"])
-
-    def agents_have(self, e, name, script):
-        """A program in the first directory of the agents' PATH, which is not on the caller's."""
-        d = os.path.join(e.home, ".local/bin")
-        os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, name), "w") as f:
-            f.write("#!/bin/bash\n" + script + "\n")
-        os.chmod(os.path.join(d, name), 0o755)
-        return os.path.join(d, name)
 
     def nothing_left(self, e):
         """No worktree, no temporary file, no pictures and no record of a doctor's run."""
@@ -782,6 +815,16 @@ class Start(Case):
             self.assertFalse(os.path.exists(e.home + "/.omp/auto-team/app.team"))
             self.assertFalse(os.path.exists(e.home + "/.omp/auto-team/app/goal.md"))
             self.assertFalse(os.path.exists(e.repo + "-coder1"))
+            self.assertFalse(os.path.exists(e.runs))
+
+    def test_start_refuses_when_the_agents_python_is_too_old(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            self.agents_have(e, "python3", "echo 3.9.21; exit 1")
+            r = e.team("start", e.repo, "Build it", "@" + e.write("roster", ROSTER), check=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertRegex(r.stderr, r"(?m)^FAIL +python: .*3\.9\.21")
+            self.assertFalse(os.path.exists(e.home + "/.omp/auto-team/app.team"))
             self.assertFalse(os.path.exists(e.runs))
 
     def test_a_refused_start_leaves_the_recorded_team_as_it_was(self):

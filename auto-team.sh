@@ -1586,6 +1586,18 @@ doctor_render() {
     doc ok "render: '$command' runs at every landing${RVAL[render-paths]:+ that changes ${RVAL[render-paths]}}$with"
   fi
 }
+# The python3 that the agents' team commands run with (autoteam/): the one on their PATH, not the caller's.
+doctor_python() {
+  local path="${AGENT_PATH//%h/$HOME}" own said rc=0 fix="the team's commands need 3.10 or later; install one there, or link one as ~/.local/bin/python3, where the agents look first"
+  if ! own="$(PATH="$path"; type -P python3)"; then
+    doc FAIL "python: there is no python3 on the agents' PATH ($path), and $fix"
+    return
+  fi
+  said="$(PATH="$path" "$own" -c 'import sys; print("%d.%d.%d" % tuple(sys.version_info[:3])); sys.exit(sys.version_info < (3, 10))' 2>/dev/null)" || rc=$?
+  if (( rc == 0 )); then doc ok "python: the agents' python3 is $said ($own)"
+  elif [[ -n $said ]]; then doc FAIL "python: the agents' python3 ($own) is $said, and $fix"
+  else doc FAIL "python: the agents' python3 ($own) does not run (status $rc), and $fix"; fi
+}
 doctor_protect() {  # the roster's @protect paths
   local paths n
   doctor_paths protect protect "no T submit, no T reviewed and no landing of the team goes through" || return 0
@@ -1698,6 +1710,8 @@ doctor_checks() (  # <repo> <roster file or ""> <none | gate | handoff: also run
       doc FAIL "backlog format: the check of ${ref#main:} did not finish, so nothing says the team can read every line of it; the error is above (in a terminal, or in the log of whoever ran this), and it is one of team-backlog.py or of python3 on this machine rather than a line to fix: put that right and run this again"
     fi
   fi
+
+  doctor_python
 
   # A dry run asks origin whether it would take main, without sending anything. The repo's pre-push
   # hook is left out: it is the project's own check and may take longer than the limit.

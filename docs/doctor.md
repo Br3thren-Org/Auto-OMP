@@ -24,6 +24,9 @@ what isn't ok, and exits with status 1 if any line is `FAIL`:
   roster has builders and reviewers, and a `GOAL.md` over 3500 characters.
 - **Coverage:** `warn` for each area with open items that no builder or reviewer has as a lane (or `*`),
   and for each lane in the roster that no backlog item uses, which is usually a typo.
+- **Python:** the `python3` that the agents get, on their `PATH` (`~/.local/bin:/usr/local/bin:/usr/bin:/bin`)
+  and not on yours, is 3.10 or later. `FAIL` if it is older, missing or does not run: the agents'
+  team commands need it.
 - **Push:** `git push --dry-run origin main` works (the repo's `pre-push` hook is not run). `FAIL` with
   git's reason if not, or if origin doesn't answer within 30 seconds; `warn` if there is no `origin`.
 - **Workflow scope:** when `main` has files under `.github/workflows/` and git pushes to GitHub over

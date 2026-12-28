@@ -1,4 +1,5 @@
 """What the agents' commands do that no other test covers: output cut short, places and files with odd names."""
+import ast
 import fcntl
 import os
 import re
@@ -11,7 +12,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import Env, TeamCase, item  # noqa: E402
+from harness import ROOT, Env, TeamCase, item  # noqa: E402
 
 
 class Agents(TeamCase, unittest.TestCase):
@@ -369,6 +370,15 @@ class Agents(TeamCase, unittest.TestCase):
             subprocess.run([sys.executable, omp, f"{e.scripts}/auto-team.sh", out], cwd=f"{e.repo}-eyes", env={**e.env, "AUTO_TEAM_FRESH": fresh}, check=True)
             self.assertRegex(e.read(out), rf"\Aaudited up to \w+\n{says}" + (r".*\n\Z" if says else r"\Z"))
         self.assertEqual(e.read(e.repo, ".git/auto-team/audit-eyes.sha"), e.sh("git", "rev-parse", "main").stdout)
+
+    def test_a_python_too_old_is_named_in_one_line(self):
+        program = os.path.join(ROOT, "autoteam/__main__.py")
+        old = "import runpy, sys; sys.version_info = (3, 9, 21, 'final', 0); sys.modules['autoteam'] = None; runpy.run_path(sys.argv[1], run_name='__main__')"
+        r = subprocess.run([sys.executable, "-c", old, program], capture_output=True, text=True)  # with None, importing the package fails
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertEqual(r.stderr, f"auto-team: {sys.executable} is Python 3.9.21, and the team's commands need 3.10 or later\n")
+        with open(program) as f:
+            ast.parse(f.read(), feature_version=(3, 4))  # what an old Python cannot read, it cannot say either
 
 
 if __name__ == "__main__":
