@@ -49,21 +49,65 @@ def brief(message):
     return clean(m[1] if m else message, 160).rstrip(".")
 
 
-def folder_name(project, home, windows=os.name == "nt"):
-    """omp's name for a project's session folder."""
+def folder_name(project, home, windows=os.name == "nt", temp=""):
+    """omp's name for a project's session folder. On Windows the paths are as windows_path gives them."""
     if not windows:
         return (project[len(home):] if home and project.startswith(home + "/") else project).replace("/", "-")
-    if home and project.casefold().startswith(home.casefold() + "\\"):
-        return project[len(home):].replace("\\", "-")
-    return "--" + re.sub(r"[\\/:]", "-", project) + "--"
+    for root, name in ((temp, "-tmp-"), (home, "-")):  # temp first: it is normally inside home
+        root = root.rstrip("\\")
+        rel = project[len(root):].strip("\\")
+        if root and (project + "\\").lower().startswith(root.lower() + "\\") and not rel.startswith(".."):
+            return name + re.sub(r"[\\/:]", "-", rel) if rel else name[:-1] or "-"
+    return "--" + re.sub(r"[\\/:]", "-", re.sub(r"^[\\/]", "", project)) + "--"
+
+
+def plain(path):
+    r"""Without the \\?\ prefix, where the path can do without it."""
+    if re.match(r"\\\\\?\\[a-z]:", path, re.I):
+        return path[4:]
+    return "\\\\" + path[8:] if path[:8].upper() == "\\\\?\\UNC\\" else path
+
+
+def long_name(path):
+    """With short names (RUNNER~1) written out."""
+    import ctypes
+    buf = ctypes.create_unicode_buffer(32768)
+    return buf.value if ctypes.windll.kernel32.GetLongPathNameW(path, buf, len(buf)) else path
+
+
+def windows_path(path):
+    """The path omp names the folder after: links and junctions followed, short names written out.
+    Not os.path.realpath: that also replaces a subst drive by what it stands for, and omp doesn't."""
+    path = os.path.abspath(plain(path))
+    if not os.path.exists(path):
+        return path
+    done, rest = os.path.splitdrive(path)
+    done, rest = done + "\\", rest.strip("\\").split("\\")
+    while rest:
+        step = os.path.join(done, rest.pop(0))
+        try:
+            target = plain(os.readlink(step))
+        except (OSError, ValueError):  # ValueError: another kind of reparse point, e.g. OneDrive's
+            target = "\\\\?\\"
+        if target.startswith("\\\\?\\"):  # no link, or a mounted volume without a letter
+            done = step
+            continue
+        done, tail = os.path.splitdrive(os.path.normpath(os.path.join(done, target)))
+        done, rest = done + "\\", tail.strip("\\").split("\\") + rest
+    return long_name(done)
 
 
 def session_dir(project):
     windows = os.name == "nt"
-    home = os.path.expanduser("~") if windows else os.environ.get("HOME", "")
+    home, temp = os.environ.get("HOME", ""), ""
+    if windows:
+        home = os.path.expanduser("~")
+        temp = os.environ.get("TEMP") or os.environ.get("TMP") or os.environ.get("SystemRoot", "") + "\\temp"
     agent = os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(home, ".omp/agent")
     root = os.path.join(agent, "sessions")
-    folder = folder_name(project, home, windows)
+    if windows:
+        project, home, temp = map(windows_path, (project, home, temp))
+    folder = folder_name(project, home, windows, temp)
     exact = os.path.join(root, folder)
     if os.path.isdir(exact):
         return exact
