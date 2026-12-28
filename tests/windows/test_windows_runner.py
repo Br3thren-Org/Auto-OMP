@@ -17,11 +17,17 @@ sys.path.insert(0, ROOT)
 import omp_session  # noqa: E402
 
 RUN = "omp-my_app"
+NUDGE = "Continue the active goal: pick the next open item and keep working. Do not stop to report unless the goal is complete."
+STRICT, REMIND = os.path.join(ROOT, "strict-lookups.yml"), os.path.join(ROOT, "remind.ts")
 GOAL = 'Say "hi" and \'bye\' in C:\\dir\\ or \\"there\\"\n\n$HOME %PATH% `x` a&b|c<d>e ^ über Ελλάδα 日本語 ✓\nlast line'
 
 
 def goal_sent(call):
     return call[call.index("--goal") + 1]
+
+
+def values(call, flag):
+    return [call[i + 1] for i, word in enumerate(call[:-1]) if word == flag]
 
 
 class Runner(unittest.TestCase):
@@ -37,6 +43,19 @@ class Runner(unittest.TestCase):
         self.assertEqual(os.path.isdir(e.runs) and sorted(os.listdir(e.runs)), runs)
         self.assertEqual([c for c in e.schtasks()[len(tasks):] if c[0] != "/query"], [])
         return r.stderr
+
+    def window(self, e):
+        """A PowerShell window, for what needs a terminal."""
+        e.mux("window", "new-session", "-d", "-s", "window", "-x", "200", "-y", "50", "-c", ROOT, "--",
+              e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass")
+        self.shows(e, "PS ")
+
+    def enter(self, e, line):
+        e.mux("window", "send-keys", "-t", "window", "-l", line)
+        e.mux("window", "send-keys", "-t", "window", "Enter")
+
+    def shows(self, e, text, window="window"):
+        e.until(lambda: text in e.mux(window, "capture-pane", "-p", "-t", window).stdout, 20, f"'{text}' on the screen")
 
     def test_a_goal_arrives_word_for_word(self):
         with WinEnv() as e:
@@ -135,6 +154,7 @@ class Runner(unittest.TestCase):
             self.assertRegex(status, r"starts at logon: +yes\s+running now: +yes")
             e.omp("stop", e.project)
             self.assertFalse(any(map(e.alive, pids)))
+            e.until(lambda: not e.processes("__watch"), 5, "the watcher's end")
             self.assertFalse(e.live(RUN))
             self.assertRegex(e.task(RUN), r"(?s)<Settings>.*<Enabled>false</Enabled>")
             status = e.omp("status", e.project).stdout
@@ -319,11 +339,8 @@ class Runner(unittest.TestCase):
 
     def test_a_start_from_a_powershell_window(self):
         with WinEnv() as e:
-            e.mux("window", "new-session", "-d", "-s", "window", "-x", "200", "-y", "50", "-c", ROOT, "--",
-                  e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass")
-            e.until(lambda: "PS " in e.mux("window", "capture-pane", "-p", "-t", "window").stdout, 20, "the prompt")
-            e.mux("window", "send-keys", "-t", "window", "-l", f"& .\\auto-omp.ps1 start '{e.project}' '- fix: \"it\"'")
-            e.mux("window", "send-keys", "-t", "window", "Enter")
+            self.window(e)
+            self.enter(e, f"& .\\auto-omp.ps1 start '{e.project}' '- fix: \"it\"'")
             e.until(e.calls, 30, "omp's start")
             self.assertEqual(goal_sent(e.calls()[0]), '- fix: "it"')
 
@@ -373,8 +390,7 @@ class Runner(unittest.TestCase):
 
     def test_goal_state_says_what_went_wrong(self):
         with WinEnv() as e:
-            shutil.copy(os.path.join(e.bin, "omp.exe"), os.path.join(e.bin, "python.exe"))
-            e.write("bin/python.py", "import sys\nif '--version' in sys.argv: print('Python 3.12.0')\nelse: sys.exit('it broke')\n")
+            e.fake_python(e.bin, "sys.exit('it broke')")
             r = e.omp("goal-state", e.project, check=False)
             self.assertEqual(r.returncode, 1)
             self.assertIn("it broke", r.stderr)
@@ -402,6 +418,234 @@ class Runner(unittest.TestCase):
                 e.until(lambda: len(e.calls()) > 1, 20, "a second start")
                 self.assertEqual(goal_sent(e.calls()[1]), "Another goal")
                 self.assertFalse(os.path.exists(os.path.join(e.runs, RUN + mark)))
+
+    def test_a_paused_goal_is_resumed(self):
+        with WinEnv(AUTO_OMP_WATCH_SECONDS="1", AUTO_OMP_RESTART_DELAY="0") as e:
+            self.started(e)
+            e.kill_omp()  # omp --continue leaves the goal paused
+            e.until(e.typed, 30, "the resumed goal")
+            self.assertEqual(e.typed()[0], "/goal resume")
+            e.until(lambda: e.omp("goal-state", e.project).stdout.strip() == "active", 10, "an active goal")
+            self.assertIn("goal paused (omp was restarted); resuming it", e.read(e.runs, RUN + ".log"))
+
+    def test_an_idle_goal_gets_the_nudge_as_one_line(self):
+        with WinEnv(AUTO_OMP_WATCH_SECONDS="1", AUTO_OMP_IDLE_MINUTES="0.02") as e:
+            e.omp("start", e.project, "Build it")
+            e.until(e.typed, 30, "the nudge")
+            self.assertEqual(e.typed()[0], NUDGE)
+            self.assertTrue(e.events(RUN, "nudge"))
+
+    def test_a_refused_key_blocks_and_resume_tries_again(self):
+        with WinEnv(AUTO_OMP_WATCH_SECONDS="1", AUTO_OMP_IDLE_MINUTES="0.02", FAKE_OMP_DO="refused") as e:
+            e.omp("start", e.project, "Build it")
+            e.until(lambda: e.read(e.runs, RUN + ".blocked"), 30, "blocked")
+            typed = len(e.typed())
+            time.sleep(5)  # several checks
+            self.assertEqual(len(e.typed()), typed, "it nudged after it was blocked")
+            self.assertIn("BLOCKED: auth: Invalid API key. Fix it, then: ", e.omp("status", e.project).stdout)
+            self.assertRegex(e.omp("list").stdout, rf"{RUN} +blocked")
+            self.assertEqual([x["reason"] for x in e.events(RUN, "blocked")], ["auth: Invalid API key"])
+            # Errors from before the resume don't count: it gets its nudge before it is blocked again.
+            e.omp("resume", e.project)
+            e.until(lambda: len(e.events(RUN, "blocked")) > 1, 30, "blocked again")
+            self.assertEqual(e.typed()[typed:typed + 2], ["/goal resume", NUDGE])
+
+    def test_the_watcher_ends_with_its_loop(self):
+        with WinEnv(AUTO_OMP_WATCH_SECONDS="60") as e:
+            self.started(e)
+            e.until(lambda: e.processes("__watch"), 10, "the watcher")
+            # By itself too, and not only because psmux ends what ran in its session.
+            loop = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+            watch = subprocess.Popen([e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(ROOT, "auto-omp.ps1"),
+                                      "__watch", RUN, e.runs, str(loop.pid)], env=e.env, stdin=subprocess.DEVNULL)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                watch.wait(4)
+            loop.communicate(b"\n")
+            self.assertEqual(watch.wait(5), 0)
+            for pid in e.processes("__loop"):
+                e.sh("taskkill", "/F", "/PID", str(pid))
+            e.until(lambda: not e.processes("__watch"), 5, "the watcher's end")
+
+    def test_the_watcher_ends_with_the_run(self):
+        with WinEnv(AUTO_OMP_WATCH_SECONDS="1", FAKE_OMP_DO="complete") as e:
+            e.omp("start", e.project, "Build it")
+            self.shows(e, "Press Enter to close.", RUN)
+            self.assertEqual(e.processes("__watch"), [])  # it would type into this window
+            self.assertTrue(e.live(RUN))
+
+    def test_a_check_that_cannot_run_is_said_once(self):
+        with WinEnv(AUTO_OMP_WATCH_SECONDS="1", AUTO_OMP_IDLE_MINUTES="0.02") as e:
+            checks, mended = os.path.join(e.tmp, "checks"), os.path.join(e.tmp, "mended")
+            e.fake_python(e.bin, f"if os.path.exists({mended!r}): sys.exit(subprocess.run([sys.executable, *sys.argv[1:]]).returncode)\n"
+                                 f"open({checks!r}, 'a').write('x')\nsys.exit('it broke')")
+            self.started(e)
+            e.until(lambda: len(e.read(checks)) > 3, 30, "several checks")
+            self.assertEqual(e.read(e.runs, RUN + ".log").count("the watchdog cannot check the goal"), 1)
+            self.assertEqual(e.typed(), [])
+            e.write("mended", "")
+            e.until(e.typed, 30, "the nudge")
+            self.assertEqual(len(e.calls()), 1)
+
+    def test_a_model_that_is_not_there_fails_without_a_start(self):
+        with WinEnv(AUTO_OMP_MODEL="fake/nosuch") as e:
+            e.omp("start", e.project, "Build it", check=False)
+            e.until(lambda: e.read(e.runs, RUN + ".failed"), 30, "failed")
+            self.assertIn("FAILED: config: model fake/nosuch isn't available (see 'omp models'). Fix it, then: ",
+                          e.omp("status", e.project).stdout)
+            self.assertRegex(e.omp("list").stdout, rf"{RUN} +failed")
+            self.assertEqual((e.calls(), e.events(RUN, "start")), ([], []))
+            # It is there now: the goal was never sent, so this is still the first start.
+            e.omp("resume", e.project, FAKE_OMP_MODELS="fake/nosuch")
+            e.until(e.calls, 20, "omp's start")
+            self.assertEqual(goal_sent(e.calls()[0]), "Build it")
+
+    def test_explicit_model(self):
+        with WinEnv(FAKE_OMP_MODELS="fake/default Fake/Strong") as e:
+            self.started(e, AUTO_OMP_MODEL="fake/strong:high")
+            self.assertEqual(values(e.calls()[0], "--model"), ["fake/strong:high"])
+            self.assertIn("model: fake/strong:high (override: AUTO_OMP_MODEL)", e.omp("status", e.project).stdout)
+            # A continued session keeps its model.
+            e.omp("resume", e.project, AUTO_OMP_MODEL="fake/default")
+            e.until(lambda: len(e.calls()) > 1, 20, "a second start")
+            self.assertEqual((e.calls()[1][0], values(e.calls()[1], "--model")), ("--continue", ["fake/strong:high"]))
+
+    def test_a_model_list_that_cannot_be_read_stops_nothing(self):
+        with WinEnv(FAKE_OMP_MODELS="offline") as e:
+            self.started(e, AUTO_OMP_MODEL="fake/strong")
+            self.assertEqual(values(e.calls()[0], "--model"), ["fake/strong"])
+
+    def test_sudo_and_runas_are_refused(self):
+        sh = os.path.join(os.path.dirname(os.path.dirname(shutil.which("git"))), "bin", "sh.exe")
+        commands = [[*shell, f"{name} whoami"] for name in ("sudo", "gsudo", "runas")
+                    for shell in (["cmd", "/c"], ["pwsh", "-NoProfile", "-Command"], [sh, "-c"])]
+        with WinEnv(FAKE_OMP_RUN=json.dumps(commands)) as e:
+            e.omp("start", e.project, "Build it")
+            e.until(e.calls, 60, "omp's start")
+            self.assertEqual(len(e.ran()), 9)
+            said = set()
+            for r in e.ran():
+                with self.subTest(r["command"]):
+                    name = r["command"][-1].split()[0]
+                    self.assertEqual((r["code"], r["out"]), (1, ""))
+                    self.assertTrue(r["err"].startswith(name + ": refused by Auto-OMP. "), r["err"])
+                    said.add(r["err"].strip()[len(name):])
+            self.assertEqual(len(said), 1, said)
+
+    def test_allow_sudo(self):
+        look = json.dumps([["cmd", "/c", "where", "runas"]])
+        for allowed, first in (("0", os.path.join(ROOT, "guard", "windows")), ("1", os.path.join(os.environ["SystemRoot"], "System32"))):
+            with self.subTest(allowed), WinEnv(FAKE_OMP_RUN=look, AUTO_OMP_ALLOW_SUDO=allowed) as e:
+                self.started(e)
+                self.assertEqual(os.path.dirname(e.ran()[0]["out"].splitlines()[0]).lower(), first.lower())
+
+    def test_the_card_ends_the_goal_and_goes_to_omp(self):
+        with open(os.path.join(ROOT, "remind-card.md"), encoding="utf-8") as f:
+            general = f.read().strip()
+        with WinEnv() as e:
+            self.started(e, AUTO_OMP_REMIND="general")
+            self.assertEqual(goal_sent(e.calls()[0]).replace("\r", ""), "Build it\n\n" + general)
+            self.assertEqual(values(e.calls()[0], "-e"), [REMIND])
+            self.assertEqual((e.cards()[0]["card"].replace("\r", "").strip(), e.cards()[0]["every"]), (general, "15"))
+            e.omp("stop", e.project)
+            own = "Use the deploy skill für deploy/.\n"
+            card = e.write("h/card.md", own)
+            e.omp("start", e.project, "Build it", AUTO_OMP_REMIND="card.md", AUTO_OMP_REMIND_EVERY="7")
+            e.until(lambda: len(e.calls()) > 1, 20, "a second start")
+            self.assertEqual(goal_sent(e.calls()[1]), "Build it\n\n" + own.strip())
+            self.assertEqual(e.cards()[1], {"card": own, "every": "7"})
+            # The run has its own copy, and a continued session still repeats it.
+            os.remove(card)
+            e.omp("resume", e.project)
+            e.until(lambda: len(e.calls()) > 2, 20, "a third start")
+            self.assertEqual((e.cards()[2], values(e.calls()[2], "-e")), (e.cards()[1], [REMIND]))
+            e.omp("stop", e.project)
+            self.assertIn("and the reminder card", self.refused(e, e.project, "@" + e.write("goal.md", "x" * 29900), AUTO_OMP_REMIND="general"))
+            e.omp("start", e.project, "Build it")  # without a card: the old one is gone
+            e.until(lambda: len(e.calls()) > 3, 20, "a fourth start")
+            self.assertEqual((goal_sent(e.calls()[3]), values(e.calls()[3], "-e"), len(e.cards())), ("Build it", [], 3))
+            self.assertFalse(os.path.exists(os.path.join(e.runs, RUN + ".card.md")))
+
+    def test_strict_lookups_come_before_your_overlay(self):
+        with WinEnv() as e:
+            mine = e.write("mine.yml", "completion:\n  notify: off\n")
+            self.started(e, AUTO_OMP_LOOKUPS="strict", AUTO_OMP_CONFIG=mine)
+            self.assertEqual(values(e.calls()[0], "--config"), [STRICT, mine])
+            self.assertEqual((values(e.calls()[0], "-e"), e.cards()), ([], []))
+
+    def test_settings_that_make_no_sense_change_nothing(self):
+        with WinEnv() as e:
+            self.started(e)
+            e.omp("stop", e.project)
+            blank = e.write("blank.md", " \n\n")
+            for bad, said in (({"AUTO_OMP_REMIND": "no-such.md"}, "AUTO_OMP_REMIND: no such card, or nothing in it: no-such.md (it takes a file, or 'general')"),
+                              ({"AUTO_OMP_REMIND": blank}, "blank.md"), ({"AUTO_OMP_REMIND": e.project}, "my app"),
+                              ({"AUTO_OMP_REMIND": "general", "AUTO_OMP_REMIND_EVERY": "0"}, "AUTO_OMP_REMIND_EVERY must be a number of tool results, 1 or more"),
+                              ({"AUTO_OMP_REMIND": "general", "AUTO_OMP_REMIND_EVERY": "often"}, "AUTO_OMP_REMIND_EVERY"),
+                              ({"AUTO_OMP_LOOKUPS": "on"}, "AUTO_OMP_LOOKUPS must be 'strict', or unset"),
+                              ({"AUTO_OMP_IDLE_MINUTES": "soon"}, "AUTO_OMP_IDLE_MINUTES"), ({"AUTO_OMP_WATCH_SECONDS": "0"}, "AUTO_OMP_WATCH_SECONDS")):
+                with self.subTest(bad):
+                    self.assertIn(said, self.refused(e, e.project, "Another goal", **bad))
+                    self.assertEqual(e.read(e.runs, RUN + ".goal.md"), "Build it\n")
+
+    def test_a_goal_that_was_never_sent_is_sent_by_the_next_try(self):
+        with WinEnv(AUTO_OMP_RESTART_DELAY="3") as e:
+            omp = e.copy_omp("own")
+            e.write("own/omp.exe", "no program")
+            e.omp("start", e.project, "Build it", AUTO_OMP_BIN=omp)
+            e.until(lambda: e.events(RUN, "restart"), 20, "a first try that failed")
+            shutil.copy(os.path.join(e.bin, "omp.exe"), omp)
+            e.until(e.calls, 20, "omp's start")
+            self.assertEqual(goal_sent(e.calls()[0]), "Build it")
+            self.assertEqual([x["how"] for x in e.events(RUN, "start")], ["new", "new"])
+
+    def test_python_is_found_where_its_installer_puts_it(self):
+        with WinEnv() as e:  # over ssh it is not on PATH
+            e.fake_python(os.path.join(e.tmp, "Programs", "Python", "Python312"), "sys.exit(subprocess.run([sys.executable, *sys.argv[1:]]).returncode)")
+            own = os.path.normcase(os.path.dirname(sys.executable))
+            path = os.pathsep.join(p for p in (e.path() + os.pathsep + os.path.dirname(shutil.which("psmux"))).split(os.pathsep) if os.path.normcase(p) != own)
+            env = {"PATH": path, "LOCALAPPDATA": e.tmp}
+            self.assertEqual(e.omp("goal-state", e.project, **env).stdout.strip(), "none")
+            self.started(e, **env)
+            e.omp("resume", e.project, **env)
+
+    def test_resume_without_readable_settings_says_so(self):
+        with WinEnv() as e:
+            self.started(e)
+            e.omp("stop", e.project)
+            settings, tasks = os.path.join(e.runs, RUN + ".env"), e.schtasks()
+
+            def refused():
+                r = e.omp("resume", e.project, check=False)
+                self.assertEqual(r.returncode, 1)
+                self.assertRegex(r.stderr, r"^auto-omp: cannot read this run's settings, .*omp-my_app\.env: .*start")
+                self.assertEqual(e.schtasks(), tasks)
+            with open(settings, "r+b") as f:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 8)
+                refused()
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 8)
+            e.write(f"h/.omp/auto-omp/{RUN}.env", "")
+            refused()
+            os.remove(settings)
+            refused()
+
+    def test_attach_shows_the_run_and_leaves_it_running(self):
+        with WinEnv() as e:
+            self.started(e)
+            self.window(e)
+            self.enter(e, f"& .\\auto-omp.ps1 attach '{e.project}'")
+            self.shows(e, "fake omp at work")
+            self.enter(e, "steer it")
+            e.until(e.typed, 20, "what was typed")
+            self.assertEqual(e.typed(), ["steer it"])
+            e.mux("window", "send-keys", "-t", "window", "C-b")
+            e.mux("window", "send-keys", "-t", "window", "d")
+            self.shows(e, "PS ")
+            self.enter(e, '"left with $LASTEXITCODE"')
+            self.shows(e, "left with 0")
+            self.assertTrue(e.live(RUN))
+            self.assertTrue(e.alive(e.pids()[0][0]))
+            self.assertEqual((len(e.calls()), e.typed()), (1, ["steer it"]))
 
     def test_help_quotes_the_goal_file(self):
         with WinEnv() as e:

@@ -1,16 +1,24 @@
-"""Fake omp: no network, no model. `models find ... --json` lists FAKE_OMP_MODELS. Otherwise it logs its arguments to
-FAKE_DIR/calls, its process ids to FAKE_DIR/pids and what psmux set for its pane to FAKE_DIR/pane, writes a session file as omp does, logs each line typed to it to
-FAKE_DIR/typed, and does what FAKE_OMP_DO says: stay (the default), complete, quit (the goal still active) or crash."""
+"""Fake omp: no network, no model. `models find <text> --json` lists those of FAKE_OMP_MODELS that contain the text, or fails
+if that is "offline". Otherwise it logs its arguments to FAKE_DIR/calls, its process ids to FAKE_DIR/pids, what psmux set for
+its pane to FAKE_DIR/pane, the reminder card it got to FAKE_DIR/cards, and what the commands in FAKE_OMP_RUN (a JSON list)
+gave to FAKE_DIR/ran. It writes a session file as omp does, logs each line typed to it to FAKE_DIR/typed, and does what
+FAKE_OMP_DO says: stay (the default), refused (stay, but each call fails with a refused key), complete, quit (the goal still
+active) or crash."""
 import json
 import os
+import subprocess
 import sys
 import time
 
 import omp_session  # copied beside this file
 
+REFUSED = '401 {"type":"error","error":{"type":"authentication_error","message":"Invalid API key."}}'
 A, D = sys.argv[1:], os.environ["FAKE_DIR"]
 if A[:1] == ["models"]:
-    print(json.dumps({"models": [{"selector": m} for m in os.environ.get("FAKE_OMP_MODELS", "fake/default").split()]}))
+    known = os.environ.get("FAKE_OMP_MODELS", "fake/default").split()
+    if known == ["offline"]:
+        sys.exit("no network")
+    print(json.dumps({"models": [{"selector": m} for m in known if A[2].lower() in m.lower()]}))
     sys.exit()
 
 
@@ -21,6 +29,13 @@ def log(name, value):
 
 log("pids", [os.getpid(), os.getppid()])
 log("pane", {k: v for k, v in os.environ.items() if k in ("TMUX", "TMUX_PANE", "PSMUX_SESSION", "PSMUX_TARGET_SESSION")})
+card = os.environ.get("OMP_REMIND_CARD")
+if card:
+    with open(card, encoding="utf-8", newline="") as f:
+        log("cards", {"every": os.environ.get("OMP_REMIND_EVERY"), "card": f.read()})
+for command in json.loads(os.environ.get("FAKE_OMP_RUN", "[]")):
+    r = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
+    log("ran", {"command": command, "code": r.returncode, "out": r.stdout, "err": r.stderr})
 log("calls", A)
 do = os.environ.get("FAKE_OMP_DO", "stay")
 if do == "crash":
@@ -42,7 +57,8 @@ def goal(status):
 
 def answer(text):
     rec(type="message", message={"role": "user", "content": text})
-    rec(type="message", message={"role": "assistant", "content": [], "stopReason": "stop", "completedAt": int(time.time() * 1000)})
+    end = {"stopReason": "error", "errorMessage": REFUSED} if do == "refused" else {"stopReason": "stop"}
+    rec(type="message", message={"role": "assistant", "content": [], "completedAt": int(time.time() * 1000), **end})
 
 
 if old:
@@ -53,8 +69,9 @@ else:
     answer(A[A.index("--goal") + 1] if "--goal" in A else "")
 if do == "complete":
     goal("complete")
-if do != "stay":
+if do not in ("stay", "refused"):
     sys.exit()
+print("fake omp at work", flush=True)
 for line in sys.stdin:
     if line.strip() == "/goal resume":
         goal("active")

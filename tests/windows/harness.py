@@ -86,6 +86,13 @@ class WinEnv:
         shutil.copytree(self.bin, os.path.join(self.tmp, folder))
         return os.path.join(self.tmp, folder, "omp.exe")
 
+    def fake_python(self, folder, text):
+        """A python.exe in <folder> that answers --version and otherwise runs <text>, itself Python."""
+        os.makedirs(folder, exist_ok=True)
+        shutil.copy(os.path.join(self.bin, "omp.exe"), os.path.join(folder, "python.exe"))
+        with open(os.path.join(folder, "python.py"), "w", encoding="utf-8") as f:
+            f.write(f"import os, subprocess, sys\nif '--version' in sys.argv: sys.exit(print('Python 3.12.0'))\n{text}\n")
+
     def write(self, name, text):
         path = os.path.join(self.tmp, name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -119,6 +126,14 @@ class WinEnv:
         """What psmux set in the environment of every fake omp's pane."""
         return self._lines(self.tmp, "pane")
 
+    def cards(self):
+        """The reminder card of every fake omp that got one, and how often it repeats."""
+        return self._lines(self.tmp, "cards")
+
+    def ran(self):
+        """What the commands in FAKE_OMP_RUN gave."""
+        return self._lines(self.tmp, "ran")
+
     def schtasks(self):
         return self._lines(self.tmp, "schtasks")
 
@@ -134,6 +149,12 @@ class WinEnv:
 
     def alive(self, pid):
         return f'"{pid}"' in self.sh("tasklist", "/NH", "/FO", "CSV", "/FI", f"PID eq {pid}").stdout
+
+    def processes(self, command):
+        """The process ids of this environment's `auto-omp.ps1 <command>`."""
+        look = (f"Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq 'pwsh.exe' -and $_.ProcessId -ne $PID -and "
+                f"$_.CommandLine -like '*{command} *{self.runs}*' }} | ForEach-Object ProcessId")
+        return [int(pid) for pid in self.sh(self.pwsh, "-NoProfile", "-Command", look).stdout.split()]
 
     def until(self, cond, timeout, what="condition", every=0.2):
         start = time.time()

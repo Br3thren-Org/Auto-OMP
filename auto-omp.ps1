@@ -25,11 +25,27 @@
 # omp exiting within a minute of its start is restarted with a growing delay (AUTO_OMP_RESTART_DELAY, default 30
 # seconds), and after AUTO_OMP_MAX_RESTARTS times in a row (default 10; 0: no limit) the run fails.
 #
-# Model: omp's default, or AUTO_OMP_MODEL=<provider/model>.
-# AUTO_OMP_CONFIG=<file> passes an extra omp config overlay (--config) to the run.
+# Idle watchdog: omp's goal mode can stall with the goal still active, and a restarted omp leaves its goal paused.
+# A second process looks every AUTO_OMP_WATCH_SECONDS (default 60): it resumes a paused goal, and types a nudge into a
+# session that has sat idle with an active goal for AUTO_OMP_IDLE_MINUTES (default 10).
+#
+# Failing calls: after a temporary error the pause before each nudge doubles (up to an hour). An error another try
+# can't fix (refused key, billing, unknown model) that outlasts a nudge marks the run blocked: no more nudges until
+# you `resume` it.
+#
+# Model: omp's default, or AUTO_OMP_MODEL=<provider/model>. It must be available when a session starts; if it isn't,
+# the run fails instead of sitting at omp's empty prompt.
 #
 # Agent budget: a run counts as AUTO_OMP_AGENTS agents (default 4: main agent + 3 subagents) and won't start if
 # live runs would exceed AUTO_AGENT_BUDGET (4).
+# AUTO_OMP_CONFIG=<file> passes an extra omp config overlay (--config) to the run.
+#
+# Tool habits (both off by default): AUTO_OMP_REMIND=general or =<file> ends the goal with a short card and repeats it
+# every AUTO_OMP_REMIND_EVERY tool results (default 15) while the agent works (remind.ts); AUTO_OMP_LOOKUPS=strict
+# refuses cat, grep, find and the like in bash in favour of omp's own tools.
+#
+# The agent never acts as administrator: sudo, gsudo and runas refuse and say why (guard\windows).
+# AUTO_OMP_ALLOW_SUDO=1 opts out.
 
 $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $false
 $PSNativeCommandArgumentPassing = 'Standard'
@@ -37,6 +53,9 @@ $env:PYTHONUTF8 = '1'; $env:PSMUX_NO_WARM = '1'
 $Utf8 = [Text.UTF8Encoding]::new($false)
 $StateDir = $env:AUTO_OMP_LOG_DIR ? $env:AUTO_OMP_LOG_DIR : (Join-Path $HOME '.omp' 'auto-omp')
 $SessionPy = Join-Path $PSScriptRoot 'omp_session.py'
+$RemindExt = Join-Path $PSScriptRoot 'remind.ts'; $GeneralCard = Join-Path $PSScriptRoot 'remind-card.md'
+$StrictLookups = Join-Path $PSScriptRoot 'strict-lookups.yml'
+$Nudge = 'Continue the active goal: pick the next open item and keep working. Do not stop to report unless the goal is complete.'
 $MaxGoal = 30000  # Windows allows 32,767 characters for a whole command line
 
 . (Join-Path $PSScriptRoot 'agent-budget.ps1')
@@ -151,14 +170,17 @@ $InstallPsmux = 'winget install marlocarlo.psmux'
 # Before a command's first change: without psmux it could not see or end a run.
 function Assert-Mux { if (-not $Psmux) { Stop-WithError "psmux not found. Install it, then open a new window: $InstallPsmux" } }
 
-# Windows has a python.exe that only opens the Store, so ask each for its version.
+# Windows has a python.exe that only opens the Store, so ask each for its version. Last the folder that Python's installer
+# uses for one user: over ssh it is not on PATH.
 function Get-Python {
-  foreach ($name in 'python', 'py') {
+  $installed = "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe"
+  foreach ($name in 'python', 'py', $installed) {
     foreach ($found in Get-Command $name -CommandType Application -All -ErrorAction Ignore) {
       if ((Invoke-Captured $found.Source @('--version') 20) -match '^Python 3\.') { return $found.Source }
     }
   }
 }
+$InstallPython = 'winget install Python.Python.3.12'
 
 # Stops with the install commands of what is missing. Returns omp's path. <recorded> is the omp of a run that exists.
 function Get-Programs($recorded) {
@@ -166,7 +188,7 @@ function Get-Programs($recorded) {
   if (-not (Find-Program 'pwsh')) { $missing['PowerShell 7 (pwsh)'] = 'winget install Microsoft.PowerShell' }
   if (-not $Psmux) { $missing['psmux'] = $InstallPsmux }
   if (-not (Find-Program 'git')) { $missing['Git'] = 'winget install Git.Git' }
-  if (-not (Get-Python)) { $missing['Python 3'] = 'winget install Python.Python.3.12' }
+  if (-not (Get-Python)) { $missing['Python 3'] = $InstallPython }
   if ($recorded -and -not (Test-Path -LiteralPath $recorded -PathType Leaf)) {
     Stop-WithError "the omp this run was started with is gone: $recorded. Install it there again, or begin anew with start"
   }
@@ -186,20 +208,20 @@ function Get-Programs($recorded) {
 }
 
 # A number from the environment, or its default.
-function Get-Number($variable, $default) {
+function Get-Number($variable, $default, $pattern = '[0-9]{1,9}', $what = 'a whole number') {
   $value = [Environment]::GetEnvironmentVariable($variable)
   if (-not $value) { return $default }
-  if ($value -notmatch '^[0-9]{1,9}$') { Stop-WithError "$variable must be a whole number, not '$value'" }
+  if ($value -notmatch "^$pattern\z") { Stop-WithError "$variable must be $what, not '$value'" }
   $value
 }
 
-# <text> is the goal as omp gets it. On the command line each quote in it takes a backslash more, and backslashes before
-# a quote or at the end are doubled.
-function Assert-GoalFits($text) {
+# <text> is the goal as omp gets it, with the card. On the command line each quote in it takes a backslash more, and
+# backslashes before a quote or at the end are doubled.
+function Assert-GoalFits($text, $card) {
   $length = $text.Length
   if ($text -match '[\s"]') { $length = ($text -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1').Length + 2 }
   if ($length -gt $MaxGoal) {
-    Stop-WithError "the goal is too long for Windows: $length characters with quoting, and $MaxGoal fit. Put the details in a file in the project and name that file in the goal"
+    Stop-WithError "the goal is too long for Windows: $length characters with quoting$($card ? ' and the reminder card' : ''), and $MaxGoal fit. Put the details in a file in the project and name that file in the goal"
   }
 }
 
@@ -277,19 +299,95 @@ function Get-GoalState($project) {
   if ($python) { (Invoke-Captured $python @('-B', $SessionPy, 'goal-state', $project) 60)?.Trim() }
 }
 
+# Is <model> one omp can use? $false only when omp lists its models and this isn't among them.
+function Test-ModelAvailable($binary, $model, $extra) {
+  $find = $model -creplace ':(off|minimal|low|medium|high|xhigh|max|persistent|auto)$', ''
+  $list = Invoke-Captured $binary (@('models', 'find', $find, '--json') + $extra) 60
+  try { $known = ConvertFrom-Json $list -AsHashtable } catch { return $true }
+  if ($null -eq $known.models) { return $true }
+  $selectors = @($known.models | ForEach-Object { $_.selector })
+  $model -in $selectors -or ($model -replace ':[a-z]+$', '') -in $selectors
+}
+
+# Types one line into the run's session.
+function Send-Line($name, $text) {
+  Invoke-Mux $name send-keys -t $name -l $text *> $null
+  Start-Sleep -Milliseconds 300
+  Invoke-Mux $name send-keys -t $name Enter *> $null
+}
+
+# The watchdog, a process of its own beside the loop. omp records the goal as paused whenever it is stopped (restart,
+# reboot, crash) and --continue keeps it paused, so resume it; and nudge a stalled goal, unless its calls keep failing.
+function Invoke-Watch($name, $loopId) {
+  $loop = Get-Process -Id $loopId -ErrorAction Ignore
+  if (-not $loop) { return }
+  $null = $loop.Handle  # from here on this process is meant, also if its id is given to another one
+  $s = Join-Path $StateDir $name
+  $set = Read-Settings "$s.env"
+  $project = (Read-Text "$s.dir").TrimEnd("`r", "`n")
+  $python = $null; $said = $false
+  while (-not $loop.WaitForExit([int]$set.WATCH_SECONDS * 1000)) {
+    try {
+      $python ??= Get-Python
+      if (-not $python) { throw "Python 3 not found. Install it: $InstallPython" }
+      $since = (Test-Path -LiteralPath "$s.launched") ? (Read-Text "$s.launched").Trim() : '0'
+      $verdict = Invoke-Captured $python @('-B', $SessionPy, 'check', $project, $set.IDLE_MINUTES, $since) 60
+      if (-not $verdict) { $python = $null; throw 'Python or omp_session.py did not answer' }
+      if ($loop.HasExited) { return }  # the session may be another loop's by now
+      $action, $detail = $verdict.Trim() -split "`t", 2
+      if ($action -ne 'blocked') { [IO.File]::Delete("$s.blocked") }
+      switch ($action) {
+        'paused' { Add-Log $name 'goal paused (omp was restarted); resuming it'; Send-Line $name '/goal resume' }
+        'idle' { Add-Log $name 'session idle with an active goal; nudging'; Add-Event $name 'nudge' @{}; Send-Line $name $Nudge }
+        'blocked' {
+          if (Test-Path -LiteralPath "$s.blocked") { break }
+          Write-Text "$s.blocked" "$detail`n"
+          Add-Event $name 'blocked' @{ reason = $detail }
+          Add-Log $name "BLOCKED, no more nudges: $detail. Fix it, then resume this run."
+        }
+      }
+      $said = $false
+    } catch {
+      # Once, not at every check. The log itself can be what fails; then the next check says it.
+      if (-not $said) { try { Add-Log $name "the watchdog cannot check the goal: $(Get-Reason $_). It keeps trying"; $said = $true } catch {} }
+    }
+  }
+}
+
+function Start-Watcher($name) {
+  $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" __watch $name `"$StateDir`" $PID"
+  Start-Process (Find-Program pwsh) $arguments -WindowStyle Hidden -PassThru
+}
+
 # The supervised loop.
 function Invoke-Loop($name) {
   $s = Join-Path $StateDir $name
   $set = Read-Settings "$s.env"
+  # First on PATH: sudo, gsudo and runas that refuse and say why. A guard, not a sandbox: the real ones still work by
+  # their full path.
+  if ($set.ALLOW_SUDO -ne '1') { $env:PATH = (Join-Path $PSScriptRoot 'guard' 'windows') + ';' + $env:PATH }
   $project = (Read-Text "$s.dir").TrimEnd("`r", "`n")
   Set-Location -LiteralPath $project
   $delay = [int]$set.RESTART_DELAY; $max = [int]$set.MAX_RESTARTS; $quick = 0
   $model = $set.FIXED_MODEL
   $tier, $reason = $model ? ('override', 'AUTO_OMP_MODEL') : ('default', "omp's default")
+  [string[]]$extra = $set.OMP_CONFIG ? ('--config', $set.OMP_CONFIG) : @()
+  # Before your overlay, which has the last word.
+  [string[]]$habits = ($set.LOOKUPS -eq 'strict') ? ('--config', $StrictLookups) : @()
+  if ($set.REMIND_EVERY) {
+    $env:OMP_REMIND_CARD = "$s.card.md"; $env:OMP_REMIND_EVERY = $set.REMIND_EVERY
+    $habits += '-e', $RemindExt
+  }
   while ($true) {
     $how = (Test-Path -LiteralPath "$s.started") ? 'continue' : 'new'
+    if ($model -and -not (Test-ModelAvailable $set.OMP_BIN $model $extra)) {
+      Set-RunFailed $name "config: model $model isn't available (see 'omp models')"
+      return
+    }
     Write-Text "$s.route" "$model`t$tier`t$reason`t$model`n"
     Add-Event $name 'start' ([ordered]@{ how = $how; model = $model ? $model : 'default'; tier = $tier; reason = $reason })
+    # When omp was launched, in seconds: the watchdog doesn't count errors from before.
+    Write-Text "$s.launched" "$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000)`n"
     [string[]]$arguments = @()
     if ($how -eq 'continue') {
       Add-Log $name "resuming omp (--continue) on $($model ? $model : 'its default model')"
@@ -301,11 +399,15 @@ function Invoke-Loop($name) {
     }
     $arguments += '--approval-mode', $set.APPROVAL_MODE
     if ($model) { $arguments += '--model', $model }
-    if ($set.OMP_CONFIG) { $arguments += '--config', $set.OMP_CONFIG }
+    $arguments += $habits + $extra
     $clock = [Diagnostics.Stopwatch]::StartNew()
     # An omp that can't be started, as while it is being updated, counts as a crash (127, as in a shell).
     try { & $set.OMP_BIN @arguments; $code = $LASTEXITCODE }
-    catch { $code = 127; Add-Log $name "omp could not be started: $(Get-Reason $_)"; Write-Host "omp could not be started: $(Get-Reason $_)" }
+    catch {
+      $code = 127
+      if ($how -eq 'new') { [IO.File]::Delete("$s.started") }  # the goal was never sent
+      Add-Log $name "omp could not be started: $(Get-Reason $_)"; Write-Host "omp could not be started: $(Get-Reason $_)"
+    }
     $ran = [int][Math]::Floor($clock.Elapsed.TotalSeconds)
     Add-Log $name "omp exited with code $code"
     Add-Event $name 'exit' ([ordered]@{ code = $code; seconds = $ran })
@@ -361,15 +463,29 @@ switch ($command) {
       if (-not (Test-Path -LiteralPath $config -PathType Leaf)) { Stop-WithError "AUTO_OMP_CONFIG: no such config overlay: $config" }
       $config = Get-FullPath $config
     }
+    $card = $env:AUTO_OMP_REMIND; $every = ''; $cardText = ''
+    if ($card) {
+      if ($card -ceq 'general') { $card = $GeneralCard }
+      try { $cardText = Read-Text (Get-FullPath $card) } catch {}
+      if ($cardText -notmatch '\S') { Stop-WithError "AUTO_OMP_REMIND: no such card, or nothing in it: $card (it takes a file, or 'general')" }
+      $every = $env:AUTO_OMP_REMIND_EVERY ? $env:AUTO_OMP_REMIND_EVERY : '15'
+      if ($every -notmatch '^[1-9][0-9]*\z') { Stop-WithError 'AUTO_OMP_REMIND_EVERY must be a number of tool results, 1 or more' }
+    }
+    if ($env:AUTO_OMP_LOOKUPS -and $env:AUTO_OMP_LOOKUPS -cne 'strict') { Stop-WithError "AUTO_OMP_LOOKUPS must be 'strict', or unset" }
     $agents = Get-Number AUTO_OMP_AGENTS 4
     $settings = [ordered]@{
       OMP_BIN       = $omp
       APPROVAL_MODE = $env:AUTO_OMP_APPROVAL_MODE ? $env:AUTO_OMP_APPROVAL_MODE : 'yolo'
       RESTART_DELAY = Get-Number AUTO_OMP_RESTART_DELAY 30
+      IDLE_MINUTES  = Get-Number AUTO_OMP_IDLE_MINUTES 10 '[0-9]{1,9}([.][0-9]{1,9})?' 'a number of minutes, such as 10 or 0.5'
       AGENTS        = $agents
       OMP_CONFIG    = $config
+      ALLOW_SUDO    = $env:AUTO_OMP_ALLOW_SUDO
       MAX_RESTARTS  = Get-Number AUTO_OMP_MAX_RESTARTS 10
+      WATCH_SECONDS = Get-Number AUTO_OMP_WATCH_SECONDS 60 '[1-9][0-9]{0,5}' 'a whole number of seconds, 1 or more'
       FIXED_MODEL   = $env:AUTO_OMP_MODEL
+      REMIND_EVERY  = $every
+      LOOKUPS       = $env:AUTO_OMP_LOOKUPS
     }
     if ($goal.StartsWith('@')) {
       $file = $goal.Substring(1)
@@ -377,7 +493,8 @@ switch ($command) {
       try { $goal = Read-Text (Get-FullPath $file) } catch { Stop-WithError "cannot read goal file ${file}: $(Get-Reason $_)" }
     }
     $goal = $goal.TrimEnd("`r", "`n")
-    Assert-GoalFits $goal
+    if ($card) { $goal = "$goal`n`n$cardText".TrimEnd("`r", "`n") }
+    Assert-GoalFits $goal $card
     if (-not (Test-Budget $agents $name)) { Stop-WithError "not starting '$name' (stop a run, or lower AUTO_OMP_AGENTS)" }
 
     try {
@@ -386,7 +503,9 @@ switch ($command) {
       Stop-Session $name
       Write-Text "$s.dir" "$project`n"
       Write-Text "$s.env" (($settings.Keys | ForEach-Object { "$_=$($settings[$_])`n" }) -join '')
-      foreach ($x in 'started', 'done', 'failed', 'blocked', 'route') { [IO.File]::Delete("$s.$x") }
+      foreach ($x in 'started', 'done', 'failed', 'blocked', 'route', 'card.md') { [IO.File]::Delete("$s.$x") }
+      # The run's own copy: sessions it starts later must not depend on the file still being there.
+      if ($card) { Write-Text "$s.card.md" $cardText }
     } catch { Stop-WithError "cannot write to ${StateDir}: $(Get-Reason $_)" }
     Start-Run $name
     "Started '$name' in $project (carries on at logon)"
@@ -397,7 +516,8 @@ switch ($command) {
   'resume' {
     if (-not $rest.Count) { Stop-WithError 'usage: auto-omp.ps1 resume <project-dir>' }
     $name = Get-RecordedRun $rest[0]; $s = Join-Path $StateDir $name
-    $set = Read-Settings "$s.env"
+    try { $set = Read-Settings "$s.env"; if (-not $set.OMP_BIN) { throw 'nothing in it' } }
+    catch { Stop-WithError "cannot read this run's settings, $s.env: $(Get-Reason $_). Begin anew with start" }
     $null = Get-Programs $set.OMP_BIN
     if (-not (Test-Budget ($set.AGENTS ? $set.AGENTS : 4) $name)) { Stop-WithError "not resuming '$name'" }
     Stop-Session $name
@@ -470,7 +590,7 @@ switch ($command) {
       Stop-WithError 'usage: auto-omp.ps1 goal-state <project-dir> [since-epoch]'
     }
     $project = Get-Project $rest[0]; $python = Get-Python
-    if (-not $python) { Stop-WithError 'Python 3 not found. Install it, then open a new window: winget install Python.Python.3.12' }
+    if (-not $python) { Stop-WithError "Python 3 not found. Install it, then open a new window: $InstallPython" }
     $since = @($rest | Select-Object -Skip 1 -First 1)
     & $python -B $SessionPy goal-state $project @since
     if ($LASTEXITCODE -ne 0) { Stop-WithError "omp_session.py could not read the goal's state (see the message above)" }
@@ -492,9 +612,15 @@ switch ($command) {
   }
   '__loop' {
     $name = $rest[0]; $StateDir = $rest[1]
-    try { Invoke-Loop $name } catch { Set-RunFailed $name (Get-Reason $_) }
+    try { $watcher = Start-Watcher $name; Invoke-Loop $name }
+    catch { Set-RunFailed $name (Get-Reason $_) }
+    finally { if ($watcher) { $watcher.Kill($true) } }  # before the prompt below, which it would type into
     Write-Host "`nauto-omp finished. Press Enter to close."
     $null = [Console]::ReadLine()
+  }
+  '__watch' {  # started by __loop: <name> <state dir> <the loop's process id>
+    $StateDir = $rest[1]
+    Invoke-Watch $rest[0] $rest[2]
   }
   default {
     foreach ($text in [IO.File]::ReadLines($PSCommandPath) | Select-Object -Skip 1) {
