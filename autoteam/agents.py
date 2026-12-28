@@ -201,13 +201,19 @@ def news(board, team, main, text):
 def wait():
     h = here()
     board, t, limit = Board(h.team_dir), team(h), os.environ.get("AUTO_TEAM_WAIT") or "300"
-    end, seen, text = time.monotonic() + int(limit), None, None
+    try:
+        end = time.monotonic() + int(limit)
+    except ValueError:
+        raise Stop(f"AUTO_TEAM_WAIT is '{limit}', but it takes a whole number of seconds")
+    if h.top:  # not inside .git
+        os.chdir(h.top)  # git ls-tree looks for docs/goals/ from the directory it is run in
+    seen = text = None
     while True:
         if read(board.inbox(t.me)):
             print("you have messages: T inbox")
             return
         main = git("rev-parse", "--verify", "--quiet", "main").stdout.strip()
-        if main != seen:  # the backlog is read again only when main has moved
+        if main != seen or text is None:  # read again only when main has moved, or when there was none or git failed
             seen, text = main, main_backlog(main)
         found = news(board, t, main, text)
         if found or time.monotonic() >= end:

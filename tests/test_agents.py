@@ -295,6 +295,40 @@ class Agents(TeamCase, unittest.TestCase):
         e.sh("git", "update-ref", "refs/heads/main", first)
         self.assertEqual((*p.communicate(timeout=40), p.returncode), ("1 item(s) can be claimed: T todo\n", "", 0))
 
+    def test_a_wait_in_a_subdirectory_sees_the_backlog(self):
+        e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Fast lane\n", [item(1, "core", " [stack]"), item(2, "core")])
+        self.granted(e, "coder1", "c1-001")
+        with open(os.path.join(e.repo, ".git/auto-team/ready/1000000000000000000-c1-001"), "w") as f:
+            f.write("item: c1-001\ncoder: coder1\nbranch: review/c1-001\ncommit: abc\n\nnote\n\nreviewed-by: coder1\nfine\n")
+        open_item = "1 item(s) can be claimed: T todo\n"
+        for who, says in (("coder1", open_item), ("lead", "items are waiting in the queue: T queue\n"),
+                          ("keeper", open_item)):  # nothing to land: the queued item is a live one
+            with self.subTest(who=who):
+                below = os.path.join(e.repo if who == "lead" else f"{e.repo}-{who}", "below")
+                os.mkdir(below)
+                r = e.sh(f"{e.scripts}/auto-team.sh", "wait", cwd=below, check=False, AUTO_TEAM_WAIT="0")
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, says, ""))
+
+    def test_a_wait_reads_a_backlog_again_that_could_not_be_read(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        os.mkdir(f"{e.tmp}/bin")
+        os.chmod(e.write("bin/git", f'#!/bin/bash\nif [[ $1 == show && ! -e {e.tmp}/once ]]; then touch {e.tmp}/once; exit 128; fi\n'
+                                    f'exec {shutil.which("git")} "$@"\n'), 0o755)
+        # The program itself, with pauses that take no time and end the test after the second.
+        code = ("import sys, time\nsys.path.insert(0, sys.argv[1])\nfrom autoteam import agents\n"
+                "pauses = iter((15, 15))\ntime.sleep = lambda s: next(pauses)\nagents.wait()\n")
+        r = e.sh(sys.executable, "-B", "-X", "utf8", "-c", code, e.scripts, cwd=f"{e.repo}-coder1", check=False, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+        self.assertTrue(os.path.exists(f"{e.tmp}/once"))
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "1 item(s) can be claimed: T todo\n", ""))
+
+    def test_a_wait_for_no_number_of_seconds_is_refused(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        for limit in ("abc", "5m", "1.5"):
+            with self.subTest(limit=limit):
+                r = self.run_as(e, "coder1", "wait", AUTO_TEAM_WAIT=limit)
+                self.assertEqual((r.returncode, r.stdout, r.stderr),
+                                 (1, "", f"auto-team: AUTO_TEAM_WAIT is '{limit}', but it takes a whole number of seconds\n"))
+
     def test_who_is_woken_for_an_item_whose_page_check_could_not_run(self):
         e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Fast lane\n@render true\n@render-paths site\n", [item(1, "core")])
         self.granted(e, "coder1", "c1-001")
