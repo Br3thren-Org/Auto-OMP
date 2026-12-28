@@ -730,7 +730,7 @@ class Attempt(NamedTuple):                  # how one group fared
 
 ## Putting it on the live copy
 
-With the operator's word, after step 1 has worked there, and while the team neither lands nor plans:
+Only after a real cycle has run on step 1; when that is enough is the operator's decision. Then, with the operator's word, and while the team neither lands nor plans:
 
 1. Take the files from `git archive` of the merged commit, not from a working tree, and unpack them beside their places.
 2. `team-backlog.py` first, renamed into place. From here to 4, `add` and `wontfix` of the old program fail and change nothing: the operator doesn't use them in this minute.
@@ -740,8 +740,17 @@ With the operator's word, after step 1 has worked there, and while the team neit
    python3 -c 'import ctypes, os, sys; a, b = map(os.fsencode, sys.argv[1:]); sys.exit(ctypes.CDLL(None).renameat2(-100, a, -100, b, 2) and "not swapped")' autoteam autoteam.new
    ```
 
-   Tried on dev-box: 101 swaps while another process read from the directory 2,535 times, and it was never missing. Commands that are running have all they need in memory.
-4. `auto-team.sh` last, renamed into place. A landing that the old program has begun goes on; its gate then runs through the new `T heavy`, which is tested.
-5. `T todo`, `T claims` and `T queue` in the live repo, and `T heavy true`: they change nothing. Then watch the first landing: `main` moves, the item is DONE and pushed, and its claim is gone.
+   Tried on dev-box: 101 swaps while another process read from the directory 2,535 times, and it was never missing. Commands that are running have all they need in memory. One that starts in the very moment of the swap can load parts of both versions and end in an `ImportError` before it does anything: the agent repeats it.
 
-Going back, with the files of the commit before: `auto-team.sh` first, then `autoteam/` swapped back, then `team-backlog.py`.
+   `autoteam.new` is the old directory now. Keep it until this step has proved itself, for going back, and remove it before the next swap.
+4. `auto-team.sh` last, renamed into place. A landing that the old program has begun goes on; its gate then runs through the new `T heavy`, which is tested.
+5. Restart the autopilot of each running team, never while it plans (that would cut the planning short):
+
+   ```bash
+   systemctl --user restart auto-team-pilot@<repo>
+   ```
+
+   A running one keeps its old code: it does not recognise `autoteam land` as a landing and could end the integrator's session in the middle of one. Starting the team again does not do it: `enable --now` leaves a running autopilot alone.
+6. `T todo`, `T claims` and `T queue` in the live repo, and `T heavy true`: they change nothing. Then watch the first landing: `main` moves, the item is DONE and pushed, and its claim is gone.
+
+Going back also needs a moment without a landing: a new landing that is under way would call the old `T heavy`, which gives its gate the landing lock. With the files of the commit before: `auto-team.sh` first, then `autoteam/` swapped back, then `team-backlog.py`. The autopilot can stay as it is: its new pattern knows both programs.
