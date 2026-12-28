@@ -268,14 +268,11 @@ class Landing:
 def land_batch(*items):
     """Moves main to the integrator's batch, once its live gates have passed, and marks the items done. They need not be
     queued, and a batch without any (notes) lands too. If main has moved meanwhile (fast-lane landings, already gated),
-    it is merged into the batch first. The fast gate does not run here; the page check does, if the batch changes
-    something it is for."""
-    h = at_top()
-    t = team(h)
+    it is merged into the batch first. The fast gate does not run here, so no recorded team is needed; the page
+    check does, if the batch changes something it is for."""
+    t = team(at_top())
     if t.kind != "integrator":
         raise Stop("land-batch is for the integrator; the gatekeeper uses T land")
-    if not t.roster:
-        load_team(h.main)  # ends the command, as in land
     r = git("symbolic-ref", "-q", "--short", "HEAD", errors=None)
     branch = r.stdout.rstrip("\n")
     if r.returncode:

@@ -33,7 +33,7 @@ Each is in `MEANT` already. All other steps must be the same.
 | `todo` and `claim` below the top of a checkout | find no backlog: `todo` knows no items, `claim` checks nothing | work as at the top |
 | `T land-batch` with an item that is not in the queue | moves `main`, then stops without a word; the items named after it keep claim and entry | finishes, and logs the item as accepted |
 | `T land 001` | lands `c1-001` | says that `001` is not in the queue |
-| `T land`, `T land-batch` without a recorded team | `unbound variable` | `no team recorded for <repo>` |
+| `T land` without a recorded team | `unbound variable` | `no team recorded for <repo>` |
 | `add`, `land-commit` with a directory that is no repository | two errors, the second one meaningless | the first one |
 
 The first one is a fault found in step 1 and fixed here, because it is one option of one git call.
@@ -721,7 +721,7 @@ class Attempt(NamedTuple):                  # how one group fared
 - [ ] **Step 6: Prove the whole step.**
 
 `OLD_TEAM=/tmp/ao-step1/auto-team.sh python3 -B -m unittest discover tests` — Expected: OK, 1 skipped.
-`python3 -B tests/compare.py /tmp/ao-step1` — Expected: `0 differ`, and `meant` are the seven steps of the table above.
+`python3 -B tests/compare.py /tmp/ao-step1` — Expected: `0 differ`, and `meant` are the six steps of the table above.
 `python3 -B tests/bench.py team --trials 3`, here and with `--scripts /tmp/ao-step1` — Expected: no worse than before by more than a tenth (200 s).
 
 - [ ] **Step 7: Commit** `feat(team): landing a batch runs from Python`
