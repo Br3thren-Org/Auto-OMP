@@ -42,6 +42,12 @@ def terminal_alive(server):
             return False
 
 
+def in_a_run():
+    """Whether an agent is calling: each one runs in a tmux server of its own, which auto-omp.sh names after its run
+    (run_name), and what it starts inherits that. The view's server has another name."""
+    return "/auto-omp-" in os.environ.get("TMUX", "")
+
+
 def process(pid):
     """A process as (its parent, its name), or None once it has gone."""
     try:

@@ -175,7 +175,7 @@ case "${1:-}" in
   todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
   # These run the user's own commands or git hooks, which get this shell's environment and not what starting python3
   # makes of it (autoteam/cli.py).
-  heavy|add|wontfix) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  heavy|add|wontfix|land-commit) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
@@ -573,7 +573,7 @@ push_main() {
 # Run the fast gate in the current checkout, its output going to <log>. A timing flake under load
 # fails a different test each run: a failed gate is rerun (GATE_RETRIES times, @gate-retries) before
 # it counts as a failure (status 1, after TRIES runs). A real fault fails every run. A function
-# named after <log> is given the gate command to run (land-commit's gate_apart).
+# named after <log> is given the gate command to run (holding).
 fast_gate() {  # <log> [<runner>]
   local limit=(); (( GATE_TIMEOUT > 0 )) && limit=(timeout --kill-after=30 "${GATE_TIMEOUT}m")
   TRIES=0
@@ -670,7 +670,7 @@ forget_records() {  # <team dir>
 # the command leaves behind (a preview server, a browser) then holds no later landing up; but if the
 # landing itself is killed while the command runs, the next one waits until that has ended, because
 # the two would share the checkout. T land and T land-batch run the gate and the page check through
-# this. land-commit has a checkout of its own that goes with it, so its gate_apart keeps no lock.
+# this.
 holding() { ( trap : TERM HUP; rc=0; "$@" {lk}>&- || rc=$?; exit "$rc" ); }  # <command...>
 # Run the page check in the current checkout the way the fast gate is run: in a heavy slot, under
 # @gate-timeout, through <runner...> if one is given, its output added to <log>. AUTO_TEAM_SHOTS
@@ -1295,23 +1295,9 @@ find_agent() {  # <agent>: sets WHO (roster index), AGENT_DIR and RUN, or dies
   die "no agent '$1' in this team (agents: ${NAMES[*]})"
 }
 team_log() { echo "[$(date -Is)] $*" >>"$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team/log"; }
-# Whether an agent is calling: each one runs in a tmux server of its own, which auto-omp.sh names
-# after its run (run_name), and what it starts inherits that. The view's server has another name.
-by_agent() { [[ ${TMUX:-} == */auto-omp-* ]]; }
-# The operator's land-commit changes main from outside the team (as do add and wontfix, which are in
-# autoteam/steering.py), so it does what a landing does: nobody has main checked out, and the landing
-# lock is held until the command ends.
-steer() {  # <repo>
-  load_team "$(repo_root "$1")"; cd "$REPO"
-  local t; t="$(team_dir)"; mkdir -p "$t"
-  check_no_main_checkout
-  exec {lk}>"$t/.land.lock"
-  flock -n "$lk" || { echo "waiting for the landing lock (a landing is in progress)..."; flock "$lk"; }
-}
-# land-commit's gate and doctor's page check run apart from the script: in a session of their own, so
-# that all of it can be stopped; without the landing lock, so that a gate which hangs or leaves a
-# process behind can't block later landings; and as a job the script waits for, because bash acts on
-# a signal at once while it waits for a job, but only after a foreground command has ended.
+# doctor's page check runs apart from the script: in a session of its own, so that all of it can be
+# stopped, and as a job the script waits for, because bash acts on a signal at once while it waits for
+# a job, but only after a foreground command has ended.
 gate_apart() {  # <command...>
   local rc=0
   setsid "$@" {lk}>&- &
@@ -1328,15 +1314,6 @@ end_apart() {  # stop what gate_apart still runs, if anything: TERM, then KILL a
     pkill "-$sig" -s "$GATE_PID" || break  # nothing is left of it
     for ((i = 0; i < 100; i++)); do pgrep -s "$GATE_PID" >/dev/null || break 2; sleep 0.1; done
   done
-}
-# However land-commit ends (also on INT, TERM and HUP), a gate still running is stopped first and
-# then the temporary checkout goes away.
-drop_land_checkout() {
-  trap '' INT TERM HUP  # a second signal must not cut this short
-  end_apart
-  cd "$REPO" || return 0
-  git worktree remove --force "$LAND_WT" 2>/dev/null || true
-  rm -rf "$LAND_WT"; git worktree prune || true
 }
 
 view_name() { echo "auto-team-view-$(safe "$(basename "$1")")"; }
@@ -2695,58 +2672,6 @@ EOF
       echo "agent budget: $AGENT_BUDGET$( [[ -n ${AUTO_AGENT_BUDGET:-} ]] && echo " (from AUTO_AGENT_BUDGET)" || { [[ -f $f ]] && echo " (from $f)" || echo " (default)"; })"
       echo "in use: $(live_runs | awk '{s+=$1} END {print s+0}')"
     fi
-    ;;
-  land-commit)
-    gate=1; revs=()
-    for a in "${@:2}"; do if [[ $a == --no-gate ]]; then gate=0; else revs+=("$a"); fi; done
-    [[ $# -ge 2 && ${#revs[@]} -eq 1 ]] || die "usage: $0 land-commit <repo> <branch-or-commit> [--no-gate]"
-    ! by_agent || die "land-commit is the operator's and is refused to agents: it goes round the team's review. Nothing was landed. Integrator: commit on team/batch, then T land-batch (it takes a batch of notes without an item, too). Everyone else: commit on the item's branch, then T submit. If it can't land that way, T tell the integrator why, or note it in the blockers file."
-    steer "$1"; name="${revs[0]}"; forget_records "$(team_dir)"
-    rev="$(git rev-parse -q --verify "$name^{commit}")" || die "no branch or commit '$name' in $REPO (fetch it into this repo first)"
-    base="$(git rev-parse main)"
-    if git merge-base --is-ancestor "$rev" "$base"; then
-      echo "$name is already on main ($(git rev-parse --short "$base")); nothing to land"; exit 0
-    fi
-    log="$(team_dir)/land-$(date +%s).log"
-    # Beside the repo like the agents' worktrees; the dot keeps it apart from any agent's name.
-    LAND_WT="$(mktemp -d "$REPO-land.XXXXXX")"; GATE_PID=""
-    trap drop_land_checkout EXIT
-    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
-    git worktree add -q --detach "$LAND_WT" "$base"
-    cd "$LAND_WT"
-    if ! git merge -q --no-ff --no-edit -m "merge $name (operator)" "$rev" >"$log" 2>&1; then
-      tail -n 40 "$log"
-      echo "CONFLICT: $name conflicts with main ($(git rev-parse --short "$base")), which is left as it was. Merge main into it, resolve, then land it again."
-      exit 1
-    fi
-    [[ -f $REPO/.env && ! -e .env ]] && cp "$REPO/.env" .env  # what every agent's worktree gets
-    merge="$(git rev-parse HEAD)"  # what lands, whatever the gate or the check does to the checkout
-    if (( gate )); then
-      echo "merged $name onto main ($(git rev-parse --short "$base")); running the fast gate: $FAST_GATE"
-      if ! fast_gate "$log" gate_apart; then
-        tail -n 40 "$log"
-        echo "FAILED: the fast gate failed $TRIES times with $name, so main is left as it was (full log: $log)"
-        exit 1
-      fi
-      if render_wanted "$base" "$merge"; then
-        echo "the fast gate passed; running the page check: $RENDER"
-        rc=0; render_check "$log" "$(safe "$name")" gate_apart || rc=$?
-        if (( rc == 1 )); then
-          tail -n 40 "$log"
-          echo "FAILED: the page check found problems with $name, so main is left as it was (full log: $log${RENDER_SHOTS:+; its pictures: $RENDER_SHOTS})"
-          exit 1
-        elif (( rc )); then
-          tail -n 40 "$log"
-          echo "FAILED: the page check could not run ($RENDER_WHY) with $name, so main is left as it was (full log: $log). Fix the @render command, then land it again; --no-gate lands it without the gate and the check."
-          exit 1
-        fi
-      fi
-    fi
-    [[ $(git rev-parse main) == "$base" ]] || die "main moved during the landing although the lock was held; run it again"
-    git update-ref refs/heads/main "$merge" "$base" || die "could not move main"
-    team_log "operator landed $name ($(git rev-parse --short "$rev")) on main$( (( gate )) || echo " without the gate")"
-    push_main
-    echo "landed $name on main ($(git rev-parse --short main))$( (( gate )) && echo "; gate log: $log" || echo " without the gate")"
     ;;
 
   # ---- agent-facing commands ----

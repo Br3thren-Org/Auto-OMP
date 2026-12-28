@@ -46,6 +46,7 @@ COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how
     "heavy": (heavy, 1, "heavy <command...>", sys.maxsize),
     "add": (steering.add, 2, 'add <repo> "<area>, S|M|L, P0|P1|P2[ [stack]| [tester]]: <title> — <criterion>"... (or @file, one item per line)', sys.maxsize),
     "wontfix": (steering.wontfix, 3, 'wontfix <repo> <item> "<reason>"', 1),
+    "land-commit": (steering.land_commit, 2, "land-commit <repo> <branch-or-commit> [--no-gate]", sys.maxsize),
 }
 
 
@@ -59,7 +60,7 @@ def main():
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     name, args = sys.argv[1], [os.fsencode(a).decode("utf-8", "surrogateescape") for a in sys.argv[2:]]
     run, needs, usage, *more = COMMANDS[name]
-    if name in ("add", "wontfix"):  # these take their time: what they say is seen at once, also in a pipe
+    if name in ("add", "wontfix", "land-commit"):  # these take their time: what they say is seen at once, also in a pipe
         sys.stdout.reconfigure(line_buffering=True)
     try:
         if len(args) < needs:

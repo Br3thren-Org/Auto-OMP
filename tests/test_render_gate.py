@@ -674,7 +674,9 @@ class RenderGate(Case):
             e.write("bin/date", '#!/bin/bash\nexec /usr/bin/date -d "@$(( $(/usr/bin/date +%s) + $(cat "$HOME/clock-ahead" 2>/dev/null || echo 0) ))" "$@"\n')
             for f in ("timeout", "date"):
                 os.chmod(f"{shim}/{f}", 0o755)
-            limit, longer = {"PATH": f"{shim}:{e.env['PATH']}"}, "it ran longer than 2 minutes"
+            e.write("bin/sitecustomize.py", "import os, time\nreal = time.time\n\n\ndef moved_on():\n    try:\n        with open(os.path.expanduser('~/clock-ahead')) as f:\n"
+                                            "            return real() + int(f.read())\n    except OSError:\n        return real()\n\n\ntime.time = moved_on\n")
+            limit, longer = {"PATH": f"{shim}:{e.env['PATH']}", "PYTHONPATH": shim}, "it ran longer than 2 minutes"
             killed = "page 1 of 40 (ended by signal 9)"
 
             def left():

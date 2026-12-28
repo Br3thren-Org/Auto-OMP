@@ -2,13 +2,17 @@
 import contextlib
 import importlib
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 
-from .board import Board, read
+from .board import Board, drop, read
+from .gates import fast_gate, forget_records, render_check, render_wanted, tail
 from .gitrepo import Stop, backlog_ref, check_no_main_checkout, commit_backlog, git, push_main, valid_item
-from .roster import RUNS_DIR, agent_dir, load_team, read_team, run_name, team_file
-from .system import cleaning_up, held_back, lock
+from .roster import RUNS_DIR, agent_dir, load_team, read_team, run_name, safe, team_file
+from .system import cleaning_up, held_back, in_a_run, lock, run_apart
 from .texts import SELF
 
 backlog = importlib.import_module("team-backlog")  # no name an import statement takes
@@ -32,8 +36,12 @@ def steer(repo):
         yield team
 
 
+def short(commit):
+    return git("rev-parse", "--short", commit, check=True).stdout.rstrip("\n")
+
+
 def main_now():
-    return git("rev-parse", "--short", "main", check=True).stdout.rstrip("\n")
+    return short("main")
 
 
 def add(repo, *new):
@@ -127,3 +135,85 @@ def wontfix(repo, item, reason, *more):
             board.log(f"operator marked {item} WONTFIX: {reason}")
             push_main(team.dir)
             print(f"{item} is WONTFIX on main ({main_now()}); nobody can claim it now")
+
+
+def land_commit(repo, *args):
+    gate, names = "--no-gate" not in args, [a for a in args if a != "--no-gate"]
+    if len(names) != 1:
+        raise Stop(f"usage: {SELF} land-commit <repo> <branch-or-commit> [--no-gate]")
+    if in_a_run():
+        raise Stop("land-commit is the operator's and is refused to agents: it goes round the team's review. Nothing was landed. "
+                   "Integrator: commit on team/batch, then T land-batch (it takes a batch of notes without an item, too). Everyone else: "
+                   "commit on the item's branch, then T submit. If it can't land that way, T tell the integrator why, or note it in the blockers file.")
+    name = names[0]
+    with steer(repo) as team:
+        forget_records(team)
+        r = git("rev-parse", "-q", "--verify", f"{name}^{{commit}}", errors=None)
+        if r.returncode:
+            raise Stop(f"no branch or commit '{name}' in {team.repo} (fetch it into this repo first)")
+        rev, base = r.stdout.rstrip("\n"), git("rev-parse", "main", check=True).stdout.rstrip("\n")
+        if not git("merge-base", "--is-ancestor", rev, base, errors=None).returncode:
+            print(f"{name} is already on main ({short(base)}); nothing to land")
+            return 0
+        log, checkout = f"{team.dir}/land-{int(time.time())}.log", ""
+
+        def drop_checkout():
+            os.chdir(team.repo)
+            if checkout:
+                git("worktree", "remove", "--force", checkout)
+                drop(checkout)
+                git("worktree", "prune", errors=None)
+        with cleaning_up(drop_checkout):
+            with held_back():
+                # Beside the repo like the agents' worktrees; the dot keeps it apart from any agent's name.
+                checkout = tempfile.mkdtemp(prefix=os.path.basename(team.repo) + "-land.", dir=os.path.dirname(team.repo))
+            return land_in(checkout, team, name, rev, base, log, gate)
+
+
+def land_in(checkout, team, name, rev, base, log, gate):
+    """land-commit's work in its temporary checkout, which the caller takes away. Returns the command's status."""
+    git("worktree", "add", "-q", "--detach", checkout, base, check=True)
+    os.chdir(checkout)
+    os.environ["PWD"] = checkout  # as a shell's cd does: the project's hooks may look there
+    # Not git(): what a hook leaves running would keep its pipe open, and this would wait for it.
+    with open(log, "wb") as out, held_back():
+        merged = subprocess.run(["git", "merge", "-q", "--no-ff", "--no-edit", "-m", f"merge {name} (operator)", rev],
+                                stdout=out, stderr=out)
+    if merged.returncode:
+        tail(log, 40)
+        print(f"CONFLICT: {name} conflicts with main ({short(base)}), which is left as it was. Merge main into it, resolve, then land it again.")
+        return 1
+    if os.path.isfile(f"{team.repo}/.env") and not os.path.lexists(".env"):
+        shutil.copy(f"{team.repo}/.env", ".env")  # what every agent's worktree gets
+    merge = git("rev-parse", "HEAD", check=True).stdout.rstrip("\n")  # what lands, whatever the gate or the check does to the checkout
+    if gate:
+        print(f"merged {name} onto main ({short(base)}); running the fast gate: {team.fast_gate}")
+        # Apart: this checkout goes with the command, so a gate that hangs need not hold the landing lock.
+        tries = fast_gate(team, log, run_apart)
+        if tries:
+            tail(log, 40)
+            print(f"FAILED: the fast gate failed {tries} times with {name}, so main is left as it was (full log: {log})")
+            return 1
+        if render_wanted(team, base, merge):
+            print(f"the fast gate passed; running the page check: {team.render}")
+            check = render_check(team, team.dir, log, safe(name), run_apart)
+            if check.status:
+                tail(log, 40)
+            if check.status == 1:
+                pictures = f"; its pictures: {check.shots}" if check.shots else ""
+                print(f"FAILED: the page check found problems with {name}, so main is left as it was (full log: {log}{pictures})")
+                return 1
+            if check.status:
+                print(f"FAILED: the page check could not run ({check.why}) with {name}, so main is left as it was (full log: {log}). "
+                      "Fix the @render command, then land it again; --no-gate lands it without the gate and the check.")
+                return 1
+    if git("rev-parse", "main", check=True).stdout.rstrip("\n") != base:
+        raise Stop("main moved during the landing although the lock was held; run it again")
+    if git("update-ref", "refs/heads/main", merge, base, errors=None).returncode:
+        raise Stop("could not move main")
+    ungated = "" if gate else " without the gate"
+    Board(team.dir).log(f"operator landed {name} ({short(rev)}) on main{ungated}")
+    with held_back():  # the push, and the project's hook for it, work in this checkout: it stays until they have ended
+        push_main(team.dir)
+    print(f"landed {name} on main ({main_now()}){ungated or f'; gate log: {log}'}")
+    return 0

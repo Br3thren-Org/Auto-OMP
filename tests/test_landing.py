@@ -195,6 +195,89 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertIn("nothing was added; run it again", r.stderr)
 
+    def test_a_second_interruption_does_not_cut_the_clean_up_short(self):
+        e = self.team("coder1 | builder | * | Coder\n@fast-gate trap '' TERM; echo $$ >$HOME/gate; exec sleep 60\n", [item(1, "core")])
+        e.sh("bash", "-c", "git switch -q -c op main && git commit -q --allow-empty -m op && git switch -q team/batch")
+        before = e.sh("git", "worktree", "list").stdout
+        p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "land-commit", e.repo, "op"], cwd=e.repo, env=e.env, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(p.kill)
+        gate = os.path.join(e.home, "gate")
+        e.until(lambda: e.read(gate).strip(), 20, "the gate to start")
+        for _ in range(3):  # the gate ignores TERM, so its end takes 10 s: time for more of them
+            p.send_signal(signal.SIGINT)
+            time.sleep(0.5)
+        err = p.communicate(timeout=40)[1]
+        self.assertEqual((p.returncode, err), (130, ""))
+        self.assertFalse(os.path.exists(f"/proc/{e.read(gate).strip()}"))
+        self.assertEqual(e.sh("git", "worktree", "list").stdout, before)
+        self.assertEqual([d for d in os.listdir(e.home) if "-land." in d], [])
+
+    def hook(self, e, name, script):
+        f = f"{e.repo}/.git/hooks/{name}"
+        with open(f, "w") as out:
+            out.write(f"#!/bin/sh\n{script}\n")
+        os.chmod(f, 0o755)
+
+    def test_land_commit_told_to_end_while_it_pushes_keeps_the_checkout_until_the_push_has_ended(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        origin, up, go = (f"{e.tmp}/{n}" for n in ("origin.git", "up", "go"))
+        e.sh("bash", "-c", 'git init -q --bare "$0" && git remote add origin "$0" && git switch -q -c op main && git commit -q --allow-empty -m op && git switch -q team/batch', origin)
+        self.hook(e, "pre-push", f"pwd >{up}.new; mv {up}.new {up}\nwhile [ ! -e {go} ]; do sleep 0.1; done\ngit rev-parse --show-toplevel >{up}")
+        p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "land-commit", e.repo, "op", "--no-gate"], cwd=e.repo, env=e.env, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(p.wait)
+        self.addCleanup(lambda: open(go, "w").close())  # it ends the hook
+        e.until(lambda: os.path.exists(up), 20, "the push to start")
+        checkout = e.read(up).strip()
+        self.assertTrue(checkout.startswith(f"{e.repo}-land."), checkout)
+        p.terminate()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            p.wait(1)
+        self.assertTrue(os.path.exists(f"{checkout}/.git"))
+        open(go, "w").close()
+        self.assertEqual((p.wait(20), e.read(up).strip(), os.path.exists(checkout)), (143, checkout, False))
+        self.assertEqual(e.sh("git", "rev-parse", "main", cwd=origin).stdout, e.sh("git", "rev-parse", "main").stdout)
+
+    def test_land_commit_does_not_wait_for_what_a_hook_of_its_merge_leaves_behind(self):
+        e = self.team("coder1 | builder | * | Coder\n@fast-gate stat -c %a .env >$HOME/mode\n", [item(1, "core")])
+        e.sh("bash", "-c", "git switch -q -c op main && git commit -q --allow-empty -m op && git switch -q team/batch && echo KEY=1 >.env && chmod 600 .env")
+        self.hook(e, "post-merge", 'sleep 60 & echo $! >"$HOME/left"; echo "$PWD" >"$HOME/where"')
+        e.team("land-commit", e.repo, "op")
+        left = int(e.read(e.home, "left"))
+        self.addCleanup(subprocess.run, ["kill", str(left)], stderr=subprocess.DEVNULL)
+        self.assertEqual(e.read(f"/proc/{left}/cmdline"), "sleep\0" + "60\0")
+        self.assertIn("-land.", e.read(e.home, "where"))
+        self.assertEqual(e.read(e.home, "mode"), "600\n")  # the .env is a secret
+
+
+class Gates(unittest.TestCase):
+    def test_what_a_page_check_leaves_goes_and_nothing_else(self):
+        with Env() as e:
+            e.git_repo([item(1, "core")])
+            e.sh("git", "switch", "-q", "--detach")
+            code = "import subprocess, sys\nsys.path.insert(0, sys.argv[1])\nfrom autoteam import gates\nprint(gates.leaving_nothing(lambda: subprocess.run(['sh', '-c', sys.argv[2]]).returncode))"
+            # A link to a directory goes, not what it points to. A repository stays, as does a file that may not be
+            # removed: that is said, and the landing goes on.
+            check = "ln -s docs link; git init -q own; echo 1 >own/a; mkdir -p shut/x; echo 1 >shut/x/f; chmod 555 shut/x; echo 1 >z; exit 1"
+            r = e.sh(sys.executable, "-X", "utf8", "-c", code, ROOT, check)
+            os.chmod(f"{e.repo}/shut/x", 0o755)
+            self.assertEqual((r.stdout, sorted(os.listdir(e.repo))), ("1\n", [".git", "docs", "own", "shut"]))
+            self.assertTrue(os.path.exists(f"{e.repo}/docs/goals/cycle-1/BACKLOG.md"))
+            self.assertIn("shut/x/f", r.stderr)
+
+    def test_a_finding_is_one_whatever_the_check_does_to_the_directory_of_its_pictures(self):
+        with Env() as e:
+            e.git_repo([item(1, "core")])
+            code = ("import sys\nfrom types import SimpleNamespace as Team\nsys.path.insert(0, sys.argv[1])\nfrom autoteam import gates, system\n"
+                    "c = gates.render_check(Team(render=sys.argv[3], gate_timeout=0), sys.argv[2], sys.argv[2] + '/log', 'x', system.run_apart)\nprint(c.status, repr(c.why), bool(c.shots))")
+            for check, said in (('rm -r "$AUTO_TEAM_SHOTS"; exit 1', "1 '' False\n"), ('rm -r "$(dirname "$AUTO_TEAM_SHOTS")"', "0 '' False\n"),
+                                ('cd "$AUTO_TEAM_SHOTS" && mkdir a && echo p >a/p && chmod 555 a', "0 '' False\n"),
+                                ('echo p >"$AUTO_TEAM_SHOTS/p"; exit 1', "1 '' True\n")):
+                with self.subTest(check):
+                    self.assertEqual(e.sh(sys.executable, "-X", "utf8", "-c", code, ROOT, e.tmp, check).stdout, said)
+            e.sh("chmod", "-R", "u+w", f"{e.tmp}/shots")
+
 
 class Heavy(unittest.TestCase):
     """What a command gets from T heavy, and what the program does with it on a signal."""
