@@ -6,6 +6,7 @@ import sys
 
 from . import agents
 from .gitrepo import Stop
+from .heavy import heavy
 from .texts import SELF
 
 COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how many more it may be given, if any)
@@ -26,6 +27,7 @@ COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how
     "review": (agents.review, 0, ""),
     "reviewed": (agents.reviewed, 2, 'reviewed <item> "<notes>"'),
     "wait": (agents.wait, 0, ""),
+    "heavy": (heavy, 1, "heavy <command...>", sys.maxsize),
 }
 
 

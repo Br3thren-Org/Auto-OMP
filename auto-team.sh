@@ -172,7 +172,7 @@ HERE="$(dirname "$SELF")"
 # caller's processes look the same as before: session_pid walks up from here. File names are UTF-8 to it
 # in every locale (-X utf8), as they are to git.
 case "${1:-}" in
-  todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait|heavy) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
@@ -204,40 +204,6 @@ install_heavy_slice() {
     "${AUTO_TEAM_HEAVY_CPU:-$(( $(nproc) * 70 ))}" >"$tmp"
   if cmp -s "$tmp" "$UNIT_DIR/$HEAVY_SLICE"; then rm -f "$tmp"
   else mv "$tmp" "$UNIT_DIR/$HEAVY_SLICE"; systemctl --user daemon-reload 2>/dev/null || true; fi
-}
-# exec a heavy command: in the capped slice when the user's systemd is reachable, always at nice 10.
-exec_heavy() {  # <command...>
-  if [[ -f $UNIT_DIR/$HEAVY_SLICE ]] && systemctl --user show-environment >/dev/null 2>&1; then
-    # Named after the agent's run, so stopping the agent stops its tests too (auto-omp.sh __kill).
-    exec systemd-run --user --scope --quiet --collect --slice="$HEAVY_SLICE" \
-      --unit="auto-heavy:$(run_name "$(git rev-parse --show-toplevel)"):$$-$RANDOM" -- nice -n 10 "$@"
-  fi
-  exec nice -n 10 "$@"
-}
-# Run a heavy command and end as it ends. This shell keeps the slot (the lock on descriptor fd) for as
-# long as the command runs, and the command does not have it: a process that it leaves behind (a
-# preview server, a browser) would keep the slot for as long as that lives. A TERM or HUP that reaches
-# this shell alone is passed on. An INT comes from a terminal, which sends it to the command as well,
-# unless that has moved to a process group of its own (timeout does): then it is passed on too.
-run_heavy() {  # <command...>
-  local pid="" sig="" got="" rc
-  trap 'sig=TERM; [[ -z $pid ]] || kill -s TERM "$pid" 2>/dev/null || true' TERM
-  trap 'sig=HUP; [[ -z $pid ]] || kill -s HUP "$pid" 2>/dev/null || true' HUP
-  trap 'sig=INT; [[ -z $pid || $(ps -o pgid= -p "$pid") == "$(ps -o pgid= -p "$$")" ]] || kill -s INT "$pid" 2>/dev/null || true' INT
-  # As a job, because bash acts on a signal at once only while it waits for a job. A job without a
-  # terminal of its own ignores INT and QUIT and reads nothing, unless it is told otherwise.
-  ( trap - INT QUIT TERM HUP; exec {fd}>&-; exec_heavy "$@" ) <&0 &
-  pid=$!
-  if [[ $sig == TERM || $sig == HUP ]]; then kill -s "$sig" "$pid" 2>/dev/null || true; fi
-  exec 2>/dev/null  # bash's own notice of a command that a signal ended is not the command's output
-  while :; do
-    sig=""; rc=0; wait "$pid" || rc=$?
-    [[ -n $sig ]] || break
-    got="$sig"  # the wait was cut short: wait again
-  done
-  # Ended by the signal this shell had too: it ends the same way, so that a caller sees an interruption.
-  if [[ -n $got ]] && (( rc == 128 + $(kill -l "$got") )); then trap - "$got"; kill -s "$got" "$$"; fi
-  exit "$rc"
 }
 
 install_pilot_unit() {
@@ -460,7 +426,7 @@ integrator_running() {  # <omp pid>
     for c in $(pgrep -P "$p"); do
       q+=("$c")
       [[ $(ps -o comm= -p "$c") == omp ]] && continue
-      tr '\0' ' ' <"/proc/$c/cmdline" 2>/dev/null | grep -qE 'auto-team\.sh (heavy|land)|pytest|make |npm |npx |playwright|docker|podman|uv run' \
+      tr '\0' ' ' <"/proc/$c/cmdline" 2>/dev/null | grep -qE '(auto-team\.sh|autoteam) (heavy|land)|pytest|make |npm |npx |playwright|docker|podman|uv run' \
         && { out="$(tr '\0' ' ' <"/proc/$c/cmdline" | cut -c1-80)"; break 2; }
     done
   done
@@ -3133,22 +3099,6 @@ EOF
     for item in "$@"; do accept_item "$item" accepted; done
     exec {lk}>&-
     echo "main is now $(git rev-parse --short main)${*:+ with $* DONE}. Delete the merged branches, then T fresh.$undo"
-    ;;
-  heavy)
-    [[ $# -ge 1 ]] || die "usage: $0 heavy <command...>"
-    t="$(team_dir)"; mkdir -p "$t/slots"
-    # Tests and builds use several cores each (pytest, mypy, vitest, tsc, next build), so a quarter
-    # of the cores as slots already fills the machine; the slice caps them together.
-    slots="${AUTO_TEAM_HEAVY_SLOTS:-$(( $(nproc) / 4 ))}"; (( slots >= 2 )) || slots=2
-    for ((i = 0; i < slots; i++)); do
-      exec {fd}>"$t/slots/$i"
-      if flock -n "$fd"; then run_heavy "$@"; fi  # which exits when the command has
-      exec {fd}>&-
-    done
-    echo "auto-team: all $slots heavy-command slots are busy; waiting for one" >&2
-    exec {fd}>"$t/slots/$((RANDOM % slots))"
-    flock "$fd"
-    run_heavy "$@"
     ;;
   help|*)
     awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"

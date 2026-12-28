@@ -51,9 +51,18 @@ def here():
     return Here(top.rstrip("\n"), common, r.stderr.decode("utf-8", "surrogateescape"))
 
 
+def at_top():
+    """Go to the top of the caller's checkout, where the roster's paths start, and return here(). Inside .git there
+    is none: the caller stays where it is."""
+    h = here()
+    if h.top:
+        os.chdir(h.top)
+    return h
+
+
 def newest_backlog(at):
     """The object name of the newest cycle's BACKLOG.md, whether there is one or not; "" without a cycle."""
-    cycles = re.findall(r"^docs/goals/cycle-([0-9]+)$", git("ls-tree", "-d", "--name-only", at, "docs/goals/").stdout, re.M)
+    cycles = re.findall(r"^docs/goals/cycle-([0-9]+)$", git("ls-tree", "-d", "--name-only", "--full-tree", at, "docs/goals/").stdout, re.M)
     return f"{at}:docs/goals/cycle-{max(cycles, key=int)}/BACKLOG.md" if cycles else ""
 
 
@@ -86,3 +95,13 @@ def batch_age():
 
 def batch_size():
     return int(git("rev-list", "--count", *BATCH, check=True).stdout)
+
+
+def push_error(text):
+    """The line of git's output that says why it failed: a push's "! [rejected]" line when there is one (what
+    follows it only says that the push failed), else the first fatal or error line, else the last line."""
+    lines = [l for l in text.split("\n") if l.strip() and not l.startswith("hint:")]
+    refs = [l for l in lines if l.startswith(" ! ")]
+    errors = [l for l in lines if l.startswith(("fatal:", "error:"))]
+    why = refs[-1][3:] if refs else errors[0] if errors else lines[-1] if lines else ""
+    return " ".join(why.split())

@@ -6,8 +6,8 @@ import sys
 import time
 
 from .board import Board, drop, read, write
-from .gitrepo import Stop, batch_age, batch_size, git, here, main_backlog, valid_item
-from .landing import protected_found, render_needed, render_waits
+from .gates import protected_found, render_needed, render_waits
+from .gitrepo import Stop, at_top, batch_age, batch_size, git, here, main_backlog, valid_item
 from .life import maybe_fresh, reroute, session_ending
 from .roster import RUNS_DIR, agent_dir, run_name, team
 from .system import terminal_alive
@@ -182,7 +182,7 @@ def news(board, team, main, text):
             continue
         # One that waits for a page check that could not run a few minutes ago is no news: T land
         # would run the whole gate again for it, and the check most likely ends as it did.
-        if fast and e.reviewed_by and render_waits(team, board.dir) and render_needed(team, e.branch):
+        if fast and e.reviewed_by and render_waits(team) and render_needed(team, e.branch):
             continue
         return "items are waiting in the queue: T queue" if team.kind == "integrator" else "reviewed fast-lane items are waiting: T queue, then T land"
     if team.kind != "integrator" and any(not e.reviewed_by and e.coder != team.me and board.reviewer(e.item) is None for e in entries):
@@ -199,14 +199,12 @@ def news(board, team, main, text):
 
 
 def wait():
-    h = here()
+    h = at_top()
     board, t, limit = Board(h.team_dir), team(h), os.environ.get("AUTO_TEAM_WAIT") or "300"
     try:
         end = time.monotonic() + int(limit)
     except ValueError:
         raise Stop(f"AUTO_TEAM_WAIT is '{limit}', but it takes a whole number of seconds")
-    if h.top:  # not inside .git
-        os.chdir(h.top)  # git ls-tree looks for docs/goals/ from the directory it is run in
     seen = text = None
     while True:
         if read(board.inbox(t.me)):
@@ -243,7 +241,7 @@ def short_head():
 
 def submit(item, note):
     valid_item(item)
-    h = here()
+    h = at_top()
     board, t, branch = Board(h.team_dir), team(h), current_branch()
     if branch != f"team/{item}":
         raise Stop(f"submit {item} from branch team/{item} (you are on {branch}): git switch -c team/{item} main, "
@@ -336,7 +334,7 @@ def review():
 
 def reviewed(item, notes):
     valid_item(item)
-    h = here()
+    h = at_top()
     board, t = Board(h.team_dir), team(h)
     entry = queued(board, item)
     branch = current_branch()
