@@ -7,13 +7,12 @@ import collections
 import contextlib
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
 from typing import NamedTuple
 
-from .board import drop, read, write
+from .board import clear, drop, read, write
 from .gitrepo import Stop, git, push_error
 from .system import limited, shell
 from .texts import SELF, q, some_of
@@ -188,7 +187,8 @@ def render_check(team, directory, log, name, run):
     own = read(status).strip()  # nothing: the command did not end by itself
     drop(status)
     if own != "1":  # what is in the way of that (another user's files, from a container) is no reason not to land
-        shutil.rmtree(shots, ignore_errors=True)
+        for line in clear(shots):
+            print(line, file=sys.stderr)
     for d in (shots, f"{directory}/shots"):
         with contextlib.suppress(OSError):  # there is something in it, or the command took it away
             os.rmdir(d)

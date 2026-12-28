@@ -250,8 +250,39 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
         self.assertIn("-land.", e.read(e.home, "where"))
         self.assertEqual(e.read(e.home, "mode"), "600\n")  # the .env is a secret
 
+    def test_the_checkout_of_land_commit_goes_as_far_as_it_can(self):
+        gate = "mkdir -p shut/x; echo 1 >shut/x/f; chmod 555 shut/x; [ ! -e $HOME/stay ] || { : >$HOME/up; exec sleep 60; }"
+        e = self.team(f"coder1 | builder | * | Coder\n@fast-gate {gate}\n", [item(1, "core")])
+        self.addCleanup(lambda: e.sh("chmod", "-R", "u+w", e.home))  # else the test's own directory stays
+        e.sh("bash", "-c", "git switch -q -c op main && git commit -q --allow-empty -m op && git switch -q team/batch && echo KEY=1 >.env")
+        before = e.sh("git", "worktree", "list").stdout
+        for told, status in ((True, 143), (False, 0)):
+            with self.subTest(told_to_end=told):
+                stay, up = f"{e.home}/stay", f"{e.home}/up"
+                open(stay, "w").close() if told else os.remove(stay)
+                p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "land-commit", e.repo, "op"], cwd=e.repo, env=e.env, start_new_session=True,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.addCleanup(p.kill)
+                if told:
+                    e.until(lambda: os.path.exists(up), 20, "the gate to start")
+                    p.terminate()
+                err = p.communicate(timeout=40)[1]
+                checkout, = (f"{e.home}/{d}" for d in os.listdir(e.home) if "-land." in d)
+                left = sorted(os.path.relpath(os.path.join(d, n), checkout) for d, dirs, files in os.walk(checkout) for n in dirs + files)
+                self.assertEqual((p.returncode, left), (status, ["shut", "shut/x", "shut/x/f"]))
+                self.assertEqual(err, f"auto-team: cannot remove {checkout}/shut/x/f: Permission denied\n")
+                self.assertEqual(e.sh("git", "worktree", "list").stdout, before)
+                e.sh("bash", "-c", 'chmod -R u+w "$0" && rm -r "$0"', checkout)
+
 
 class Gates(unittest.TestCase):
+    def test_a_file_that_vanishes_while_its_directory_is_removed_is_in_nobody_s_way(self):
+        with Env() as e:
+            e.sh("bash", "-c", "mkdir -p gone/a gone/b; touch gone/a/1 gone/b/2 gone/3")
+            code = ("import os, sys\nsys.path.insert(0, sys.argv[1])\nfrom autoteam import board\nunlink = os.unlink\n"
+                    "def late(*a, **k):\n    unlink(*a, **k)\n    unlink(*a, **k)\nos.unlink = late\nprint(board.clear('gone'), os.path.exists('gone'))")
+            self.assertEqual(e.sh(sys.executable, "-W", "error", "-c", code, ROOT).stdout, "[] False\n")
+
     def test_what_a_page_check_leaves_goes_and_nothing_else(self):
         with Env() as e:
             e.git_repo([item(1, "core")])
@@ -275,7 +306,9 @@ class Gates(unittest.TestCase):
                                 ('cd "$AUTO_TEAM_SHOTS" && mkdir a && echo p >a/p && chmod 555 a', "0 '' False\n"),
                                 ('echo p >"$AUTO_TEAM_SHOTS/p"; exit 1', "1 '' True\n")):
                 with self.subTest(check):
-                    self.assertEqual(e.sh(sys.executable, "-X", "utf8", "-c", code, ROOT, e.tmp, check).stdout, said)
+                    r = e.sh(sys.executable, "-W", "error", "-X", "utf8", "-c", code, ROOT, e.tmp, check)
+                    self.assertEqual(r.stdout, said)
+                    self.assertRegex(r.stderr, r"\Aauto-team: cannot remove \S+/a/p: Permission denied\n\Z" if "chmod" in check else r"\A\Z")
             e.sh("chmod", "-R", "u+w", f"{e.tmp}/shots")
 
 

@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from .board import Board, drop, read
+from .board import Board, clear, read
 from .gates import fast_gate, forget_records, render_check, render_wanted, tail
 from .gitrepo import Stop, backlog_ref, check_no_main_checkout, commit_backlog, git, push_main, valid_item
 from .roster import RUNS_DIR, agent_dir, load_team, read_team, run_name, safe, team_file
@@ -161,8 +161,10 @@ def land_commit(repo, *args):
             os.chdir(team.repo)
             if checkout:
                 git("worktree", "remove", "--force", checkout)
-                drop(checkout)
+                stay = clear(checkout)
                 git("worktree", "prune", errors=None)
+                for line in stay:  # last: if nobody reads it, everything is done
+                    print(line, file=sys.stderr)
         with cleaning_up(drop_checkout):
             with held_back():
                 # Beside the repo like the agents' worktrees; the dot keeps it apart from any agent's name.

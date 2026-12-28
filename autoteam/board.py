@@ -1,8 +1,10 @@
 """The team's board: the files under .git/auto-team, which bash and the other scripts read and write too."""
 import contextlib
+import errno
 import os
 import re
 import shutil
+import sys
 import time
 from datetime import datetime
 from typing import NamedTuple
@@ -50,6 +52,20 @@ def drop(path):
     remove = shutil.rmtree if os.path.isdir(path) else os.remove
     with contextlib.suppress(FileNotFoundError):
         remove(path)
+
+
+def clear(directory):
+    """Remove a directory as far as that is possible, as rm -rf does: what cannot go does not keep the rest. Returns
+    a line for each thing that stays for a reason of its own, not for those it lies in."""
+    stay = {}
+
+    def failed(_, path, e):
+        e = e[1] if isinstance(e, tuple) else e  # onerror's
+        inside = e.errno == errno.ENOTEMPTY and any(p.startswith(path + os.sep) for p in stay)
+        if not inside and not isinstance(e, FileNotFoundError):  # something still running may remove its files itself
+            stay[path] = f"auto-team: cannot remove {path}: {e.strerror or e}"
+    shutil.rmtree(directory, **{"onexc" if sys.version_info >= (3, 12) else "onerror": failed})
+    return list(stay.values())
 
 
 class Board:
