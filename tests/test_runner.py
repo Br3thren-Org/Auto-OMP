@@ -50,6 +50,17 @@ class Runner(unittest.TestCase):
             self.assertEqual(e.calls(), [])
             self.assertIn("failed", e.omp("list").stdout)
 
+    def test_a_failed_model_listing_does_not_stop_the_run(self):
+        with Env() as e:
+            p = self.crash_bin(e, "sleep 60")
+            with open(p) as f:
+                text = f.read()
+            with open(p, "w") as f:
+                f.write(text.replace("&& exec", "&& { echo 'network down' >&2; exit 1; } #", 1))
+            self.start(e, AUTO_OMP_BIN=p, AUTO_OMP_MODEL="fake/strong")
+            e.until(lambda: "--model fake/strong" in e.read(e.tmp, "argv"), 10, "omp's start")
+            self.assertFalse(os.path.exists(f"{e.runs}/omp-app.failed"))
+
     def test_reboot_and_a_withdrawn_model(self):
         with Env(AUTO_OMP_WATCH_SECONDS="0.5") as e:
             self.start(e, AUTO_OMP_ROUTER="printf 'fake/strong\\tstrong\\tx\\t\\n'")

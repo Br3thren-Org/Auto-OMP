@@ -104,7 +104,8 @@ event() {
 # Is <model> one omp can use? Fails only when omp lists its models and this isn't among them.
 model_available() {  # <model> [omp args...]
   local m="$1"; shift
-  timeout 60 "$OMP_BIN" models find "$(sed -E 's/:(off|minimal|low|medium|high|xhigh|max|persistent|auto)$//' <<<"$m")" --json "$@" 2>/dev/null </dev/null | python3 -c '
+  # An omp that fails here must not fail the pipe: that is no answer, not a missing model.
+  { timeout 60 "$OMP_BIN" models find "$(sed -E 's/:(off|minimal|low|medium|high|xhigh|max|persistent|auto)$//' <<<"$m")" --json "$@" 2>/dev/null </dev/null || true; } | python3 -c '
 import json, re, sys
 want = sys.argv[1].lower()
 try: have = {str(m.get("selector")).lower() for m in json.load(sys.stdin)["models"]}
