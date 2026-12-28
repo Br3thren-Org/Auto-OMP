@@ -98,7 +98,7 @@ class Runner(unittest.TestCase):
             name = "omp-it_s__1____100"
             self.assertEqual(e.read(state, name + ".dir").strip(), project)
             session = omp_session_file(e, project)
-            self.assertEqual(session["cwd"], project)
+            self.assertEqual(session["cwd"], os.path.realpath(project))  # TEMP can be a short name, RUNNER~1
             self.assertTrue(session["terminal"], "omp needs a real terminal")
             e.omp("stop", project, AUTO_OMP_LOG_DIR=state)
 

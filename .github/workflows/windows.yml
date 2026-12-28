@@ -1,0 +1,35 @@
+name: Windows
+on:
+  pull_request:
+    paths: &files
+      - 'auto-omp.*'
+      - 'agent-budget.*'
+      - omp_session.py
+      - 'guard/windows/**'
+      - 'remind*'
+      - strict-lookups.yml
+      - 'tests/windows/**'
+      - .github/workflows/windows.yml
+  push:
+    branches: [main]
+    paths: *files
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get psmux
+        run: |
+          $zip = "$env:RUNNER_TEMP\psmux.zip"; $folder = "$env:RUNNER_TEMP\psmux"
+          Invoke-WebRequest https://github.com/psmux/psmux/releases/download/v3.4.0/psmux-v3.4.0-windows-x64.zip -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($hash -ne 'a66b6be7c13c6fa0dc3660a267b9e34eaa91a4eb7f07fbd55a0468018bd0f721') { throw "psmux.zip is not the file we know: SHA-256 $hash" }
+          Expand-Archive $zip $folder
+          $folder >> $env:GITHUB_PATH
+      - name: Run the tests
+        run: python -B -m unittest discover -s tests/windows -t . -v

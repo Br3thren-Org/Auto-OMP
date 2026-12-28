@@ -2,6 +2,7 @@
 
 - [In the roster](#in-the-roster): how a team works
 - [In the environment](#in-the-environment): how the scripts run
+- [On Windows](#on-windows): what is different there
 - [In omp and Claude Code](models.md): the models themselves
 
 ## In the roster
@@ -126,3 +127,18 @@ as well, and would otherwise look in another place, or count and limit different
 
 `AUTO_TEAM_CHROME` names the page check's browser. Put it in the roster's `@render` line
 ([which browser](page-check.md#turning-it-on)).
+
+## On Windows
+
+[`auto-omp.ps1`](windows.md) takes every variable in the table of `auto-omp.sh start`, with the same
+defaults, and `AUTO_AGENT_BUDGET` and `AUTO_OMP_LOG_DIR`. Set them in the window before the command:
+
+```powershell
+$env:AUTO_OMP_MODEL = 'provider/model'
+```
+
+- `AUTO_OMP_ALLOW_SUDO` is about `sudo`, `gsudo` and `runas` there.
+- `AUTO_AGENT_BUDGET` and `AUTO_OMP_LOG_DIR` are not kept with the run. Set them the same in every window
+  you use, or put the budget in the file `~\.config\auto-omp\budget`.
+- There are no teams, no planner and no Claude Code runs, so Windows has no roster and none of the variables
+  that begin with `AUTO_TEAM_`, `AUTO_PLAN_` or `AUTO_CLAUDE_`.
