@@ -522,8 +522,10 @@ Time 20 runs each of `T todo`, `T claims` and `T queue` in both. Expected: `todo
 
 With the operator's word, while the team neither lands nor plans:
 
-1. Unpack `autoteam/`, `team-backlog.py` and `.gitignore` first, `auto-team.sh` last, each written beside its place and renamed into it. The old `auto-team.sh` needs `todo` and `check` of the old `team-backlog.py`: between the two renames such a call fails once, and the agent repeats it.
-2. `T todo`, `T claims`, `T mine` and `T queue` in the live repo with the old and the new script: the answers are the same. These four change nothing.
-3. Look again after some minutes: agents running, items landing, no `failed` or `blocked`.
+1. Before anything: `PATH=~/.local/bin:/usr/local/bin:/usr/bin:/bin python3 --version`, which is the agents' own `PATH`, says 3.10 or later. Seen on dev-box on 28 December: 3.12.3.
+2. Take the files from `git archive` of the merged commit, not from a working tree, and unpack them beside their places. `team-route.py` in the live copy must be the one of that commit, because the package calls its functions.
+3. Rename them into place, never write in place: `autoteam/` as one directory, then `team-backlog.py` and `.gitignore`, `auto-team.sh` last. From step 2 of the spec's table on, `autoteam/` exists already and is swapped as a whole. Between the renames of `team-backlog.py` and `auto-team.sh`, a `todo` or `claim` of the old program fails once and leaves no claim behind; the agent repeats it. An old `T wait` that is running does not fail: until it ends, 5 minutes at most, it says nothing about claimable items or the backlog's end.
+4. `T todo`, `T claims`, `T mine` and `T queue` in the live repo with the old and the new script: the answers are the same. These four change nothing. The old script runs from a complete old checkout in another directory: an old `auto-team.sh` beside the new files would use the new `team-backlog.py`.
+5. Look again after some minutes: agents running, items landing, no `failed` or `blocked`.
 
-Going back: the same with the files of the commit before.
+Going back, with the files of the commit before and by renames too: `team-backlog.py` first, then `auto-team.sh`, and `autoteam/` is removed last.
