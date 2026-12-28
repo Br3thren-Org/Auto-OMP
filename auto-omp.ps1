@@ -78,24 +78,54 @@ function Get-Project($path) {
 }
 
 function Get-RunName($project) {
-  $leaf = Split-Path -Leaf $project
-  # As the folder is written on disk: psmux tells 'App' from 'app', Windows doesn't.
+  $leaf = Split-Path -Leaf ([IO.Path]::GetFullPath($project))  # that writes short names (RUNNER~1) out
+  # As the folder is written on disk.
   $parent = [IO.Path]::GetDirectoryName($project)
-  if ($parent) { $leaf = [IO.DirectoryInfo]::new($parent).GetDirectories($leaf).Name ?? $leaf }
+  if ($parent -and [IO.Directory]::Exists($project)) { $leaf = [IO.DirectoryInfo]::new($parent).GetDirectories($leaf).Name ?? $leaf }
   'omp-' + ($leaf -creplace '[^A-Za-z0-9_-]', '_').TrimEnd('_')
 }
 
-# The run that start recorded for a project.
-function Get-RecordedRun($path) {
-  $name = Get-RunName (Get-Project $path)
-  if (-not (Test-Path -LiteralPath (Join-Path $StateDir "$name.dir"))) { Stop-WithError "no run recorded for ${path}: use start" }
-  $name
+# The project that start recorded for a run, or nothing.
+function Get-Owner($name) {
+  $file = Join-Path $StateDir "$name.dir"
+  if (Test-Path -LiteralPath $file) { (Read-Text $file).TrimEnd("`r", "`n") }
 }
 
-# A command to copy, for this script and this project.
-function Get-Hint($command, $project) {
-  "& '$($PSCommandPath -replace "'", "''")' $command '$($project -replace "'", "''")'"
+# GetFullPath again because of the short names. Not -eq: that also takes two ways to write an accent for the same.
+function Test-SameFolder($one, $other) { [string]::Equals([IO.Path]::GetFullPath($one), [IO.Path]::GetFullPath($other), 'OrdinalIgnoreCase') }
+
+# A run belongs to one folder, but folders called the same share its name, files and task. So a command for another one of
+# them ends here.
+function Assert-OwnRun($name, $project) {
+  $owner = Get-Owner $name
+  if (-not $owner -or (Test-SameFolder $owner $project)) { return }
+  Stop-WithError @"
+the run '$name' belongs to another project: $owner
+A run is named after its project's folder, and only A-Z, a-z, 0-9, - and _ count in that name, upper and lower case alike.
+Give this project's folder another name. Or, if you no longer want the other run, remove it with these commands:
+  $(Get-Hint stop $owner)
+  schtasks /delete /tn '$(Get-TaskName $name)' /f
+  Get-ChildItem -LiteralPath $(Get-Literal $StateDir) -Filter '$name.*' | Remove-Item
+"@
 }
+
+# The run that start recorded for a project, as its name and the project's full path. The folder itself may be gone: such a
+# run can still be stopped.
+function Get-RecordedRun($path) {
+  if (-not $path) { Stop-WithError 'no such directory: ' }
+  $there = Test-Path -LiteralPath $path -PathType Container
+  try { $project = Get-FullPath $path } catch { $project = [IO.Path]::GetFullPath($path) }  # on a drive that is not there
+  $name = Get-RunName $project; $owner = Get-Owner $name
+  if (-not $there -and -not ($owner -and (Test-SameFolder $owner $project))) { Stop-WithError "no such directory: $path" }
+  if (-not $owner) { Stop-WithError "no run recorded for ${path}: use start" }
+  Assert-OwnRun $name $project
+  $name, $project
+}
+
+function Get-Literal($text) { "'$($text -replace "'", "''")'" }
+
+# A command to copy, for this script and this project.
+function Get-Hint($command, $project) { "& $(Get-Literal $PSCommandPath) $command $(Get-Literal $project)" }
 
 function Read-Settings($file) {
   $settings = @{}
@@ -135,9 +165,11 @@ function Add-Event($name, $event, $fields) {
   Add-Line (Join-Path $StateDir "$name.events.jsonl") (ConvertTo-Json $record -Compress)
 }
 
+$NoModel = "isn't available (see 'omp models')"
+
 # What to do about the reason a run ended for. <resume> is how to say that it can be resumed.
 function Get-Cure($reason, $resume) {
-  if ($reason.StartsWith('config: model ')) { return 'Set AUTO_OMP_MODEL to one that it lists, then start the run again (resume keeps the old model)' }
+  if ($reason.EndsWith($NoModel)) { return 'Set AUTO_OMP_MODEL to one that it lists, then start the run again (resume keeps the old model)' }
   "Fix it, then$resume"
 }
 
@@ -240,10 +272,15 @@ function Assert-GoalFits($text, $card) {
 
 # --- psmux and Task Scheduler ---
 
-# One psmux server per run, so stopping one can't take others down.
-function Invoke-Mux($name) { & $Psmux -L "auto-$name" @args }
+# One psmux server per run, so stopping one can't take others down. psmux stores a session as <label>__<session>, and ends
+# every one that begins with <label>__. So there is no __ in a label: 'app' would take 'app (2)' with it, whose run is
+# omp-app__2. The + stands for a _ before another _, and can't be in a run's name.
+function Invoke-Mux($name) { & $Psmux -L "auto-$((Get-SessionName $name) -replace '_(?=_)', '+')" @args }
 
-function Test-Live($name) { Invoke-Mux $name has-session -t $name *> $null; $LASTEXITCODE -eq 0 }
+# psmux tells 'App' from 'app', the run's files and its task don't.
+function Get-SessionName($name) { $name.ToLowerInvariant() }
+
+function Test-Live($name) { Invoke-Mux $name has-session -t (Get-SessionName $name) *> $null; $LASTEXITCODE -eq 0 }
 
 function Stop-Session($name) {
   if (-not (Test-Live $name)) { return }
@@ -253,11 +290,17 @@ function Stop-Session($name) {
 
 function Get-TaskName($name) { "\Auto-OMP\$name" }
 
+# A path as an argument of a command line: a backslash at its end (D:\) would swallow the quote.
+function Get-Quoted($path) { '"' + ($path -replace '\\$', '\\') + '"' }
+
+# cmd starts pwsh, because it looks for it at every logon: an update of PowerShell can remove the path it has today.
+# In quotes cmd leaves all of a path alone but %NAME%, so each % stands outside of them.
 function Get-TaskXml($name) {
   $e = { param($t) [Security.SecurityElement]::Escape($t) }
   $me = & $e ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
-  $command = & $e (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source
-  $arguments = & $e "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" __launch $name `"$StateDir`""
+  $command = & $e (Join-Path ([Environment]::SystemDirectory) 'cmd.exe')
+  $script, $state = $PSCommandPath, $StateDir | ForEach-Object { (Get-Quoted $_) -replace '%', '"^%"' }
+  $arguments = & $e "/d /s /c `"pwsh -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $script __launch $name $state`""
   @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -276,11 +319,27 @@ function Get-TaskXml($name) {
 "@
 }
 
-# $true or $false, or $null if there is no such task. The XML is all that is read: schtasks' own texts are translated.
-function Get-TaskEnabled($name) {
-  $xml = (& schtasks /query /tn (Get-TaskName $name) /xml 2> $null) -join "`n"
+# Is the run's task enabled, and which auto-omp.ps1 does it start? $null if there is no such task, or it can't be read. The
+# XML is all that is read: schtasks' own texts are translated.
+function Get-Task($name) {
+  $encoding = [Console]::OutputEncoding
+  try {
+    [Console]::OutputEncoding = $Utf8  # schtasks writes a ? for each letter that the window's own code page lacks
+    $xml = (& schtasks /query /tn (Get-TaskName $name) /xml 2> $null) -join "`n"
+  } finally { [Console]::OutputEncoding = $encoding }
   if ($LASTEXITCODE -ne 0) { return $null }
-  ([xml]$xml.Trim()).Task.Settings.Enabled -ne 'false'  # left out: enabled
+  $task = ([xml]$xml.Trim()).Task
+  [pscustomobject]@{
+    Enabled = $task.Settings.Enabled -ne 'false'  # left out: enabled
+    Script  = ($task.Actions.Exec.Arguments -replace '"\^%"', '%') -match '-File "(.+)" __launch ' ? $Matches[1] : ''
+  }
+}
+
+# What keeps an enabled task from starting its run, and the cure; nothing if all is well.
+function Get-TaskTrouble($task, $project) {
+  if ($task.Enabled -and -not (Test-Path -LiteralPath $task.Script)) {
+    "Auto-OMP is no longer at $($task.Script), so this run does not start at logon. To repair it: $(Get-Hint resume $project)"
+  }
 }
 
 # Register the task, run it, and see that the run comes up.
@@ -324,9 +383,9 @@ function Test-ModelAvailable($binary, $model, $extra) {
 
 # Types one line into the run's session.
 function Send-Line($name, $text) {
-  Invoke-Mux $name send-keys -t $name -l $text *> $null
+  Invoke-Mux $name send-keys -t (Get-SessionName $name) -l $text *> $null
   Start-Sleep -Milliseconds 300
-  Invoke-Mux $name send-keys -t $name Enter *> $null
+  Invoke-Mux $name send-keys -t (Get-SessionName $name) Enter *> $null
 }
 
 # The watchdog, a process of its own beside the loop. omp records the goal as paused whenever it is stopped (restart,
@@ -375,7 +434,7 @@ function Invoke-Watch($name, $loopId) {
 }
 
 function Start-Watcher($name) {
-  $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" __watch $name `"$StateDir`" $PID"
+  $arguments = "-NoProfile -ExecutionPolicy Bypass -File $(Get-Quoted $PSCommandPath) __watch $name $(Get-Quoted $StateDir) $PID"
   Start-Process (Find-Program pwsh) $arguments -WindowStyle Hidden -PassThru
 }
 
@@ -401,7 +460,7 @@ function Invoke-Loop($name) {
   while ($true) {
     $how = (Test-Path -LiteralPath "$s.started") ? 'continue' : 'new'
     if ($model -and -not (Test-ModelAvailable $set.OMP_BIN $model $extra)) {
-      Set-RunFailed $name "config: model $model isn't available (see 'omp models')"
+      Set-RunFailed $name "config: model $model $NoModel"
       return
     }
     Write-Text "$s.route" "$model`t$tier`t$reason`t$model`n"
@@ -474,6 +533,7 @@ switch ($command) {
     $project = Get-Project $rest[0]; $goal = "$($rest[1])"
     $omp = Get-Programs
     $name = Get-RunName $project; $s = Join-Path $StateDir $name
+    Assert-OwnRun $name $project
     # The window of a run that ended stays open until somebody presses Enter in it.
     $ended = (Test-Path -LiteralPath "$s.done") -or (Test-Path -LiteralPath "$s.failed")
     if (-not $ended -and (Test-Live $name)) { Stop-WithError "already running: watch it with  $(Get-Hint attach $project)  (or stop it first)" }
@@ -507,11 +567,14 @@ switch ($command) {
       REMIND_EVERY  = $every
       LOOKUPS       = $env:AUTO_OMP_LOOKUPS
     }
+    $file = ''
     if ($goal.StartsWith('@')) {
       $file = $goal.Substring(1)
       if (-not $file -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { Stop-WithError "cannot read goal file $file" }
       try { $goal = Read-Text (Get-FullPath $file) } catch { Stop-WithError "cannot read goal file ${file}: $(Get-Reason $_)" }
     }
+    # Format characters, such as a zero-width space, are no text either.
+    if ($goal -notmatch '[^\s\p{Cc}\p{Cf}]') { Stop-WithError ($file ? "there is no goal in $file" : 'the goal is empty: say what to build') }
     $goal = $goal.TrimEnd("`r", "`n")
     if ($card) { $goal = "$goal`n`n$cardText".TrimEnd("`r", "`n") }
     Assert-GoalFits $goal $card
@@ -519,8 +582,8 @@ switch ($command) {
 
     try {
       $null = [IO.Directory]::CreateDirectory($StateDir)
-      Write-Text "$s.goal.md" "$goal`n"
       Stop-Session $name
+      Write-Text "$s.goal.md" "$goal`n"
       Write-Text "$s.dir" "$project`n"
       Write-Text "$s.env" (($settings.Keys | ForEach-Object { "$_=$($settings[$_])`n" }) -join '')
       foreach ($x in 'started', 'done', 'failed', 'blocked', 'route', 'card.md') { [IO.File]::Delete("$s.$x") }
@@ -535,7 +598,8 @@ switch ($command) {
   }
   'resume' {
     if (-not $rest.Count) { Stop-WithError 'usage: auto-omp.ps1 resume <project-dir>' }
-    $name = Get-RecordedRun $rest[0]; $s = Join-Path $StateDir $name
+    $null = Get-Project $rest[0]
+    $name, $null = Get-RecordedRun $rest[0]; $s = Join-Path $StateDir $name
     try { $set = Read-Settings "$s.env"; if (-not $set.OMP_BIN) { throw 'nothing in it' } }
     catch { Stop-WithError "cannot read this run's settings, $s.env: $(Get-Reason $_). Begin anew with start" }
     $null = Get-Programs $set.OMP_BIN
@@ -548,40 +612,47 @@ switch ($command) {
   'attach' {
     if (-not $rest.Count) { Stop-WithError 'usage: auto-omp.ps1 attach <project-dir>' }
     Assert-Mux
-    $name = Get-RecordedRun $rest[0]
-    if (-not (Test-Live $name)) { Stop-WithError "'$name' is not running. Start it again with  $(Get-Hint resume (Get-Project $rest[0]))" }
+    $name, $project = Get-RecordedRun $rest[0]
+    if (-not (Test-Live $name)) { Stop-WithError "'$name' is not running. Start it again with  $(Get-Hint resume $project)" }
     # From inside another psmux session too: these say which one this window belongs to.
     $outer = @{}
     foreach ($x in 'TMUX', 'TMUX_PANE', 'PSMUX_SESSION', 'PSMUX_TARGET_SESSION') {
       $outer[$x] = [Environment]::GetEnvironmentVariable($x); [Environment]::SetEnvironmentVariable($x, $null)
     }
-    try { Invoke-Mux $name attach -t $name } finally { foreach ($x in $outer.Keys) { [Environment]::SetEnvironmentVariable($x, $outer[$x]) } }
+    try { Invoke-Mux $name attach -t (Get-SessionName $name) } finally { foreach ($x in $outer.Keys) { [Environment]::SetEnvironmentVariable($x, $outer[$x]) } }
     exit $LASTEXITCODE
   }
   'stop' {
     if (-not $rest.Count) { Stop-WithError 'usage: auto-omp.ps1 stop <project-dir>' }
     Assert-Mux
-    $name = Get-RecordedRun $rest[0]
+    $name, $project = Get-RecordedRun $rest[0]
     # A launch that is under way sees the disabled task and ends the session it opened.
     & schtasks /change /tn (Get-TaskName $name) /disable *> $null
+    $refused = $LASTEXITCODE -ne 0
     Stop-Session $name
-    if (Get-TaskEnabled $name) { Stop-WithError "'$name' is stopped, but Windows did not disable its task $(Get-TaskName $name): it starts again at the next logon. Disable it in Task Scheduler" }
-    "stopped (won't start at logon; $(Get-Hint resume (Get-Project $rest[0])) to continue)"
+    if ($refused) {
+      $task = Get-Task $name
+      if (-not $task) { Stop-WithError "'$name' is stopped, but Windows could neither disable nor show its task $(Get-TaskName $name). If Task Scheduler lists it, disable it there, or the run starts again at the next logon" }
+      if ($task.Enabled) { Stop-WithError "'$name' is stopped, but Windows did not disable its task $(Get-TaskName $name): it starts again at the next logon. Disable it in Task Scheduler" }
+    }
+    "stopped (won't start at logon; $(Get-Hint resume $project) to continue)"
   }
   'status' {
     if (-not $rest.Count) { Stop-WithError 'usage: auto-omp.ps1 status <project-dir>' }
     Assert-Mux
-    $name = Get-RecordedRun $rest[0]; $s = Join-Path $StateDir $name
+    $name, $project = Get-RecordedRun $rest[0]; $s = Join-Path $StateDir $name
     $done = Test-Path -LiteralPath "$s.done"
+    $task = Get-Task $name
+    $trouble = $task ? (Get-TaskTrouble $task $project) : "Windows shows no task for this run. To repair it: $(Get-Hint resume $project)"
     "${name}"
-    "  starts at logon: $((Get-TaskEnabled $name) -and -not $done ? 'yes' : 'no')"
+    "  starts at logon: $($task.Enabled -and -not $done -and -not $trouble ? 'yes' : 'no')"
     # The session of a run that ended stays open until somebody presses Enter in it.
     "  running now:     $((Test-Live $name) -and -not $done -and -not (Test-Path -LiteralPath "$s.failed") ? 'yes' : 'no')"
-    if ($done) { '(run marked done)' }
+    if ($done) { '(run marked done)' } elseif ($trouble) { $trouble }
     foreach ($x in 'blocked', 'failed') {
       if (Test-Path -LiteralPath "$s.$x") {
         $reason = (Read-Text "$s.$x").Trim()
-        "$($x.ToUpperInvariant()): $reason. $(Get-Cure $reason ": $(Get-Hint resume (Get-Project $rest[0]))")"
+        "$($x.ToUpperInvariant()): $reason. $(Get-Cure $reason ": $(Get-Hint resume $project)")"
       }
     }
     if (Test-Path -LiteralPath "$s.route") {
@@ -600,9 +671,11 @@ switch ($command) {
       elseif (Test-Path -LiteralPath "$s.failed") { 'failed' }
       elseif (Test-Live $name) { (Test-Path -LiteralPath "$s.blocked") ? 'blocked' : 'running' }
       else { 'stopped' }
-      $enabled = Get-TaskEnabled $name
-      $boot = $null -eq $enabled ? '' : $enabled ? 'enabled' : 'disabled'
-      '{0,-28} {1,-8} boot:{2,-9} {3}' -f $name, $state, $boot, (Read-Text $file.FullName).Trim()
+      $project = Get-Owner $name; $task = Get-Task $name
+      $trouble = $state -eq 'done' ? '' : (Get-TaskTrouble $task $project)
+      $boot = -not $task ? '' : $trouble ? 'broken' : $task.Enabled ? 'enabled' : 'disabled'
+      '{0,-28} {1,-8} boot:{2,-9} {3}' -f $name, $state, $boot, $project
+      if ($trouble) { "  $trouble" }
     }
     if (-not $found.Count) { 'no runs recorded' }
   }
@@ -623,12 +696,12 @@ switch ($command) {
     try {
       if (-not $Psmux) { throw "psmux not found. Install it: $InstallPsmux" }
       foreach ($x in 'failed', 'blocked') { [IO.File]::Delete("$s.$x") }  # a logon is a new try
-      if ((Get-TaskEnabled $name) -eq $false -or (Test-Live $name)) { exit 0 }
+      if ((Get-Task $name).Enabled -eq $false -or (Test-Live $name)) { exit 0 }
       $project = (Read-Text "$s.dir").TrimEnd("`r", "`n")
-      Invoke-Mux $name new-session -d -s $name -c $project '--' (Find-Program pwsh) -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath __loop $name $StateDir
+      Invoke-Mux $name new-session -d -s (Get-SessionName $name) -c $project '--' (Find-Program pwsh) -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath __loop $name $StateDir
       if ($LASTEXITCODE -ne 0) { throw "psmux could not open a session (exit code $LASTEXITCODE)" }
       # Stopped in the meantime: that `stop` may have looked before there was a session to end.
-      if ((Get-TaskEnabled $name) -eq $false) { Stop-Session $name }
+      if ((Get-Task $name).Enabled -eq $false) { Stop-Session $name }
     } catch { Set-RunFailed $name (Get-Reason $_); exit 1 }
   }
   '__loop' {

@@ -3,6 +3,7 @@ reaches a real run, the real Task Scheduler, omp's own files or the network."""
 import atexit
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -44,7 +45,7 @@ class WinEnv:
         self.env = {**keep, "USERPROFILE": self.home, "PSMUX_DATA_DIR": os.path.join(self.tmp, "mux"), "PSMUX_NO_WARM": "1",
                     "FAKE_PYTHON": sys.executable, "FAKE_DIR": self.tmp, "AUTO_AGENT_BUDGET": "50",
                     "PATH": self.bin + os.pathsep + os.environ["PATH"], **extra}
-        self.pwsh = shutil.which("pwsh")
+        self.pwsh, self.script = shutil.which("pwsh"), os.path.join(ROOT, "auto-omp.ps1")
 
     def __enter__(self):
         return self
@@ -67,14 +68,27 @@ class WinEnv:
         return r
 
     def omp(self, *argv, check=True, **env):
-        return self.sh(self.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(ROOT, "auto-omp.ps1"),
+        return self.sh(self.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", self.script,
                        *argv, check=check, **env)
 
     def mux(self, name, *argv):
-        return self.sh("psmux", "-L", f"auto-{name}", *argv, check=False)
+        return self.sh("psmux", "-L", "auto-" + re.sub("_(?=_)", "+", name.lower()), *argv, check=False)
 
     def live(self, name):
-        return self.mux(name, "has-session", "-t", name).returncode == 0
+        return self.mux(name, "has-session", "-t", name.lower()).returncode == 0
+
+    def folder(self, *parts):
+        """A new project folder in the home."""
+        path = os.path.join(self.home, *parts)
+        os.makedirs(path)
+        return path
+
+    def clone(self, name):
+        """Another copy of Auto-OMP, which omp() uses from here on. Returns its folder."""
+        path = os.path.join(self.tmp, name)
+        shutil.copytree(ROOT, path, ignore=lambda folder, names: [n for n in names if n in (".git", "tests", "docs", ".superpowers")])
+        self.script = os.path.join(path, "auto-omp.ps1")
+        return path
 
     def path(self):
         """PATH with the fakes and what they and the script need, but without psmux and the real omp."""
@@ -86,12 +100,16 @@ class WinEnv:
         shutil.copytree(self.bin, os.path.join(self.tmp, folder))
         return os.path.join(self.tmp, folder, "omp.exe")
 
-    def fake_python(self, folder, text):
-        """A python.exe in <folder> that answers --version and otherwise runs <text>, itself Python."""
+    def fake(self, folder, name, text):
+        """A <name>.exe in <folder> that runs <text>, which is Python."""
         os.makedirs(folder, exist_ok=True)
-        shutil.copy(os.path.join(self.bin, "omp.exe"), os.path.join(folder, "python.exe"))
-        with open(os.path.join(folder, "python.py"), "w", encoding="utf-8") as f:
-            f.write(f"import os, subprocess, sys\nif '--version' in sys.argv: sys.exit(print('Python 3.12.0'))\n{text}\n")
+        shutil.copy(os.path.join(self.bin, "omp.exe"), os.path.join(folder, name + ".exe"))
+        with open(os.path.join(folder, name + ".py"), "w", encoding="utf-8") as f:
+            f.write(f"import os, subprocess, sys\n{text}\n")
+
+    def fake_python(self, folder, text):
+        """A python.exe in <folder> that answers --version and otherwise runs <text>."""
+        self.fake(folder, "python", f"if '--version' in sys.argv: sys.exit(print('Python 3.12.0'))\n{text}")
 
     def write(self, name, text):
         path = os.path.join(self.tmp, name)
