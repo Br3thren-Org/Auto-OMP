@@ -1,6 +1,6 @@
 # Teams in Python, for Linux and Windows
 
-Status: design, nothing is built. The operator chose Python for both systems over a second version in PowerShell and
+Status: step 1 of six is built and merged (#28). The operator chose Python for both systems over a second version in PowerShell and
 over Go. A trial of what is new on Windows has passed; its results are at the end.
 
 ## Problem
