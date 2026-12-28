@@ -1,0 +1,457 @@
+#Requires -Version 7.4
+# Run omp in goal mode, unattended, on Windows: the counterpart of auto-omp.sh. Task Scheduler starts the run when you
+# log in, and psmux holds its screen, so it survives crashes, closed windows and reboots.
+#
+#   .\auto-omp.ps1 start   <project-dir> <goal-text | '@goal-file'>   # new goal
+#   .\auto-omp.ps1 attach  <project-dir>    # watch / steer it (detach: Ctrl-b d)
+#   .\auto-omp.ps1 status  <project-dir>    # does it run + recent log
+#   .\auto-omp.ps1 stop    <project-dir>    # stop and don't start at logon
+#   .\auto-omp.ps1 resume  <project-dir>    # restart a stopped run (--continue)
+#   .\auto-omp.ps1 list
+#   .\auto-omp.ps1 goal-state <project-dir> [since-epoch]   # active | paused | complete | none
+#                                           # (with a time: only sessions written since then count)
+#
+# Quote the goal file, or PowerShell refuses it before this script runs:
+#   .\auto-omp.ps1 start C:\code\my-app '@goal.md'
+#
+# The first launch sends the goal; every later launch (crash, reboot, resume) runs `omp --continue` in the
+# project so the same session carries on. omp exiting 0 with its goal complete (or with no goal) marks the run
+# done: it will not start again until you `start` or `resume` it. A clean exit with the goal still active or
+# paused restarts like a crash, so end a run on purpose with `stop`, not by quitting omp.
+#
+# The run ends when you log out and carries on when you log in again. Locking the screen or disconnecting
+# Remote Desktop does not end it.
+#
+# omp exiting within a minute of its start is restarted with a growing delay (AUTO_OMP_RESTART_DELAY, default 30
+# seconds), and after AUTO_OMP_MAX_RESTARTS times in a row (default 10; 0: no limit) the run fails.
+#
+# Model: omp's default, or AUTO_OMP_MODEL=<provider/model>.
+# AUTO_OMP_CONFIG=<file> passes an extra omp config overlay (--config) to the run.
+#
+# Agent budget: a run counts as AUTO_OMP_AGENTS agents (default 4: main agent + 3 subagents) and won't start if
+# live runs would exceed AUTO_AGENT_BUDGET (4).
+
+$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $false
+$PSNativeCommandArgumentPassing = 'Standard'
+$env:PYTHONUTF8 = '1'; $env:PSMUX_NO_WARM = '1'
+$Utf8 = [Text.UTF8Encoding]::new($false)
+$StateDir = $env:AUTO_OMP_LOG_DIR ? $env:AUTO_OMP_LOG_DIR : (Join-Path $HOME '.omp' 'auto-omp')
+$SessionPy = Join-Path $PSScriptRoot 'omp_session.py'
+$MaxGoal = 30000  # Windows allows 32,767 characters for a whole command line
+
+. (Join-Path $PSScriptRoot 'agent-budget.ps1')
+
+function Stop-WithError($message) { [Console]::Error.WriteLine("auto-omp: $message"); exit 1 }
+
+# As PowerShell sees it: relative to the current location, which is not the process's working directory.
+function Get-FullPath($path) {
+  [IO.Path]::TrimEndingDirectorySeparator($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path))
+}
+# The task gets this path as an argument and runs somewhere else.
+$StateDir = Get-FullPath $StateDir
+
+function Get-Project($path) {
+  if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Container)) { Stop-WithError "no such directory: $path" }
+  Get-FullPath $path
+}
+
+function Get-RunName($project) {
+  $leaf = Split-Path -Leaf $project
+  # As the folder is written on disk: psmux tells 'App' from 'app', Windows doesn't.
+  $parent = [IO.Path]::GetDirectoryName($project)
+  if ($parent) { $leaf = [IO.DirectoryInfo]::new($parent).GetDirectories($leaf).Name ?? $leaf }
+  'omp-' + ($leaf -creplace '[^A-Za-z0-9_-]', '_').TrimEnd('_')
+}
+
+# The run that start recorded for a project.
+function Get-RecordedRun($path) {
+  $name = Get-RunName (Get-Project $path)
+  if (-not (Test-Path -LiteralPath (Join-Path $StateDir "$name.dir"))) { Stop-WithError "no run recorded for ${path}: use start" }
+  $name
+}
+
+# A command to copy, for this script and this project.
+function Get-Hint($command, $project) {
+  "& '$($PSCommandPath -replace "'", "''")' $command '$($project -replace "'", "''")'"
+}
+
+function Read-Settings($file) {
+  $settings = @{}
+  foreach ($line in [IO.File]::ReadAllLines($file)) { $key, $value = $line -split '=', 2; $settings[$key] = $value }
+  $settings
+}
+
+function Write-Text($file, $text) { [IO.File]::WriteAllText($file, $text, $Utf8) }
+
+# Each line goes to the end in one step, also while another process appends to or reads the file.
+function Add-Line($file, $text) {
+  $stream = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($file), 'Append', 'AppendData', 'ReadWrite', 1, 'None', $null)
+  try { $stream.Write($Utf8.GetBytes("$text`n")) } finally { $stream.Dispose() }
+}
+
+function Add-Log($name, $text) {
+  $now = [DateTimeOffset]::Now.ToString('yyyy-MM-ddTHH:mm:sszzz', [cultureinfo]::InvariantCulture)
+  Add-Line (Join-Path $StateDir "$name.log") "[$now] $text"
+}
+
+# One line in the run's event file (JSON, no prompts or output).
+function Add-Event($name, $event, $fields) {
+  $record = [ordered]@{ t = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); event = $event }
+  foreach ($key in $fields.Keys) { $record[$key] = "$($fields[$key])" }
+  Add-Line (Join-Path $StateDir "$name.events.jsonl") (ConvertTo-Json $record -Compress)
+}
+
+function Set-RunFailed($name, $reason) {
+  Write-Text (Join-Path $StateDir "$name.failed") "$reason`n"
+  Add-Event $name 'failed' @{ reason = $reason }
+  Add-Log $name "FAILED: $reason. Fix it, then resume this run."
+  Write-Host "FAILED: $reason. Fix it, then resume this run."
+}
+
+# What a program prints, or $null if it fails or takes longer than <seconds>.
+function Invoke-Captured($file, [string[]]$arguments, $seconds) {
+  $info = [Diagnostics.ProcessStartInfo]::new($file)
+  foreach ($a in $arguments) { $info.ArgumentList.Add($a) }
+  $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $info.CreateNoWindow = $true
+  $info.StandardOutputEncoding = $Utf8
+  try { $process = [Diagnostics.Process]::Start($info) } catch { return $null }
+  $process.StandardInput.Close()
+  $text = $process.StandardOutput.ReadToEndAsync(); $null = $process.StandardError.ReadToEndAsync()
+  if (-not $text.Wait($seconds * 1000) -or -not $process.WaitForExit(5000)) { $process.Kill($true); return $null }
+  $process.ExitCode -eq 0 ? $text.Result : $null
+}
+
+function Find-Program($name) {
+  (Get-Command $name -CommandType Application, ExternalScript -ErrorAction Ignore | Select-Object -First 1).Source
+}
+
+# Windows has a python.exe that only opens the Store, so ask each for its version.
+function Get-Python {
+  foreach ($name in 'python', 'py') {
+    foreach ($found in Get-Command $name -CommandType Application -All -ErrorAction Ignore) {
+      if ((Invoke-Captured $found.Source @('--version') 20) -match '^Python 3\.') { return $found.Source }
+    }
+  }
+}
+
+# Stops with the install commands of what is missing. Returns omp's path.
+function Get-Programs {
+  $missing = [ordered]@{}
+  if (-not (Find-Program 'pwsh')) { $missing['PowerShell 7 (pwsh)'] = 'winget install Microsoft.PowerShell' }
+  if (-not (Find-Program 'psmux')) { $missing['psmux'] = 'winget install marlocarlo.psmux' }
+  if (-not (Find-Program 'git')) { $missing['Git'] = 'winget install Git.Git' }
+  if (-not (Get-Python)) { $missing['Python 3'] = 'winget install Python.Python.3.12' }
+  $omp = Find-Program ($env:AUTO_OMP_BIN ? $env:AUTO_OMP_BIN : 'omp')
+  if (-not $omp) {
+    if ($env:AUTO_OMP_BIN) { Stop-WithError "AUTO_OMP_BIN: no such program: $env:AUTO_OMP_BIN" }
+    $missing['omp'] = 'irm https://omp.sh/install.ps1 | iex   (in PowerShell 7)'
+  }
+  if ($missing.Count) {
+    $lines = foreach ($name in $missing.Keys) { "  ${name}: $($missing[$name])" }
+    Stop-WithError "not found on PATH. Install what is missing, then open a new window:`n$($lines -join "`n")"
+  }
+  if ([IO.Path]::GetExtension($omp) -ne '.exe') {
+    Stop-WithError "$omp is a script, and a goal would not arrive whole through it. Install omp.exe (irm https://omp.sh/install.ps1 | iex) or set AUTO_OMP_BIN to it"
+  }
+  $omp
+}
+
+# A number from the environment, or its default.
+function Get-Number($variable, $default) {
+  $value = [Environment]::GetEnvironmentVariable($variable)
+  if (-not $value) { return $default }
+  if ($value -notmatch '^[0-9]{1,9}$') { Stop-WithError "$variable must be a whole number, not '$value'" }
+  $value
+}
+
+# <text> is the goal as omp gets it. On the command line each quote in it takes a backslash more, and backslashes before
+# a quote or at the end are doubled.
+function Assert-GoalFits($text) {
+  $length = $text.Length
+  if ($text -match '[\s"]') { $length = ($text -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1').Length + 2 }
+  if ($length -gt $MaxGoal) {
+    Stop-WithError "the goal is too long for Windows: $length characters with quoting, and $MaxGoal fit. Put the details in a file in the project and name that file in the goal"
+  }
+}
+
+# --- psmux and Task Scheduler ---
+
+# One psmux server per run, so stopping one can't take others down.
+function Invoke-Mux($name) { & psmux -L "auto-$name" @args }
+
+function Test-Live($name) { Invoke-Mux $name has-session -t $name *> $null; $LASTEXITCODE -eq 0 }
+
+function Stop-Session($name) {
+  if (-not (Test-Live $name)) { return }
+  Invoke-Mux $name kill-server *> $null
+  if (Test-Live $name) { Stop-WithError "psmux could not end '$name'. End it in Task Manager (psmux.exe)" }
+}
+
+function Get-TaskName($name) { "\Auto-OMP\$name" }
+
+function Get-TaskXml($name) {
+  $e = { param($t) [Security.SecurityElement]::Escape($t) }
+  $me = & $e ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
+  $command = & $e (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source
+  $arguments = & $e "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" __launch $name `"$StateDir`""
+  @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Auto-OMP goal runner ($name)</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>$me</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>$me</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>$command</Command><Arguments>$arguments</Arguments></Exec></Actions>
+</Task>
+"@
+}
+
+# $true or $false, or $null if there is no such task. The XML is all that is read: schtasks' own texts are translated.
+function Get-TaskEnabled($name) {
+  $xml = (& schtasks /query /tn (Get-TaskName $name) /xml 2> $null) -join "`n"
+  if ($LASTEXITCODE -ne 0) { return $null }
+  ([xml]$xml.Trim()).Task.Settings.Enabled -ne 'false'  # left out: enabled
+}
+
+# Register the task, run it, and see that the run comes up.
+function Start-Run($name) {
+  $task = Get-TaskName $name; $s = Join-Path $StateDir $name
+  $file = Join-Path ([IO.Path]::GetTempPath()) "auto-omp-$PID.xml"
+  [IO.File]::WriteAllText($file, (Get-TaskXml $name), [Text.Encoding]::Unicode)
+  & schtasks /create /tn $task /xml $file /f > $null
+  $code = $LASTEXITCODE
+  Remove-Item -LiteralPath $file
+  if ($code -ne 0) { Stop-WithError "Task Scheduler did not accept the task $task (see the message above)" }
+  & schtasks /run /tn $task > $null
+  if ($LASTEXITCODE -ne 0) { Stop-WithError "Task Scheduler could not run the task $task (see the message above)" }
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  while (-not ((Test-Live $name) -or (Test-Path -LiteralPath "$s.done") -or (Test-Path -LiteralPath "$s.failed"))) {
+    if ($clock.Elapsed.TotalSeconds -gt 20) {
+      Stop-WithError "the run is set up but did not start: Windows starts it only while $env:USERNAME is logged in at this machine (a Remote Desktop session counts, SSH does not). It starts at the next logon."
+    }
+    Start-Sleep -Milliseconds 250
+  }
+  if (Test-Path -LiteralPath "$s.failed") { Stop-WithError "the run failed: $([IO.File]::ReadAllText("$s.failed").Trim())" }
+}
+
+# --- inside psmux ---
+
+# active, paused, complete or none; $null if it can't be read.
+function Get-GoalState($project, $since) {
+  $python = Get-Python
+  if (-not $python) { return $null }
+  $arguments = @('-B', $SessionPy, 'goal-state', $project) + @($since | Where-Object { $_ })
+  "$(Invoke-Captured $python $arguments 60)".Trim() | Where-Object { $_ }
+}
+
+# The supervised loop.
+function Invoke-Loop($name) {
+  $s = Join-Path $StateDir $name
+  $set = Read-Settings "$s.env"
+  $project = [IO.File]::ReadAllText("$s.dir").TrimEnd("`r", "`n")
+  Set-Location -LiteralPath $project
+  $delay = [int]$set.RESTART_DELAY; $max = [int]$set.MAX_RESTARTS; $quick = 0
+  $model = $set.FIXED_MODEL
+  $tier, $reason = $model ? ('override', 'AUTO_OMP_MODEL') : ('default', "omp's default")
+  while ($true) {
+    $how = (Test-Path -LiteralPath "$s.started") ? 'continue' : 'new'
+    Write-Text "$s.route" "$model`t$tier`t$reason`t$model`n"
+    Add-Event $name 'start' ([ordered]@{ how = $how; model = $model ? $model : 'default'; tier = $tier; reason = $reason })
+    [string[]]$arguments = @()
+    if ($how -eq 'continue') {
+      Add-Log $name "resuming omp (--continue) on $($model ? $model : 'its default model')"
+      $arguments += '--continue'
+    } else {
+      Add-Log $name "starting omp with goal on $($model ? $model : 'its default model') ($reason)"
+      Write-Text "$s.started" ''
+      $arguments += '--goal', [IO.File]::ReadAllText("$s.goal.md").TrimEnd("`r", "`n")
+    }
+    $arguments += '--approval-mode', $set.APPROVAL_MODE
+    if ($model) { $arguments += '--model', $model }
+    if ($set.OMP_CONFIG) { $arguments += '--config', $set.OMP_CONFIG }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    & $set.OMP_BIN @arguments
+    $code = $LASTEXITCODE; $ran = [int][Math]::Floor($clock.Elapsed.TotalSeconds)
+    Add-Log $name "omp exited with code $code"
+    Add-Event $name 'exit' ([ordered]@{ code = $code; seconds = $ran })
+    if ($code -eq 0) {
+      # A clean exit with the goal still unfinished isn't the end of the run (omp has been seen disposing its
+      # session mid-goal): restart it like a crash. Use `stop` to end a run on purpose.
+      $goal = Get-GoalState $project
+      if ($goal -in 'complete', 'none') {
+        Write-Text "$s.done" ''
+        Write-Host "omp exited cleanly; run marked done (won't start at logon)."
+        return
+      }
+      Add-Log $name "goal is $($goal ? "still $goal" : 'unknown (omp_session.py did not answer)') after a clean exit; restarting"
+    }
+    $quick = $ran -lt 60 ? $quick + 1 : 0
+    if ($max -gt 0 -and $quick -ge $max) {
+      Set-RunFailed $name "restarts: omp exited $quick times in a row within a minute of starting (last code $code)"
+      return
+    }
+    $wait = $delay
+    for ($k = 1; $k -lt $quick -and $wait -lt 600; $k++) { $wait *= 2 }
+    if ($wait -gt 600 -and $delay -le 600) { $wait = 600 }
+    Add-Event $name 'restart' ([ordered]@{ code = $code; delay = $wait })
+    Write-Host "omp exited with code $code; restarting in ${wait}s (Ctrl-C to abort)..."
+    Start-Sleep -Seconds $wait
+  }
+}
+
+# --- commands ---
+
+# `pwsh -File` splits an argument like '- fix: it' at the colon. The process's own command line still has it whole.
+$line = [Environment]::GetCommandLineArgs()
+$at = [Array]::FindIndex($line, [Predicate[string]] { param($word) $word -and [IO.Path]::GetFullPath($word) -eq $PSCommandPath })
+$command, $rest = $at -gt 0 ? ($line | Select-Object -Skip ($at + 1)) : $args
+$rest = @($rest)
+
+switch ($command) {
+  'start' {
+    if ($rest.Count -lt 2) { Stop-WithError "usage: auto-omp.ps1 start <project-dir> <goal-text | '@goal-file'>" }
+    $project = Get-Project $rest[0]; $goal = "$($rest[1])"
+    $omp = Get-Programs
+    $name = Get-RunName $project; $s = Join-Path $StateDir $name
+    if (Test-Live $name) { Stop-WithError "already running: watch it with  $(Get-Hint attach $project)  (or stop it first)" }
+    if ($env:AUTO_OMP_MODEL -and $env:AUTO_OMP_MODEL -notmatch '^[^/]+/.+$') { Stop-WithError "AUTO_OMP_MODEL must be <provider>/<model> (see 'omp models')" }
+    $config = $env:AUTO_OMP_CONFIG
+    if ($config) {
+      if (-not (Test-Path -LiteralPath $config -PathType Leaf)) { Stop-WithError "AUTO_OMP_CONFIG: no such config overlay: $config" }
+      $config = Get-FullPath $config
+    }
+    $agents = Get-Number AUTO_OMP_AGENTS 4
+    $settings = [ordered]@{
+      OMP_BIN       = $omp
+      APPROVAL_MODE = $env:AUTO_OMP_APPROVAL_MODE ? $env:AUTO_OMP_APPROVAL_MODE : 'yolo'
+      RESTART_DELAY = Get-Number AUTO_OMP_RESTART_DELAY 30
+      AGENTS        = $agents
+      OMP_CONFIG    = $config
+      MAX_RESTARTS  = Get-Number AUTO_OMP_MAX_RESTARTS 10
+      FIXED_MODEL   = $env:AUTO_OMP_MODEL
+    }
+    if ($goal.StartsWith('@')) {
+      $file = $goal.Substring(1)
+      if (-not $file -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { Stop-WithError "cannot read goal file $file" }
+      $goal = [IO.File]::ReadAllText((Get-FullPath $file))
+    }
+    $goal = $goal.TrimEnd("`r", "`n")
+    Assert-GoalFits $goal
+    if (-not (Test-Budget $agents $name)) { Stop-WithError "not starting '$name' (stop a run, or lower AUTO_OMP_AGENTS)" }
+
+    $null = New-Item -ItemType Directory -Force $StateDir
+    Write-Text "$s.goal.md" "$goal`n"
+    Write-Text "$s.dir" "$project`n"
+    Write-Text "$s.env" (($settings.Keys | ForEach-Object { "$_=$($settings[$_])`n" }) -join '')
+    foreach ($x in 'started', 'done', 'failed', 'blocked', 'route') { Remove-Item -LiteralPath "$s.$x" -ErrorAction Ignore }
+    Start-Run $name
+    "Started '$name' in $project (carries on at logon)"
+    "  watch:  $(Get-Hint attach $project)   (detach with Ctrl-b d)"
+    "  stop:   $(Get-Hint stop $project)"
+    "  log:    $s.log"
+  }
+  'resume' {
+    if (-not $rest.Count) { Stop-WithError 'usage: auto-omp.ps1 resume <project-dir>' }
+    $name = Get-RecordedRun $rest[0]; $s = Join-Path $StateDir $name
+    $null = Get-Programs
+    if (-not (Test-Budget (Read-Settings "$s.env").AGENTS $name)) { Stop-WithError "not resuming '$name'" }
+    Stop-Session $name
+    foreach ($x in 'done', 'failed', 'blocked') { Remove-Item -LiteralPath "$s.$x" -ErrorAction Ignore }
+    Start-Run $name
+    "Resumed '$name'"
+  }
+  'attach' {
+    if (-not $rest.Count) { Stop-WithError 'usage: auto-omp.ps1 attach <project-dir>' }
+    $name = Get-RecordedRun $rest[0]
+    if (-not (Test-Live $name)) { Stop-WithError "'$name' is not running. Start it again with  $(Get-Hint resume (Get-Project $rest[0]))" }
+    # From inside another psmux session too: these say which one this window belongs to.
+    $outer = @{}
+    foreach ($x in 'TMUX', 'TMUX_PANE', 'PSMUX_SESSION', 'PSMUX_TARGET_SESSION') {
+      $outer[$x] = [Environment]::GetEnvironmentVariable($x); [Environment]::SetEnvironmentVariable($x, $null)
+    }
+    try { Invoke-Mux $name attach -t $name } finally { foreach ($x in $outer.Keys) { [Environment]::SetEnvironmentVariable($x, $outer[$x]) } }
+    exit $LASTEXITCODE
+  }
+  'stop' {
+    if (-not $rest.Count) { Stop-WithError 'usage: auto-omp.ps1 stop <project-dir>' }
+    $name = Get-RecordedRun $rest[0]
+    & schtasks /change /tn (Get-TaskName $name) /disable *> $null
+    Stop-Session $name
+    if (Get-TaskEnabled $name) { Stop-WithError "'$name' is stopped, but Windows did not disable its task $(Get-TaskName $name): it starts again at the next logon. Disable it in Task Scheduler" }
+    "stopped (won't start at logon; $(Get-Hint resume (Get-Project $rest[0])) to continue)"
+  }
+  'status' {
+    if (-not $rest.Count) { Stop-WithError 'usage: auto-omp.ps1 status <project-dir>' }
+    $name = Get-RecordedRun $rest[0]; $s = Join-Path $StateDir $name
+    $done = Test-Path -LiteralPath "$s.done"
+    "${name}"
+    "  starts at logon: $((Get-TaskEnabled $name) -and -not $done ? 'yes' : 'no')"
+    # The session of a run that ended stays open until somebody presses Enter in it.
+    "  running now:     $((Test-Live $name) -and -not $done -and -not (Test-Path -LiteralPath "$s.failed") ? 'yes' : 'no')"
+    if ($done) { '(run marked done)' }
+    foreach ($x in 'blocked', 'failed') {
+      if (Test-Path -LiteralPath "$s.$x") {
+        "$($x.ToUpperInvariant()): $([IO.File]::ReadAllText("$s.$x").Trim()). Fix it, then: $(Get-Hint resume (Get-Project $rest[0]))"
+      }
+    }
+    if (Test-Path -LiteralPath "$s.route") {
+      $model, $tier, $reason, $null = [IO.File]::ReadAllText("$s.route").TrimEnd() -split "`t"
+      "model: $($model ? $model : 'omp default') (${tier}: $reason)"
+    }
+    '--- log ---'
+    if (Test-Path -LiteralPath "$s.log") { Get-Content -LiteralPath "$s.log" -Tail 15 } else { '(no log yet)' }
+  }
+  'list' {
+    $found = (Test-Path -LiteralPath $StateDir) ? @(Get-ChildItem -LiteralPath $StateDir -Filter *.dir -File) : @()
+    foreach ($file in $found) {
+      $name = $file.BaseName; $s = Join-Path $StateDir $name
+      $state = if (Test-Path -LiteralPath "$s.done") { 'done' }
+      elseif (Test-Path -LiteralPath "$s.failed") { 'failed' }
+      elseif (Test-Live $name) { (Test-Path -LiteralPath "$s.blocked") ? 'blocked' : 'running' }
+      else { 'stopped' }
+      $enabled = Get-TaskEnabled $name
+      $boot = $null -eq $enabled ? '' : $enabled ? 'enabled' : 'disabled'
+      '{0,-28} {1,-8} boot:{2,-9} {3}' -f $name, $state, $boot, [IO.File]::ReadAllText($file.FullName).Trim()
+    }
+    if (-not $found.Count) { 'no runs recorded' }
+  }
+  'goal-state' {
+    if (-not $rest.Count -or ($rest.Count -gt 1 -and "$($rest[1])" -notmatch '^[0-9]+([.][0-9]+)?$')) {
+      Stop-WithError 'usage: auto-omp.ps1 goal-state <project-dir> [since-epoch]'
+    }
+    $goal = Get-GoalState (Get-Project $rest[0]) $rest[1]
+    if (-not $goal) { Stop-WithError "could not read the goal's state. It needs Python 3: winget install Python.Python.3.12" }
+    $goal
+  }
+  '__launch' {  # called by Task Scheduler: <name> <state dir>, as it doesn't have the environment of `start`
+    $name = $rest[0]; $StateDir = $rest[1]; $s = Join-Path $StateDir $name
+    if (-not (Test-Path -LiteralPath "$s.dir")) { Stop-WithError "no state for $name" }
+    if (Test-Path -LiteralPath "$s.done") { "$name is marked done; not launching"; exit 0 }
+    foreach ($x in 'failed', 'blocked') { Remove-Item -LiteralPath "$s.$x" -ErrorAction Ignore }  # a logon is a new try
+    try {
+      if (Test-Live $name) { exit 0 }
+      $project = [IO.File]::ReadAllText("$s.dir").TrimEnd("`r", "`n")
+      Invoke-Mux $name new-session -d -s $name -c $project '--' (Find-Program pwsh) -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath __loop $name $StateDir
+      if ($LASTEXITCODE -ne 0) { throw "psmux could not open a session (exit code $LASTEXITCODE)" }
+    } catch { Set-RunFailed $name "$_".TrimEnd('.'); exit 1 }
+  }
+  '__loop' {
+    $name = $rest[0]; $StateDir = $rest[1]
+    try { Invoke-Loop $name } catch { Set-RunFailed $name "$_".TrimEnd('.') }
+    Write-Host "`nauto-omp finished. Press Enter to close."
+    $null = [Console]::ReadLine()
+  }
+  default {
+    foreach ($text in [IO.File]::ReadLines($PSCommandPath) | Select-Object -Skip 1) {
+      if (-not $text.StartsWith('#')) { break }
+      $text -replace '^# ?', ''
+    }
+    exit 1
+  }
+}
