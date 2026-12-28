@@ -173,9 +173,9 @@ HERE="$(dirname "$SELF")"
 # in every locale (-X utf8), as they are to git.
 case "${1:-}" in
   todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
-  # These run the user's own commands, which get this shell's environment and not what starting python3
+  # These run the user's own commands or git hooks, which get this shell's environment and not what starting python3
   # makes of it (autoteam/cli.py).
-  heavy) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  heavy|add|wontfix) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
@@ -747,10 +747,6 @@ leaving_nothing() {  # <command...>
   done < <(git ls-files -z --others --exclude-standard)
   return "$rc"
 }
-# Append a message to an agent's inbox; its T wait returns on it.
-deliver() {  # <from> <agent id> <message>
-  locked sh -c 'printf "## from %s (%s)\n%s\n\n" "$1" "$(date -Is)" "$2" >>"$3"' _ "$1" "$3" "$(team_dir)/inbox-$2.md"
-}
 # The entry goes under the board's lock: T reviewed, which writes it anew, must not bring it back.
 accept_item() {  # <item> <verb>: drop the item's claim, queue entry and review lock
   local t f coder; t="$(team_dir)"
@@ -1302,9 +1298,9 @@ team_log() { echo "[$(date -Is)] $*" >>"$(git -C "$REPO" rev-parse --path-format
 # Whether an agent is calling: each one runs in a tmux server of its own, which auto-omp.sh names
 # after its run (run_name), and what it starts inherits that. The view's server has another name.
 by_agent() { [[ ${TMUX:-} == */auto-omp-* ]]; }
-# The operator's steering commands (add, wontfix, land-commit) change main from outside the team,
-# so they do what a landing does: nobody has main checked out, and the landing lock is held until
-# the command ends.
+# The operator's land-commit changes main from outside the team (as do add and wontfix, which are in
+# autoteam/steering.py), so it does what a landing does: nobody has main checked out, and the landing
+# lock is held until the command ends.
 steer() {  # <repo>
   load_team "$(repo_root "$1")"; cd "$REPO"
   local t; t="$(team_dir)"; mkdir -p "$t"
@@ -2699,74 +2695,6 @@ EOF
       echo "agent budget: $AGENT_BUDGET$( [[ -n ${AUTO_AGENT_BUDGET:-} ]] && echo " (from AUTO_AGENT_BUDGET)" || { [[ -f $f ]] && echo " (from $f)" || echo " (default)"; })"
       echo "in use: $(live_runs | awk '{s+=$1} END {print s+0}')"
     fi
-    ;;
-  add)
-    [[ $# -ge 2 ]] || die "usage: $0 add <repo> \"<area>, S|M|L, P0|P1|P2[ [stack]| [tester]]: <title> — <criterion>\"... (or @file, one item per line)"
-    new=()
-    for a in "${@:2}"; do
-      if [[ $a == @* ]]; then
-        [[ -f ${a#@} && -r ${a#@} ]] || die "cannot read ${a#@}"
-        while IFS= read -r line || [[ -n $line ]]; do trim "$line"; [[ -z $TRIM ]] || new+=("$TRIM"); done <"${a#@}"
-      else new+=("$a"); fi
-    done
-    (( ${#new[@]} > 0 )) || die "no items to add in ${*:2}"
-    # Every item is checked before waiting for a landing, and before anything changes.
-    python3 -B "$BACKLOG_PY" add c0 "${new[@]}" </dev/null >/dev/null || exit 1
-    steer "$1"
-    ref="$(backlog_ref "$(git rev-parse main)")"
-    [[ -n $ref ]] || die "no docs/goals/cycle-*/BACKLOG.md on main to add to: commit one first (auto-plan.sh writes a cycle's)"
-    path="${ref#*:}"; cycle="${path#docs/goals/cycle-}"; cycle="${cycle%%/*}"
-    tmp="$(mktemp)"; git show "$ref" >"$tmp"
-    [[ -z $(tail -c1 "$tmp") ]] || echo >>"$tmp"  # the last line had no newline
-    # The integrator files items on team/batch before they reach main: number past those too.
-    lines="$({ cat "$tmp"; git show "team/batch:$path" 2>/dev/null || true; } | python3 -B "$BACKLOG_PY" add "c$cycle" "${new[@]}")" \
-      || { rm -f "$tmp"; exit 1; }
-    printf '%s\n' "$lines" >>"$tmp"
-    mapfile -t ids < <(cut -d' ' -f4 <<<"$lines")
-    commit_backlog "$ref" "$tmp" "chore: add ${ids[*]} to the backlog" \
-      || die "main moved while the backlog was being changed, so nothing was added; run it again"
-    team_log "operator added ${ids[*]}"
-    push_main
-    # Not to an agent whose run has ended: nobody reads its inbox, and an unread inbox keeps the
-    # autopilot from handing over to the next cycle.
-    for id in "${IDS[@]}"; do
-      st="$RUNS_DIR/$(run_name "$(agent_dir "$REPO" "$id")")"
-      [[ -e $st.done || -e $st.failed ]] && continue
-      deliver operator "$id" "The operator added ${ids[*]} to the backlog ($path on main). T todo lists what you can claim now."
-    done
-    echo "added to $path on main ($(git rev-parse --short main)): ${ids[*]}"
-    if [[ $("$AUTO_OMP" goal-state "$REPO") == complete ]]; then
-      { echo "auto-team: warning: the integrator has completed this cycle's goal, so the cycle is ending and ${ids[*]} will most likely not be built in it."
-        if [[ ${AUTOPLAN:-1} == 1 ]] && (( ${MAX_CYCLES:-0} == 0 || ${CYCLE:-0} < ${MAX_CYCLES:-0} )); then
-          echo "  The planner reads this backlog when it plans the next cycle and may take open items up, but it chooses freely"
-          echo "  and nothing carries them over: check the next cycle's backlog and add them again if they are missing."
-        else
-          echo "  The autopilot is off or at its last cycle, so no next cycle is planned: they stay open in $path."
-        fi; } >&2
-    fi
-    ;;
-  wontfix)
-    [[ $# -eq 3 ]] || die "usage: $0 wontfix <repo> <item> \"<reason>\""
-    valid_item "$2"
-    steer "$1"; t="$(team_dir)"
-    ref="$(backlog_ref "$(git rev-parse main)")"
-    [[ -n $ref ]] || die "no docs/goals/cycle-*/BACKLOG.md on main"
-    tmp="$(mktemp)"
-    git show "$ref" | python3 -B "$BACKLOG_PY" wontfix "$2" "$3" >"$tmp" || { rm -f "$tmp"; exit 1; }
-    # Work in progress is not thrown away behind its holder's back. The item's claim is held while
-    # main changes: an agent's claim either came first and is respected, or fails now and finds the
-    # item closed when it tries again (T claim checks the backlog once more after taking a claim).
-    mkdir -p "$t/claims"; HELD="$t/claims/$2"
-    mkdir "$HELD" 2>/dev/null \
-      || { rm -f "$tmp"; die "$2 is claimed by $(cat "$HELD/owner" 2>/dev/null || echo someone): it has to be released first (or let it land)"; }
-    trap 'rm -rf "$HELD"' EXIT; echo operator >"$HELD/owner"
-    f="$(find "$t/ready" -type f -name "*-$2" 2>/dev/null | sort | head -1 || true)"  # there may be no queue yet
-    [[ -z $f ]] || { rm -f "$tmp"; die "$2 was handed in by $(sed -n 's/^coder: //p' "$f") and is queued for review: it has to be rejected first (or let it land)"; }
-    commit_backlog "$ref" "$tmp" "chore: mark $2 WONTFIX" \
-      || die "main moved while the backlog was being changed, so $2 is as it was; run it again"
-    team_log "operator marked $2 WONTFIX: $3"
-    push_main
-    echo "$2 is WONTFIX on main ($(git rev-parse --short main)); nobody can claim it now"
     ;;
   land-commit)
     gate=1; revs=()

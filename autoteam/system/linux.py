@@ -159,14 +159,15 @@ def end_session(leader):
 @contextlib.contextmanager
 def cleaning_up(clean):
     """Run what follows, then clean(), however that ends. On INT, TERM and HUP too: the program then ends with 128 and
-    the signal's number, as a shell does, and none of them cuts clean() short."""
-    told = []
+    the signal's number, as a shell does, and none of them cuts clean() short. And when nobody reads what the program
+    says any more (| head), which else ends it on the spot."""
+    told, unread = [], signal.getsignal(signal.SIGPIPE) is signal.SIG_DFL
 
     def end(sig, _):
         told.append(sig)
         if len(told) == 1:  # a second one has nothing to add
             raise SystemExit(128 + sig)
-    for sig in heeded():
+    for sig in heeded() + [signal.SIGPIPE] * unread:
         signal.signal(sig, end)
     try:
         try:
@@ -175,6 +176,10 @@ def cleaning_up(clean):
             ignore_ends()
     finally:  # also if the first signal comes just now
         clean()
+        if unread:
+            signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+            if signal.SIGPIPE in told:  # now it does: what is still to be written has no reader either
+                signal.raise_signal(signal.SIGPIPE)
 
 
 def cpus():

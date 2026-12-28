@@ -1,5 +1,6 @@
 """What landing does that no other test covers."""
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -37,6 +38,70 @@ class Landing(TeamCase, unittest.TestCase):
             f.write("coder1 | reviewer | docs | Reads\n")
         ask = "import sys; sys.path.insert(0, sys.argv[1]); from autoteam import gitrepo, roster; t = roster.team(gitrepo.here()); print(t.kind, t.lanes)"
         self.assertEqual(e.sh(sys.executable, "-c", ask, ROOT, cwd=f"{e.repo}-coder1").stdout, "reviewer docs\n")
+
+    def test_a_change_to_the_backlog_leaves_every_other_line_as_it_was(self):
+        for lines in (b"- [ ] c1-001 (core, S, P0): One \xe2\x80\x94 works\r\n- [ ] c1-002 (core, S, P0): Two \xff \xe2\x80\x94 works\r\nnotes\x0c more\r\n",
+                      b"- [ ] c1-001 (core, S, P0): One \xe2\x80\x94 works\n- [ ] c1-002 (core, S, P0): Two \xe2\x80\x94 works"):
+            with self.subTest(lines=lines):
+                e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+                f = "docs/goals/cycle-1/BACKLOG.md"
+                with open(f"{e.repo}/{f}", "wb") as out:
+                    out.write(lines)
+                e.sh("bash", "-c", "git add -A && git commit -qm odd && git update-ref refs/heads/main HEAD")
+                main = lambda: subprocess.run(["git", "show", f"main:{f}"], cwd=e.repo, env=e.env, capture_output=True, check=True).stdout
+                e.team("wontfix", e.repo, "c1-001", "no")
+                closed = lines.replace(b"- [ ] c1-001 (", b"- [x] c1-001 WONTFIX(no) (")
+                self.assertEqual(main(), closed)
+                e.team("add", e.repo, "core, S, P1: New — it works")
+                end = b"" if closed.endswith(b"\n") else b"\n"
+                added = closed + end + "- [ ] c1-003 (core, S, P1): New — it works\n".encode()
+                self.assertEqual(main(), added)
+                self.run_as(e, "lead", "land-batch", "c1-003")
+                self.assertEqual(re.sub(rb" DONE\(\w+\)", b"", main()), added.replace(b"[ ] c1-003", b"[x] c1-003"))
+
+    def test_of_two_repositories_with_one_name_the_recorded_one_is_steered(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        other = f"{e.tmp}/other/app"
+        e.sh("git", "clone", "-q", e.repo, other)
+        e.team("add", other, "core, S, P1: New — it works", cwd=other)
+        self.assertIn("c1-002", e.sh("git", "show", "main:docs/goals/cycle-1/BACKLOG.md").stdout)
+        self.assertIn("c1-002", e.read(e.repo, ".git/auto-team/inbox-coder1.md"))
+        self.assertFalse(os.path.exists(f"{other}/.git/auto-team"))
+
+    def test_wontfix_takes_its_reason_as_one_argument(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        r = e.team("wontfix", e.repo, "c1-001", "not", "wanted", check=False)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn('wontfix <repo> <item> "<reason>"', r.stderr)
+
+    def test_wontfix_gives_the_claim_back_when_it_is_cut_short(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core"), item(2, "core")])
+        claims = lambda: os.listdir(f"{e.repo}/.git/auto-team/claims")
+        # Whoever reads what it says has gone (| head).
+        reader, writer = os.pipe()
+        os.close(reader)
+        r = subprocess.run([f"{e.scripts}/auto-team.sh", "wontfix", e.repo, "c1-001", "no"], cwd=e.repo, env=e.env, stdout=writer, stderr=subprocess.PIPE, text=True)
+        os.close(writer)
+        self.assertEqual((r.returncode, r.stderr, claims()), (-signal.SIGPIPE, "", []))
+        # A signal while it pushes: the push goes on without it.
+        origin, up, go = (f"{e.tmp}/{n}" for n in ("origin.git", "up", "go"))
+        e.sh("git", "init", "-q", "--bare", origin)
+        e.sh("git", "remote", "add", "origin", origin)
+        hook = f"{e.repo}/.git/hooks/pre-push"
+        with open(hook, "w") as f:
+            f.write(f"#!/bin/sh\n: >{up}\nwhile [ ! -e {go} ]; do sleep 0.1; done\n")
+        os.chmod(hook, 0o755)
+        p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "wontfix", e.repo, "c1-002", "no"], cwd=e.repo, env=e.env, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: open(go, "w").close())  # it ends the hook
+        e.until(lambda: os.path.exists(up), 20, "the push to start")
+        self.assertEqual(claims(), ["c1-002"])
+        p.terminate()
+        self.assertIn(p.wait(20), (143, -signal.SIGTERM))
+        self.assertEqual(claims(), [])
+        open(go, "w").close()
+        main = e.sh("git", "rev-parse", "main").stdout
+        e.until(lambda: e.sh("git", "rev-parse", "main", cwd=origin, check=False).stdout == main, 20, "main at origin")
 
 
 class Heavy(unittest.TestCase):

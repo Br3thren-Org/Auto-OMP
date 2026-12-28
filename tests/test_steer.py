@@ -193,8 +193,8 @@ class Steer(unittest.TestCase):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.start(e)
             # Something moves main without the landing lock, right after the command has read the backlog.
-            path = self.shim(e, f'if [[ " $* " == *" add c1 "* || " $* " == *" wontfix "* ]]; then\n'
-                                f'  git -C {e.repo} update-ref refs/heads/main refs/heads/op/next\nfi\nexec {{real}} "$@"\n')
+            path = self.shim(e, '{real} "$@"; rc=$?\n'
+                                f'[[ $1 != show || $2 != *BACKLOG.md ]] || {{real}} -C {e.repo} update-ref refs/heads/main refs/heads/op/next\nexit $rc\n', "git")
             tmp = os.path.join(e.tmp, "scratch")
             os.makedirs(tmp)
             theirs = "".join(f"- [ ] {i}\n" for i in ITEMS)

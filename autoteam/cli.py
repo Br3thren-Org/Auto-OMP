@@ -20,7 +20,7 @@ def take_back_environment():
 if "AUTO_TEAM_ENV" in os.environ:  # first of all: the modules below read the environment when they are imported
     take_back_environment()
 
-from . import agents  # noqa: E402
+from . import agents, steering  # noqa: E402
 from .gitrepo import Stop  # noqa: E402
 from .heavy import heavy  # noqa: E402
 from .texts import SELF  # noqa: E402
@@ -44,6 +44,8 @@ COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how
     "reviewed": (agents.reviewed, 2, 'reviewed <item> "<notes>"'),
     "wait": (agents.wait, 0, ""),
     "heavy": (heavy, 1, "heavy <command...>", sys.maxsize),
+    "add": (steering.add, 2, 'add <repo> "<area>, S|M|L, P0|P1|P2[ [stack]| [tester]]: <title> — <criterion>"... (or @file, one item per line)', sys.maxsize),
+    "wontfix": (steering.wontfix, 3, 'wontfix <repo> <item> "<reason>"', 1),
 }
 
 
@@ -57,6 +59,8 @@ def main():
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     name, args = sys.argv[1], [os.fsencode(a).decode("utf-8", "surrogateescape") for a in sys.argv[2:]]
     run, needs, usage, *more = COMMANDS[name]
+    if name in ("add", "wontfix"):  # these take their time: what they say is seen at once, also in a pipe
+        sys.stdout.reconfigure(line_buffering=True)
     try:
         if len(args) < needs:
             raise Stop(f"usage: {SELF} {usage}")
