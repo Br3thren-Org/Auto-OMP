@@ -130,7 +130,7 @@ def load_team(repo):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             gen_roster(int(recorded.get("CODERS") or 3), path)
     r = Roster(path)
-    kind, lanes = next(((a.kind, a.lanes) for a in r.agents if a.id == me), (own_kind(me), "*"))
+    kind, lanes = next(((a.kind, a.lanes) for a in reversed(r.agents) if a.id == me), (own_kind(me), "*"))
     return Team(recorded["REPO"], me, h.team_dir, kind, lanes, r.agents, r, r.number("area-cap", 0), r.whole("batch-cap", 60),
                 r.value("protect"), r.value("render"), r.value("render-paths"), r.value("fresh") != "off",
                 next((a.name for a in r.agents if a.kind == "gatekeeper"), ""), recorded, r.value("fast-gate", "make test"),

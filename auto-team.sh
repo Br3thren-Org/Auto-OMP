@@ -172,7 +172,10 @@ HERE="$(dirname "$SELF")"
 # caller's processes look the same as before: session_pid walks up from here. File names are UTF-8 to it
 # in every locale (-X utf8), as they are to git.
 case "${1:-}" in
-  todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait|heavy) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  # These run the user's own commands, which get this shell's environment and not what starting python3
+  # makes of it (autoteam/cli.py).
+  heavy) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"

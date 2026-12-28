@@ -4,10 +4,28 @@ import os
 import signal
 import sys
 
-from . import agents
-from .gitrepo import Stop
-from .heavy import heavy
-from .texts import SELF
+
+def take_back_environment():
+    """Starting python3 can change the environment: a version manager's python3 rewrites PATH and adds variables,
+    and Python sets LC_CTYPE when there is no locale. The roster's and the caller's commands are to get the
+    caller's own, which auto-team.sh hands on in an open file."""
+    with open(int(os.environ["AUTO_TEAM_ENV"]), "rb") as f:
+        variables = f.read().split(b"\0")[:-1]
+    with contextlib.suppress(ChildProcessError):  # what wrote it is this process's child, unless python3 is run by another program
+        os.wait()
+    os.environ.clear()
+    for v in variables:
+        name, _, value = v.partition(b"=")
+        os.environb[name] = value
+
+
+if "AUTO_TEAM_ENV" in os.environ:  # first of all: the modules below read the environment when they are imported
+    take_back_environment()
+
+from . import agents  # noqa: E402
+from .gitrepo import Stop  # noqa: E402
+from .heavy import heavy  # noqa: E402
+from .texts import SELF  # noqa: E402
 
 COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how many more it may be given, if any)
     "todo": (agents.todo, 0, ""),
@@ -35,7 +53,8 @@ def main():
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8", errors="surrogateescape")
     # As in a shell: a reader that stops early (| head), or Ctrl-C, ends the program without a word.
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:  # a job in a script's background ignores it
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     if hasattr(signal, "SIGPIPE"):
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     name, args = sys.argv[1], [os.fsencode(a).decode("utf-8", "surrogateescape") for a in sys.argv[2:]]

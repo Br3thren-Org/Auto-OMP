@@ -61,6 +61,13 @@ def end_later(pid, seconds):
 
 HEAVY_SLICE = "auto-team-heavy.slice"  # auto-team.sh writes it at the start of a team
 ENDS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # what tells a program to end
+HELD = "AUTO_TEAM_HELD"  # how run_holding tells T heavy which of its open files is the lock
+
+
+def heeded():
+    """Those that end this program. One that its caller has it ignore (nohup, a job in a script's background) stays
+    ignored, here and in what it starts, as in a shell."""
+    return [sig for sig in ENDS if signal.getsignal(sig) is not signal.SIG_IGN]
 
 
 def ignore_ends():
@@ -78,19 +85,24 @@ def as_shell(status):
 def run_through(argv):
     """Run a command and end as it ends: this program only stands between it and the caller. A TERM or HUP that
     reaches this program alone is passed on. An INT comes from a terminal, which sends it to the command as well,
-    unless that has moved to a process group of its own (timeout does): then it is passed on too."""
+    unless that has moved to a process group of its own (timeout does): then it is passed on too. The command gets
+    the files the caller has open for it (<(...), 3>file, make's job slots), but not the lock of run_holding."""
+    held = os.environ.pop(HELD, None)
+    if held:
+        os.set_inheritable(int(held), False)
     got, child = [], None
 
     def pass_on(sig, _):
         got.append(sig)
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(OSError):  # it has gone, or is another user's (sudo)
             if child and (sig != signal.SIGINT or os.getpgid(child.pid) != os.getpgrp()):
                 os.kill(child.pid, sig)
-    for sig in ENDS:
+    for sig in heeded():
         signal.signal(sig, pass_on)
-    child = subprocess.Popen(argv)
+    child = subprocess.Popen(argv, close_fds=False)
     if got and got[-1] != signal.SIGINT:  # it came while the command was being started
-        child.send_signal(got[-1])
+        with contextlib.suppress(OSError):
+            os.kill(child.pid, got[-1])
     status = as_shell(child.wait())
     # Ended by the signal this program had too: it ends the same way, so that a caller sees an interruption.
     if got and status == 128 + got[-1]:
@@ -99,24 +111,35 @@ def run_through(argv):
     return status
 
 
-def run_holding(held, argv, **options):
+def run_holding(held, argv, env=None, **options):
     """Run a command that has the lock on the open file held as well, so that somebody who waits for the lock waits
-    for the command too if this program is killed. It must be T heavy, which passes no open file on: a process that
-    its own command leaves behind has no lock."""
+    for the command too if this program is killed. It must be T heavy, which keeps that file to itself (HELD): a
+    process that its own command leaves behind has no lock."""
+    env = {**(env or os.environ), HELD: str(held.fileno())}
     # Not subprocess.run: that kills the command when this program is interrupted, and the lock would be free.
-    return as_shell(subprocess.Popen(argv, pass_fds=(held.fileno(),), **options).wait())
+    return as_shell(subprocess.Popen(argv, pass_fds=(held.fileno(),), env=env, **options).wait())
 
 
 def run_apart(argv, **options):
     """Run a command in a session of its own. If this program is told to end meanwhile (cleaning_up), all of that
     session is ended first. It has none of this program's locks: one that hangs, or leaves a process behind, holds
     up nobody."""
-    child = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL, **options)
+    child, got, before = None, [], {sig: signal.getsignal(sig) for sig in heeded()}
     try:
+        # A signal between the command's start and the end of this line would leave nobody who knows the command:
+        # until then one is only noted.
+        for sig in before:
+            signal.signal(sig, lambda s, _: got.append(s))
+        child = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL, **options)
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
+        if got:
+            signal.raise_signal(got[0])
         return as_shell(child.wait())
     except BaseException:
         ignore_ends()
-        end_session(child)
+        if child:
+            end_session(child)
         raise
 
 
@@ -143,7 +166,7 @@ def cleaning_up(clean):
         told.append(sig)
         if len(told) == 1:  # a second one has nothing to add
             raise SystemExit(128 + sig)
-    for sig in ENDS:
+    for sig in heeded():
         signal.signal(sig, end)
     try:
         try:
