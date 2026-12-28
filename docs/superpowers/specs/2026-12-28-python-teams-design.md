@@ -24,7 +24,7 @@ It is done when:
 
 ## Decisions
 
-- **Python, standard library only,** 3.10 or later. The nine `team-*.py` helpers and `omp_session.py`, about 4,900
+- **Python, standard library only,** 3.10 or later. The eight `team-*.py` helpers and `omp_session.py`, about 4,900
   lines, stay and are used directly instead of through a process each time. One exception on Windows: the live view
   needs `curses`, which Python for Windows lacks. The package `windows-curses` provides it, and only `view` asks for it.
 - **`auto-team.sh` stays the command** on Linux, and the path agents call. It becomes a few lines that start the
