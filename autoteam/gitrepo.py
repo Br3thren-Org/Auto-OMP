@@ -11,11 +11,14 @@ class Stop(Exception):
     """Ends the command with this text as its error."""
 
 
-def git(*args, cwd=None, check=False):
-    """Run git. With check, its failure ends the command, with git's own error."""
+def git(*args, cwd=None, check=False, errors=subprocess.DEVNULL):
+    """Run git. With check, its failure ends the command, with git's own error. Else errors says where that goes:
+    nowhere, to the caller's stderr (None), or with the output (STDOUT)."""
     if check:
+        errors = None
+    if errors is None:
         sys.stdout.flush()  # what was said before git's error comes before it
-    r = subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE, stderr=None if check else subprocess.DEVNULL)
+    r = subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE, stderr=errors)
     if check and r.returncode:
         sys.exit(1)
     r.stdout = r.stdout.decode("utf-8", "surrogateescape")  # not by subprocess, which would change line ends

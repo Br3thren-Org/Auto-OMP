@@ -5,6 +5,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unittest
 
@@ -130,6 +131,59 @@ class Agents(TeamCase, unittest.TestCase):
         self.assertEqual([p.returncode for p in ps], [0] * 6)
         got += self.run_as(e, "coder1", "inbox").stdout
         self.assertEqual(sorted(re.findall(r"(?m)^message (\S+)$", got)), sorted(f"{n}-{i}" for n in range(4) for i in range(1, 9)))
+
+    def test_an_id_is_the_whole_id(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        self.granted(e, "coder1", "c1-001")
+        e.sh("bash", "-c", "git switch -q -c team/c1-001 main && git commit -q --allow-empty -m x", cwd=f"{e.repo}-coder1")
+        self.run_as(e, "coder1", "submit", "c1-001", "done")
+        r = self.run_as(e, "lead", "accept", "001")
+        self.assertEqual((r.returncode, r.stderr), (1, "auto-team: 001 is not in the review queue\n"))
+        self.assertEqual(self.owner(e, "c1-001"), "coder1")
+        # Nor does handing in an item called 001 take c1-001 off the queue.
+        e.sh("bash", "-c", "git switch -q -c team/001 main && git commit -q --allow-empty -m x", cwd=f"{e.repo}-coder1")
+        self.assertEqual(self.run_as(e, "coder1", "submit", "001", "done").returncode, 0)
+        self.assertEqual(re.findall(r"item: (\S+)", self.run_as(e, "lead", "queue").stdout), ["c1-001", "001"])
+
+    def test_a_rejection_without_a_reason_says_first_that_the_item_is_not_queued(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        r = self.run_as(e, "lead", "reject", "c1-001")
+        self.assertEqual((r.returncode, r.stderr), (1, "auto-team: c1-001 is not in the review queue\n"))
+
+    def test_whoever_looks_at_the_queue_sees_whole_entries(self):
+        e = self.team("coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n", [item(1, "core")])
+        ready, seen, done = os.path.join(e.repo, ".git/auto-team/ready"), set(), threading.Event()
+        note = "branch: a line of the note\ncommit: another\n" + "more\n" * 5000
+        e.sh("bash", "-c", "git switch -q -c team/c1-001 main && git commit -q --allow-empty -m x", cwd=f"{e.repo}-coder1")
+
+        def look():
+            while not done.is_set():
+                found = os.listdir(ready)
+                if not found:
+                    seen.add("nothing")
+                for name in found:
+                    try:
+                        with open(os.path.join(ready, name)) as f:
+                            seen.add(f.read())
+                    except FileNotFoundError:  # replaced since
+                        pass
+        self.assertEqual(self.run_as(e, "coder1", "submit", "c1-001", note).returncode, 0)
+        looker = threading.Thread(target=look)
+        looker.start()
+        try:
+            for _ in range(5):
+                self.assertEqual(self.run_as(e, "coder1", "submit", "c1-001", note).returncode, 0)
+            self.run_as(e, "coder2", "review")
+            e.sh("git", "switch", "-q", "-c", "review/c1-001", "team/c1-001", cwd=f"{e.repo}-coder2")
+            self.assertEqual(self.run_as(e, "coder2", "reviewed", "c1-001", "fine").returncode, 0)
+        finally:
+            done.set()
+            looker.join()
+        commit = e.sh("git", "rev-parse", "--short", "team/c1-001").stdout
+        whole = f"item: c1-001\ncoder: coder1\nbranch: team/c1-001\ncommit: {commit}\n{note}\n"
+        reviewed = whole.replace("team/", "review/") + "\nreviewed-by: coder2\nfine\n"
+        self.assertEqual({s[:200] for s in seen - {whole, reviewed}}, set())
+        self.assertEqual([e.read(ready, n) for n in os.listdir(ready)], [reviewed])
 
     def test_a_claim_without_a_recorded_team_shows_the_item(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])

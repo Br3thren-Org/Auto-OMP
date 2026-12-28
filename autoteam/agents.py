@@ -4,12 +4,13 @@ import os
 import re
 import sys
 
-from .board import Board, read, write
+from .board import Board, drop, read, write
 from .gitrepo import Stop, batch_age, batch_size, git, here, main_backlog, valid_item
-from .life import maybe_fresh, reroute
+from .landing import protected_found
+from .life import maybe_fresh, reroute, session_ending
 from .roster import RUNS_DIR, agent_dir, run_name, team
 from .system import terminal_alive
-from .texts import duration
+from .texts import SELF, duration, quoted
 
 backlog = importlib.import_module("team-backlog")  # no name an import statement takes
 
@@ -165,6 +166,141 @@ def tell(agent, message):
     board.deliver(t.me, to, message)
     board.log(f"{t.me} told {to}")
     print(f"sent to {agent}")
+
+
+def current_branch():
+    r = git("symbolic-ref", "--short", "HEAD")
+    if r.returncode:
+        raise Stop("not on a branch")
+    return r.stdout.rstrip("\n")
+
+
+def committed_on_main():
+    """Only what is committed and has all of main can be handed in."""
+    if git("status", "--porcelain", "--untracked-files=no", errors=None).stdout:
+        raise Stop("commit your changes first")
+    if git("merge-base", "--is-ancestor", "main", "HEAD", errors=None).returncode:
+        raise Stop("rebase on main first: git rebase main")
+
+
+def short_head():
+    return git("rev-parse", "--short", "HEAD", check=True).stdout.rstrip("\n")
+
+
+def submit(item, note):
+    valid_item(item)
+    h = here()
+    board, t, branch = Board(h.team_dir), team(h), current_branch()
+    if branch != f"team/{item}":
+        raise Stop(f"submit {item} from branch team/{item} (you are on {branch}): git switch -c team/{item} main, "
+                   f"or git branch -m team/{item} if this branch holds only {item}")
+    if git("rev-list", "--count", "main..HEAD", errors=None).stdout.strip() in ("", "0"):
+        raise Stop(f"team/{item} has no commits beyond main; commit your work first")
+    committed_on_main()
+    found = protected_found(t, "main", "HEAD", f"{branch} is not submitted")
+    if found:
+        ask = "write what is needed at the top of the blockers file" if t.kind == "integrator" else f"T tell {t.agents[0].name} what is needed"
+        raise Stop(f"{branch} changes files the team may not change: {found.files}. Take them out ({found.undo}) and submit again. "
+                   f"If the item cannot be done without them, {ask}: the operator changes those files.")
+    board.submit(item, t.me, branch, short_head(), note)
+    board.log(f"{t.me} submitted {item} ({branch})")
+    print(f"submitted {item} on {branch}")
+    maybe_fresh(t)
+
+
+def queued(board, item):
+    entry = board.entry(item)
+    if not entry:
+        raise Stop(f"{item} is not in the review queue")
+    return entry
+
+
+def accept(item):
+    valid_item(item)
+    h = here()
+    board = Board(h.team_dir)
+    entry = queued(board, item)
+    board.release(item)
+    drop(board.path("rejects", item))
+    board.log(f"{h.me} accepted {item} from {entry.coder}")
+    board.dequeue(item, entry.path)
+    print(f"{item} accepted")
+
+
+def reject(item, reason=None):
+    valid_item(item)
+    h = here()
+    board = Board(h.team_dir)
+    entry = queued(board, item)
+    if reason is None:
+        raise Stop(f'usage: {SELF} reject <item> "<reason>"')
+    board.post(entry.coder, f"{item} rejected", reason)
+    board.log(f"{h.me} rejected {item} from {entry.coder}")
+    if not reason.startswith("conflicts with main"):  # failed gates and reviews count, a conflict doesn't
+        board.count_rejection(item)
+    board.dequeue(item, entry.path)
+    print(f"{item} rejected")
+    maybe_fresh(team(h))
+
+
+def review():
+    h = here()
+    board, who = Board(h.team_dir), h.me
+    if who == "tester":
+        raise Stop("review is for the other agents; the integrator uses next")
+    if session_ending():  # work taken now would lie there until the next session finds it
+        print("This session is ending, so it gets no review: your next session takes one.")
+        return
+    board.drop_stale_reviews()
+    mine, again = board.unfinished_reviews(who)[:1], ""
+    for e in board.entries():
+        if e.reviewed_by:
+            continue
+        if mine:  # one it took before, in a session that ended, comes before any other
+            if e.item != mine[0]:
+                continue
+            os.utime(board.path("reviewing", e.item))  # taken up again: the two hours start over
+            again = (f"\nYou took this review before and have not handed it in. If you already made review/{e.item} for it, "
+                     "switch to that branch and go on from there.")
+        elif e.coder == who or not board.take_review(e.item, who):
+            continue
+        else:
+            board.log(f"{who} reviewing {e.item}")
+        print(read(e.path), end="")
+        print(f"""
+--- you are reviewing {e.item} ---{again}
+1. Commit or stash anything in your worktree, then: git switch -c review/{e.item} {e.branch} && git rebase main
+   (resolve any conflicts so the item still does what its note says).
+2. {SELF} heavy make test must be green. Check the change against {e.item}'s acceptance criterion in the
+   backlog, and fix small problems with extra commits on review/{e.item} (never a leaked key: reject it,
+   as your leaked key rule says).
+3. Then: {SELF} reviewed {e.item} "<what you checked or fixed, what the integrator must still verify live>"
+   Or, if it needs real rework: {SELF} reject {e.item} "<specific reason>\"""")
+        return
+    print("nothing to review")
+
+
+def reviewed(item, notes):
+    valid_item(item)
+    h = here()
+    board, t = Board(h.team_dir), team(h)
+    queued(board, item)
+    branch = current_branch()
+    if branch != f"review/{item}":
+        raise Stop(f"run this on branch review/{item} (you are on {branch})")
+    committed_on_main()
+    # Before the entry is touched: a refusal leaves it, and the review, as they were.
+    found = protected_found(t, "main", "HEAD", f"{item} is not marked reviewed")
+    if found:
+        reason = f"it changes {found.short}, which only the operator may change; take them out"
+        raise Stop(f"{branch} changes files the team may not change: {found.files}. If a commit of yours brought them in, take them out "
+                   f"({found.undo}) and run T reviewed again. If the item's own work did, or it cannot be done without them: "
+                   f"T reject {item} {quoted(reason)}")
+    if not board.mark_reviewed(item, t.me, short_head(), notes):  # accepted or rejected meanwhile
+        raise Stop(f"{item} is not in the review queue")
+    board.log(f"{t.me} reviewed {item}")
+    print(f"{item} marked reviewed on {branch}")
+    maybe_fresh(t)
 
 
 def audit():

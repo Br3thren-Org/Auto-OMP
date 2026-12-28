@@ -6,10 +6,9 @@ import sys
 
 from . import agents
 from .gitrepo import Stop
+from .texts import SELF
 
-HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SELF = os.path.join(HERE, "auto-team.sh")
-COMMANDS = {  # name: (function, how many arguments it needs, its usage)
+COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how many more it may be given, if any)
     "todo": (agents.todo, 0, ""),
     "claim": (agents.claim, 1, "claim <item>"),
     "release": (agents.release, 1, "release <item>"),
@@ -21,6 +20,11 @@ COMMANDS = {  # name: (function, how many arguments it needs, its usage)
     "tell": (agents.tell, 2, 'tell <agent> "<message>"'),
     "audit": (agents.audit, 0, ""),
     "audited": (agents.audited, 0, ""),
+    "submit": (agents.submit, 2, 'submit <item> "<note>"'),
+    "accept": (agents.accept, 1, 'accept <item> ["<reason>"]'),
+    "reject": (agents.reject, 1, 'reject <item> ["<reason>"]', 1),
+    "review": (agents.review, 0, ""),
+    "reviewed": (agents.reviewed, 2, 'reviewed <item> "<notes>"'),
 }
 
 
@@ -32,11 +36,11 @@ def main():
     if hasattr(signal, "SIGPIPE"):
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     name, args = sys.argv[1], [os.fsencode(a).decode("utf-8", "surrogateescape") for a in sys.argv[2:]]
-    run, needs, usage = COMMANDS[name]
+    run, needs, usage, *more = COMMANDS[name]
     try:
         if len(args) < needs:
             raise Stop(f"usage: {SELF} {usage}")
-        status = run(*args[:needs]) or 0
+        status = run(*args[:needs + sum(more)]) or 0
         sys.stdout.flush()
     except (Stop, OSError) as e:  # OSError: a full disk, a directory that may not be written to
         with contextlib.suppress(OSError):  # stdout itself may be what failed

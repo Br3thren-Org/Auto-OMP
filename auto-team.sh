@@ -172,7 +172,7 @@ HERE="$(dirname "$SELF")"
 # caller's processes look the same as before: session_pid walks up from here. File names are UTF-8 to it
 # in every locale (-X utf8), as they are to git.
 case "${1:-}" in
-  todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
@@ -835,10 +835,6 @@ fresh_session() {  # [delay]
   setsid bash -c "sleep ${1:-20}; kill -TERM $pid" </dev/null >/dev/null 2>&1 &
   echo "This session ends in ${1:-20} s; a fresh one starts from your role goal (your claims, branches and inbox carry over). Start nothing new now."
 }
-session_ending() {  # whether fresh_session has already set the end of the calling session
-  local st; st="$(run_state)"
-  [[ -e $st.ending && $(<"$st.ending") == "$(session_pid)" ]]
-}
 maybe_fresh() {  # automatic fresh session after finishing an item (never for the integrator)
   whoami_team
   [[ $MY_KIND != integrator && $FRESH != off && ${AUTO_TEAM_FRESH:-1} != 0 ]] || return 0
@@ -859,15 +855,6 @@ reviewable() {  # queued items the calling agent could pre-review
     n=$((n + 1))
   done
   echo "$n"
-}
-
-unfinished_reviews() {  # <agent id>: the queued items it took with T review and hasn't handed in, oldest first
-  local t f item; t="$(team_dir)"
-  for f in "$t"/ready/*; do
-    if [[ ! -e $f ]] || grep -q '^reviewed-by:' "$f"; then continue; fi
-    item="$(sed -n 's/^item: //p' "$f")"
-    [[ $(cat "$t/reviewing/$item/owner" 2>/dev/null) != "$1" ]] || echo "$item"
-  done
 }
 
 # ---- role prompts ----
@@ -3169,113 +3156,6 @@ EOF
     for item in "$@"; do accept_item "$item" accepted; done
     exec {lk}>&-
     echo "main is now $(git rev-parse --short main)${*:+ with $* DONE}. Delete the merged branches, then T fresh.$undo"
-    ;;
-  submit)
-    [[ $# -ge 2 ]] || die "usage: $0 submit <item> \"<note>\""
-    valid_item "$1"; t="$(team_dir)"; whoami_team; who="$ME"
-    branch="$(git symbolic-ref --short HEAD 2>/dev/null)" || die "not on a branch"
-    [[ $branch == "team/$1" ]] || die "submit $1 from branch team/$1 (you are on $branch): git switch -c team/$1 main, or git branch -m team/$1 if this branch holds only $1"
-    (( $(git rev-list --count main..HEAD) > 0 )) || die "team/$1 has no commits beyond main; commit your work first"
-    [[ -z $(git status --porcelain --untracked-files=no) ]] || die "commit your changes first"
-    git merge-base --is-ancestor main HEAD || die "rebase on main first: git rebase main"
-    if [[ -n ${PROTECT:-} ]]; then
-      cd "$(git rev-parse --show-toplevel)"  # the roster's paths are the repository's, wherever this is run
-      ask="T tell ${NAMES[0]} what is needed"; [[ $MY_KIND != integrator ]] || ask="write what is needed at the top of the blockers file"
-      ! protected_found main HEAD "$branch is not submitted" || die "$branch changes files the team may not change: $PFILES. Take them out ($PUNDO) and submit again. If the item cannot be done without them, $ask: the operator changes those files."
-    fi
-    f="$t/ready/$(date +%s%N)-$1"
-    mkdir -p "$t/ready"
-    find "$t/ready" -type f -name "*-$1" -delete  # a resubmission replaces the earlier entry
-    printf 'item: %s\ncoder: %s\nbranch: %s\ncommit: %s\n\n%s\n' "$1" "$who" "$branch" "$(git rev-parse --short HEAD)" "$2" >"$f"
-    echo "[$(date -Is)] $who submitted $1 ($branch)" >>"$t/log"
-    echo "submitted $1 on $branch"
-    maybe_fresh
-    ;;
-  accept|reject)
-    [[ $# -ge 1 ]] || die "usage: $0 $cmd <item> [\"<reason>\"]"
-    valid_item "$1"; t="$(team_dir)"
-    f="$(find "$t/ready" -type f -name "*-$1" 2>/dev/null | sort | head -1)"
-    [[ -n $f ]] || die "$1 is not in the review queue"
-    coder="$(sed -n 's/^coder: //p' "$f")"
-    if [[ $cmd == accept ]]; then
-      rm -rf "${t:?}/claims/$1" "${t:?}/rejects/$1"
-      echo "[$(date -Is)] $(me) accepted $1 from $coder" >>"$t/log"
-    else
-      [[ $# -ge 2 ]] || die "usage: $0 reject <item> \"<reason>\""
-      locked sh -c 'printf "## %s rejected\n%s\n\n" "$1" "$2" >>"$3"' _ "$1" "$2" "$t/inbox-$coder.md"
-      echo "[$(date -Is)] $(me) rejected $1 from $coder" >>"$t/log"
-      # Failed gates and reviews count towards escalation to the strong model; a conflict with main doesn't.
-      if [[ $2 != "conflicts with main"* ]]; then
-        mkdir -p "$t/rejects"; echo $(( $(cat "$t/rejects/$1" 2>/dev/null || echo 0) + 1 )) >"$t/rejects/$1"
-      fi
-    fi
-    rm -f "$f"; rm -rf "${t:?}/reviewing/$1"
-    echo "$1 ${cmd}ed"
-    [[ $cmd == reject ]] && maybe_fresh
-    true
-    ;;
-  review)
-    t="$(team_dir)"; who="$(me)"
-    [[ $who != tester ]] || die "review is for the other agents; the integrator uses next"
-    # Work taken now would lie there until the next session finds it.
-    if session_ending; then echo "This session is ending, so it gets no review: your next session takes one."; exit 0; fi
-    mkdir -p "$t/reviewing"
-    find "$t/reviewing" -mindepth 1 -maxdepth 1 -type d -mmin +120 -exec rm -rf {} +  # stale locks
-    # One it took before, in a session that ended, comes before any other.
-    mine="$(unfinished_reviews "$who")"; mine="${mine%%$'\n'*}"; again=""
-    for f in $(find "$t/ready" -type f 2>/dev/null | sort); do
-      grep -q '^reviewed-by:' "$f" && continue
-      item="$(sed -n 's/^item: //p' "$f")"
-      if [[ -n $mine ]]; then
-        [[ $item == "$mine" ]] || continue
-        touch "$t/reviewing/$item"  # taken up again: the two hours start over
-        again=$'\n'"You took this review before and have not handed it in. If you already made review/$item for it, switch to that branch and go on from there."
-      else
-        [[ $(sed -n 's/^coder: //p' "$f") == "$who" ]] && continue
-        mkdir "$t/reviewing/$item" 2>/dev/null || continue
-        echo "$who" >"$t/reviewing/$item/owner"
-        echo "[$(date -Is)] $who reviewing $item" >>"$t/log"
-      fi
-      cat "$f"
-      branch="$(sed -n 's/^branch: //p' "$f")"
-      cat <<EOF
-
---- you are reviewing $item ---$again
-1. Commit or stash anything in your worktree, then: git switch -c review/$item $branch && git rebase main
-   (resolve any conflicts so the item still does what its note says).
-2. $SELF heavy make test must be green. Check the change against $item's acceptance criterion in the
-   backlog, and fix small problems with extra commits on review/$item (never a leaked key: reject it,
-   as your leaked key rule says).
-3. Then: $SELF reviewed $item "<what you checked or fixed, what the integrator must still verify live>"
-   Or, if it needs real rework: $SELF reject $item "<specific reason>"
-EOF
-      exit 0
-    done
-    echo "nothing to review"
-    ;;
-  reviewed)
-    [[ $# -ge 2 ]] || die "usage: $0 reviewed <item> \"<notes>\""
-    valid_item "$1"; t="$(team_dir)"; whoami_team; who="$ME"
-    f="$(find "$t/ready" -type f -name "*-$1" 2>/dev/null | sort | head -1)"
-    [[ -n $f ]] || die "$1 is not in the review queue"
-    branch="$(git symbolic-ref --short HEAD 2>/dev/null)" || die "not on a branch"
-    [[ $branch == "review/$1" ]] || die "run this on branch review/$1 (you are on $branch)"
-    [[ -z $(git status --porcelain --untracked-files=no) ]] || die "commit your changes first"
-    git merge-base --is-ancestor main HEAD || die "rebase on main first: git rebase main"
-    # Before the entry is touched: a refusal leaves it, and the review, as they were.
-    if [[ -n ${PROTECT:-} ]]; then
-      cd "$(git rev-parse --show-toplevel)"  # the roster's paths are the repository's, wherever this is run
-      if protected_found main HEAD "$1 is not marked reviewed"; then
-        reason="it changes $PSHORT, which only the operator may change; take them out"
-        die "$branch changes files the team may not change: $PFILES. If a commit of yours brought them in, take them out ($PUNDO) and run T reviewed again. If the item's own work did, or it cannot be done without them: T reject $1 ${reason@Q}"
-      fi
-    fi
-    sed -i -e "1,4s|^branch: .*|branch: review/$1|" -e "1,4s|^commit: .*|commit: $(git rev-parse --short HEAD)|" "$f"
-    printf '\nreviewed-by: %s\n%s\n' "$who" "$2" >>"$f"
-    rm -rf "${t:?}/reviewing/$1"
-    echo "[$(date -Is)] $who reviewed $1" >>"$t/log"
-    echo "$1 marked reviewed on review/$1"
-    maybe_fresh
     ;;
   wait)
     t="$(team_dir)"; whoami_team

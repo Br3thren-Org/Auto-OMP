@@ -3,6 +3,7 @@ import contextlib
 import os
 import re
 import shutil
+import time
 from datetime import datetime
 from typing import NamedTuple
 
@@ -44,12 +45,22 @@ def names(directory):
         return []
 
 
+def drop(path):
+    """Remove a file or a directory, if it is there."""
+    remove = shutil.rmtree if os.path.isdir(path) else os.remove
+    with contextlib.suppress(FileNotFoundError):
+        remove(path)
+
+
 class Board:
     def __init__(self, team_dir):
         self.dir = team_dir
 
+    def path(self, *parts):
+        return os.path.join(self.dir, *parts)
+
     def _entry(self, name):
-        path = os.path.join(self.dir, "ready", name)
+        path = self.path("ready", name)
         text = read(path)
 
         def field(key):
@@ -59,26 +70,61 @@ class Board:
 
     def entries(self):
         """The queue, oldest first."""
-        return [e for e in map(self._entry, names(os.path.join(self.dir, "ready"))) if e]
+        return [e for e in map(self._entry, names(self.path("ready"))) if e]
+
+    def _entry_names(self, item):
+        return [n for n in names(self.path("ready")) if n.partition("-")[2] == item]
 
     def entry(self, item):
         """The oldest entry for exactly this id, or None."""
-        found = (self._entry(n) for n in names(os.path.join(self.dir, "ready")) if n.partition("-")[2] == item)
-        return next((e for e in found if e), None)
+        return next((e for e in map(self._entry, self._entry_names(item)) if e), None)
+
+    def _put(self, path, text):
+        """Write an entry, whole from the first moment. It gets its name in ready/ only then: until it has it, it
+        lies outside, where nobody takes it for one."""
+        new = self.path(f".entry-{os.getpid()}")
+        write(new, text)
+        os.replace(new, path)
+
+    def submit(self, item, coder, branch, commit, note):
+        """Queue an item. The new entry is there before an earlier one goes: the item is never off the queue."""
+        os.makedirs(self.path("ready"), exist_ok=True)
+        earlier = self._entry_names(item)
+        self._put(self.path("ready", f"{time.time_ns()}-{item}"), f"item: {item}\ncoder: {coder}\nbranch: {branch}\ncommit: {commit}\n\n{note}\n")
+        for n in earlier:
+            drop(self.path("ready", n))
+
+    def mark_reviewed(self, item, who, commit, notes):
+        """Note a review in the item's entry, which then names the review's branch; False if there is no entry."""
+        e = self.entry(item)
+        text = e and read(e.path)
+        if not text:
+            return False
+        head, blank, note = text.partition("\n\n")  # only the header's lines are the entry's own: a note may hold such lines too
+        head = re.sub("^branch: .*", f"branch: review/{item}", head, flags=re.M)
+        head = re.sub("^commit: .*", f"commit: {commit}", head, flags=re.M)
+        self._put(e.path, f"{head}{blank}{note}\nreviewed-by: {who}\n{notes}\n")
+        drop(self.path("reviewing", item))
+        return True
+
+    def dequeue(self, item, path):
+        """Take an item's entry off the queue, and with it the lock of its review."""
+        drop(path)
+        drop(self.path("reviewing", item))
 
     def claims(self):
         """(item, owner, area) of every claim, in name order."""
-        top = os.path.join(self.dir, "claims")
+        top = self.path("claims")
         return [(n, *(read(os.path.join(top, n, f)).rstrip("\n") for f in ("owner", "area")))
                 for n in names(top) if os.path.isdir(os.path.join(top, n))]
 
     def owner(self, item):
         """Who has claimed an item, "" if nobody is named."""
-        return read(os.path.join(self.dir, "claims", item, "owner")).rstrip("\n")
+        return read(self.path("claims", item, "owner")).rstrip("\n")
 
     def claim(self, item, owner, area):
         """Take an item for an agent; False if it is taken."""
-        d = os.path.join(self.dir, "claims", item)
+        d = self.path("claims", item)
         os.makedirs(os.path.dirname(d), exist_ok=True)
         try:
             os.mkdir(d)  # of several that try at once, one makes it
@@ -89,34 +135,60 @@ class Board:
         return True
 
     def release(self, item):
-        with contextlib.suppress(FileNotFoundError):
-            shutil.rmtree(os.path.join(self.dir, "claims", item))
+        drop(self.path("claims", item))
+
+    def count_rejection(self, item):
+        """Rejections count towards escalation to the strong model (team-route.py)."""
+        f = self.path("rejects", item)
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        write(f, f"{int(read(f) or 0) + 1}\n")
 
     def reviewer(self, item):
         """Who holds the review of an item: "" if nobody is named, None if nobody has taken it."""
-        d = os.path.join(self.dir, "reviewing", item)
+        d = self.path("reviewing", item)
         return read(os.path.join(d, "owner")).rstrip("\n") if os.path.isdir(d) else None
+
+    def take_review(self, item, who):
+        """Take the review of an item for an agent; False if it is taken."""
+        d = self.path("reviewing", item)
+        try:
+            os.mkdir(d)
+        except FileExistsError:
+            return False
+        write(os.path.join(d, "owner"), who + "\n")
+        return True
+
+    def drop_stale_reviews(self):
+        """Give back the reviews that were taken more than two hours ago."""
+        os.makedirs(self.path("reviewing"), exist_ok=True)
+        for n in names(self.path("reviewing")):
+            d = self.path("reviewing", n)
+            with contextlib.suppress(FileNotFoundError):
+                if time.time() - os.stat(d).st_mtime > 120 * 60:
+                    drop(d)
 
     def unfinished_reviews(self, who):
         """The queued items an agent took with T review and hasn't handed in, oldest first."""
         return [e.item for e in self.entries() if not e.reviewed_by and (self.reviewer(e.item) or "") == who]
 
     def inbox(self, who):
-        return os.path.join(self.dir, f"inbox-{who}.md")
+        return self.path(f"inbox-{who}.md")
+
+    def post(self, to, heading, text):
+        """Append a text to an agent's inbox; its T wait returns on it."""
+        os.makedirs(self.dir, exist_ok=True)
+        with lock(self.path(".lock")):
+            write(self.inbox(to), f"## {heading}\n{text}\n\n", "a")
 
     def deliver(self, sender, to, text):
-        """Append a message to an agent's inbox; its T wait returns on it."""
-        os.makedirs(self.dir, exist_ok=True)
-        with lock(os.path.join(self.dir, ".lock")):
-            write(self.inbox(to), f"## from {sender} ({now()})\n{text}\n\n", "a")
+        self.post(to, f"from {sender} ({now()})", text)
 
     def take_inbox(self, who):
         """An agent's messages, which are then gone from its inbox."""
-        with lock(os.path.join(self.dir, ".lock")):
+        with lock(self.path(".lock")):
             text = read(self.inbox(who))
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(self.inbox(who))
+            drop(self.inbox(who))
         return text
 
     def log(self, text):
-        write(os.path.join(self.dir, "log"), f"[{now()}] {text}\n", "a")
+        write(self.path("log"), f"[{now()}] {text}\n", "a")
