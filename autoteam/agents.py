@@ -284,7 +284,7 @@ def reviewed(item, notes):
     valid_item(item)
     h = here()
     board, t = Board(h.team_dir), team(h)
-    queued(board, item)
+    entry = queued(board, item)
     branch = current_branch()
     if branch != f"review/{item}":
         raise Stop(f"run this on branch review/{item} (you are on {branch})")
@@ -296,7 +296,7 @@ def reviewed(item, notes):
         raise Stop(f"{branch} changes files the team may not change: {found.files}. If a commit of yours brought them in, take them out "
                    f"({found.undo}) and run T reviewed again. If the item's own work did, or it cannot be done without them: "
                    f"T reject {item} {quoted(reason)}")
-    if not board.mark_reviewed(item, t.me, short_head(), notes):  # accepted or rejected meanwhile
+    if not board.mark_reviewed(item, entry.path, t.me, short_head(), notes):  # accepted, rejected or submitted again meanwhile
         raise Stop(f"{item} is not in the review queue")
     board.log(f"{t.me} reviewed {item}")
     print(f"{item} marked reviewed on {branch}")

@@ -1,4 +1,5 @@
 """What the agents' commands do that no other test covers: output cut short, places and files with odd names."""
+import fcntl
 import os
 import re
 import shutil
@@ -184,6 +185,53 @@ class Agents(TeamCase, unittest.TestCase):
         reviewed = whole.replace("team/", "review/") + "\nreviewed-by: coder2\nfine\n"
         self.assertEqual({s[:200] for s in seen - {whole, reviewed}}, set())
         self.assertEqual([e.read(ready, n) for n in os.listdir(ready)], [reviewed])
+
+    def under_review(self):
+        """A team where coder2 is about to hand in its review of coder1's c1-001, and the board's directory."""
+        e = self.team("coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n", [item(1, "core")])
+        e.sh("bash", "-c", "git switch -q -c team/c1-001 main && git commit -q --allow-empty -m x", cwd=f"{e.repo}-coder1")
+        self.assertEqual(self.run_as(e, "coder1", "submit", "c1-001", "one").returncode, 0)
+        self.assertIn("reviewing c1-001", self.run_as(e, "coder2", "review").stdout)
+        e.sh("git", "switch", "-q", "-c", "review/c1-001", "team/c1-001", cwd=f"{e.repo}-coder2")
+        return e, os.path.join(e.repo, ".git/auto-team")
+
+    def test_a_review_does_not_count_for_what_was_submitted_meanwhile(self):
+        e, board = self.under_review()
+        # coder1 submits again while reviewed looks whether everything is committed.
+        os.mkdir(f"{e.tmp}/bin")
+        os.chmod(e.write("bin/git", f'#!/bin/bash\nif [[ $1 == status && ! -e {e.tmp}/once ]]; then\n  touch {e.tmp}/once\n'
+                                    f'  (cd {e.repo}-coder1 && {e.scripts}/auto-team.sh submit c1-001 two) >/dev/null || exit 9\nfi\n'
+                                    f'exec {shutil.which("git")} "$@"\n'), 0o755)
+        r = self.run_as(e, "coder2", "reviewed", "c1-001", "fine", PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "auto-team: c1-001 is not in the review queue\n"))
+        commit = e.sh("git", "rev-parse", "--short", "team/c1-001").stdout
+        self.assertEqual([e.read(board, "ready", n) for n in os.listdir(f"{board}/ready")],
+                         [f"item: c1-001\ncoder: coder1\nbranch: team/c1-001\ncommit: {commit}\ntwo\n"])
+        self.assertEqual(e.read(board, "reviewing/c1-001/owner"), "coder2\n")
+        self.assertNotIn("reviewed c1-001", e.read(board, "log"))
+
+    def test_a_removed_entry_does_not_come_back(self):
+        # Whoever marks an entry or takes one away holds the board's lock, so neither happens within the other.
+        for who, *command in (("coder2", "reviewed", "c1-001", "fine"), ("coder1", "submit", "c1-001", "two"), ("lead", "accept", "c1-001")):
+            with self.subTest(command[0]):
+                e, board = self.under_review()
+                with open(f"{board}/.lock", "a") as f:
+                    fcntl.flock(f, fcntl.LOCK_EX)
+                    p = subprocess.Popen([f"{e.scripts}/auto-team.sh", *command], cwd=e.repo if who == "lead" else f"{e.repo}-{who}", env=e.env,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    self.addCleanup(p.communicate)
+                    e.until(lambda: re.search(rf"-> FLOCK .* {p.pid} ", e.read("/proc/locks")) or p.poll() is not None, 60, "the command to reach the lock")
+                    self.assertIsNone(p.poll(), "it did not wait for the lock")
+                    entries = os.listdir(f"{board}/ready")
+                    self.assertEqual(len(entries), 1)
+                    if command[0] == "reviewed":
+                        os.remove(f"{board}/ready/{entries[0]}")
+                out, err = p.communicate(timeout=60)
+                if command[0] == "reviewed":
+                    self.assertEqual((p.returncode, out, err), (1, "", "auto-team: c1-001 is not in the review queue\n"))
+                    self.assertEqual(os.listdir(f"{board}/ready"), [])
+                else:
+                    self.assertEqual((p.returncode, err), (0, ""))
 
     def test_a_claim_without_a_recorded_team_shows_the_item(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])

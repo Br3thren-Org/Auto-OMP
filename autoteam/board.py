@@ -81,36 +81,41 @@ class Board:
 
     def _put(self, path, text):
         """Write an entry, whole from the first moment. It gets its name in ready/ only then: until it has it, it
-        lies outside, where nobody takes it for one."""
+        lies outside, where nobody takes it for one. The caller holds the lock, as does whoever removes an entry:
+        else this could bring back one that has just been removed."""
         new = self.path(f".entry-{os.getpid()}")
         write(new, text)
         os.replace(new, path)
 
     def submit(self, item, coder, branch, commit, note):
-        """Queue an item. The new entry is there before an earlier one goes: the item is never off the queue."""
+        """Queue an item. The new entry is placed before an earlier one goes, so ready/ holds one at every moment.
+        (Who listed ready/ before that and opens the earlier one after it finds that one gone.)"""
         os.makedirs(self.path("ready"), exist_ok=True)
-        earlier = self._entry_names(item)
-        self._put(self.path("ready", f"{time.time_ns()}-{item}"), f"item: {item}\ncoder: {coder}\nbranch: {branch}\ncommit: {commit}\n\n{note}\n")
-        for n in earlier:
-            drop(self.path("ready", n))
+        with lock(self.path(".lock")):
+            earlier = self._entry_names(item)
+            self._put(self.path("ready", f"{time.time_ns()}-{item}"), f"item: {item}\ncoder: {coder}\nbranch: {branch}\ncommit: {commit}\n\n{note}\n")
+            for n in earlier:
+                drop(self.path("ready", n))
 
-    def mark_reviewed(self, item, who, commit, notes):
-        """Note a review in the item's entry, which then names the review's branch; False if there is no entry."""
-        e = self.entry(item)
-        text = e and read(e.path)
-        if not text:
-            return False
-        head, blank, note = text.partition("\n\n")  # only the header's lines are the entry's own: a note may hold such lines too
-        head = re.sub("^branch: .*", f"branch: review/{item}", head, flags=re.M)
-        head = re.sub("^commit: .*", f"commit: {commit}", head, flags=re.M)
-        self._put(e.path, f"{head}{blank}{note}\nreviewed-by: {who}\n{notes}\n")
-        drop(self.path("reviewing", item))
+    def mark_reviewed(self, item, path, who, commit, notes):
+        """Note a review in the item's entry at path, which then names the review's branch. False if that entry is
+        gone: one submitted since is another, which nobody has reviewed."""
+        with lock(self.path(".lock")):
+            text = read(path)
+            if not text:
+                return False
+            head, blank, note = text.partition("\n\n")  # only the header's lines are the entry's own: a note may hold such lines too
+            head = re.sub("^branch: .*", f"branch: review/{item}", head, flags=re.M)
+            head = re.sub("^commit: .*", f"commit: {commit}", head, flags=re.M)
+            self._put(path, f"{head}{blank}{note}\nreviewed-by: {who}\n{notes}\n")
+            drop(self.path("reviewing", item))
         return True
 
     def dequeue(self, item, path):
         """Take an item's entry off the queue, and with it the lock of its review."""
-        drop(path)
-        drop(self.path("reviewing", item))
+        with lock(self.path(".lock")):
+            drop(path)
+            drop(self.path("reviewing", item))
 
     def claims(self):
         """(item, owner, area) of every claim, in name order."""

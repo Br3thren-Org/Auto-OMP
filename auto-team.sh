@@ -808,11 +808,12 @@ leaving_nothing() {  # <command...>
 deliver() {  # <from> <agent id> <message>
   locked sh -c 'printf "## from %s (%s)\n%s\n\n" "$1" "$(date -Is)" "$2" >>"$3"' _ "$1" "$3" "$(team_dir)/inbox-$2.md"
 }
+# The entry goes under the board's lock: T reviewed, which writes it anew, must not bring it back.
 accept_item() {  # <item> <verb>: drop the item's claim, queue entry and review lock
   local t f coder; t="$(team_dir)"
   f="$(find "$t/ready" -type f -name "*-$1" 2>/dev/null | sort | head -1)"
   coder="$([[ -n $f ]] && sed -n 's/^coder: //p' "$f")"
-  rm -rf "${t:?}/claims/$1" "${t:?}/reviewing/$1" "${t:?}/rejects/$1"; [[ -n $f ]] && rm -f "$f"
+  rm -rf "${t:?}/claims/$1" "${t:?}/reviewing/$1" "${t:?}/rejects/$1"; [[ -n $f ]] && locked rm -f "$f"
   echo "[$(date -Is)] $(me) $2 $1${coder:+ from $coder}" >>"$t/log"
 }
 # The calling session's process: the topmost omp above this shell (omp's helpers are called omp too).
