@@ -22,6 +22,21 @@
 | `omp_session.py` | Helper: reads omp's session files (goal state, failing calls) |
 | `guard/` | Stand-ins for `sudo`, `su` and the like that refuse, first on every agent's `PATH` |
 
+## The Windows version
+
+`auto-omp.ps1` does on Windows what `auto-omp.sh` does on Linux. A change to one of these files needs the
+same change in the other:
+
+| Linux | Windows |
+| --- | --- |
+| `auto-omp.sh` | `auto-omp.ps1` |
+| `agent-budget.sh` | `agent-budget.ps1` |
+| `guard/` | `guard/windows/`: each refusal twice, for Git's `sh` and as `.cmd` for cmd and PowerShell |
+| `tests/test_runner.py`, `tests/test_habits.py` | `tests/windows/` |
+
+Both use the same `omp_session.py`, `remind.ts`, `remind-card.md` and `strict-lookups.yml`. The other
+scripts have no Windows version.
+
 ## Tests and benchmark
 
 ```bash
@@ -37,6 +52,17 @@ measure the orchestration only; they say nothing about how fast or good a real m
 draw pages need Chromium or Chrome and are skipped without one. `ui` also reports
 the view updater's steady-state process starts when `strace` is available (traced separately with
 `--seccomp-bpf`, so it doesn't distort the CPU figure), alongside the whole-machine count.
+
+The Windows tests need Windows, with PowerShell 7, Git, Python 3 and [psmux](https://github.com/psmux/psmux)
+on `PATH`. From the top of the repo:
+
+```powershell
+python -B -m unittest discover -s tests/windows -t . -v    # about 11 minutes
+python -B -m unittest tests.windows.test_windows_runner.Runner.test_resume_continues
+```
+
+They use a fake omp and a fake Task Scheduler in a temporary home, with psmux data of their own. GitHub runs
+them on every pull request that touches the files of the Windows version (`.github/workflows/windows.yml`).
 
 ## Editing the scripts while runs are live
 

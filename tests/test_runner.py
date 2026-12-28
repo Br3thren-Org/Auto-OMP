@@ -102,6 +102,81 @@ class Runner(unittest.TestCase):
             self.assertEqual([x["how"] for x in self.events(e, "start")], ["new", "new"])
 
 
+class SessionFolders(unittest.TestCase):
+    def test_windows_session_folders(self):
+        home = r"C:\Users\pure"
+        for project, want in ((r"C:\Users\pure\code\home-app", "-code-home-app"),
+                              (r"c:\users\Pure\code\home-app", "-code-home-app"),
+                              (r"C:\trial\my proj", "--C--trial-my proj--"),
+                              (r"X:\Code\my.app_1", "--X--Code-my.app_1--"),
+                              (r"C:\Users\pure2\app", "--C--Users-pure2-app--")):
+            self.assertEqual(omp_session.folder_name(project, home, True), want, project)
+
+    def test_windows_folders_in_temp_and_home_itself(self):
+        # omp looks at the temp directory first; it is normally inside home.
+        home, temp = r"C:\Users\pure", r"C:\Users\pure\AppData\Local\Temp"
+        for project, want in ((temp + r"\app", "-tmp-app"),
+                              (temp.upper() + r"\my app\x", "-tmp-my app-x"),
+                              (temp, "-tmp"),
+                              (temp + r"orary\app", "-AppData-Local-Temporary-app"),
+                              (home, "-"),
+                              (home + r"\..odd", "--C--Users-pure-..odd--"),
+                              ("\\\\nas\\code\\app", "---nas-code-app--")):
+            self.assertEqual(omp_session.folder_name(project, home, True, temp), want, project)
+
+    def test_windows_paths_are_followed_as_omp_does(self):
+        import ntpath
+        from unittest import mock
+        links = {r"C:\link": "\\\\?\\D:\\real\\", r"D:\real\sub": r"..\other", r"C:\disk": "\\\\?\\Volume{1}\\"}
+
+        def readlink(path):
+            if path in links:
+                return links[path]
+            raise OSError
+        with mock.patch.object(os, "path", ntpath), mock.patch.object(ntpath, "exists", lambda p: "gone" not in p), \
+                mock.patch.object(os, "readlink", readlink), mock.patch.object(omp_session, "long_name", lambda p: p.replace("RUNNER~1", "runneradmin")):
+            got = {p: omp_session.windows_path(p) for p in (
+                r"C:\link\app", r"C:\link\sub\app", r"C:\disk\app", r"X:\Code\app", r"C:\Users\RUNNER~1\app", "C:/a/b\\", "\\\\?\\C:\\a", "C:\\", r"C:\gone\app")}
+        self.assertEqual(list(got.values()), [
+            r"D:\real\app", r"D:\other\app", r"C:\disk\app", r"X:\Code\app", r"C:\Users\runneradmin\app", r"C:\a\b", r"C:\a", "C:\\", r"C:\gone\app"])
+
+    def test_windows_home_and_temp_come_from_where_omp_takes_them(self):
+        from unittest import mock
+        home = r"C:\Users\pure"
+        env = {"HOME": r"C:\msys\home", "TEMP": r"C:\USERS~1\t1", "TMP": r"D:\t2", "SystemRoot": r"C:\Windows"}
+        long = {r"C:\USERS~1\t1": r"C:\Users\t1"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(os.path, "expanduser", lambda p: home), \
+                mock.patch.object(omp_session, "windows_path", lambda p: long.get(p, p)):
+            def name(project):
+                root, name = os.path.split(omp_session.session_dir(project))
+                self.assertEqual(root, os.path.join(home, ".omp/agent", "sessions"))
+                return name
+            self.assertEqual(name(home + r"\app"), "-app")
+            self.assertEqual(name(r"C:\Users\t1\app"), "-tmp-app")
+            del os.environ["TEMP"]
+            self.assertEqual(name(r"D:\t2\app"), "-tmp-app")
+            del os.environ["TMP"]
+            self.assertEqual(name(r"C:\Windows\temp\app"), "-tmp-app")
+
+    def test_linux_session_folders_are_as_they_were(self):
+        self.assertEqual(omp_session.folder_name("/home/u/code/a:b", "/home/u", False), "-code-a:b")
+        self.assertEqual(omp_session.folder_name("/work/src/app", "/home/u", False), "-work-src-app")
+        self.assertEqual(omp_session.folder_name("/home/u", "/home/u", False), "-home-u")
+
+    def test_only_windows_ignores_case_when_looking_for_the_folder(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, PI_CODING_AGENT_DIR=d):
+            for system, project, folder, found in (("nt", r"c:\TRIAL\my proj", "--C--trial-my proj--", True),
+                                                   ("posix", "/srv/App", "--srv-App--", True),
+                                                   ("posix", "/srv/app", "--srv-App--", False)):
+                want = os.path.join(d, "sessions", folder)
+                os.makedirs(want, exist_ok=True)
+                with mock.patch.object(os, "name", system), mock.patch.object(omp_session, "windows_path", lambda p: p):
+                    self.assertEqual(omp_session.session_dir(project) == want, found, project)
+
+
 class Check(unittest.TestCase):
     """The watchdog's decision, from records alone."""
     def verdict(self, msgs, quiet, goal="active", minutes=10, since=0):

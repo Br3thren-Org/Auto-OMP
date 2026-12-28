@@ -1,21 +1,26 @@
 # Auto-OMP
 
 Run coding agents unattended, 24/7, on one goal per project: one agent, or a team that builds, reviews
-and lands work on `main`. systemd supervises them, so they survive crashes, logouts and reboots.
+and lands work on `main`. systemd supervises them, so they survive crashes, logouts and reboots. One omp agent
+also runs on Windows, where it carries on when you log in again.
 
 | You want | Use | Guide |
 | --- | --- | --- |
 | One omp (oh-my-pi) agent on a goal | `auto-omp.sh` | [One omp agent](docs/solo-omp.md) |
+| One omp agent on a goal, on Windows | `auto-omp.ps1` | [One omp agent on Windows](docs/windows.md) |
 | One Claude Code agent on a goal | `auto-claude.sh` | [One Claude Code agent](docs/solo-claude.md) |
 | A team of omp agents on one repo, from 2 agents to a 24-agent roster | `auto-team.sh` | [Teams](docs/teams.md) |
 
-They are bash scripts (plus small Python helpers, standard library only) with no install step: clone the
-repo and run them from its directory.
+They are bash scripts, and one PowerShell script for Windows, plus small Python helpers (standard library only).
+There is no install step: clone the repo and run them from its directory.
 
 **Before you point it at a project:** every tool call is approved, shell commands included. Read the
 [cautions](#cautions) first.
 
 ## Requirements
+
+On Windows: Windows 10 or 11 (tried on 11), PowerShell 7, Git, Python 3, psmux and omp.
+[The Windows guide](docs/windows.md#install) installs them step by step. On Linux:
 
 - Linux with systemd user services. To keep runs alive after you log out, enable lingering once:
   `loginctl enable-linger $USER`.
@@ -31,6 +36,8 @@ The scripts install their own systemd unit templates into `~/.config/systemd/use
 start a run.
 
 ## Quick start: one agent
+
+This is for Linux. On Windows, follow [its guide](docs/windows.md#your-first-run).
 
 ```bash
 git clone https://github.com/Br3thren-Org/Auto-OMP.git ~/Auto-OMP && cd ~/Auto-OMP
@@ -119,10 +126,12 @@ environment variables.
 | [Checking the drawn pages](docs/page-check.md) | `@render`, approved pictures, `@protect` |
 | [Keeping tool habits](docs/tool-habits.md) | the reminder card and strict lookups |
 | [One omp agent](docs/solo-omp.md), [one Claude Code agent](docs/solo-claude.md) | the solo runners |
+| [One omp agent on Windows](docs/windows.md) | what to install, the first run, what differs from Linux |
 | [All settings](docs/settings.md) | every roster line and environment variable |
 | [Working on Auto-OMP](docs/development.md) | the files, the tests, changing scripts while runs are live |
 
-`auto-team.sh`, `auto-omp.sh` and `auto-claude.sh` print their commands when you run them without arguments.
+`auto-team.sh`, `auto-omp.sh`, `auto-omp.ps1` and `auto-claude.sh` print their commands when you run them
+without arguments.
 
 ## Cautions
 
