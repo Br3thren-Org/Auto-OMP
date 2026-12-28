@@ -129,15 +129,18 @@ class Board:
 
     def claim(self, item, owner, area):
         """Take an item for an agent; False if it is taken."""
-        d = self.path("claims", item)
-        os.makedirs(os.path.dirname(d), exist_ok=True)
+        os.makedirs(self.path("claims"), exist_ok=True)
+        return self._take(self.path("claims", item), owner=owner, area=area)
+
+    def _take(self, d, **notes):
+        """Make a directory that stands for something taken, with a file for each note; False if it is there."""
         try:
             os.mkdir(d)  # of several that try at once, one makes it
         except FileExistsError:
             return False
         try:
-            write(os.path.join(d, "owner"), owner + "\n")
-            write(os.path.join(d, "area"), area + "\n")
+            for name, text in notes.items():
+                write(os.path.join(d, name), text + "\n")
         except OSError:  # a full disk: nobody would know whose it is, or give it back
             drop(d)
             raise
@@ -159,13 +162,7 @@ class Board:
 
     def take_review(self, item, who):
         """Take the review of an item for an agent; False if it is taken."""
-        d = self.path("reviewing", item)
-        try:
-            os.mkdir(d)
-        except FileExistsError:
-            return False
-        write(os.path.join(d, "owner"), who + "\n")
-        return True
+        return self._take(self.path("reviewing", item), owner=who)
 
     def drop_stale_reviews(self):
         """Give back the reviews that were taken more than two hours ago."""

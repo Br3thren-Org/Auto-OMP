@@ -124,6 +124,15 @@ class Landing(TeamCase, unittest.TestCase):
                 self.assertEqual((r.returncode, r.stdout, self.held(e)), (1, "", []))
                 self.assertIn("File too large", r.stderr)
 
+    def test_a_review_whose_owner_cannot_be_written_is_not_taken(self):
+        e = self.team("coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n", [item(1, "core")])
+        self.granted(e, "coder1", "c1-001")
+        e.sh("bash", "-c", "git switch -q -c team/c1-001 main && git commit -q --allow-empty -m one", cwd=f"{e.repo}-coder1")
+        self.assertEqual(self.run_as(e, "coder1", "submit", "c1-001", "made it").returncode, 0)
+        r = e.sh("bash", "-c", 'ulimit -f 0; exec "$0" review', f"{e.scripts}/auto-team.sh", cwd=f"{e.repo}-coder2", check=False)
+        self.assertEqual((r.returncode, r.stdout, os.listdir(f"{e.repo}/.git/auto-team/reviewing")), (1, "", []))
+        self.assertIn("File too large", r.stderr)
+
     def test_wontfix_told_to_end_while_it_takes_the_claim_leaves_none(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
         # TERM before the nth line of the package that runs between the start of cleaning_up and the look at the queue.
@@ -165,11 +174,11 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
     def test_wontfix_told_to_end_waits_for_the_git_that_moves_main(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
         up, go = f"{e.tmp}/up", f"{e.tmp}/go"
-        self.addCleanup(lambda: open(go, "w").close())
         env = self.slow_git(e, "update-ref", f": >{up}; while [ ! -e {go} ]; do sleep 0.1; done")
         p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "wontfix", e.repo, "c1-001", "no"], cwd=e.repo, env=env, start_new_session=True,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(p.wait)
+        self.addCleanup(lambda: open(go, "w").close())  # before that wait: it ends git
         e.until(lambda: os.path.exists(up), 20, "git to start")
         p.terminate()
         with self.assertRaises(subprocess.TimeoutExpired):
