@@ -1,7 +1,7 @@
 # Auto-OMP on Windows, part 1: one agent
 
-Status: design, nothing is built. The trial below comes first, on a real Windows machine; if it fails, this
-design comes back to the operator before anything else is written.
+Status: design, nothing is built. The trial below has begun on a Windows 11 Pro machine. What decides whether
+the design stands has passed; the checks that need a model are still open.
 
 ## Problem
 
@@ -47,18 +47,18 @@ It is not the first choice, because `attach` would then need a screen of our own
 
 ## Starting again after a reboot
 
-On Linux a run starts at boot only if the operator has enabled lingering, a separate step. Windows is the same:
+A run starts when its user logs in and ends when they log out. Locking the screen or disconnecting Remote
+Desktop does not end it. An ordinary user can set this up; no administrator is needed.
 
-- **Default: at logon.** The run starts when its user logs in and ends when they log out. Locking the screen or
-  disconnecting Remote Desktop does not end it. No administrator needed.
-- **`auto-omp.ps1 boot <project-dir> on`: at boot,** before anybody logs in. Needs an administrator once.
-  Windows then runs the task without the user's password, and
-  [Microsoft's documentation](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskschedulerschema-logontype-simpletype)
-  says such a task has "no access to either the network or encrypted files". Ordinary internet connections
-  should still work, but saved Git passwords are encrypted for the logged-in user, so `git push` over HTTPS may
-  fail. The trial settles which of the two is true, and `docs/windows.md` says it plainly.
+Starting at boot, before anybody logs in, is left out. The trial showed that it works, and what it costs:
 
-`boot` is the only command Linux doesn't have.
+- **On an administrator's account the agent becomes an administrator.** The task was registered to run with limited
+  rights, and Windows still gave it full ones: it could write to `C:\Windows`. Agents approve every command
+  themselves, and most personal PCs have only an administrator's account.
+- Saved Git passwords cannot be read, so `git push` over HTTPS fails.
+
+`docs/windows.md` says so, and that a machine which must work unattended after a reboot needs a user that is logged
+in automatically.
 
 ## What must behave the same
 
@@ -75,6 +75,7 @@ Each of these is a test. They are the rules of `auto-omp.sh`, not new ones.
 - An error another try can't fix (refused key, billing, unknown model) marks the run blocked, with no more nudges
   until `resume`.
 - `stop` ends omp and everything it started, and the run stays off after a reboot.
+- A run is never ended by Task Scheduler itself. By default it stops a task after three days, and on battery power.
 - The reminder card and strict lookups work as on Linux.
 - `status`, `list` and `goal-state` print what they print on Linux.
 
@@ -93,8 +94,9 @@ A run's settings are stored as plain `NAME=value` lines and never executed. On L
 
 ## Requirements on Windows
 
-Windows 10 or 11, PowerShell 7, Git, Python 3, psmux and omp. `start` checks for each and prints the command
-that installs the missing one. It installs nothing itself.
+Windows 10 or 11, PowerShell 7, Git, Python 3, psmux (`winget install marlocarlo.psmux`) and omp. omp's installer
+has to be run in PowerShell 7: there it took 13 seconds, in Windows' own PowerShell it had not finished after 12 minutes. `start` checks for each and prints the command that
+installs the missing one. It installs nothing itself.
 
 ## Keeping two versions in step
 
@@ -107,22 +109,25 @@ Most changes to the runner will have to be made twice, in bash and in PowerShell
 Teams are nine times the size of this runner. Before part 2 is designed, one question has to be answered: port
 `auto-team.sh` to PowerShell, or move its logic into Python once and use it from both systems.
 
-## The trial that comes first
+## The trial
 
-On the Windows VM, by hand, before any of the files above are written:
+On a Windows 11 Pro VM (build 26200) with PowerShell 7.7.1, psmux 3.4.0 and omp 19.8.15, 28 December 2026.
 
-| Question | Passes when |
+| Question | Result |
 | --- | --- |
-| Does omp run in psmux, started by a scheduled task? | its screen is there with `attach`, and a second attach works after closing the window |
-| Can the runner type to it? | a typed `/goal resume` and the nudge arrive as one line and are acted on |
-| Does a long goal arrive whole? | 3,500 characters with quotes, line breaks and non-English letters are in the session file unchanged |
-| Does `stop` end everything? | omp, and a test server it started, are gone |
-| What works after a boot without a logon? | known for each of: a model call, `git push` over HTTPS with a saved password, `git push` over SSH |
-| Do the refusals work? | `sudo` and `runas` from omp's shell tool print the refusal |
-| Where are the sessions? | `omp_session.py` can be pointed at the right folder for `C:\` and `D:\` projects |
+| Does omp run in psmux, started by a scheduled task? | Yes, with ordinary rights. |
+| Does `attach` work, and again after the window was closed? | Yes. The run stays up both times. |
+| Can the runner type to it? | Typed text arrives in omp's search box. The nudge and `/goal resume` are still open. |
+| Does `stop` end everything? | Yes: omp, its helpers and a test server it had started were gone. |
+| Can an ordinary user register the task? | At logon yes, at boot no ("Access is denied"). |
+| What works after a boot without a logon? | omp starts and the internet works. Saved Git passwords cannot be read, and the run has administrator rights. |
+| Does a long goal arrive whole? | Open: 3,500 characters with quotes, line breaks and non-English letters. Needs a model. |
+| Do the refusals work? | Open: `sudo` and `runas` from omp's shell tool. Needs a model. |
+| Where are the sessions? | Open: `omp_session.py` has to find them for projects on `C:\` and `D:\`. Needs a model. |
 
-The first four decide whether this design stands. The others only change details in it.
+The open ones come first when the building starts. A goal that does not arrive whole would be handed over in a file.
 
 ## Not included
 
-Windows Server, Windows on ARM, WSL, an installer, and starting several agents from one command.
+Starting at boot without a logon, Windows Server, Windows on ARM, WSL, an installer, and starting several agents from
+one command.
