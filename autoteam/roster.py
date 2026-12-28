@@ -38,7 +38,7 @@ def read_team(path):
 
 class Roster:
     def __init__(self, path):
-        self.agents, self.values, self.numbers = [], {}, {}
+        self.path, self.agents, self.values, self.numbers = path, [], {}, {}
         with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
             for line in f.read().split("\n"):
                 self._setting(line)

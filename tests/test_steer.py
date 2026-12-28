@@ -1,6 +1,7 @@
 """The operator steering a team: add, wontfix and land-commit, with the fake omp."""
 import fcntl
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -42,10 +43,11 @@ class Steer(unittest.TestCase):
         e.sh("git", "commit", "-qm", f"operator: {name}", cwd=clone)
         e.sh("git", "fetch", "-q", clone, f"{branch}:{branch}")
 
-    def shim(self, e, script):
-        """A PATH whose python3 runs <script> (bash; {py} is the real one) around the helper's calls."""
+    def shim(self, e, script, program="python3"):
+        """A PATH whose python3 (or git) runs <script> (bash; {real} is the real one) around its calls."""
         os.makedirs(os.path.join(e.tmp, "bin"), exist_ok=True)
-        os.chmod(e.write("bin/python3", "#!/bin/bash\n" + script.replace("{py}", sys.executable)), 0o755)
+        real = sys.executable if program == "python3" else shutil.which(program)
+        os.chmod(e.write(f"bin/{program}", "#!/bin/bash\n" + script.replace("{real}", real)), 0o755)
         return {"PATH": f"{e.tmp}/bin:{e.env['PATH']}"}
 
     def test_add_gives_the_next_ids_and_a_builder_sees_them(self):
@@ -192,7 +194,7 @@ class Steer(unittest.TestCase):
             self.start(e)
             # Something moves main without the landing lock, right after the command has read the backlog.
             path = self.shim(e, f'if [[ " $* " == *" add c1 "* || " $* " == *" wontfix "* ]]; then\n'
-                                f'  git -C {e.repo} update-ref refs/heads/main refs/heads/op/next\nfi\nexec {{py}} "$@"\n')
+                                f'  git -C {e.repo} update-ref refs/heads/main refs/heads/op/next\nfi\nexec {{real}} "$@"\n')
             tmp = os.path.join(e.tmp, "scratch")
             os.makedirs(tmp)
             theirs = "".join(f"- [ ] {i}\n" for i in ITEMS)
@@ -213,8 +215,8 @@ class Steer(unittest.TestCase):
             self.start(e)
             # wontfix lands between claim's look at the backlog and its taking of the claim.
             once = os.path.join(e.tmp, "once")
-            path = self.shim(e, f'if [[ " $* " == *" check "* && ! -e {once} ]]; then\n  touch {once}; {{py}} "$@"; rc=$?\n'
-                                f'  {e.scripts}/auto-team.sh wontfix {e.repo} c1-001 dropped >/dev/null || exit 9\n  exit $rc\nfi\nexec {{py}} "$@"\n')
+            path = self.shim(e, f'if [[ $* == "show main:{BACKLOG}" && ! -e {once} ]]; then\n  touch {once}; {{real}} "$@"; rc=$?\n'
+                                f'  {e.scripts}/auto-team.sh wontfix {e.repo} c1-001 dropped >/dev/null || exit 9\n  exit $rc\nfi\nexec {{real}} "$@"\n', "git")
             r = self.agent(e, "coder1", "claim", "c1-001", check=False, **path)
             self.assertEqual(r.returncode, 1)
             self.assertIn("c1-001 is already DONE", r.stderr)

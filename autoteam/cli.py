@@ -11,11 +11,16 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SELF = os.path.join(HERE, "auto-team.sh")
 COMMANDS = {  # name: (function, how many arguments it needs, its usage)
     "todo": (agents.todo, 0, ""),
+    "claim": (agents.claim, 1, "claim <item>"),
+    "release": (agents.release, 1, "release <item>"),
     "claims": (agents.claims, 0, ""),
     "mine": (agents.mine, 0, ""),
     "next": (agents.next_entry, 0, ""),
     "queue": (agents.queue, 0, ""),
+    "inbox": (agents.inbox, 0, ""),
+    "tell": (agents.tell, 2, 'tell <agent> "<message>"'),
     "audit": (agents.audit, 0, ""),
+    "audited": (agents.audited, 0, ""),
 }
 
 

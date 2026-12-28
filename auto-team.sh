@@ -172,7 +172,7 @@ HERE="$(dirname "$SELF")"
 # caller's processes look the same as before: session_pid walks up from here. File names are UTF-8 to it
 # in every locale (-X utf8), as they are to git.
 case "${1:-}" in
-  todo|claims|mine|next|queue|audit) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
@@ -848,25 +848,6 @@ maybe_fresh() {  # automatic fresh session after finishing an item (never for th
 # ---- model routing (team-route.py has the rules) ----
 routed() { python3 -B "$ROUTE_PY" resolve "$ROSTER" "$TEAM_HOME/$(basename "$1")/overrides" \
   "$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)/auto-team" "$2"; }  # <repo> <agent id>
-# The work just taken on may call for another model than this session runs on (a rejected item goes to the
-# strong tier; @route size:/prio:/area:/tag: lines). Then end the session: the next one starts on it, with the
-# claim and inbox intact. Succeeds if it did. It compares with what this session asked for, not with the fallback it
-# may have got, so it can't go round in circles.
-reroute() {
-  local want asked why st own="omp's default model"
-  [[ $FRESH != off && ${AUTO_TEAM_FRESH:-1} != 0 && -f ${ROSTER:-} ]] && grep -qE '^[[:space:]]*@(model|route)[[:space:]]' "$ROSTER" || return 1
-  st="$RUNS_DIR/$(run_name "$(git rev-parse --show-toplevel)").route"
-  # Only if the runner asks the roster (runs started before routing existed don't), and once per target:
-  # a session that still isn't on it is worked as it is, not ended again.
-  [[ -f $st ]] && grep -q '^ROUTER=.*__route' "${st%.route}.env" 2>/dev/null || return 1
-  IFS=$'\x1f' read -r want _ why _ < <(routed "$(main_repo)" "$ME" | tr '\t' '\037')
-  asked="$(cut -f4 "$st")"
-  [[ ${want:-} != "$asked" ]] || return 1
-  [[ ! -e ${st%.route}.rerouted || $(cat "${st%.route}.rerouted") != "$want" ]] || return 1
-  echo "This work is routed to ${want:-$own} ($why); this session runs on ${asked:-$own}."
-  fresh_session 5 || return 1
-  printf '%s\n' "$want" >"${st%.route}.rerouted"
-}
 
 reviewable() {  # queued items the calling agent could pre-review
   local t; t="$(team_dir)"; local f n=0
@@ -2908,34 +2889,6 @@ EOF
     ;;
 
   # ---- agent-facing commands ----
-  claim)
-    [[ $# -ge 1 ]] || die "usage: $0 claim <item>"
-    valid_item "$1"; t="$(team_dir)"; mkdir -p "$t/claims"; whoami_team
-    area="-"
-    if [[ -n $(backlog_ref) ]]; then area="$(backlog check "$1")" || exit 1; fi
-    if mkdir "$t/claims/$1" 2>/dev/null; then
-      echo "$ME" >"$t/claims/$1/owner"; echo "${area:--}" >"$t/claims/$1/area"
-      # The backlog can change between the check above and the claim (the operator's wontfix): check
-      # again now that the claim is held, and give it back if the item can no longer be claimed.
-      if [[ -n $(backlog_ref) ]]; then backlog check "$1" >/dev/null || { rm -rf "${t:?}/claims/$1"; exit 1; }; fi
-      echo "[$(date -Is)] $ME claimed $1" >>"$t/log"
-      echo "claimed $1"
-      if [[ $ME != tester ]]; then
-        cur="$(git symbolic-ref --short HEAD 2>/dev/null || echo detached)"
-        [[ $cur == "team/$1" ]] || echo "Next: git switch -c team/$1 main   (you are on $cur; never reuse another item's branch)"
-      fi
-      line="$(item_line "$1")"
-      [[ -n $line ]] && printf '%s\n' "$line" >"$t/claims/$1/line"
-      if [[ $ME != tester ]] && reroute; then exit 0; fi
-      [[ -n $line ]] && printf '\nThe item (lane: %s):\n%s\n' "$(item_lane "$1")" "$line"
-      brief="docs/goals/roles/${area:--}.md"
-      if git cat-file -e "main:$brief" 2>/dev/null; then
-        printf '\n--- How to work a %s item (%s) ---\n' "$area" "$brief"; git show "main:$brief"
-      fi
-    else
-      die "$1 is already claimed by $(cat "$t/claims/$1/owner" 2>/dev/null || echo someone); pick another item (T todo)"
-    fi
-    ;;
   fresh)
     fresh_session "${1:-5}" || true
     ;;
@@ -3217,11 +3170,6 @@ EOF
     exec {lk}>&-
     echo "main is now $(git rev-parse --short main)${*:+ with $* DONE}. Delete the merged branches, then T fresh.$undo"
     ;;
-  release)
-    [[ $# -ge 1 ]] || die "usage: $0 release <item>"
-    valid_item "$1"; t="$(team_dir)"
-    rm -rf "${t:?}/claims/$1"; echo "[$(date -Is)] $(me) released $1" >>"$t/log"; echo "released $1"
-    ;;
   submit)
     [[ $# -ge 2 ]] || die "usage: $0 submit <item> \"<note>\""
     valid_item "$1"; t="$(team_dir)"; whoami_team; who="$ME"
@@ -3329,22 +3277,6 @@ EOF
     echo "$1 marked reviewed on review/$1"
     maybe_fresh
     ;;
-  inbox)
-    t="$(team_dir)"; f="$t/inbox-$(me).md"; whoami_team
-    # Before reading: the messages must still be there for the session on the other model.
-    if [[ -s $f ]] && reroute; then exit 0; fi
-    if [[ -s $f ]]; then locked sh -c 'cat "$1"; rm -f "$1"' _ "$f"; else echo "(no messages)"; fi
-    ;;
-  tell)
-    [[ $# -ge 2 ]] || die "usage: $0 tell <agent> \"<message>\""
-    t="$(team_dir)"; whoami_team; to=""
-    [[ $1 == tester || $1 == integrator ]] && to=tester
-    for i in "${!IDS[@]}"; do if [[ $1 == "${IDS[i]}" || $1 == "${NAMES[i]}" ]]; then to="${IDS[i]}"; fi; done
-    [[ -n $to ]] || die "no agent '$1' (agents: ${NAMES[*]:-tester})"
-    deliver "$ME" "$to" "$2"
-    echo "[$(date -Is)] $ME told $to" >>"$t/log"
-    echo "sent to $1"
-    ;;
   wait)
     t="$(team_dir)"; whoami_team
     cd "$(git rev-parse --show-toplevel)"  # the roster's paths are the repository's, wherever this is run
@@ -3395,10 +3327,6 @@ EOF
     exec {fd}>"$t/slots/$((RANDOM % slots))"
     flock "$fd"
     run_heavy "$@"
-    ;;
-  audited)
-    t="$(team_dir)"; git rev-parse main >"$t/audit-$(me).sha"; echo "audited up to $(git rev-parse --short main)"
-    maybe_fresh
     ;;
   help|*)
     awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"

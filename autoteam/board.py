@@ -1,8 +1,12 @@
 """The team's board: the files under .git/auto-team, which bash and the other scripts read and write too."""
+import contextlib
 import os
 import re
+import shutil
 from datetime import datetime
 from typing import NamedTuple
+
+from .system import lock
 
 
 class Entry(NamedTuple):
@@ -21,6 +25,16 @@ def read(path):
             return f.read()
     except FileNotFoundError:
         return ""
+
+
+def write(path, text, mode="w"):
+    with open(path, mode, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        f.write(text)
+
+
+def now():
+    """The time as date -Is writes it."""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def names(directory):
@@ -58,6 +72,26 @@ class Board:
         return [(n, *(read(os.path.join(top, n, f)).rstrip("\n") for f in ("owner", "area")))
                 for n in names(top) if os.path.isdir(os.path.join(top, n))]
 
+    def owner(self, item):
+        """Who has claimed an item, "" if nobody is named."""
+        return read(os.path.join(self.dir, "claims", item, "owner")).rstrip("\n")
+
+    def claim(self, item, owner, area):
+        """Take an item for an agent; False if it is taken."""
+        d = os.path.join(self.dir, "claims", item)
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        try:
+            os.mkdir(d)  # of several that try at once, one makes it
+        except FileExistsError:
+            return False
+        write(os.path.join(d, "owner"), owner + "\n")
+        write(os.path.join(d, "area"), area + "\n")
+        return True
+
+    def release(self, item):
+        with contextlib.suppress(FileNotFoundError):
+            shutil.rmtree(os.path.join(self.dir, "claims", item))
+
     def reviewer(self, item):
         """Who holds the review of an item: "" if nobody is named, None if nobody has taken it."""
         d = os.path.join(self.dir, "reviewing", item)
@@ -67,6 +101,22 @@ class Board:
         """The queued items an agent took with T review and hasn't handed in, oldest first."""
         return [e.item for e in self.entries() if not e.reviewed_by and (self.reviewer(e.item) or "") == who]
 
+    def inbox(self, who):
+        return os.path.join(self.dir, f"inbox-{who}.md")
+
+    def deliver(self, sender, to, text):
+        """Append a message to an agent's inbox; its T wait returns on it."""
+        os.makedirs(self.dir, exist_ok=True)
+        with lock(os.path.join(self.dir, ".lock")):
+            write(self.inbox(to), f"## from {sender} ({now()})\n{text}\n\n", "a")
+
+    def take_inbox(self, who):
+        """An agent's messages, which are then gone from its inbox."""
+        with lock(os.path.join(self.dir, ".lock")):
+            text = read(self.inbox(who))
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(self.inbox(who))
+        return text
+
     def log(self, text):
-        with open(os.path.join(self.dir, "log"), "a", encoding="utf-8", errors="surrogateescape") as f:
-            f.write(f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] {text}\n")
+        write(os.path.join(self.dir, "log"), f"[{now()}] {text}\n", "a")

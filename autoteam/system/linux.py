@@ -3,6 +3,7 @@ import contextlib
 import fcntl
 import os
 import socket
+import subprocess
 
 
 @contextlib.contextmanager
@@ -31,3 +32,10 @@ def process(pid):
     except (FileNotFoundError, ProcessLookupError):
         return None
     return int(rest.split()[1]), head.partition("(")[2]
+
+
+def end_later(pid, seconds):
+    """Send TERM to a process after that time. What waits for it has a session of its own and no open streams:
+    it must outlive this program and the agent's shell, and whoever reads their output must not wait for it."""
+    subprocess.Popen(["sh", "-c", f"sleep {seconds}; kill -TERM {pid}"], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

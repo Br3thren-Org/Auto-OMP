@@ -112,3 +112,12 @@ class TeamCase:
     def run_as(self, e, who, *argv, **env):
         cwd = e.repo if who == "lead" else f"{e.repo}-{who}"
         return e.sh(os.path.join(e.scripts, "auto-team.sh"), *argv, cwd=cwd, check=False, **env)
+
+    def owner(self, e, iid):
+        return e.read(e.repo, ".git/auto-team/claims", iid, "owner").strip()
+
+    def granted(self, e, who, iid):
+        r = self.run_as(e, who, "claim", iid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"claimed {iid}", r.stdout)
+        self.assertEqual(self.owner(e, iid), "tester" if who == "lead" else who)

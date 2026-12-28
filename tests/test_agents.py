@@ -2,8 +2,10 @@
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -94,6 +96,70 @@ class Agents(TeamCase, unittest.TestCase):
         r = self.run_as(e, "eyes", "audit")
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertEqual(re.findall(r"(?m)^\w+ n (\d+)$", r.stdout), [str(n) for n in range(65, 5, -1)])
+
+    def test_one_item_goes_to_one_agent_whichever_program_asks(self):
+        e = self.team("".join(f"c{n} | builder | * | Coder\n" for n in range(6)), [item(1, "core")])
+        old = os.environ.get("OLD_TEAM")  # an older checkout's auto-team.sh, for the time both are in use
+        for _ in range(8):
+            ps = [subprocess.Popen([old if old and n % 2 else f"{e.scripts}/auto-team.sh", "claim", "c1-001"], cwd=f"{e.repo}-c{n}",
+                                   env=e.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for n in range(6)]
+            won = [n for n, p in enumerate(ps) if "claimed c1-001\n" in p.communicate()[0]]
+            self.assertEqual(len(won), 1)
+            self.assertEqual(self.owner(e, "c1-001"), f"c{won[0]}")
+            self.run_as(e, "c0", "release", "c1-001")
+
+    def test_a_message_arrives_as_it_was_sent(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        said = b"50% \\n 'it' \xc3\xbc \xff\n  end"
+        for locale in ("C", "C.UTF-8"):
+            subprocess.run([f"{e.scripts}/auto-team.sh", "tell", "coder1", said], cwd=e.repo, env={**e.env, "LC_ALL": locale}, check=True, capture_output=True)
+            got = subprocess.run([f"{e.scripts}/auto-team.sh", "inbox"], cwd=f"{e.repo}-coder1", env={**e.env, "LC_ALL": locale}, capture_output=True).stdout
+            self.assertEqual(got.split(b"\n", 1)[1], said + b"\n\n")
+
+    def test_a_claim_without_a_recorded_team_shows_the_item(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        os.remove(os.path.join(e.home, ".omp/auto-team/app.team"))
+        r = self.run_as(e, "coder1", "claim", "c1-001")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("Item 1 — works", r.stdout)
+
+    def test_work_for_another_model_ends_the_session(self):
+        e = self.team("coder1 | builder | * | Coder\n@model fast fake/fast\n@model strong fake/strong\n"
+                      "@route builder fast\n@route size:S strong\n", [item(1, "core")])
+        self.run_as(e, "lead", "tell", "coder1", "hello")
+        run, out = f"{e.runs}/omp-app-coder1", f"{e.tmp}/out"
+        for end, text in (("route", "fake/old\tfast\t@route builder\tfake/old\n"), ("started", "")):
+            with open(f"{run}.{end}", "w") as f:
+                f.write(text)
+        # Two processes called omp, one above the other, as omp and its helpers are. The upper one reads the commands'
+        # output to its end and stays: whatever ends the session later must not hold that output open.
+        named = "import subprocess, sys, time\nopen('/proc/self/comm', 'w').write('omp')\n"
+        lower = e.write("lower.py", named + "subprocess.run(['bash', '-c', '\"$0\" inbox; echo \"= $?\"; \"$0\" claim c1-001; echo \"= $?\"', sys.argv[1]])\n")
+        upper = e.write("upper.py", named + "said = subprocess.run([sys.executable, *sys.argv[1:3]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout\n"
+                                            "open(sys.argv[3], 'wb').write(said)\ntime.sleep(60)\n")
+        start = time.monotonic()
+        p = subprocess.Popen([sys.executable, upper, lower, f"{e.scripts}/auto-team.sh", out], cwd=f"{e.repo}-coder1", env=e.env)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.wait(timeout=40), -signal.SIGTERM)
+        self.assertGreater(time.monotonic() - start, 5)
+        ends = "This session ends in 5 s; a fresh one starts from your role goal (your claims, branches and inbox carry over). Start nothing new now.\n= 0\n"
+        self.assertRegex(e.read(out), r"\AThis work is routed to fake/fast \(@route builder\); this session runs on fake/old\.\n" + re.escape(ends) +
+                         r"claimed c1-001\nNext: git switch -c team/c1-001 main .*\n"
+                         r"This work is routed to fake/strong \(@route size:S \(c1-001\)\); this session runs on fake/old\.\n" + re.escape(ends) + r"\Z")
+        self.assertEqual((e.read(f"{run}.ending"), e.read(f"{run}.rerouted")), (f"{p.pid}\n", "fake/strong\n"))
+        self.assertFalse(os.path.exists(f"{run}.started"))
+        # The next session finds the message, and is not ended for the same model again.
+        self.assertRegex(self.run_as(e, "coder1", "inbox").stdout, r"\A## from tester \(.*\)\nhello\n\n\Z")
+
+    def test_a_finished_audit_ends_the_session(self):
+        e = self.team("eyes | auditor | * | Looks back\n", [item(1, "core")])
+        out = f"{e.tmp}/out"
+        omp = e.write("omp.py", "import subprocess, sys\nopen('/proc/self/comm', 'w').write('omp')\n"
+                                "subprocess.run([sys.argv[1], 'audited'], stdout=open(sys.argv[2], 'w'))\n")
+        for fresh, says in (("0", ""), ("1", "This session ends in 20 s; ")):
+            subprocess.run([sys.executable, omp, f"{e.scripts}/auto-team.sh", out], cwd=f"{e.repo}-eyes", env={**e.env, "AUTO_TEAM_FRESH": fresh}, check=True)
+            self.assertRegex(e.read(out), rf"\Aaudited up to \w+\n{says}" + (r".*\n\Z" if says else r"\Z"))
+        self.assertEqual(e.read(e.repo, ".git/auto-team/audit-eyes.sha"), e.sh("git", "rev-parse", "main").stdout)
 
 
 if __name__ == "__main__":

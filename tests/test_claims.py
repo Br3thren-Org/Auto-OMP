@@ -20,15 +20,6 @@ class Claims(TeamCase, unittest.TestCase):
         self.assertTrue(m or out == "nothing new after 0s; run T wait again\n", out)
         return int(m[1]) if m else 0
 
-    def owner(self, e, iid):
-        return e.read(e.repo, ".git/auto-team/claims", iid, "owner").strip()
-
-    def granted(self, e, who, iid):
-        r = self.run_as(e, who, "claim", iid)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"claimed {iid}", r.stdout)
-        self.assertEqual(self.owner(e, iid), "tester" if who == "lead" else who)
-
     def refused(self, e, who, iid, *why):
         before = self.owner(e, iid)
         r = self.run_as(e, who, "claim", iid)

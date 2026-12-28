@@ -2,7 +2,6 @@
 """Backlog helper for auto-team.sh (reads the backlog on stdin).
 
   team-backlog.py todo  <team-dir> <me> <lanes> <caller> <area-cap> [--count]
-  team-backlog.py check <team-dir> <me> <lanes> <caller> <area-cap> <item>
   team-backlog.py doctor <backlog name> <goal size> <strict: 0|1> [<agent>:<kind>:<lanes> ...]
       what auto-team.sh doctor reports about the backlog, one "<ok|warn|FAIL> <text>" line each, then
       "stack <number of open [stack] items>". Without agents (no roster) the lanes aren't checked.
@@ -439,16 +438,8 @@ def main():
     if sys.argv[1] == "wontfix":
         sys.stdin.reconfigure(newline="")  # the other lines go back out exactly as they came in
         return wontfix(sys.stdin.read(), *sys.argv[2:4])
-    mode, team_dir, me, lanes, role, cap = sys.argv[1:7]
-    text, caller = sys.stdin.read(), Caller(me, lanes, role, int(cap or 0))
-    if mode == "check":
-        area, why = check(text, team_dir, caller, sys.argv[7])
-        if why:
-            sys.exit(why)
-        if area:
-            print(area)
-    else:
-        print(todo(text, team_dir, caller, "--count" in sys.argv))
+    team_dir, me, lanes, role, cap = sys.argv[2:7]
+    print(todo(sys.stdin.read(), team_dir, Caller(me, lanes, role, int(cap or 0)), "--count" in sys.argv))
     return 0
 
 
