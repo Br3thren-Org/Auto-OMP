@@ -3,10 +3,11 @@ import importlib
 import os
 import re
 import sys
+import time
 
 from .board import Board, drop, read, write
 from .gitrepo import Stop, batch_age, batch_size, git, here, main_backlog, valid_item
-from .landing import protected_found
+from .landing import protected_found, render_needed, render_waits
 from .life import maybe_fresh, reroute, session_ending
 from .roster import RUNS_DIR, agent_dir, run_name, team
 from .system import terminal_alive
@@ -166,6 +167,53 @@ def tell(agent, message):
     board.deliver(t.me, to, message)
     board.log(f"{t.me} told {to}")
     print(f"sent to {agent}")
+
+
+def news(board, team, main, text):
+    """What there is for the caller to do, "" if nothing: of several things the first, so their order counts.
+    main: its commit, and text: the backlog there."""
+    entries = board.entries()
+    for e in entries if team.kind in ("integrator", "gatekeeper") else ():
+        fast = lane(e.item, text or "") == "fast"
+        if team.kind == "integrator":
+            if fast and team.gatekeeper:
+                continue
+        elif not fast or not e.reviewed_by:
+            continue
+        # One that waits for a page check that could not run a few minutes ago is no news: T land
+        # would run the whole gate again for it, and the check most likely ends as it did.
+        if fast and e.reviewed_by and render_waits(team, board.dir) and render_needed(team, e.branch):
+            continue
+        return "items are waiting in the queue: T queue" if team.kind == "integrator" else "reviewed fast-lane items are waiting: T queue, then T land"
+    if team.kind != "integrator" and any(not e.reviewed_by and e.coder != team.me and board.reviewer(e.item) is None for e in entries):
+        return "an item is waiting for review: T review"
+    since = team.kind == "auditor" and read(board.path(f"audit-{team.me}.sha")).strip()
+    if since and since != main and int(git("rev-list", "--count", f"{since}..main").stdout or 0):
+        return "new commits on main: T audit"
+    if text is None:
+        return ""
+    count = backlog.todo(text, board.dir, caller(team), count=True)
+    if count.startswith("backlog finished"):
+        return "the backlog is finished"
+    return f"{count} item(s) can be claimed: T todo" if count != "0" else ""
+
+
+def wait():
+    h = here()
+    board, t, limit = Board(h.team_dir), team(h), os.environ.get("AUTO_TEAM_WAIT") or "300"
+    end, seen, text = time.monotonic() + int(limit), None, None
+    while True:
+        if read(board.inbox(t.me)):
+            print("you have messages: T inbox")
+            return
+        main = git("rev-parse", "--verify", "--quiet", "main").stdout.strip()
+        if main != seen:  # the backlog is read again only when main has moved
+            seen, text = main, main_backlog(main)
+        found = news(board, t, main, text)
+        if found or time.monotonic() >= end:
+            print(found or f"nothing new after {limit}s; run T wait again")
+            return
+        time.sleep(15)
 
 
 def current_branch():

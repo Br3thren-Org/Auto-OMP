@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Backlog helper for auto-team.sh (reads the backlog on stdin).
+"""Backlog helper for auto-team.sh (reads the backlog on stdin). What an agent may claim, todo() and
+check() below, is for autoteam/, which imports them.
 
-  team-backlog.py todo  <team-dir> <me> <lanes> <caller> <area-cap> [--count]
   team-backlog.py doctor <backlog name> <goal size> <strict: 0|1> [<agent>:<kind>:<lanes> ...]
       what auto-team.sh doctor reports about the backlog, one "<ok|warn|FAIL> <text>" line each, then
       "stack <number of open [stack] items>". Without agents (no roster) the lanes aren't checked.
@@ -20,13 +20,6 @@ The first field in the parentheses is the item's area (its module lane). `needs:
 must be DONE ([x]) first. A new item is a line without its checkbox and id ("connectors, M, P0
 [stack]: Title — Acceptance ..."). An item that will not be done reads
 "- [x] c1-015 WONTFIX(reason) (...": it counts as DONE.
-
-<caller> says what the caller's role lets it take: a `worker` anything but [tester] items, the
-`integrator` only [tester] and [stack] items (builders take the rest), and `solo`, an integrator
-with no builder or reviewer running beside it, anything.
-<lanes> are the caller's areas in the order it takes them. `*` in the list stands for every area not
-named in it; an area the list doesn't cover comes last. An item can be claimed only while no earlier
-lane has an item the caller could claim.
 """
 import os
 import re
@@ -322,11 +315,16 @@ def wontfix(text, iid, reason):
 
 
 class Caller(NamedTuple):
-    """Who asks. `role` is <caller> above: worker, integrator or solo."""
+    """Who asks. `role` says what it may take: a `worker` anything but [tester] items, the `integrator`
+    only [tester] and [stack] items (builders take the rest), and `solo`, an integrator with no builder
+    or reviewer running beside it, anything. `lanes` are its areas in the order it takes them, with
+    commas between them. `*` in the list stands for every area not named in it; an area the list
+    doesn't cover comes last. An item can be claimed only while no earlier lane has an item the caller
+    could claim."""
     me: str
     lanes: str
     role: str
-    cap: int
+    cap: int  # how many items of one area may be built at once, 0 for any number
 
 
 class Look:
@@ -438,9 +436,7 @@ def main():
     if sys.argv[1] == "wontfix":
         sys.stdin.reconfigure(newline="")  # the other lines go back out exactly as they came in
         return wontfix(sys.stdin.read(), *sys.argv[2:4])
-    team_dir, me, lanes, role, cap = sys.argv[2:7]
-    print(todo(sys.stdin.read(), team_dir, Caller(me, lanes, role, int(cap or 0)), "--count" in sys.argv))
-    return 0
+    sys.exit(__doc__)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how
     "reject": (agents.reject, 1, 'reject <item> ["<reason>"]', 1),
     "review": (agents.review, 0, ""),
     "reviewed": (agents.reviewed, 2, 'reviewed <item> "<notes>"'),
+    "wait": (agents.wait, 0, ""),
 }
 
 

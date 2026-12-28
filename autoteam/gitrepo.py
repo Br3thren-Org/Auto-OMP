@@ -62,9 +62,9 @@ def backlog_ref(at="main"):
     return ref if ref and not git("cat-file", "-e", ref).returncode else ""
 
 
-def main_backlog():
-    """The text of main's newest backlog, or None."""
-    ref = newest_backlog("main")
+def main_backlog(at="main"):
+    """The text of main's newest backlog, or None. at: the commit main is at, if the caller has asked git for it."""
+    ref = newest_backlog(at)
     r = git("show", ref) if ref else None
     return r.stdout if r and not r.returncode else None
 

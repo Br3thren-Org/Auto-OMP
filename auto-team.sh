@@ -172,7 +172,7 @@ HERE="$(dirname "$SELF")"
 # caller's processes look the same as before: session_pid walks up from here. File names are UTF-8 to it
 # in every locale (-X utf8), as they are to git.
 case "${1:-}" in
-  todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
@@ -404,7 +404,6 @@ load_team() {
     [[ -f $ROSTER ]] || { mkdir -p "$(dirname "$ROSTER")"; gen_roster "${CODERS:-3}" "$ROSTER"; }
   fi
   load_roster "$ROSTER"; roster_settings "$ROSTER"
-  AREA_CAP="${RNUM[area-cap]:-0}"
   FAST_GATE="${RVAL[fast-gate]:-make test}"
   BATCH_CAP="${RVAL[batch-cap]:-}"; [[ $BATCH_CAP =~ ^[0-9]+$ ]] || BATCH_CAP=60
   GATE_RETRIES="${RVAL[gate-retries]:-}"; [[ $GATE_RETRIES =~ ^[0-9]+$ ]] || GATE_RETRIES=1
@@ -500,39 +499,19 @@ me() {
   local top main; top="$(git rev-parse --show-toplevel)"; main="$(main_repo)"
   if [[ $top == "$main" ]]; then echo tester; else top="$(basename "$top")"; echo "${top#"$(basename "$main")-"}"; fi
 }
-whoami_team() {  # sets ME, MY_KIND, MY_LANES, AREA_CAP for the calling agent
-  local main i; main="$(main_repo)"; ME="$(me)"
-  MY_KIND=builder; MY_LANES='*'; AREA_CAP=0
-  [[ $ME == tester ]] && MY_KIND=integrator
+whoami_team() {  # sets MY_KIND for the calling agent
+  local main i id; main="$(main_repo)"; id="$(me)"
+  MY_KIND=builder; [[ $id == tester ]] && MY_KIND=integrator
   if [[ -f $(team_file "$main") ]]; then
     load_team "$main"
     for i in "${!IDS[@]}"; do
-      if [[ ${IDS[i]} == "$ME" ]]; then MY_KIND="${KINDS[i]}"; MY_LANES="${LANES[i]}"; fi
+      if [[ ${IDS[i]} == "$id" ]]; then MY_KIND="${KINDS[i]}"; fi
     done
   fi
   return 0
 }
 # Whether the roster has agents whose job is the items the integrator leaves alone.
 has_builders() { local k; for k in "${KINDS[@]}"; do [[ $k == builder || $k == reviewer ]] && return 0; done; return 1; }
-# Whether one of them is still at work: its run has not ended (finished its goal or failed) and its
-# tmux session is up. Once none is, nobody but the integrator can take an item that turns up, so the
-# first live one settles it: usually one tmux call.
-builders_running() {
-  local i run
-  for i in "${!KINDS[@]}"; do
-    [[ ${KINDS[i]} == builder || ${KINDS[i]} == reviewer ]] || continue
-    run="$(run_name "$(agent_dir "$REPO" "${IDS[i]}")")"
-    [[ ! -e $RUNS_DIR/$run.done && ! -e $RUNS_DIR/$run.failed ]] || continue
-    if tmux -L "auto-$run" has-session -t "$run" 2>/dev/null; then return 0; fi
-  done
-  return 1
-}
-# What the caller's role lets it claim, for team-backlog.py: a "worker" anything but [tester] items,
-# the "integrator" only [tester] and [stack] items, and an integrator with nobody to leave the rest
-# to ("solo") anything.
-claimer() {
-  if [[ $MY_KIND != integrator ]]; then echo worker; elif builders_running; then echo integrator; else echo solo; fi
-}
 locked() { local t; t="$(team_dir)"; mkdir -p "$t"; flock "$t/.lock" "$@"; }
 # An id names a claim directory and the branch team/<id>, so it never starts with '-' or '.':
 # "claim --help" is a mistyped command, not an item.
@@ -556,11 +535,6 @@ backlog_lint() {
   for i in "${!IDS[@]}"; do agents+=("${NAMES[i]}:${KINDS[i]}:${LANES[i]}"); done
   gsize="$(goal_size "$ref")"; (( $1 || gsize >= 0 )) || gsize=-2  # as doctor_checks passes it
   git show "$ref" | python3 -B "$BACKLOG_PY" lint "${ref#main:}" "$gsize" "$1" "${agents[@]}"
-}
-backlog() {  # <mode> [args...]: run team-backlog.py on the backlog for the calling agent
-  local ref; ref="$(backlog_ref)"
-  [[ -n $ref ]] || return 2
-  git show "$ref" | python3 "$BACKLOG_PY" "$1" "$(team_dir)" "$ME" "$MY_LANES" "$(claimer)" "${AREA_CAP:-0}" "${@:2}"
 }
 # An item's backlog line on main (empty if it isn't in the backlog).
 item_line() { local ref; ref="$(backlog_ref)"; [[ -n $ref ]] && git show "$ref" | grep -m1 -E "^- \[.\] ${1//./\\.}( |$)"; return 0; }
@@ -700,15 +674,15 @@ some_of() {  # <the command that lists them all, or ""> <name>...
   printf '%s' "$s"
 }
 # Whether HEAD (<head>), which has all of main (<base>), changed such a file. Then PFILES names them
-# for the one at this checkout, PSHORT for a message to another agent, and PUNDO is how they are
-# taken out: a file main has is put back as it is there, one the branch added goes.
+# for the one at this checkout, and PUNDO is how they are taken out: a file main has is put back as
+# it is there, one the branch added goes.
 protected_found() {  # <base> <head> <what does not happen if git cannot tell>
   [[ -n ${PROTECT:-} ]] || return 1
   local out touched added
   out="$(protected_in "$1" "$2")" || protect_unread "$3"
   [[ -n $out ]] || return 1
   mapfile -t touched <<<"$out"; mapfile -t added < <(protected_in "$1" "$2" --diff-filter=A)
-  PFILES="$(some_of "$(protect_list main...HEAD)" "${touched[@]}")"; PSHORT="$(some_of "" "${touched[@]}")"
+  PFILES="$(some_of "$(protect_list main...HEAD)" "${touched[@]}")"
   if (( ${#added[@]} == 0 )); then PUNDO="git checkout main -- <file>, then commit"
   elif (( ${#added[@]} == ${#touched[@]} )); then PUNDO="git rm <file>, then commit"
   else PUNDO="git checkout main -- <file>; git rm <file> for those main does not have: $(some_of "$(protect_list main...HEAD --diff-filter=A)" "${added[@]}"); then commit"; fi
@@ -845,18 +819,6 @@ maybe_fresh() {  # automatic fresh session after finishing an item (never for th
 # ---- model routing (team-route.py has the rules) ----
 routed() { python3 -B "$ROUTE_PY" resolve "$ROSTER" "$TEAM_HOME/$(basename "$1")/overrides" \
   "$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)/auto-team" "$2"; }  # <repo> <agent id>
-
-reviewable() {  # queued items the calling agent could pre-review
-  local t; t="$(team_dir)"; local f n=0
-  for f in "$t"/ready/*; do
-    [[ -e $f ]] || continue
-    grep -q '^reviewed-by:' "$f" && continue
-    [[ $(sed -n 's/^coder: //p' "$f") == "$ME" ]] && continue
-    [[ -d $t/reviewing/$(sed -n 's/^item: //p' "$f") ]] && continue
-    n=$((n + 1))
-  done
-  echo "$n"
-}
 
 # ---- role prompts ----
 lanes_text() { if [[ $1 == '*' ]]; then echo "any area"; else echo "${1//\*/any other area}"; fi; }
@@ -3157,41 +3119,6 @@ EOF
     for item in "$@"; do accept_item "$item" accepted; done
     exec {lk}>&-
     echo "main is now $(git rev-parse --short main)${*:+ with $* DONE}. Delete the merged branches, then T fresh.$undo"
-    ;;
-  wait)
-    t="$(team_dir)"; whoami_team
-    cd "$(git rev-parse --show-toplevel)"  # the roster's paths are the repository's, wherever this is run
-    limit="${AUTO_TEAM_WAIT:-300}"; end=$((SECONDS + limit))
-    while :; do
-      [[ -s $t/inbox-$ME.md ]] && { echo "you have messages: T inbox"; exit 0; }
-      if [[ $MY_KIND == integrator || $MY_KIND == gatekeeper ]]; then
-        for f in "$t"/ready/*; do
-          [[ -e $f ]] || continue
-          lane="$(item_lane "$(sed -n 's/^item: //p' "$f")")"; reviewed=0; ! grep -q '^reviewed-by:' "$f" || reviewed=1
-          if [[ $MY_KIND == integrator ]]; then [[ $lane == live || -z $GATEKEEPER ]] || continue
-          elif [[ $lane != fast ]] || (( ! reviewed )); then continue; fi
-          # One that waits for a page check that could not run a few minutes ago is no news: T land
-          # would run the whole gate again for it, and the check most likely ends as it did.
-          if [[ $lane == fast ]] && (( reviewed )) && render_waits "$t" && render_needed "$(sed -n 's/^branch: //p' "$f")"; then continue; fi
-          if [[ $MY_KIND == integrator ]]; then echo "items are waiting in the queue: T queue"
-          else echo "reviewed fast-lane items are waiting: T queue, then T land"; fi
-          exit 0
-        done
-        [[ $MY_KIND == gatekeeper ]] && (( $(reviewable) > 0 )) && { echo "an item is waiting for review: T review"; exit 0; }
-      else
-        (( $(reviewable) > 0 )) && { echo "an item is waiting for review: T review"; exit 0; }
-      fi
-      if [[ $MY_KIND == auditor && -f $t/audit-$ME.sha ]]; then
-        (( $(git rev-list --count "$(cat "$t/audit-$ME.sha")..main" 2>/dev/null || echo 0) > 0 )) \
-          && { echo "new commits on main: T audit"; exit 0; }
-      fi
-      if out="$(backlog todo --count 2>/dev/null)"; then
-        [[ $out == "backlog finished"* ]] && { echo "the backlog is finished"; exit 0; }
-        [[ $out =~ ^[0-9]+$ ]] && (( out > 0 )) && { echo "$out item(s) can be claimed: T todo"; exit 0; }
-      fi
-      (( SECONDS < end )) || { echo "nothing new after ${limit}s; run T wait again"; exit 0; }
-      sleep 15
-    done
     ;;
   heavy)
     [[ $# -ge 1 ]] || die "usage: $0 heavy <command...>"

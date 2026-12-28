@@ -271,6 +271,61 @@ class Agents(TeamCase, unittest.TestCase):
         # The next session finds the message, and is not ended for the same model again.
         self.assertRegex(self.run_as(e, "coder1", "inbox").stdout, r"\A## from tester \(.*\)\nhello\n\n\Z")
 
+    def test_a_wait_that_is_interrupted_says_nothing(self):
+        e = self.team("coder1 | builder | * | Coder\n", ["c1-001 (core, S, P0) [tester]: One — works"])
+        p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "wait"], cwd=f"{e.repo}-coder1", env=e.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(p.kill)
+        with self.assertRaises(subprocess.TimeoutExpired):  # nothing to do for a builder: it waits
+            p.wait(2)
+        p.send_signal(signal.SIGINT)
+        self.assertEqual(p.communicate(timeout=5), (b"", b""))
+
+    def test_a_wait_finds_what_comes_to_main_meanwhile(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        first = e.sh("git", "rev-parse", "main").stdout.strip()
+        e.sh("bash", "-c", "git rm -rq docs && git commit -qm none && git update-ref refs/heads/main HEAD")
+        for limit in ("", "60"):  # an empty one is none: the wait is as long as without it
+            with self.subTest(limit=limit):
+                p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "wait"], cwd=f"{e.repo}-coder1", env={**e.env, "AUTO_TEAM_WAIT": limit},
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.addCleanup(p.communicate)
+                self.addCleanup(p.kill)
+                with self.assertRaises(subprocess.TimeoutExpired):  # without a backlog there is nothing to say, and no error
+                    p.wait(2)
+        e.sh("git", "update-ref", "refs/heads/main", first)
+        self.assertEqual((*p.communicate(timeout=40), p.returncode), ("1 item(s) can be claimed: T todo\n", "", 0))
+
+    def test_who_is_woken_for_an_item_whose_page_check_could_not_run(self):
+        e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Fast lane\n@render true\n@render-paths site\n", [item(1, "core")])
+        self.granted(e, "coder1", "c1-001")
+        e.sh("bash", "-c", "git switch -q -c review/c1-001 main && mkdir site && echo x >site/a && git add site && git commit -qm x", cwd=f"{e.repo}-coder1")
+        board, roster = os.path.join(e.repo, ".git/auto-team"), os.path.join(e.home, ".omp/auto-team/app/roster")
+        with open(f"{board}/ready/1000000000000000000-c1-001", "w") as f:
+            f.write("item: c1-001\ncoder: coder1\nbranch: review/c1-001\ncommit: abc\n\nnote\n\nreviewed-by: coder1\nfine\n")
+        below = f"{e.repo}-keeper/below"  # the roster's paths are the repository's, wherever this is run
+        os.mkdir(below)
+
+        def told(paths="site"):
+            text = re.sub(r"(?m)^@render-paths .*$", f"@render-paths {paths}", e.read(roster))
+            with open(roster, "w") as f:
+                f.write(text)
+            r = e.sh(f"{e.scripts}/auto-team.sh", "wait", cwd=below, AUTO_TEAM_WAIT="0")
+            self.assertEqual(r.stderr, "")
+            return r.stdout
+        lands, nothing = "reviewed fast-lane items are waiting: T queue, then T land\n", "nothing new after 0s; run T wait again\n"
+        self.assertEqual(told(), lands)
+        for minutes, says in ((0, nothing), (9, nothing), (11, lands)):  # since the check could not run
+            with self.subTest(minutes=minutes):
+                with open(f"{board}/render-failed", "w"):
+                    pass
+                os.utime(f"{board}/render-failed", (time.time() - minutes * 60,) * 2)
+                self.assertEqual(told(), says)
+        os.utime(f"{board}/render-failed")
+        self.assertEqual(told("docs"), lands)  # it needs no check
+        self.assertFalse(os.path.exists(f"{board}/refused-render-paths"))
+        self.assertEqual(told("../outside"), nothing)  # git cannot tell: then it needs one
+        self.assertRegex(e.read(board, "refused-render-paths"), r"\A\d+\n\.\./outside\nfatal: .*outside repository.*\n\Z")
+
     def test_a_finished_audit_ends_the_session(self):
         e = self.team("eyes | auditor | * | Looks back\n", [item(1, "core")])
         out = f"{e.tmp}/out"
