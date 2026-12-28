@@ -26,7 +26,7 @@
 
 ## Differences that are meant
 
-Each is in `MEANT` already. All other steps must be the same.
+Each is in `MEANT` already, except the last, which no scenario of `tests/compare.py` shows. All other steps must be the same.
 
 | What | bash | Python |
 | --- | --- | --- |
@@ -35,6 +35,7 @@ Each is in `MEANT` already. All other steps must be the same.
 | `T land 001` | lands `c1-001` | says that `001` is not in the queue |
 | `T land` without a recorded team | `unbound variable` | `no team recorded for <repo>` |
 | `add`, `land-commit` with a directory that is no repository | two errors, the second one meaningless | the first one |
+| `T land` when tracked files in its checkout are changed while it runs | throws the changes away after a page check; after a failed gate it carries them along, or git refuses to switch | puts them aside as `land-<time>.patch` in both cases, and says so with the command that brings them back |
 
 The first one is a fault found in step 1 and fixed here, because it is one option of one git call.
 

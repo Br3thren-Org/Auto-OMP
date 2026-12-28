@@ -277,8 +277,8 @@ def put_aside(log):
         drop(f)
         raise
     print(f"put aside what was changed in tracked files here during the landing (its gate or page check may have done that itself): "
-          f"{some_of([q(name) for name in names])}. It is in {f}, as a change to {short('HEAD')}. To get it back once the landing has ended: "
-          f"git -C {q(os.getcwd())} apply --whitespace=nowarn {q(f)}")
+          f"{some_of([q(name) for name in names])}. It is in {f}, as a change to {short('HEAD')}. If you changed nothing there yourself, "
+          f"leave it. To get it back once the landing has ended: git -C {q(os.getcwd())} apply --whitespace=nowarn {q(f)}")
 
 
 def go_back(commit, log):

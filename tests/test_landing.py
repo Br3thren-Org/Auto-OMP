@@ -403,6 +403,7 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
                 self.assertRegex(patch, r"\Aland-\d+\.patch\Z")
                 self.assertIn(f"{e.repo}/.git/auto-team/{patch}", said)
                 self.assertIn("notes", said)
+                self.assertIn("If you changed nothing there yourself, leave it.", said)
                 e.sh("bash", "-c", said[said.index("git -C "):], cwd=e.tmp)
                 self.assertEqual({name: self.bytes_of(f"{e.repo}-keeper", name) for name in edits}, edits)
 
