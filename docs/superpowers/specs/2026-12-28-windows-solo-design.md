@@ -1,7 +1,7 @@
 # Auto-OMP on Windows, part 1: one agent
 
-Status: design, nothing is built. The trial below has begun on a Windows 11 Pro machine. What decides whether
-the design stands has passed; the checks that need a model are still open.
+Status: built on `feat/windows-solo`, and accepted on a clean Windows 11 Pro machine (see "Acceptance"). Not tried on
+Windows 10.
 
 ## Problem
 
@@ -36,7 +36,7 @@ You chose one agent first, then teams.
 | Linux | Windows | Why |
 | --- | --- | --- |
 | bash | PowerShell 7 (`pwsh`) | Windows' own PowerShell 5.1 passes arguments that contain quotes wrongly, and a goal is one long argument |
-| systemd user service | a Task Scheduler task per run, `\Auto-OMP\<run>` | built in; needs no administrator to start at logon |
+| systemd user service | a Task Scheduler task per run, `\Auto-OMP\<run>`, which starts `pwsh` through `cmd.exe` | built in; needs no administrator to start at logon; `cmd.exe` finds PowerShell also after an update has moved it |
 | tmux | [psmux](https://github.com/psmux/psmux) | same commands, one separate server per run (`-L`), ends the whole process tree on `kill-server`; MIT licence |
 | `guard/` (refuses `sudo`, `su`, ...) | `guard/windows/` (refuses `sudo`, `gsudo`, `runas`) | an agent must not act as administrator |
 | `python3` helpers | the same file, `omp_session.py` | the rules about stalls and errors stay in one place |
@@ -121,11 +121,26 @@ On a Windows 11 Pro VM (build 26200) with PowerShell 7.7.1, psmux 3.4.0 and omp 
 | Does `stop` end everything? | Yes: omp, its helpers and a test server it had started were gone. |
 | Can an ordinary user register the task? | At logon yes, at boot no ("Access is denied"). |
 | What works after a boot without a logon? | omp starts and the internet works. Saved Git passwords cannot be read, and the run has administrator rights. |
-| Does a long goal arrive whole? | Open: 3,500 characters with quotes, line breaks and non-English letters. Needs a model. |
-| Do the refusals work? | Open: `sudo` and `runas` from omp's shell tool. Needs a model. |
-| Where are the sessions? | Open: `omp_session.py` has to find them for projects on `C:\` and `D:\`. Needs a model. |
+| Does a long goal arrive whole? | Yes: 3,438 characters with quotes, line breaks and non-English letters, unchanged. |
+| Do the refusals work? | Yes: `sudo` and `runas`, from omp's shell tool and from PowerShell started by it. |
+| Does a run go on after omp was killed? | Yes: omp leaves the goal paused, a typed `/goal resume` and the nudge work. |
+| Where are the sessions? | Named by omp's own rules, which `omp_session.py` now follows: temp directory, home, then the whole path; junctions and short names resolved, a `subst` letter kept. |
 
-The open ones come first when the building starts. A goal that does not arrive whole would be handed over in a file.
+## Acceptance
+
+28 December 2026, from a clean Windows 11 Pro, with the commands of `docs/windows.md`, the real omp and a real model: a
+goal of six steps, one commit each. omp was killed after step 2 and Windows restarted after step 4. All six commits were
+there, none twice; the project's 24 tests passed; omp ran without administrator rights; the reminder card came back 18
+times and strict lookups refused `cat`; after `stop` nothing was left running, and removing the run left no trace.
+
+omp's sign-in was not part of it: the model was set up with a settings file.
+
+## Decided while building
+
+- A run belongs to one project folder. A second project whose folder has the same name is refused, where Linux shares
+  the run.
+- psmux gets its own label for each run, because its `kill-server` ends every server whose name begins alike.
+- `start` on a finished or failed run closes its old window; Linux says "already running".
 
 ## Not included
 
