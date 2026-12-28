@@ -102,6 +102,33 @@ class Runner(unittest.TestCase):
             self.assertEqual([x["how"] for x in self.events(e, "start")], ["new", "new"])
 
 
+class SessionFolders(unittest.TestCase):
+    def test_windows_session_folders(self):
+        home = r"C:\Users\pure"
+        for project, want in ((r"C:\Users\pure\code\home-app", "-code-home-app"),
+                              (r"c:\users\Pure\code\home-app", "-code-home-app"),
+                              (r"C:\trial\my proj", "--C--trial-my proj--"),
+                              (r"X:\Code\my.app_1", "--X--Code-my.app_1--"),
+                              (r"C:\Users\pure2\app", "--C--Users-pure2-app--")):
+            self.assertEqual(omp_session.folder_name(project, home, True), want, project)
+
+    def test_linux_session_folders_are_as_they_were(self):
+        self.assertEqual(omp_session.folder_name("/home/u/code/a:b", "/home/u", False), "-code-a:b")
+        self.assertEqual(omp_session.folder_name("/work/src/app", "/home/u", False), "-work-src-app")
+
+    def test_only_windows_ignores_case_when_looking_for_the_folder(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, PI_CODING_AGENT_DIR=d):
+            for system, project, folder, found in (("nt", r"c:\TRIAL\my proj", "--C--trial-my proj--", True),
+                                                   ("posix", "/srv/App", "--srv-App--", True),
+                                                   ("posix", "/srv/app", "--srv-App--", False)):
+                want = os.path.join(d, "sessions", folder)
+                os.makedirs(want, exist_ok=True)
+                with mock.patch.object(omp_session.os, "name", system):
+                    self.assertEqual(omp_session.session_dir(project) == want, found, project)
+
+
 class Check(unittest.TestCase):
     """The watchdog's decision, from records alone."""
     def verdict(self, msgs, quiet, goal="active", minutes=10, since=0):

@@ -49,21 +49,33 @@ def brief(message):
     return clean(m[1] if m else message, 160).rstrip(".")
 
 
+def folder_name(project, home, windows=os.name == "nt"):
+    """omp's name for a project's session folder."""
+    if not windows:
+        return (project[len(home):] if home and project.startswith(home + "/") else project).replace("/", "-")
+    if home and project.casefold().startswith(home.casefold() + "\\"):
+        return project[len(home):].replace("\\", "-")
+    return "--" + re.sub(r"[\\/:]", "-", project) + "--"
+
+
 def session_dir(project):
-    home = os.environ.get("HOME", "")
-    rel = project[len(home):] if home and project.startswith(home + "/") else project
+    windows = os.name == "nt"
+    home = os.path.expanduser("~") if windows else os.environ.get("HOME", "")
     agent = os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(home, ".omp/agent")
     root = os.path.join(agent, "sessions")
-    exact = os.path.join(root, rel.replace("/", "-"))
+    folder = folder_name(project, home, windows)
+    exact = os.path.join(root, folder)
     if os.path.isdir(exact):
         return exact
     # omp encodes the project path as '/'->'-' but some versions wrap it in extra
     # leading/trailing dashes (e.g. '--work-src-BrowserScope--'); match on the
     # dash-stripped key so the reader works across those encodings.
-    key = rel.replace("/", "-").strip("-")
+    # Windows paths mean the same in any case.
+    def key(name):
+        return name.strip("-").casefold() if windows else name.strip("-")
     try:
         for name in os.listdir(root):
-            if name.strip("-") == key:
+            if key(name) == key(folder):
                 return os.path.join(root, name)
     except OSError:
         pass
