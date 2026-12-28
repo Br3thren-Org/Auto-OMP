@@ -11,8 +11,6 @@ def take_back_environment():
     caller's own, which auto-team.sh hands on in an open file."""
     with open(int(os.environ["AUTO_TEAM_ENV"]), "rb") as f:
         variables = f.read().split(b"\0")[:-1]
-    with contextlib.suppress(ChildProcessError):  # what wrote it is this process's child, unless python3 is run by another program
-        os.wait()
     os.environ.clear()
     for v in variables:
         name, _, value = v.partition(b"=")

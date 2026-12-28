@@ -103,15 +103,27 @@ class Heavy(unittest.TestCase):
                 left = subprocess.run(["pgrep", "-fx", f"sleep {length}"], capture_output=True, text=True).stdout
                 self.assertEqual((p.returncode, os.path.exists(cleaned), left), (143, True, ""))
 
+    def shim(self, before):
+        """A PATH on which python3 is a script that does something before it becomes Python, as a version manager's may be."""
+        d = f"{self.e.tmp}/shim"
+        os.mkdir(d)
+        with open(f"{d}/python3", "w") as f:
+            f.write(f'#!/bin/bash\n{before}\nexec {sys.executable} "$@"\n')
+        os.chmod(f"{d}/python3", 0o755)
+        return f"{d}:{self.e.env['PATH']}"
+
+    def test_heavy_does_not_wait_for_a_job_of_the_shell_whose_place_it_takes(self):
+        env = {**self.e.env, "PATH": self.shim("sleep 0.2")}  # this shell waits for its command, and for what else has ended
+        p = subprocess.Popen(["bash", "-c", 'sleep 30 >/dev/null & echo $!; exec "$0" heavy true', self.T], cwd=self.e.repo, env=env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        self.addCleanup(os.kill, int(p.stdout.readline()), signal.SIGTERM)
+        self.assertEqual(p.wait(10), 0)
+
     def test_a_command_gets_the_environment_of_the_caller(self):
         # python3 may be a script of a version manager, which changes PATH and adds variables; and Python itself
         # sets LC_CTYPE when there is no locale.
-        shim = f"{self.e.tmp}/shim"
-        os.mkdir(shim)
-        with open(f"{shim}/python3", "w") as f:
-            f.write(f'#!/bin/bash\nexport FROM_SHIM=1 PATH="/from/shim:$PATH"\nexec {sys.executable} "$@"\n')
-        os.chmod(f"{shim}/python3", 0o755)
-        env = {**self.e.env, "PATH": f"{shim}:{self.e.env['PATH']}", "ODD": "\udcff\nNO=variable"}
+        env = {**self.e.env, "PATH": self.shim('export FROM_SHIM=1 PATH="/from/shim:$PATH"'), "ODD": "\udcff\nNO=variable"}
         bare = {k: v for k, v in env.items() if k != "LANG" and not k.startswith("LC_")}
 
         def seen(env, *argv):
