@@ -1,5 +1,5 @@
 """Fake omp: no network, no model. `models find ... --json` lists FAKE_OMP_MODELS. Otherwise it logs its arguments to
-FAKE_DIR/calls and its process ids to FAKE_DIR/pids, writes a session file as omp does, logs each line typed to it to
+FAKE_DIR/calls, its process ids to FAKE_DIR/pids and what psmux set for its pane to FAKE_DIR/pane, writes a session file as omp does, logs each line typed to it to
 FAKE_DIR/typed, and does what FAKE_OMP_DO says: stay (the default), complete, quit (the goal still active) or crash."""
 import json
 import os
@@ -20,6 +20,7 @@ def log(name, value):
 
 
 log("pids", [os.getpid(), os.getppid()])
+log("pane", {k: v for k, v in os.environ.items() if k in ("TMUX", "TMUX_PANE", "PSMUX_SESSION", "PSMUX_TARGET_SESSION")})
 log("calls", A)
 do = os.environ.get("FAKE_OMP_DO", "stay")
 if do == "crash":

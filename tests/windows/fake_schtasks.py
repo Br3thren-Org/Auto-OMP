@@ -1,5 +1,6 @@
 """Fake schtasks: keeps each task's XML in FAKE_DIR/tasks and logs its calls to FAKE_DIR/schtasks. /run starts the task's
-program and waits for it; with FAKE_NO_LOGON it answers 0 and starts nothing, as the real one does when nobody is logged in."""
+program and waits for it; with FAKE_NO_LOGON it answers 0 and starts nothing, as the real one does when nobody is logged in.
+With FAKE_STOP_AFTER_QUERY the task is disabled right after a /query, as by a `stop` at that moment."""
 import json
 import os
 import re
@@ -24,9 +25,9 @@ with open(task, encoding="utf-8") as f:
     xml = f.read()
 if A[0] == "/query":
     print(xml)
-elif A[0] == "/change":
+if A[0] == "/change" or A[0] == "/query" and os.environ.get("FAKE_STOP_AFTER_QUERY"):
     with open(task, "w", encoding="utf-8") as f:
-        f.write(re.sub(r"(<Settings>.*?<Enabled>)\w+", r"\1" + str("/disable" not in A).lower(), xml, flags=re.S))
+        f.write(re.sub(r"(<Settings>.*?<Enabled>)\w+", r"\1" + str("/enable" in A).lower(), xml, flags=re.S))
 elif A[0] == "/run" and not os.environ.get("FAKE_NO_LOGON"):
     program, arguments = (unescape(re.search(f"<{tag}>(.*?)</{tag}>", xml, re.S)[1]) for tag in ("Command", "Arguments"))
     # No window: -WindowStyle Hidden would otherwise hide the console the tests are started from.

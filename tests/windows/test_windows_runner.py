@@ -1,7 +1,9 @@
 """auto-omp.ps1 on Windows, with a fake omp and a fake Task Scheduler. Each name says the rule."""
 import json
 import os
+import msvcrt
 import re
+import shutil
 import string
 import subprocess
 import sys
@@ -194,7 +196,7 @@ class Runner(unittest.TestCase):
             system = os.path.join(os.environ["SystemRoot"], "System32")
             store = os.path.join(os.environ["LOCALAPPDATA"], "Microsoft", "WindowsApps")  # pwsh, and the python.exe that opens the Store
             only = os.pathsep.join((system, os.path.dirname(e.pwsh), store))
-            said = self.refused(e, e.project, "Build it", PATH=only)
+            said = self.refused(e, e.project, "Build it", PATH=only, LOCALAPPDATA=e.tmp)
             for command in ("winget install marlocarlo.psmux", "winget install Git.Git", "winget install Python.Python.3.12",
                             "irm https://omp.sh/install.ps1 | iex"):
                 self.assertIn(command, said)
@@ -210,7 +212,7 @@ class Runner(unittest.TestCase):
     def test_a_run_that_cannot_start_says_why(self):
         with WinEnv() as e:
             self.started(e)
-            e.omp("stop", e.project)
+            e.mux(RUN, "kill-server")
             e.write(f"h/.omp/auto-omp/{RUN}.dir", os.path.join(e.home, "gone") + "\n")
             e.omp("__launch", RUN, e.runs)
             e.until(lambda: "gone" in e.read(e.runs, RUN + ".failed"), 20, "failed")
@@ -236,6 +238,170 @@ class Runner(unittest.TestCase):
             e.omp("stop", e.project)
             self.assertRegex(e.omp("list").stdout, rf"{RUN} +stopped +boot:disabled")
             self.assertEqual(e.omp("goal-state", e.project, "soon", check=False).returncode, 1)
+
+    def test_without_psmux_nothing_is_changed(self):
+        with WinEnv() as e:
+            self.started(e)
+            other = os.path.join(e.home, "other")
+            os.mkdir(other)
+            env = {"PATH": e.path(), "LOCALAPPDATA": e.tmp}
+            for args in (("stop", e.project), ("resume", e.project), ("attach", e.project), ("status", e.project), ("list",),
+                         ("start", other, "Build it")):
+                with self.subTest(args[0]):
+                    r = e.omp(*args, check=False, **env)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertTrue(r.stderr.startswith("auto-omp: "), r.stderr)
+                    self.assertIn("winget install marlocarlo.psmux", r.stderr)
+            self.assertTrue(e.live(RUN))
+            self.assertIn("<Enabled>true</Enabled>\n  </Settings>", e.task(RUN).replace("\r", ""))
+            # Over ssh it is not on PATH, but where winget puts it.
+            links = os.path.join(e.tmp, "Microsoft", "WinGet", "Links")
+            os.makedirs(links)
+            shutil.copy(os.path.realpath(shutil.which("psmux")), os.path.join(links, "psmux.exe"))
+            e.omp("stop", e.project, **env)
+            self.assertFalse(e.live(RUN))
+            self.assertFalse(any(map(e.alive, e.pids()[0])))
+
+    def test_an_omp_that_is_away_for_a_moment_is_tried_again(self):
+        with WinEnv(AUTO_OMP_RESTART_DELAY="1") as e:
+            self.started(e)
+            omp, away = os.path.join(e.bin, "omp.exe"), os.path.join(e.bin, "away.exe")
+            e.kill_omp()
+            e.until(lambda: e.events(RUN, "exit"), 10, "the first exit")
+            os.rename(omp, away)
+            e.until(lambda: len(e.events(RUN, "restart")) > 1, 20, "a restart without omp")
+            os.rename(away, omp)
+            e.until(lambda: len(e.calls()) > 1, 20, "a second start")
+            self.assertEqual(e.events(RUN, "exit")[1]["code"], "127")
+            self.assertIn("omp could not be started", e.read(e.runs, RUN + ".log"))
+            self.assertIn("--continue", e.calls()[1])
+            self.assertEqual(e.events(RUN, "failed"), [])
+
+    def test_status_reads_while_the_loop_writes(self):
+        with WinEnv() as e:
+            self.started(e)
+            # Both sides must allow the other: a reader that doesn't would make the loop's write fail.
+            with open(os.path.join(e.runs, RUN + ".route"), "r+"):
+                self.assertIn("model: omp default", e.omp("status", e.project).stdout)
+
+    def test_resume_uses_the_omp_the_run_was_started_with(self):
+        with WinEnv() as e:
+            own, another = e.copy_omp("own"), e.copy_omp("another")
+            self.started(e, AUTO_OMP_BIN=own)
+            e.omp("stop", e.project)
+            os.remove(os.path.join(e.bin, "omp.exe"))
+            env = {"PATH": e.path() + os.pathsep + os.path.dirname(shutil.which("psmux"))}
+            e.omp("resume", e.project, **env)
+            e.until(lambda: len(e.calls()) > 1, 20, "a second start")
+            e.omp("stop", e.project)
+            os.rename(own, own + ".old")
+            tasks = len(e.schtasks())
+            r = e.omp("resume", e.project, check=False, AUTO_OMP_BIN=another, **env)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(own, r.stderr)
+            self.assertEqual(len(e.schtasks()), tasks)
+
+    def test_a_command_without_a_project_says_how_to_use_it(self):
+        with WinEnv() as e:
+            for command in ("start", "resume", "attach", "stop", "status", "goal-state"):
+                with self.subTest(command):
+                    r = e.omp(command, check=False)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn(f"usage: auto-omp.ps1 {command} <project-dir>", r.stderr)
+
+    def test_a_goal_file_with_pwsh_command(self):
+        with WinEnv() as e:
+            e.write("h/goal.md", "- fix: the parser")
+            script = os.path.join(ROOT, "auto-omp.ps1")
+            e.sh(e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script, "start", f"'{e.project}'", "'@goal.md'")
+            e.until(e.calls, 20, "omp's start")
+            self.assertEqual(goal_sent(e.calls()[0]), "- fix: the parser")
+
+    def test_a_start_from_a_powershell_window(self):
+        with WinEnv() as e:
+            e.mux("window", "new-session", "-d", "-s", "window", "-x", "200", "-y", "50", "-c", ROOT, "--",
+                  e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass")
+            e.until(lambda: "PS " in e.mux("window", "capture-pane", "-p", "-t", "window").stdout, 20, "the prompt")
+            e.mux("window", "send-keys", "-t", "window", "-l", f"& .\\auto-omp.ps1 start '{e.project}' '- fix: \"it\"'")
+            e.mux("window", "send-keys", "-t", "window", "Enter")
+            e.until(e.calls, 30, "omp's start")
+            self.assertEqual(goal_sent(e.calls()[0]), '- fix: "it"')
+
+    def test_a_goal_in_several_words_is_refused(self):
+        with WinEnv() as e:
+            self.assertIn("quotes", self.refused(e, e.project, "Build", "it"))
+
+    def test_commands_inside_another_runs_session_act_on_their_own_run(self):
+        with WinEnv() as e:
+            self.started(e)
+            other = os.path.join(e.home, "other")
+            os.mkdir(other)
+            pane = e.panes()[0]
+            self.assertEqual(pane["PSMUX_TARGET_SESSION"], f"auto-{RUN}__{RUN}")
+            self.assertIn("running now:     yes", e.omp("status", e.project, **pane).stdout)
+            e.omp("start", other, "Build it", **pane)
+            e.until(lambda: len(e.calls()) > 1, 20, "the other run's start")
+            self.assertEqual(e.panes()[1]["PSMUX_SESSION"], "omp-other")
+            self.assertIn("running now:     yes", e.omp("status", other, **pane).stdout)
+            e.omp("stop", other, **pane)
+            self.assertIn("running now:     no", e.omp("status", other, **pane).stdout)
+            self.assertFalse(e.live("omp-other"))
+            self.assertTrue(e.live(RUN))
+            self.assertTrue(e.alive(e.pids()[0][0]))
+
+    def test_a_stop_during_the_launch_wins(self):
+        with WinEnv() as e:
+            self.started(e)
+            e.mux(RUN, "kill-server")
+            e.omp("__launch", RUN, e.runs, FAKE_STOP_AFTER_QUERY="1")  # stopped after it looked
+            self.assertIn("<Enabled>false</Enabled>", e.task(RUN))
+            self.assertFalse(e.live(RUN))
+            e.omp("__launch", RUN, e.runs)  # stopped before
+            self.assertFalse(e.live(RUN))
+
+    def test_a_run_without_a_recorded_number_of_agents_counts_as_four(self):
+        with WinEnv(AUTO_AGENT_BUDGET="5") as e:
+            self.started(e)
+            settings = e.read(e.runs, RUN + ".env")
+            e.write(f"h/.omp/auto-omp/{RUN}.env", re.sub(r"AGENTS=4\n", "", settings))
+            other = os.path.join(e.home, "other")
+            os.mkdir(other)
+            self.assertIn("4 of 5 agents already in use", self.refused(e, other, "Build it", AUTO_OMP_AGENTS="2"))
+            e.omp("stop", e.project)
+            r = e.omp("resume", e.project, check=False, AUTO_AGENT_BUDGET="3")
+            self.assertIn("this run needs 4", r.stderr)
+
+    def test_goal_state_says_what_went_wrong(self):
+        with WinEnv() as e:
+            shutil.copy(os.path.join(e.bin, "omp.exe"), os.path.join(e.bin, "python.exe"))
+            e.write("bin/python.py", "import sys\nif '--version' in sys.argv: print('Python 3.12.0')\nelse: sys.exit('it broke')\n")
+            r = e.omp("goal-state", e.project, check=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("it broke", r.stderr)
+            self.assertIn("omp_session.py", r.stderr)
+            self.assertNotIn("winget", r.stderr)
+
+    def test_files_that_cannot_be_used_are_named(self):
+        with WinEnv() as e:
+            goal = e.write("goal.md", "Build it")
+            with open(goal, "r+b") as f:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 8)
+                self.assertRegex(self.refused(e, e.project, "@" + goal), r"^auto-omp: cannot read goal file .*goal\.md: ")
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 8)
+            for state in (os.path.join(goal, "state"), "?:\\state"):
+                self.assertRegex(self.refused(e, e.project, "Build it", AUTO_OMP_LOG_DIR=state), r"^auto-omp: cannot (write to|use) ")
+
+    def test_an_ended_run_is_started_anew(self):
+        for do, mark in (("complete", ".done"), ("crash", ".failed")):
+            with self.subTest(do), WinEnv(FAKE_OMP_DO=do, AUTO_OMP_MAX_RESTARTS="1") as e:
+                e.omp("start", e.project, "Build it")
+                e.until(lambda: os.path.exists(os.path.join(e.runs, RUN + mark)), 20, mark)
+                self.assertTrue(e.live(RUN))
+                e.omp("start", e.project, "Another goal", FAKE_OMP_DO="stay")
+                e.until(lambda: len(e.calls()) > 1, 20, "a second start")
+                self.assertEqual(goal_sent(e.calls()[1]), "Another goal")
+                self.assertFalse(os.path.exists(os.path.join(e.runs, RUN + mark)))
 
     def test_help_quotes_the_goal_file(self):
         with WinEnv() as e:

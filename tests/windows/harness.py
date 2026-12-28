@@ -76,6 +76,16 @@ class WinEnv:
     def live(self, name):
         return self.mux(name, "has-session", "-t", name).returncode == 0
 
+    def path(self):
+        """PATH with the fakes and what they and the script need, but without psmux and the real omp."""
+        return os.pathsep.join((self.bin, os.path.dirname(sys.executable), os.path.dirname(shutil.which("git")),
+                                os.path.join(os.environ["SystemRoot"], "System32"), os.path.dirname(self.pwsh)))
+
+    def copy_omp(self, folder):
+        """A second fake omp.exe, in a folder of its own."""
+        shutil.copytree(self.bin, os.path.join(self.tmp, folder))
+        return os.path.join(self.tmp, folder, "omp.exe")
+
     def write(self, name, text):
         path = os.path.join(self.tmp, name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -104,6 +114,10 @@ class WinEnv:
     def pids(self):
         """Every fake omp's process ids: the .py's own, then its omp.exe's."""
         return self._lines(self.tmp, "pids")
+
+    def panes(self):
+        """What psmux set in the environment of every fake omp's pane."""
+        return self._lines(self.tmp, "pane")
 
     def schtasks(self):
         return self._lines(self.tmp, "schtasks")
