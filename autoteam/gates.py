@@ -255,20 +255,54 @@ def untracked():
     return git("ls-files", "-z", "--others", "--exclude-standard").stdout.split("\0")[:-1]
 
 
-def leaving_nothing(check):
+def put_aside(log):
+    """Save the changes to tracked files in this checkout beside the landing's log, before they are discarded, and say
+    how to get them back. There were none when the landing began, but its gate may run for minutes, and the checkout may
+    be the one somebody works in; whether they or the gate made them, git does not know. If they cannot be saved, this
+    ends the landing, and they stay where they are. They are saved as git apply reads them, whatever the user's
+    settings make of a diff. A submodule's own changes are not among them: they are not discarded either."""
+    diff = ("diff", "--no-ext-diff", "--ignore-submodules=all")
+    patch = git(*diff, "--binary", "--no-textconv", "--no-color", "-U3", "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--", check=True).stdout
+    if not patch:
+        return
+    names = git(*diff, "--name-only", "-z", "HEAD", "--").stdout.split("\0")[:-1]
+    stem = log.removesuffix(".log")
+    f, n = f"{stem}.patch", 1
+    while os.path.exists(f):  # two gates that began in the same second have one log
+        n += 1
+        f = f"{stem}-{n}.patch"
+    try:
+        write(f, patch)
+    except OSError:
+        drop(f)
+        raise
+    print(f"put aside what was changed in tracked files here during the landing (its gate or page check may have done that itself): "
+          f"{some_of([q(name) for name in names])}. It is in {f}, as a change to {short('HEAD')}. To get it back once the landing has ended: "
+          f"git -C {q(os.getcwd())} apply --whitespace=nowarn {q(f)}")
+
+
+def go_back(commit, log):
+    """Take the landing's checkout to a commit without the changes to tracked files in it, which are put aside. What the
+    gate or the check has staged must be unstaged before."""
+    put_aside(log)
+    land_from(commit, "--discard-changes")
+
+
+def leaving_nothing(log, check):
     """Run check() in this checkout, which is on a commit and no branch, and take away what it left there: the checkout
-    is put back on that commit (the command may have committed or checked out), its changes to tracked files go, and so
-    do the files it made that git neither tracks nor ignores. What git ignores stays (a build, the node_modules), and
-    so does what was there before: T land refuses a checkout with changes to tracked files, but not one with files of
-    the agent's own (notes, a .env the project forgot to ignore), and the integrator lands from the main checkout. If
-    the gate before it or the command has only staged such a file, it is still one of those: hence the resets."""
+    is put back on that commit (the command may have committed or checked out), the changes to tracked files are put
+    aside, and the files it made that git neither tracks nor ignores go. What git ignores stays (a build, the
+    node_modules), and so does what was there before: T land refuses a checkout with changes to tracked files, but not
+    one with files of the agent's own (notes, a .env the project forgot to ignore), and the integrator lands from the
+    main checkout. If the gate before it or the command has only staged such a file, it is still one of those: hence the
+    resets."""
     git("reset", "-q")
     at, had = git("rev-parse", "HEAD").stdout.strip(), set(untracked())
     try:
         return check()
     finally:  # also if it could not be recorded (a full disk)
         git("reset", "-q")
-        land_from(at, "--discard-changes")
+        go_back(at, log)
         for f in set(untracked()) - had:
             try:
                 os.remove(f)  # not drop: a link to a directory is one of these files, and a repository (sub/) stays

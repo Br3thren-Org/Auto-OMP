@@ -8,8 +8,8 @@ from typing import NamedTuple
 
 from .agents import lane
 from .board import Board
-from .gates import (forget_records, gate_and_check, landing_log, leaving_nothing, pictures, protect_list, protect_unread, protected_found, protected_in,
-                    render_check, render_needed, render_wanted, render_waits, tail, untracked)
+from .gates import (forget_records, gate_and_check, go_back, landing_log, leaving_nothing, pictures, protect_list, protect_unread, protected_found,
+                    protected_in, render_check, render_needed, render_wanted, render_waits, tail, untracked)
 from .gitrepo import Stop, at_top, batch_age, check_no_main_checkout, git, land_from, main_backlog, main_now, mark_done, move_main, push_main, short, valid_item
 from .life import maybe_fresh
 from .roster import Team, load_team, team
@@ -41,13 +41,13 @@ def land(*args):
     named = args[only:]
     if only and not named:
         raise Stop(f"usage: {SELF} land [--only] [<item>...]")
-    if git("status", "--porcelain", "--untracked-files=no", errors=None).stdout:
-        raise Stop("commit or stash the changes in this checkout first")
+    check_no_changes()
     branches = choose(t, list(named), only)
     if not branches:
         return 0
     check_no_main_checkout()
     with lock(f"{t.dir}/.land.lock", "waiting for the landing lock (another landing is in progress)...") as held:
+        check_no_changes()  # again: the wait can take a whole other landing
         forget_records(t)
         landing = Landing(t, held, dict(branches), [item for item, _ in branches])
         landing.run()
@@ -57,6 +57,11 @@ def land(*args):
         return 1
     maybe_fresh(t)
     return 0
+
+
+def check_no_changes():
+    if git("status", "--porcelain", "--untracked-files=no", errors=None).stdout:
+        raise Stop("commit or stash the changes in this checkout first")
 
 
 def choose(team, want, only):
@@ -199,23 +204,23 @@ class Landing:
         # What the check leaves in the checkout cannot land, and is taken away all the same: it would be in the way of
         # the next merge and the next T land.
         tries, check = gate_and_check(team, log, names, "+".join(group), base, merge,
-                                      functools.partial(run_holding, self.lock), leaving_nothing)
+                                      functools.partial(run_holding, self.lock), functools.partial(leaving_nothing, log))
         # The gate may have staged what it found (git add -A), the agent's own untracked notes too: the next merge would
         # be refused for them, or the switch below take them away. No commit is named, so a branch it went to stays.
         git("reset", "-q")
-        # Back to the base without the changes to files of the merge: there were none when the landing began, so they are
-        # the gate's. If one is to a file of the group, git would refuse, and the culprit would never be found.
+        # Back to the base without the changes to tracked files, the gate's or somebody's, which are put aside. If one is
+        # to a file of the group, git would refuse, and the culprit would never be found.
         if tries:
             print(f"the fast gate failed {tries} times with {names} (log: {log})")
-            land_from(base, "--discard-changes")
+            go_back(base, log)
             return Attempt("failed", what="the fast gate", log=log)
         if check.status == 1:
             print(f"the page check found problems with {names} (log: {log}{pictures(check.shots)})")
-            land_from(base, "--discard-changes")
+            go_back(base, log)
             return Attempt("failed", what="the page check", log=log, shots=check.shots)
         if check.status:
             print(f"the page check could not run with {names} ({check.why}; log: {log})")
-            land_from(base, "--discard-changes")
+            go_back(base, log)
             return Attempt("cannot check", why=check.why)
         move_main(base, merge, "T land")
         mark_done(short(merge), group)

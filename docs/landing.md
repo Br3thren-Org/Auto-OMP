@@ -38,6 +38,11 @@ A roster `gatekeeper` does this full time; without one, the integrator does it b
 - It gives the rest one more try without the culprit. If they fail too, main or a flake is the likelier
   cause, so it stops and leaves them queued.
 - Items that conflict are left out.
+- Edits made to tracked files in that checkout while the landing ran, by the gate or by you, are taken out
+  before the next try. They are saved as `.git/auto-team/land-<time>.patch`, and `T land` prints the command
+  that brings them back. That command changes nothing if they don't fit what is checked out by then; they
+  always fit the commit it names. After a page check this happens also when the check passed. Changes that
+  are there before the landing's turn comes stop it instead.
 
 It prints LANDED, CONFLICT and FAILED lines, and the gatekeeper rejects the culprit with the evidence.
 

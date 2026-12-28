@@ -1,4 +1,5 @@
 """What landing does that no other test covers."""
+import fcntl
 import os
 import re
 import select
@@ -354,6 +355,95 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
         self.assertIn("LANDED: c1-001", r.stdout)
         self.assertIn("FAILED: c1-002 fails the fast gate alone", r.stdout)
         self.assertEqual(e.sh("git", "show", "main:1").stdout, "1\n")
+        # One for each of the two gates that failed, also when both began in the same second.
+        self.assertEqual((len(self.patches(e)), r.stdout.count("put aside")), (2, 2), r.stdout)
+
+    KEEPER = "coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@gate-retries 0\n"
+    WAITS = ": >$HOME/up; while [ ! -e $HOME/go ]; do sleep 0.1; done; "
+
+    def patches(self, e):
+        return sorted(f for f in os.listdir(f"{e.repo}/.git/auto-team") if f.endswith(".patch"))
+
+    def bytes_of(self, *parts):
+        with open(os.path.join(*parts), "rb") as f:
+            return f.read()
+
+    def edit_while_it_waits(self, e, edits, before=""):
+        """T land by the keeper, whose tracked files somebody edits while the gate waits. Returns its status and what it said."""
+        p = subprocess.Popen(["bash", "-c", before + 'exec "$0" land', f"{e.scripts}/auto-team.sh"], cwd=f"{e.repo}-keeper", env=e.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(p.kill)
+        self.addCleanup(e.write, "h/go", "")  # else a gate that outlives a failed test runs for ever
+        e.until(lambda: os.path.exists(f"{e.home}/up"), 20, "the gate to start")
+        for name, text in edits.items():
+            with open(f"{e.repo}-keeper/{name}", "wb") as f:
+                f.write(text)
+        e.write("h/go", "")
+        out, err = p.communicate(timeout=60)
+        return p.returncode, out, err
+
+    def test_an_edit_made_while_a_gate_runs_that_fails_is_put_aside_and_comes_back(self):
+        edits = {"notes": b"theirs\nmine \xff \r\n", "it's an\n\udcff \"odd\" $(name)": b"\0\xfe\n"}
+        for leaves in ("false", "{ git switch -q --detach main; false; }"):  # the edits, or those and the checkout on another commit
+            with self.subTest(leaves):
+                e = self.team(self.KEEPER + f"@fast-gate {self.WAITS}[ ! -e 2 ] || {leaves}\n", [item(1, "core"), item(2, "core")])
+                self.hand_in(e, "coder1", 1)
+                self.hand_in(e, "coder1", 2)
+                for name in edits:
+                    self.on_main(e, name)
+                for setting in ("diff.noprefix=true", "color.ui=always", "diff.external=false", "apply.whitespace=error"):  # the user's own
+                    e.sh("git", "config", *setting.split("="))
+                status, out, err = self.edit_while_it_waits(e, edits)
+                self.assertEqual((status, err), (1, ""), out)
+                self.assertIn("LANDED: c1-001", out)
+                self.assertIn("FAILED: c1-002 fails the fast gate alone", out)
+                self.assertEqual(e.sh("git", "status", "--porcelain", cwd=f"{e.repo}-keeper").stdout, "")
+                said, = (l for l in out.splitlines() if "put aside" in l)
+                patch, = self.patches(e)
+                self.assertRegex(patch, r"\Aland-\d+\.patch\Z")
+                self.assertIn(f"{e.repo}/.git/auto-team/{patch}", said)
+                self.assertIn("notes", said)
+                e.sh("bash", "-c", said[said.index("git -C "):], cwd=e.tmp)
+                self.assertEqual({name: self.bytes_of(f"{e.repo}-keeper", name) for name in edits}, edits)
+
+    def test_an_edit_made_before_a_page_check_is_put_aside_however_the_check_ends(self):
+        for ends in (0, 1, 3):
+            with self.subTest(ends):
+                e = self.team(self.KEEPER + f"@fast-gate {self.WAITS}\n@render exit {ends}\n", [item(1, "core")])
+                self.hand_in(e, "coder1", 1)
+                self.on_main(e, "notes")
+                status, out, err = self.edit_while_it_waits(e, {"notes": b"mine\n"})
+                self.assertEqual((status, err), (int(ends > 0), ""), out)
+                said, = (l for l in out.splitlines() if "put aside" in l)
+                self.assertEqual(len(self.patches(e)), 1)
+                e.sh("bash", "-c", said[said.index("git -C "):], cwd=e.tmp)
+                self.assertEqual(self.bytes_of(f"{e.repo}-keeper", "notes"), b"mine\n")
+
+    def test_an_edit_that_cannot_be_put_aside_stays_and_ends_the_landing(self):
+        e = self.team(self.KEEPER + f"@fast-gate {self.WAITS}false\n", [item(1, "core")])
+        self.hand_in(e, "coder1", 1)
+        self.on_main(e, "notes")
+        mine = b"a line of mine\n" * 20000
+        status, out, err = self.edit_while_it_waits(e, {"notes": mine}, before="ulimit -f 64; ")  # KiB: as on a full disk
+        self.assertEqual((status, self.bytes_of(f"{e.repo}-keeper", "notes") == mine, self.patches(e)), (1, True, []), out)
+        self.assertRegex(err, r"\Aauto-team: .*File too large.*\n\Z")
+        self.assertNotIn("put aside", out)
+
+    def test_an_edit_made_while_a_landing_waits_for_its_turn_ends_it(self):
+        e = self.team(self.KEEPER + "@fast-gate false\n", [item(1, "core")])
+        self.hand_in(e, "coder1", 1)
+        self.on_main(e, "notes")
+        e.sh("git", "switch", "-q", "--detach", "main", cwd=f"{e.repo}-keeper")
+        with open(f"{e.repo}/.git/auto-team/.land.lock", "a") as turn:
+            fcntl.flock(turn, fcntl.LOCK_EX)
+            p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "land"], cwd=f"{e.repo}-keeper", env=e.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.addCleanup(p.kill)
+            self.assertIn("waiting for the landing lock", p.stdout.readline())
+            with open(f"{e.repo}-keeper/notes", "w") as f:
+                f.write("mine\n")
+        out = p.communicate(timeout=30)[0]
+        self.assertEqual((p.returncode, out), (1, "auto-team: commit or stash the changes in this checkout first\n"))
+        self.assertEqual((e.read(f"{e.repo}-keeper/notes"), self.patches(e)), ("mine\n", []))
 
     def test_a_gate_that_stages_everything_does_not_take_the_agent_s_notes(self):
         e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@gate-retries 0\n@fast-gate git add -A; [ ! -e 2 ]\n",
@@ -368,6 +458,7 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
         self.assertIn("LANDED: c1-001", r.stdout)
         self.assertIn("FAILED: c1-002 fails the fast gate alone", r.stdout)
         self.assertEqual(e.sh("git", "status", "--porcelain", cwd=f"{e.repo}-keeper").stdout, "?? note\n")
+        self.assertEqual((self.patches(e), r.stdout.count("put aside")), ([], 0))  # no tracked file was changed
 
     def test_a_page_check_does_not_take_what_it_or_the_gate_has_staged(self):
         for gate, check in (("true", "git add -A"), ("git add -A", "true"), ("git add -N .", "echo built >built; git add -A")):
@@ -433,11 +524,11 @@ class Gates(unittest.TestCase):
         with Env() as e:
             e.git_repo([item(1, "core")])
             e.sh("git", "switch", "-q", "--detach")
-            code = "import subprocess, sys\nsys.path.insert(0, sys.argv[1])\nfrom autoteam import gates\nprint(gates.leaving_nothing(lambda: subprocess.run(['sh', '-c', sys.argv[2]]).returncode))"
+            code = "import subprocess, sys\nsys.path.insert(0, sys.argv[1])\nfrom autoteam import gates\nprint(gates.leaving_nothing(sys.argv[3], lambda: subprocess.run(['sh', '-c', sys.argv[2]]).returncode))"
             # A link to a directory goes, not what it points to. A repository stays, as does a file that may not be
             # removed: that is said, and the landing goes on.
             check = "ln -s docs link; git init -q own; echo 1 >own/a; mkdir -p shut/x; echo 1 >shut/x/f; chmod 555 shut/x; echo 1 >z; exit 1"
-            r = e.sh(sys.executable, "-X", "utf8", "-c", code, ROOT, check)
+            r = e.sh(sys.executable, "-X", "utf8", "-c", code, ROOT, check, f"{e.tmp}/land-1.log")
             os.chmod(f"{e.repo}/shut/x", 0o755)
             self.assertEqual((r.stdout, sorted(os.listdir(e.repo))), ("1\n", [".git", "docs", "own", "shut"]))
             self.assertTrue(os.path.exists(f"{e.repo}/docs/goals/cycle-1/BACKLOG.md"))
@@ -449,8 +540,8 @@ class Gates(unittest.TestCase):
             e.sh("git", "switch", "-q", "--detach")
             code = ("import sys\nsys.path.insert(0, sys.argv[1])\nfrom autoteam import gates\ndef check():\n"
                     "    for f in ('new', 'docs/goals/cycle-1/BACKLOG.md'):\n        open(f, 'w').close()\n    raise OSError('the disk is full')\n"
-                    "try:\n    gates.leaving_nothing(check)\nexcept OSError as e:\n    print(e)")
-            self.assertEqual(e.sh(sys.executable, "-c", code, ROOT).stdout, "the disk is full\n")
+                    "try:\n    gates.leaving_nothing(sys.argv[2], check)\nexcept OSError as e:\n    print(e)")
+            self.assertRegex(e.sh(sys.executable, "-c", code, ROOT, f"{e.tmp}/land-1.log").stdout, r"\Aput aside .*\nthe disk is full\n\Z")
             self.assertEqual(e.sh("git", "status", "--porcelain").stdout, "")
 
     def test_a_finding_is_one_whatever_the_check_does_to_the_directory_of_its_pictures(self):
