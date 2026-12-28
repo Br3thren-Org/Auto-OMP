@@ -117,7 +117,7 @@ class Runner(unittest.TestCase):
             e.omp("start", e.project, "Build it", check=False)
             e.until(lambda: e.read(e.runs, "omp-my_app.failed"), 30, "failed")
             self.assertEqual(len(e.calls()), 3)
-            self.assertIn("omp exited 3 times in a row", e.omp("status", e.project).stdout)
+            self.assertRegex(e.omp("status", e.project).stdout, r"omp exited 3 times in a row .*\. Fix it, then: .* resume ")
             self.assertIn("last code 3", e.events(RUN, "failed")[0]["reason"])
 
     def test_the_wait_before_a_restart_doubles(self):
@@ -209,7 +209,9 @@ class Runner(unittest.TestCase):
         with WinEnv() as e:
             script = e.write("npm/omp.cmd", "@echo off\r\n")
             for env in ({"AUTO_OMP_BIN": script}, {"PATH": os.path.dirname(script) + os.pathsep + e.env["PATH"]}):
-                self.assertIn("omp.cmd is a script", self.refused(e, e.project, "Build it", **env))
+                said = self.refused(e, e.project, "Build it", **env)
+                self.assertIn("omp.cmd is a script", said)
+                self.assertIn("npm uninstall -g @oh-my-pi/pi-coding-agent", said)  # it stays first on PATH otherwise
 
     def test_a_missing_program_is_named_with_its_install_command(self):
         with WinEnv() as e:
@@ -466,6 +468,37 @@ class Runner(unittest.TestCase):
                 e.sh("taskkill", "/F", "/PID", str(pid))
             e.until(lambda: not e.processes("__watch"), 5, "the watcher's end")
 
+    def watch(self, e):
+        """A watcher of its own, and the loop it is for, which lives until its stdin is closed."""
+        loop = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        self.addCleanup(loop.communicate)
+        return subprocess.Popen([e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(ROOT, "auto-omp.ps1"),
+                                 "__watch", RUN, e.runs, str(loop.pid)], env=e.env, stdin=subprocess.DEVNULL), loop
+
+    def test_a_watcher_that_cannot_be_set_up_says_so(self):
+        with WinEnv() as e:
+            e.write(f"h/.omp/auto-omp/{RUN}.env", "WATCH_SECONDS=1\n")  # and no .dir
+            watch, _ = self.watch(e)
+            watch.wait(20)
+            self.assertRegex(e.read(e.runs, RUN + ".log"), rf"the watchdog could not start: .*{RUN}\.dir")
+
+    def test_a_watcher_without_its_settings_uses_the_defaults(self):
+        for settings, checks in (("IDLE_MINUTES=5\n", 0), ("WATCH_SECONDS=1\n", 1)):
+            with self.subTest(settings), WinEnv() as e:
+                asked = os.path.join(e.tmp, "asked")
+                e.fake_python(e.bin, f"open({asked!r}, 'a').write(' '.join(sys.argv[-2:]) + '\\n')\nprint('ok')")
+                e.write(f"h/.omp/auto-omp/{RUN}.env", settings)
+                e.write(f"h/.omp/auto-omp/{RUN}.dir", e.project + "\n")
+                watch, loop = self.watch(e)
+                if checks:
+                    e.until(lambda: e.read(asked), 20, "a check")
+                    self.assertEqual(e.read(asked).splitlines()[0], "10 0")
+                else:
+                    time.sleep(6)  # the first check comes after a minute, not at once
+                    self.assertEqual((e.read(asked), watch.poll()), ("", None))
+                loop.stdin.close()
+                watch.wait(10)
+
     def test_the_watcher_ends_with_the_run(self):
         with WinEnv(AUTO_OMP_WATCH_SECONDS="1", FAKE_OMP_DO="complete") as e:
             e.omp("start", e.project, "Build it")
@@ -480,7 +513,9 @@ class Runner(unittest.TestCase):
                                  f"open({checks!r}, 'a').write('x')\nsys.exit('it broke')")
             self.started(e)
             e.until(lambda: len(e.read(checks)) > 3, 30, "several checks")
-            self.assertEqual(e.read(e.runs, RUN + ".log").count("the watchdog cannot check the goal"), 1)
+            log = e.read(e.runs, RUN + ".log")
+            self.assertEqual(log.count("the watchdog cannot check the goal"), 1)
+            self.assertRegex(log, r"the watchdog cannot check the goal: .*it broke\. It keeps trying")
             self.assertEqual(e.typed(), [])
             e.write("mended", "")
             e.until(e.typed, 30, "the nudge")
@@ -490,8 +525,12 @@ class Runner(unittest.TestCase):
         with WinEnv(AUTO_OMP_MODEL="fake/nosuch") as e:
             e.omp("start", e.project, "Build it", check=False)
             e.until(lambda: e.read(e.runs, RUN + ".failed"), 30, "failed")
-            self.assertIn("FAILED: config: model fake/nosuch isn't available (see 'omp models'). Fix it, then: ",
-                          e.omp("status", e.project).stdout)
+            # Not resume: that keeps the model.
+            said = ("FAILED: config: model fake/nosuch isn't available (see 'omp models'). "
+                    "Set AUTO_OMP_MODEL to one that it lists, then start the run again (resume keeps the old model)")
+            status = e.omp("status", e.project).stdout
+            self.assertEqual(status.count(said), 2, status)  # its own line, and the log
+            self.assertNotIn("Fix it", status)
             self.assertRegex(e.omp("list").stdout, rf"{RUN} +failed")
             self.assertEqual((e.calls(), e.events(RUN, "start")), ([], []))
             # It is there now: the goal was never sent, so this is still the first start.
@@ -571,6 +610,10 @@ class Runner(unittest.TestCase):
             self.started(e, AUTO_OMP_LOOKUPS="strict", AUTO_OMP_CONFIG=mine)
             self.assertEqual(values(e.calls()[0], "--config"), [STRICT, mine])
             self.assertEqual((values(e.calls()[0], "-e"), e.cards()), ([], []))
+            e.omp("stop", e.project)
+            e.omp("start", e.project, "Build it", AUTO_OMP_LOOKUPS="strict", AUTO_OMP_CONFIG=mine, AUTO_OMP_REMIND="general")
+            e.until(lambda: len(e.calls()) > 1, 20, "a second start")
+            self.assertEqual(e.calls()[1][-6:], ["--config", STRICT, "-e", REMIND, "--config", mine])
 
     def test_settings_that_make_no_sense_change_nothing(self):
         with WinEnv() as e:

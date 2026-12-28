@@ -15,8 +15,12 @@ rights. It can change or delete whatever you can. Only use projects that live in
 
 ## Install
 
-You need Windows 11; an ordinary user account is enough. If Windows asks for permission during an installation, allow it.
-If `winget` asks whether you accept its terms, answer `Y`.
+You need Windows 10 or 11 (it has been tried on 11); an ordinary user account is enough. If Windows asks for
+permission during an installation, allow it.
+
+The programs are installed with `winget`, which comes with Windows. If it asks whether you accept its terms,
+answer `Y`. If Windows does not find `winget`, install or update "App Installer" from the Microsoft Store, then
+open a new window.
 
 1. **PowerShell 7.** Open the Start menu, type `powershell`, press Enter and enter this:
 
@@ -92,8 +96,8 @@ If `winget` asks whether you accept its terms, answer `Y`.
    notepad goal.md
    ```
 
-   Say what to build and what "done" means, because the run ends when the goal is complete. Save the file
-   and close Notepad.
+   If Notepad asks whether to create the file, answer Yes. Say what to build and what "done" means, because
+   the run ends when the goal is complete. Save the file and close Notepad.
 
 4. **Start the agent.** Keep the quotes around `'@goal.md'`:
 
@@ -163,8 +167,9 @@ Set-Content ~\.config\auto-omp\budget 8
   passwords, so `git push` over HTTPS would fail.
 - **No teams yet.** `auto-team.sh` and `auto-claude.sh` need Linux.
 - **The agent is kept from acting as administrator, but not locked in.** `sudo`, `gsudo` and `runas` refuse
-  and tell it to note the problem and carry on. This is a guard and not a sandbox: `runas.exe`, by that name
-  or its full path, and `Start-Process -Verb RunAs` get round it. `AUTO_OMP_ALLOW_SUDO=1` turns it off.
+  and tell it to note the problem and carry on. This is a guard and not a sandbox: `runas.exe` and `sudo.exe`,
+  typed like that or with their full path, and `Start-Process -Verb RunAs` get round it.
+  `AUTO_OMP_ALLOW_SUDO=1` turns it off.
 - **A goal can have about 30,000 characters.** Put more into a file in the project and name that file in the
   goal.
 
@@ -197,21 +202,28 @@ has the reason.
 | `the goal has to be one argument` | Put the goal in quotes. |
 | `cannot read goal file` | The file is looked for in the folder you are in. `cd` to it, or give its full path. |
 | `not found on PATH. Install what is missing, then open a new window` | Run the commands it lists, then open a new window. |
-| `omp.cmd is a script, and a goal would not arrive whole through it` | omp was installed another way. Install it with the command from [step 3](#install). |
+| `is a script, and a goal would not arrive whole through it` | omp was installed another way, and that omp is found first. Remove it with the tool that installed it, for example `npm uninstall -g @oh-my-pi/pi-coding-agent`. Then install omp with the command from [step 3](#install) and open a new window. |
 | `already running` | This project has a run. `attach` to it, or `stop` it first. |
 | `agent budget: 4 of 4 agents already in use` | Another run is going. Stop it, or [allow more agents](#settings). |
 | `the run is set up but did not start` | Windows starts it only while you are logged in at the PC. Remote Desktop counts, SSH does not. It starts at your next logon. |
-| `FAILED: config: model ... isn't available` | `AUTO_OMP_MODEL` names a model omp doesn't have. `omp models` lists them. Set the right one and `start` anew. |
-| `FAILED: restarts: omp exited 10 times in a row` | omp doesn't work here. Run `omp` in the project and see what it says. |
-| `BLOCKED: ...` | The model's provider refuses: a wrong key, a bill, an unknown model. Run `omp`, put it right, leave it. |
+| `FAILED: config: model ... isn't available` | `AUTO_OMP_MODEL` names a model omp doesn't have. `omp models` lists them. Set the right one and `start` again: `resume` keeps the old one. |
+| `FAILED: restarts: omp exited 10 times in a row` | omp doesn't work. Run it by hand, as below, and see what it says. |
+| `BLOCKED: ...` | The model's provider refuses: a wrong key, a bill, an unknown model. Run omp by hand, as below, and put it right. |
 
-When the cause is gone, a run that is `FAILED` or `BLOCKED` carries on with this:
+Run omp by hand in another folder, not in the project: the run carries on with the project's newest session, and
+that would then be yours.
 
 ```powershell
-~\Auto-OMP\auto-omp.ps1 resume .
+cd ~
+omp
 ```
 
-`resume` keeps the settings of the run. After a wrong `AUTO_OMP_MODEL` you therefore need `start`.
+When the cause is gone, go back to the project and let the run carry on:
+
+```powershell
+cd ~\code\my-app
+~\Auto-OMP\auto-omp.ps1 resume .
+```
 
 If the run is there and nothing happens, `attach` and look: omp may be asking you something.
 
@@ -220,7 +232,9 @@ If the run is there and nothing happens, `attach` and look: omp may be asking yo
 PowerShell 7 comes with a rule that lets scripts run that you wrote or cloned with git, and refuses
 downloaded ones. So after the `git clone` above there is nothing to do.
 
-If you downloaded a ZIP instead, take the mark off its files:
+If you downloaded a ZIP instead, it unpacks to a folder called `Auto-OMP-main`. Move the one that has
+`auto-omp.ps1` in it to your home folder and rename it to `Auto-OMP`, because the commands on this page look for
+it there. Then take the mark off its files:
 
 ```powershell
 cd ~\Auto-OMP

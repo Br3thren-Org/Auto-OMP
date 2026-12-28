@@ -19,7 +19,7 @@ There is no install step: clone the repo and run them from its directory.
 
 ## Requirements
 
-On Windows: Windows 11, PowerShell 7, Git, Python 3, psmux and omp.
+On Windows: Windows 10 or 11 (tried on 11), PowerShell 7, Git, Python 3, psmux and omp.
 [The Windows guide](docs/windows.md#install) installs them step by step. On Linux:
 
 - Linux with systemd user services. To keep runs alive after you log out, enable lingering once:

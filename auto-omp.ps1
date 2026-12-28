@@ -44,8 +44,8 @@
 # every AUTO_OMP_REMIND_EVERY tool results (default 15) while the agent works (remind.ts); AUTO_OMP_LOOKUPS=strict
 # refuses cat, grep, find and the like in bash in favour of omp's own tools.
 #
-# The agent never acts as administrator: sudo, gsudo and runas refuse and say why (guard\windows).
-# AUTO_OMP_ALLOW_SUDO=1 opts out.
+# Keeping the agent from acting as administrator: sudo, gsudo and runas refuse and say why (guard\windows). A guard, not a
+# sandbox. AUTO_OMP_ALLOW_SUDO=1 opts out.
 
 $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $false
 $PSNativeCommandArgumentPassing = 'Standard'
@@ -135,24 +135,37 @@ function Add-Event($name, $event, $fields) {
   Add-Line (Join-Path $StateDir "$name.events.jsonl") (ConvertTo-Json $record -Compress)
 }
 
+# What to do about the reason a run ended for. <resume> is how to say that it can be resumed.
+function Get-Cure($reason, $resume) {
+  if ($reason.StartsWith('config: model ')) { return 'Set AUTO_OMP_MODEL to one that it lists, then start the run again (resume keeps the old model)' }
+  "Fix it, then$resume"
+}
+
 function Set-RunFailed($name, $reason) {
   Write-Text (Join-Path $StateDir "$name.failed") "$reason`n"
   Add-Event $name 'failed' @{ reason = $reason }
-  Add-Log $name "FAILED: $reason. Fix it, then resume this run."
-  Write-Host "FAILED: $reason. Fix it, then resume this run."
+  $text = "FAILED: $reason. $(Get-Cure $reason ' resume this run')."
+  Add-Log $name $text
+  Write-Host $text
 }
 
-# What a program prints, or $null if it fails or takes longer than <seconds>.
+# What a program prints, or $null if it fails or takes longer than <seconds>; $script:Trouble then says why.
 function Invoke-Captured($file, [string[]]$arguments, $seconds) {
+  $script:Trouble = ''
   $info = [Diagnostics.ProcessStartInfo]::new($file)
   foreach ($a in $arguments) { $info.ArgumentList.Add($a) }
   $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $info.CreateNoWindow = $true
-  $info.StandardOutputEncoding = $Utf8
-  try { $process = [Diagnostics.Process]::Start($info) } catch { return $null }
+  $info.StandardOutputEncoding = $info.StandardErrorEncoding = $Utf8
+  try { $process = [Diagnostics.Process]::Start($info) } catch { $script:Trouble = Get-Reason $_; return $null }
   $process.StandardInput.Close()
-  $text = $process.StandardOutput.ReadToEndAsync(); $null = $process.StandardError.ReadToEndAsync()
-  if (-not $text.Wait($seconds * 1000) -or -not $process.WaitForExit(5000)) { $process.Kill($true); return $null }
-  $process.ExitCode -eq 0 ? $text.Result : $null
+  $text = $process.StandardOutput.ReadToEndAsync(); $errors = $process.StandardError.ReadToEndAsync()
+  if (-not $text.Wait($seconds * 1000) -or -not $process.WaitForExit(5000)) {
+    $process.Kill($true); $script:Trouble = "no answer within $seconds seconds"; return $null
+  }
+  if ($process.ExitCode -eq 0) { return $text.Result }
+  $last = $errors.Wait(1000) ? ($errors.Result.Trim() -split '\r?\n')[-1] : ''
+  $script:Trouble = $last ? $last : "exit code $($process.ExitCode)"
+  $null
 }
 
 function Find-Program($name) {
@@ -202,7 +215,7 @@ function Get-Programs($recorded) {
     Stop-WithError "not found on PATH. Install what is missing, then open a new window:`n$($lines -join "`n")"
   }
   if ([IO.Path]::GetExtension($omp) -ne '.exe') {
-    Stop-WithError "$omp is a script, and a goal would not arrive whole through it. Install omp.exe (irm https://omp.sh/install.ps1 | iex) or set AUTO_OMP_BIN to it"
+    Stop-WithError "$omp is a script, and a goal would not arrive whole through it. Remove this omp with the tool that installed it (for example: npm uninstall -g @oh-my-pi/pi-coding-agent), install omp.exe (irm https://omp.sh/install.ps1 | iex) and open a new window. Or set AUTO_OMP_BIN to an omp.exe"
   }
   $omp
 }
@@ -321,18 +334,25 @@ function Send-Line($name, $text) {
 function Invoke-Watch($name, $loopId) {
   $loop = Get-Process -Id $loopId -ErrorAction Ignore
   if (-not $loop) { return }
-  $null = $loop.Handle  # from here on this process is meant, also if its id is given to another one
   $s = Join-Path $StateDir $name
-  $set = Read-Settings "$s.env"
-  $project = (Read-Text "$s.dir").TrimEnd("`r", "`n")
+  try {
+    $null = $loop.Handle  # from here on this process is meant, also if its id is given to another one
+    $set = Read-Settings "$s.env"
+    $pause = [int]($set.WATCH_SECONDS ? $set.WATCH_SECONDS : 60) * 1000
+    $idle = $set.IDLE_MINUTES ? $set.IDLE_MINUTES : '10'
+    $project = (Read-Text "$s.dir").TrimEnd("`r", "`n")
+  } catch {
+    Add-Log $name "the watchdog could not start: $(Get-Reason $_). A paused or idle goal stays so until you resume this run"
+    return
+  }
   $python = $null; $said = $false
-  while (-not $loop.WaitForExit([int]$set.WATCH_SECONDS * 1000)) {
+  while (-not $loop.WaitForExit($pause)) {
     try {
       $python ??= Get-Python
       if (-not $python) { throw "Python 3 not found. Install it: $InstallPython" }
       $since = (Test-Path -LiteralPath "$s.launched") ? (Read-Text "$s.launched").Trim() : '0'
-      $verdict = Invoke-Captured $python @('-B', $SessionPy, 'check', $project, $set.IDLE_MINUTES, $since) 60
-      if (-not $verdict) { $python = $null; throw 'Python or omp_session.py did not answer' }
+      $verdict = Invoke-Captured $python @('-B', $SessionPy, 'check', $project, $idle, $since) 60
+      if (-not $verdict) { $python = $null; throw "Python or omp_session.py failed: $($Trouble ? $Trouble : 'it said nothing')" }
       if ($loop.HasExited) { return }  # the session may be another loop's by now
       $action, $detail = $verdict.Trim() -split "`t", 2
       if ($action -ne 'blocked') { [IO.File]::Delete("$s.blocked") }
@@ -363,8 +383,8 @@ function Start-Watcher($name) {
 function Invoke-Loop($name) {
   $s = Join-Path $StateDir $name
   $set = Read-Settings "$s.env"
-  # First on PATH: sudo, gsudo and runas that refuse and say why. A guard, not a sandbox: the real ones still work by
-  # their full path.
+  # First on PATH: sudo, gsudo and runas that refuse and say why. A guard, not a sandbox: the real ones still work with
+  # their extension (runas.exe, sudo.exe) or full path.
   if ($set.ALLOW_SUDO -ne '1') { $env:PATH = (Join-Path $PSScriptRoot 'guard' 'windows') + ';' + $env:PATH }
   $project = (Read-Text "$s.dir").TrimEnd("`r", "`n")
   Set-Location -LiteralPath $project
@@ -560,7 +580,8 @@ switch ($command) {
     if ($done) { '(run marked done)' }
     foreach ($x in 'blocked', 'failed') {
       if (Test-Path -LiteralPath "$s.$x") {
-        "$($x.ToUpperInvariant()): $((Read-Text "$s.$x").Trim()). Fix it, then: $(Get-Hint resume (Get-Project $rest[0]))"
+        $reason = (Read-Text "$s.$x").Trim()
+        "$($x.ToUpperInvariant()): $reason. $(Get-Cure $reason ": $(Get-Hint resume (Get-Project $rest[0]))")"
       }
     }
     if (Test-Path -LiteralPath "$s.route") {

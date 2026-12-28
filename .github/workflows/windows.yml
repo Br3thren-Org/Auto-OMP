@@ -10,6 +10,7 @@ on:
       - strict-lookups.yml
       - 'tests/windows/**'
       - .github/workflows/windows.yml
+      - .gitattributes
   push:
     branches: [main]
     paths: *files
