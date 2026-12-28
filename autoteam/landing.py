@@ -200,8 +200,11 @@ class Landing:
         # the next merge and the next T land.
         tries, check = gate_and_check(team, log, names, "+".join(group), base, merge,
                                       functools.partial(run_holding, self.lock), leaving_nothing)
-        # Back to the base without the changes to tracked files: there were none when the landing began, so they are the
-        # gate's. If one is to a file of the group, git would refuse, and the culprit would never be found.
+        # The gate may have staged what it found (git add -A), the agent's own untracked notes too: the next merge would
+        # be refused for them, or the switch below take them away. No commit is named, so a branch it went to stays.
+        git("reset", "-q")
+        # Back to the base without the changes to files of the merge: there were none when the landing began, so they are
+        # the gate's. If one is to a file of the group, git would refuse, and the culprit would never be found.
         if tries:
             print(f"the fast gate failed {tries} times with {names} (log: {log})")
             land_from(base, "--discard-changes")

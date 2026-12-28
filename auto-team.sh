@@ -499,13 +499,14 @@ push_error() {  # stdin: what git push printed
 # @gate-timeout, through <runner...> if one is given, its output added to <log>. AUTO_TEAM_SHOTS
 # tells it where its pictures go (<team dir>/shots/<time>-<name>); they are kept only for a finding.
 # Only the command's own status blames anyone: it is written to a file beside the command, where
-# what runs it (heavy, systemd-run, timeout) cannot stand in for it. Status 0: the command exited 0, no finding. 1: it exited 1, findings. 2: it could
-# not run: any other status of its own, its death by a signal, the time limit, or a wrapper that
-# ended before the command did. RENDER_WHY then says why, and render-failed keeps it for status and
-# the view (when that began, the command, why, <name>) until a check runs again and ends with 0 or 1.
+# what runs it (heavy, systemd-run, timeout) cannot stand in for it. Status 0: the command exited 0,
+# no finding. 1: it exited 1, findings. 2: it could not run: any other status of its own, its death by
+# a signal, the time limit, or a wrapper that ended before the command did. RENDER_WHY then says why,
+# and render-failed keeps it for status and the view (when that began, the command, why, <name>) until
+# a check runs again and ends with 0 or 1.
 # It needs RENDER, GATE_TIMEOUT and a checkout of the repository to stand in, no more. This one is
-# doctor's (a landing's is in autoteam/gates.py), with RENDER_DIR a temporary directory that takes
-# the team's place: its run is no landing, so its pictures and a record of its own are not for the team.
+# doctor's (a landing's is in autoteam/gates.py), with RENDER_DIR a temporary directory that takes the
+# team's place: its run is no landing, so its pictures and a record of its own are not for the team.
 render_check() {  # <log> <name> [<runner...>]
   local limit=() t f st shots from rc=0 own="" last how since="" began
   t="${RENDER_DIR:-$(team_dir)}"; f="$t/render-failed"; st="$t/render-status.$$"; RENDER_WHY=""; began="$(date +%s)"

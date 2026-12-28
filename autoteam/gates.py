@@ -260,11 +260,14 @@ def leaving_nothing(check):
     is put back on that commit (the command may have committed or checked out), its changes to tracked files go, and so
     do the files it made that git neither tracks nor ignores. What git ignores stays (a build, the node_modules), and
     so does what was there before: T land refuses a checkout with changes to tracked files, but not one with files of
-    the agent's own (notes, a .env the project forgot to ignore), and the integrator lands from the main checkout."""
+    the agent's own (notes, a .env the project forgot to ignore), and the integrator lands from the main checkout. If
+    the gate before it or the command has only staged such a file, it is still one of those: hence the resets."""
+    git("reset", "-q")
     at, had = git("rev-parse", "HEAD").stdout.strip(), set(untracked())
     try:
         return check()
     finally:  # also if it could not be recorded (a full disk)
+        git("reset", "-q")
         land_from(at, "--discard-changes")
         for f in set(untracked()) - had:
             try:

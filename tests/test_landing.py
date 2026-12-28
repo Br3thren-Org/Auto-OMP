@@ -355,6 +355,32 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
         self.assertIn("FAILED: c1-002 fails the fast gate alone", r.stdout)
         self.assertEqual(e.sh("git", "show", "main:1").stdout, "1\n")
 
+    def test_a_gate_that_stages_everything_does_not_take_the_agent_s_notes(self):
+        e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@gate-retries 0\n@fast-gate git add -A; [ ! -e 2 ]\n",
+                      [item(1, "core"), item(2, "core")])
+        self.hand_in(e, "coder1", 1)
+        self.hand_in(e, "coder1", 2)
+        note = f"{e.repo}-keeper/note"
+        with open(note, "w") as f:
+            f.write("mine\n")
+        r = self.run_as(e, "keeper", "land")
+        self.assertEqual((r.returncode, r.stderr, e.read(note)), (1, "", "mine\n"), r.stdout)
+        self.assertIn("LANDED: c1-001", r.stdout)
+        self.assertIn("FAILED: c1-002 fails the fast gate alone", r.stdout)
+        self.assertEqual(e.sh("git", "status", "--porcelain", cwd=f"{e.repo}-keeper").stdout, "?? note\n")
+
+    def test_a_page_check_does_not_take_what_it_or_the_gate_has_staged(self):
+        for gate, check in (("true", "git add -A"), ("git add -A", "true"), ("git add -N .", "echo built >built; git add -A")):
+            with self.subTest(gate=gate, check=check):
+                e = self.team(f"coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@fast-gate {gate}\n@render {check}\n", [item(1, "core")])
+                self.hand_in(e, "coder1", 1)
+                note = f"{e.repo}-keeper/note"
+                with open(note, "w") as f:
+                    f.write("mine\n")
+                r = self.run_as(e, "keeper", "land")
+                self.assertEqual((r.returncode, r.stderr, e.read(note)), (0, "", "mine\n"), r.stdout)
+                self.assertEqual(e.sh("git", "status", "--porcelain", cwd=f"{e.repo}-keeper").stdout, "?? note\n")
+
     def test_main_moves_only_to_a_commit_that_has_all_of_it(self):
         with Env() as e:
             e.git_repo([item(1, "core")])
