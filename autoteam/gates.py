@@ -251,7 +251,8 @@ def last_words(log, start):
 
 
 def untracked():
-    return set(git("ls-files", "-z", "--others", "--exclude-standard").stdout.split("\0")) - {""}
+    """The files git neither tracks nor ignores, in its order."""
+    return git("ls-files", "-z", "--others", "--exclude-standard").stdout.split("\0")[:-1]
 
 
 def leaving_nothing(check):
@@ -260,12 +261,12 @@ def leaving_nothing(check):
     do the files it made that git neither tracks nor ignores. What git ignores stays (a build, the node_modules), and
     so does what was there before: T land refuses a checkout with changes to tracked files, but not one with files of
     the agent's own (notes, a .env the project forgot to ignore), and the integrator lands from the main checkout."""
-    at, had = git("rev-parse", "HEAD").stdout.strip(), untracked()
+    at, had = git("rev-parse", "HEAD").stdout.strip(), set(untracked())
     try:
         return check()
     finally:  # also if it could not be recorded (a full disk)
         land_from(at, "--discard-changes")
-        for f in untracked() - had:
+        for f in set(untracked()) - had:
             try:
                 os.remove(f)  # not drop: a link to a directory is one of these files, and a repository (sub/) stays
             except OSError as e:

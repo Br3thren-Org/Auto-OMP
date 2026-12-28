@@ -371,6 +371,16 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
         r = e.sh("timeout", "20", f"{e.scripts}/auto-team.sh", "land", "c1-001", "c1-001", cwd=f"{e.repo}-keeper", check=False)
         self.assertEqual((r.returncode, r.stdout.count("CONFLICT: c1-001 conflicts with main")), (1, 1), r.stdout[:2000])
 
+    def test_a_batch_finishes_although_an_item_is_not_queued(self):
+        e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@fast-gate true\n", [item(1, "core"), item(2, "core")])
+        self.hand_in(e, "coder1", 1)
+        e.sh("git", "merge", "-q", "--no-ff", "-m", "Merge c1-001", "review/c1-001")
+        r = self.run_as(e, "lead", "land-batch", "c1-002", "c1-001")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("with c1-002 c1-001 DONE", r.stdout)
+        self.assertEqual(os.listdir(f"{e.repo}/.git/auto-team/ready"), [])
+        self.assertEqual(e.sh("git", "show", "main:docs/goals/cycle-1/BACKLOG.md").stdout.count("[x]"), 2)
+
     def test_a_landing_does_not_wait_for_what_a_hook_leaves_behind(self):
         e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@fast-gate true\n", [item(1, "core")])
         self.hand_in(e, "coder1", 1)

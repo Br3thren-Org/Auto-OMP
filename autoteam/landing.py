@@ -1,18 +1,20 @@
-"""Landing: the fast lane's reviewed items, from their branches onto main."""
+"""Landing: the fast lane's reviewed items, from their branches onto main, and the integrator's batch."""
 import functools
 import subprocess
+import sys
+import time
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from .agents import lane
 from .board import Board
-from .gates import (forget_records, gate_and_check, landing_log, leaving_nothing, pictures, protect_list, protect_unread, protected_in, render_needed,
-                    render_waits, tail)
-from .gitrepo import Stop, at_top, check_no_main_checkout, git, land_from, main_backlog, main_now, mark_done, move_main, push_main, short, valid_item
+from .gates import (forget_records, gate_and_check, landing_log, leaving_nothing, pictures, protect_list, protect_unread, protected_found, protected_in,
+                    render_check, render_needed, render_wanted, render_waits, tail, untracked)
+from .gitrepo import Stop, at_top, batch_age, check_no_main_checkout, git, land_from, main_backlog, main_now, mark_done, move_main, push_main, short, valid_item
 from .life import maybe_fresh
 from .roster import Team, load_team, team
 from .system import lock, run_holding
-from .texts import SELF, quoted, some_of
+from .texts import SELF, q, quoted, some_of
 
 
 def land(*args):
@@ -261,3 +263,128 @@ class Landing:
             again = " again" if self.stopped == a.what else ""
             print(f"not landed (still queued): {rest}. They failed {self.stopped}{again} without {item}: compare the two logs before you "
                   "reject anything (the same failure in both points at main or a flake, another one at one of them).")
+
+
+def land_batch(*items):
+    """Moves main to the integrator's batch, once its live gates have passed, and marks the items done. They need not be
+    queued, and a batch without any (notes) lands too. If main has moved meanwhile (fast-lane landings, already gated),
+    it is merged into the batch first. The fast gate does not run here; the page check does, if the batch changes
+    something it is for."""
+    h = at_top()
+    t = team(h)
+    if t.kind != "integrator":
+        raise Stop("land-batch is for the integrator; the gatekeeper uses T land")
+    if not t.roster:
+        load_team(h.main)  # ends the command, as in land
+    r = git("symbolic-ref", "-q", "--short", "HEAD", errors=None)
+    branch = r.stdout.rstrip("\n")
+    if r.returncode:
+        raise Stop("not on a branch: land from team/batch")
+    if branch == "main":
+        raise Stop("you are on main: git switch -C team/batch, then T land-batch (never check out main)")
+    if git("status", "--porcelain", "--untracked-files=no", errors=None).stdout:
+        raise Stop("commit your changes first")
+    for item in items:
+        valid_item(item)
+    with lock(f"{t.dir}/.land.lock", "waiting for the fast lane to finish its current landing...") as held:
+        check_no_main_checkout()
+        if git("merge-base", "--is-ancestor", "main", "HEAD", errors=None).returncode:
+            n = git("rev-list", "--count", "HEAD..main", check=True).stdout.rstrip("\n")
+            if git("merge", "-q", "--no-edit", "-m", f"merge main into {branch}", "main").returncode:
+                git("merge", "--abort")
+                raise Stop(f"main gained {n} commit(s) that conflict with {branch}: git merge main, resolve, make test, then T land-batch again")
+            print(f"merged {n} new commit(s) from main into {branch} (fast-lane landings, already gated)")
+        # main moves to this commit, whatever the page check does to the checkout after it.
+        base, head = (git("rev-parse", at, check=True).stdout.rstrip("\n") for at in ("main", "HEAD"))
+        forget_records(t)
+        found = protected_found(t, base, head, "main is not moved")
+        if found:
+            how, revert = ways_out(t, branch, f"Take them out of the batch ({found.undo}), or reject")
+            raise Stop(f"{branch} changes files the team may not change: {found.files}, so main is not moved. {how} the item that brought one in "
+                       f"(git log --oneline main..{branch} -- <file> shows its commit; T reject <item> \"it changes <file>, which only the operator "
+                       f'may change; take it out") and take that item out of the batch ({revert}), then T land-batch again.')
+        undo = check_batch(t, held, branch, base, head, "+".join(items) or "batch") if render_wanted(t, base, head) else ""
+        move_main(base, head, "T land-batch")
+        mark_done(short(head), items)
+        push_main(t.dir)
+        for item in items:
+            Board(t.dir).accept(item, t.me, "accepted")
+    done = f" with {' '.join(items)} DONE" if items else ""
+    print(f"main is now {main_now()}{done}. Delete the merged branches, then T fresh.{undo}")
+
+
+def ways_out(team, branch, how):
+    """How a refusal says to go on (how, if there is a choice), and how an item is taken out of the batch. Past its time
+    cap the batch takes no commit but a revert (the batch guard), so one way out is left of those a refusal names."""
+    revert, age = "git revert -m 1 <its merge>", batch_age() if branch == "team/batch" else None
+    if age is None or age <= team.batch_cap:
+        return how, revert
+    return (f"The batch is past its {team.batch_cap}-minute cap and takes no commit but a revert: reject",
+            f"{revert}; a commit of your own: git revert <commit>")
+
+
+def check_batch(team, held, branch, base, head, name):
+    """Run the page check on the batch. Returns what the integrator has to undo of what it did to the checkout, for the
+    end of a message, and ends the command if it did not pass."""
+    log = f"{team.dir}/land-batch-{int(time.time())}.log"
+    print(f"running the page check on {branch}: {team.render}")
+    notes = untracked()
+    check = render_check(team, team.dir, log, name, functools.partial(run_holding, held))
+    undo = to_undo(branch, head, notes)
+    if check.status == 1:
+        tail(log, 15, sys.stderr)
+        how, revert = ways_out(team, branch, "reject")
+        fix = ", or fix it on the batch" if how == "reject" else ""
+        raise Stop(f"the page check found problems with {branch}, so main is not moved (full log: {log}{pictures(check.shots)}): {how} the item at "
+                   f'fault (T reject <item> "<the finding>") and take it out of the batch ({revert}){fix}, then T land-batch again.{undo}')
+    if check.status:
+        raise Stop(f"the page check could not run ({check.why}); main is not moved (full log: {log}). Fix the @render command or tell the operator, "
+                   f"then T land-batch again.{undo}")
+    return undo
+
+
+def to_undo(branch, head, notes):
+    """What the page check did to this checkout that is in the way, and how that is undone; "" if nothing is.
+    The checkout is the integrator's own, so what the check leaves in it stays. It was on the batch, at the commit that
+    was checked (head), with no change to a tracked file, when the check began: another branch, a commit or a change
+    that is there now is the command's, and in the way. The ways out are safe to run as printed (file names are quoted
+    for the shell), and none of them loses a file that was not tracked (notes). The integrator's own notes may be among
+    those, and in a commit the command made of everything it found: a commit on the batch is taken back with its files
+    left where they are; one on another branch keeps them, and the message says so."""
+    dirty = changed("HEAD")
+    clean = f"git checkout HEAD -- {words(dirty if len(dirty) <= 8 else ['.'])}"
+    now = git("symbolic-ref", "-q", "--short", "HEAD").stdout.rstrip("\n") or "no branch"
+    n = int(git("rev-list", "--count", f"{head}..refs/heads/{branch}", check=True).stdout)
+    out = f"git reset -q {head[:12]} && git checkout HEAD -- ."
+    if now == branch:
+        if n:
+            return (f" The page check made {n} commit(s) on {branch}: take that out first ({out}, at the top of this checkout: it also undoes its "
+                    "changes to tracked files, and keeps every file that is not tracked), or it lands with the batch.")
+        if dirty:
+            return (f" The page check changed tracked files in this checkout: undo that first ({clean}), or T land-batch is refused for it and a "
+                    "commit would put its output on the batch.")
+        return ""
+    undo = f" The page check left this checkout on {now}"
+    undo += f" and changed tracked files in it: undo that first ({clean}), then go back" if dirty else ": go back first"
+    undo += f" (git switch {q(branch)})"
+    if n:
+        undo += f", then take out the {n} commit(s) it made on {branch} ({out}, at the top of this checkout)"
+    undo += ", or the next T land-batch is refused." if now in ("no branch", "main") else f", or T land-batch lands from {now} next time."
+    here_only = set(changed("--no-renames", "--diff-filter=A", f"refs/heads/{branch}", "HEAD"))
+    lost = [f for f in notes if f in here_only]
+    if lost:
+        at = git("rev-parse", "--short=12", "HEAD", check=True).stdout.rstrip("\n")
+        back = (f"git restore --source={at} -- {words(lost)}" if len(lost) <= 8 else
+                f"git diff -z --name-only --no-renames --diff-filter=A {head[:12]} {at} | xargs -0 git restore --source={at} --")
+        undo += (f" Files that were not tracked before are in its commit {at} now, and going back takes them out of this checkout: {some_of(lost)}. "
+                 f"Get them back after that ({back}).")
+    return undo
+
+
+def changed(*what):
+    """The files git diff names, in its order."""
+    return git("diff", "--name-only", "-z", *what, "--").stdout.split("\0")[:-1]
+
+
+def words(names):
+    return " ".join(map(q, names))

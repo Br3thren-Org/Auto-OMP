@@ -27,7 +27,7 @@ from typing import NamedTuple
 # A landed or closed line has its mark between the id and the area: "- [x] c1-015 DONE(sha) (area, ...".
 ITEM = re.compile(r"^- \[( |x|X)\] ([A-Za-z0-9._-]+)\s*((?:DONE|WONTFIX)\([^)]*\)\s*)?(\(([^)]*)\))?\s*(.*)$")
 ID = re.compile(r"\b[A-Za-z][A-Za-z0-9]*-\d+[a-z]?\b")
-CLAIMABLE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")  # valid_item in auto-team.sh
+CLAIMABLE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")  # valid_item in autoteam/gitrepo.py
 NEW = re.compile(r"([A-Za-z0-9_-]+),\s*([SML]),\s*(P[012])( \[(?:stack|tester)\])?:\s*(\S.*?)\s+—\s+(\S.*)")
 STATE = re.compile(r"(?:DONE|WONTFIX|BLOCKED)\(|\[(?:stack|tester)\]")  # what parse() and the lanes look for in a line
 CLOSED = re.compile(r"\b(DONE|WONTFIX)\(")  # in the text after the area: the line counts as done whatever its checkbox
