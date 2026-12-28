@@ -1,0 +1,32 @@
+"""Small pieces of what agents and the operator are told."""
+import os
+import re
+
+SELF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "auto-team.sh")  # what they are told to run
+ODD = r"[\x00-\x1f\x7f\udc80-\udcff]"  # what bash only writes as $'...'
+
+
+def q(s):
+    """A word as bash's printf %q writes it: commands in messages are for a shell, and team files are read by one."""
+    if not s:
+        return "''"
+    if re.search(ODD, s):
+        named = {"\a": "\\a", "\b": "\\b", "\t": "\\t", "\n": "\\n", "\v": "\\v", "\f": "\\f", "\r": "\\r", "\x1b": "\\E", "\\": "\\\\", "'": "\\'"}
+        return "$'" + "".join(named.get(c) or ("\\%03o" % (ord(c) & 0xFF) if c < " " or c == "\x7f" or "\udc80" <= c <= "\udcff" else c) for c in s) + "'"
+    s = re.sub(r"""([ '"\\|&;()<>!{}*\[\]?^$`,])""", r"\\\1", s)
+    return re.sub(r"^([~#])|(?<=[:=])~", lambda m: "\\" + m.group(), s)
+
+
+def quoted(s):
+    """A word as bash's ${s@Q} writes it."""
+    return q(s) if re.search(ODD, s) else "'" + s.replace("'", "'\\''") + "'"
+
+
+def some_of(names, all_command=""):
+    """Up to five of the names: "a, b and 3 more", and with a command, that it lists them all."""
+    more = f" and {len(names) - 5} more" + (f" ({all_command}, at the top of the checkout, lists them all)" if all_command else "")
+    return ", ".join(names[:5]) + (more if len(names) > 5 else "")
+
+
+def duration(minutes):
+    return f"{minutes // 60}h{minutes % 60}m" if minutes >= 60 else f"{minutes}m"

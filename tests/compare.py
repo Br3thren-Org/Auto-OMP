@@ -115,6 +115,7 @@ OUTSIDE = "outside a repository every command now says so in the same single lin
 MEANT = {  # what was typed: why Python answers differently. Such a step is shown, and does not count.
     "cd / && T todo": OUTSIDE,
     "T accept 001": "an id is the whole id: bash took c1-001 for it",
+    "T mine": "it follows from T accept 001: c1-001 is still queued",
     "T claim  c1-005": "without a recorded team bash stopped after the claim (FRESH: unbound variable) and did not show the item",
 }
 REPO_NAMES = {"roster-forms": "my app's ü"}  # the others are called app

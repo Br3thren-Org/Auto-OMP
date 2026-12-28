@@ -14,6 +14,7 @@ coder2 | builder | * | Coder
 keeper | gatekeeper | * | Fast lane
 @fast-gate true
 """
+LEAD = "lead | integrator | * | Owns main\n"
 
 
 class Env:
@@ -90,3 +91,33 @@ class Env:
                 return time.time() - t0
             time.sleep(every)
         raise AssertionError(f"timed out after {timeout}s waiting for {what}")
+
+
+def item(n, area, tags="", rest="works"):
+    return f"c1-00{n} ({area}, S, P0){tags}: Item {n} — {rest}"
+
+
+class TeamCase:
+    """For a TestCase that acts as a team's agents from their worktrees."""
+
+    def team(self, roster, items, running=False):
+        e = Env(FAKE_OMP_IDLE="1")
+        self.addCleanup(e.__exit__)
+        e.git_repo(items)
+        e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + roster))
+        if not running:  # most rules need the roster and the worktrees, not running agents
+            e.team("stop", e.repo)
+        return e
+
+    def run_as(self, e, who, *argv, **env):
+        cwd = e.repo if who == "lead" else f"{e.repo}-{who}"
+        return e.sh(os.path.join(e.scripts, "auto-team.sh"), *argv, cwd=cwd, check=False, **env)
+
+    def owner(self, e, iid):
+        return e.read(e.repo, ".git/auto-team/claims", iid, "owner").strip()
+
+    def granted(self, e, who, iid):
+        r = self.run_as(e, who, "claim", iid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"claimed {iid}", r.stdout)
+        self.assertEqual(self.owner(e, iid), "tester" if who == "lead" else who)

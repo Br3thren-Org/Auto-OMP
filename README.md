@@ -11,7 +11,8 @@ also runs on Windows, where it carries on when you log in again.
 | One Claude Code agent on a goal | `auto-claude.sh` | [One Claude Code agent](docs/solo-claude.md) |
 | A team of omp agents on one repo, from 2 agents to a 24-agent roster | `auto-team.sh` | [Teams](docs/teams.md) |
 
-They are bash scripts, and one PowerShell script for Windows, plus small Python helpers (standard library only).
+They are bash scripts, and one PowerShell script for Windows, plus Python (standard library only) for the
+commands a team's agents use and for small helpers.
 There is no install step: clone the repo and run them from its directory.
 
 **Before you point it at a project:** every tool call is approved, shell commands included. Read the
@@ -24,9 +25,9 @@ On Windows: Windows 10 or 11 (tried on 11), PowerShell 7, Git, Python 3, psmux a
 
 - Linux with systemd user services. To keep runs alive after you log out, enable lingering once:
   `loginctl enable-linger $USER`.
-- `bash`, `git`, `tmux` (3.3 or later for the clickable team view), `python3`, and the agent CLI you use:
-  `omp` and/or `claude` on `PATH` (or point `AUTO_OMP_BIN` / `AUTO_CLAUDE_BIN` at them), already set up
-  with a model.
+- `bash`, `git`, `tmux` (3.3 or later for the clickable team view), `python3` (3.10 or later for teams),
+  and the agent CLI you use: `omp` and/or `claude` on `PATH` (or point `AUTO_OMP_BIN` /
+  `AUTO_CLAUDE_BIN` at them), already set up with a model.
 - Projects must be git repositories. A remote is strongly recommended.
 - For teams: `gh` (authenticated) if your repo uses GitHub Actions, because the agents fix CI with it.
 - Only for teams whose roster has an `@render` line that runs `team-render.py`: Chromium or Chrome

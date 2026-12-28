@@ -5,11 +5,12 @@
 | File | What it does |
 | --- | --- |
 | `auto-team.sh` | A team of omp agents on one repo; also the tool the agents call (`T`) |
+| `autoteam/` | The Python package that runs most of the agents' commands (`T todo` to `T wait`); `auto-team.sh` starts it |
 | `auto-omp.sh` | A single omp agent in goal mode |
 | `auto-claude.sh` | A single Claude Code agent driven by `/goal` |
 | `auto-plan.sh` | A one-shot planner that writes the next cycle's goal and backlog |
 | `agent-budget.sh` | Shared helper that keeps every run inside a concurrent-agent limit |
-| `team-backlog.py` | Helper for `auto-team.sh`: lists claimable backlog items and checks claims |
+| `team-backlog.py` | Helper: the backlog's rules, for `autoteam/` (what an agent may claim), `auto-team.sh` and `auto-plan.sh` (checking, adding and closing items) |
 | `team-route.py` | Helper: picks the model for an agent's next session from the roster |
 | `team-state.py` | Helper: the team's state from its files, for `status`, `view`, `logs` and `report` |
 | `team-render.py` | Checks a built site's pages as a browser draws them, for a team's `@render` line or by hand |
@@ -21,6 +22,7 @@
 | `strict-lookups.yml` | The omp config overlay behind strict lookups |
 | `omp_session.py` | Helper: reads omp's session files (goal state, failing calls) |
 | `guard/` | Stand-ins for `sudo`, `su` and the like that refuse, first on every agent's `PATH` |
+| `tests/compare.py` | Runs the same team commands with two checkouts and shows where they behave differently |
 
 ## The Windows version
 
@@ -52,6 +54,10 @@ measure the orchestration only; they say nothing about how fast or good a real m
 draw pages need Chromium or Chrome and are skipped without one. `ui` also reports
 the view updater's steady-state process starts when `strace` is available (traced separately with
 `--seccomp-bpf`, so it doesn't distort the CPU figure), alongside the whole-machine count.
+
+Don't run the team tests, the benchmark or `tests/compare.py` from inside an omp session: some team
+commands end the topmost omp above the shell that calls them, so the tests would end the very session
+that runs them.
 
 The Windows tests need Windows, with PowerShell 7, Git, Python 3 and [psmux](https://github.com/psmux/psmux)
 on `PATH`. From the top of the repo:

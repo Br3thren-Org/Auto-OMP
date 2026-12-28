@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Backlog helper for auto-team.sh (reads the backlog on stdin).
+"""Backlog helper for auto-team.sh (reads the backlog on stdin). What an agent may claim, todo() and
+check() below, is for autoteam/, which imports them.
 
-  team-backlog.py todo  <team-dir> <me> <lanes> <caller> <area-cap> [--count]
-  team-backlog.py check <team-dir> <me> <lanes> <caller> <area-cap> <item>
   team-backlog.py doctor <backlog name> <goal size> <strict: 0|1> [<agent>:<kind>:<lanes> ...]
       what auto-team.sh doctor reports about the backlog, one "<ok|warn|FAIL> <text>" line each, then
       "stack <number of open [stack] items>". Without agents (no roster) the lanes aren't checked.
@@ -21,17 +20,11 @@ The first field in the parentheses is the item's area (its module lane). `needs:
 must be DONE ([x]) first. A new item is a line without its checkbox and id ("connectors, M, P0
 [stack]: Title — Acceptance ..."). An item that will not be done reads
 "- [x] c1-015 WONTFIX(reason) (...": it counts as DONE.
-
-<caller> says what the caller's role lets it take: a `worker` anything but [tester] items, the
-`integrator` only [tester] and [stack] items (builders take the rest), and `solo`, an integrator
-with no builder or reviewer running beside it, anything.
-<lanes> are the caller's areas in the order it takes them. `*` in the list stands for every area not
-named in it; an area the list doesn't cover comes last. An item can be claimed only while no earlier
-lane has an item the caller could claim.
 """
 import os
 import re
 import sys
+from typing import NamedTuple
 
 # A landed or closed line has its mark between the id and the area: "- [x] c1-015 DONE(sha) (area, ...".
 ITEM = re.compile(r"^- \[( |x|X)\] ([A-Za-z0-9._-]+)\s*((?:DONE|WONTFIX)\([^)]*\)\s*)?(\(([^)]*)\))?\s*(.*)$")
@@ -84,7 +77,7 @@ def board(team_dir):
 
         def read(f):
             try:
-                with open(os.path.join(d, f)) as fh:
+                with open(os.path.join(d, f), encoding="utf-8", errors="surrogateescape") as fh:
                     return fh.read().strip()
             except OSError:
                 return ""
@@ -321,6 +314,118 @@ def wontfix(text, iid, reason):
     return 0
 
 
+class Caller(NamedTuple):
+    """Who asks. `role` says what it may take: a `worker` anything but [tester] items, the `integrator`
+    only [tester] and [stack] items (builders take the rest), and `solo`, an integrator with no builder
+    or reviewer running beside it, anything. `lanes` are its areas in the order it takes them, with
+    commas between them. `*` in the list stands for every area not named in it; an area the list
+    doesn't cover comes last. An item can be claimed only while no earlier lane has an item the caller
+    could claim."""
+    me: str
+    lanes: str
+    role: str
+    cap: int  # how many items of one area may be built at once, 0 for any number
+
+
+class Look:
+    """The backlog and the board as the caller finds them."""
+
+    def __init__(self, text, team_dir, caller):
+        self.lanes = [l for l in caller.lanes.split(",") if l] or ["*"]
+        self.lanes_text = ", ".join("any other area" if l == "*" else l for l in self.lanes)
+        items = parse(text)
+        self.by_id = {i["id"]: i for i in items}
+        self.claims, queued = board(team_dir)
+        self.full = set() if caller.role != "worker" else busy_areas(items, self.claims, queued, caller.me, caller.cap)
+        # What the caller could claim right now, its first lane first, and within a lane
+        # the highest priority first, then backlog order (`add` puts new items at the end of the file).
+        self.open_items = [i for i in items if not i["done"]]
+        self.rows, self.waiting, self.blocked, self.held = [], 0, 0, 0
+        for it in self.open_items:
+            # A line `check` never accepts must not hold back a later lane: an id listed again further
+            # down (check goes by the last line) or one that `claim` rejects as no item id.
+            if self.by_id[it["id"]] is not it or not CLAIMABLE_ID.match(it["id"]):
+                pass
+            elif it["id"] in self.claims:
+                self.held += 1
+            elif it["blocked"]:
+                self.blocked += 1
+            elif not_for(it, caller.role):
+                pass
+            elif unmet(it, self.by_id) or it["area"] in self.full:
+                self.waiting += 1
+            else:
+                self.rows.append(it)
+        self.rows.sort(key=lambda it: (self.rank(it), it["prio"]))
+
+    def rank(self, item):
+        if item["area"] in self.lanes:
+            return self.lanes.index(item["area"])
+        return self.lanes.index("*") if "*" in self.lanes else len(self.lanes)
+
+
+def check(text, team_dir, caller, item):
+    """Whether the caller may claim an item: (its area, ""), or ("", why not). Both are "" for one that is
+    not in the backlog (e.g. an ad-hoc fix): there is nothing to check."""
+    look = Look(text, team_dir, caller)
+    it = look.by_id.get(item)
+    if it is None:
+        return "", ""
+    if it["done"]:
+        return "", f"{item} is already DONE on main; pick another item (T todo)"
+    why = not_for(it, caller.role)
+    if why:
+        return "", f"{item} {why}; pick another item (T todo)"
+    u = unmet(it, look.by_id)
+    if u:
+        return "", f"{item} needs {', '.join(u)}, not DONE on main yet; pick another item (T todo)"
+    if it["area"] in look.full:
+        return "", f"area '{it['area']}' already has {caller.cap} items being built (the cap); pick another item (T todo)"
+    # An item someone holds is left to the claim itself, which says who holds it.
+    if item not in look.claims and look.rows and look.rank(look.rows[0]) < look.rank(it):
+        first = look.rows[0]
+        return "", (f"{item} is in area '{it['area']}', and your lanes ({look.lanes_text}) put area '{first['area']}' first: "
+                    f"take {first['id']} first (T todo)")
+    return it["area"], ""
+
+
+def todo(text, team_dir, caller, count=False):
+    """What the caller can claim, as `T todo` shows it; with `count`, how many items of its first lane that has any."""
+    look = Look(text, team_dir, caller)
+    if not look.open_items:
+        return "backlog finished: no open items"
+    now = [it for it in look.rows if look.rank(it) == look.rank(look.rows[0])]
+    later = look.rows[len(now):]
+    if count:
+        return str(len(now))
+    out = [f"open: {len(look.open_items)}  claimed or queued: {look.held}  waiting on needs or a full area: {look.waiting}  blocked: {look.blocked}"]
+
+    def show(rows):
+        for it in rows[:10]:
+            out.append(f"  {it['id']:<10} {it['area']:<12} {it['info']:<8} {it['title'][:70]}")
+        if len(rows) > 10:
+            out.append(f"  ... and {len(rows) - 10} more")
+    if look.full:
+        out.append(f"areas at the cap of {caller.cap}: {', '.join(sorted(look.full))}")
+    if caller.role == "integrator":
+        out.append("yours are the items tagged [tester] or [stack]: builders take the rest")
+    if look.lanes == ["*"]:
+        out.append("claimable now (highest priority first):")
+    elif now and look.rank(now[0]) == len(look.lanes):
+        out.append(f"claimable now (nothing in your lanes: {look.lanes_text}):")
+    else:
+        out.append(f"claimable now (your lanes, in order: {look.lanes_text}):")
+    show(now)
+    if later:
+        out.append("claimable later, lane by lane (T claim refuses these while an earlier lane has an item for you):")
+        show(later)
+    if not look.rows and caller.role == "worker":
+        out.append("nothing claimable right now: review (T review) or wait (T wait)")
+    elif not look.rows:
+        out.append("nothing claimable right now: check the queue (T queue, T next) or wait (T wait)")
+    return "\n".join(out)
+
+
 def main():
     if sys.argv[1:2] == ["doctor"]:
         return doctor(sys.argv[2], int(sys.argv[3]), sys.argv[4] == "1", sys.argv[5:])
@@ -331,97 +436,7 @@ def main():
     if sys.argv[1] == "wontfix":
         sys.stdin.reconfigure(newline="")  # the other lines go back out exactly as they came in
         return wontfix(sys.stdin.read(), *sys.argv[2:4])
-    mode, team_dir, me, lanes, caller, cap = sys.argv[1:7]
-    cap = int(cap or 0)
-    lanes = [l for l in lanes.split(",") if l] or ["*"]
-    every = lanes == ["*"]
-    rest = lanes.index("*") if "*" in lanes else len(lanes)
-
-    def rank(item):
-        return lanes.index(item["area"]) if item["area"] in lanes else rest
-    items = parse(sys.stdin.read())
-    by_id = {i["id"]: i for i in items}
-    claims, queued = board(team_dir)
-    full = set() if caller != "worker" else busy_areas(items, claims, queued, me, cap)
-    lanes_text = ", ".join("any other area" if l == "*" else l for l in lanes)
-
-    # What the caller could claim right now, its first lane first, and within a lane
-    # the highest priority first, then backlog order (`add` puts new items at the end of the file).
-    open_items = [i for i in items if not i["done"]]
-    rows, waiting, blocked, held = [], 0, 0, 0
-    for it in open_items:
-        # A line `check` never accepts must not hold back a later lane: an id listed again further
-        # down (check goes by the last line) or one that `claim` rejects as no item id.
-        if by_id[it["id"]] is not it or not CLAIMABLE_ID.match(it["id"]):
-            pass
-        elif it["id"] in claims:
-            held += 1
-        elif it["blocked"]:
-            blocked += 1
-        elif not_for(it, caller):
-            pass
-        elif unmet(it, by_id) or it["area"] in full:
-            waiting += 1
-        else:
-            rows.append(it)
-    rows.sort(key=lambda it: (rank(it), it["prio"]))
-
-    if mode == "check":
-        iid = sys.argv[7]
-        it = by_id.get(iid)
-        if it is None:
-            return 0  # not a backlog item (e.g. an ad-hoc fix): nothing to check
-        if it["done"]:
-            sys.exit(f"{iid} is already DONE on main; pick another item (T todo)")
-        why = not_for(it, caller)
-        if why:
-            sys.exit(f"{iid} {why}; pick another item (T todo)")
-        u = unmet(it, by_id)
-        if u:
-            sys.exit(f"{iid} needs {', '.join(u)}, not DONE on main yet; pick another item (T todo)")
-        if it["area"] in full:
-            sys.exit(f"area '{it['area']}' already has {cap} items being built (the cap); pick another item (T todo)")
-        # An item someone holds is left to the claim itself, which says who holds it.
-        if iid not in claims and rows and rank(rows[0]) < rank(it):
-            sys.exit(f"{iid} is in area '{it['area']}', and your lanes ({lanes_text}) put area '{rows[0]['area']}' first: "
-                     f"take {rows[0]['id']} first (T todo)")
-        print(it["area"])
-        return 0
-
-    if not open_items:
-        print("backlog finished: no open items")
-        return 0
-    now = [it for it in rows if rank(it) == rank(rows[0])]
-    later = rows[len(now):]
-    if "--count" in sys.argv:
-        print(len(now))
-        return 0
-
-    def show(rows):
-        for it in rows[:10]:
-            print(f"  {it['id']:<10} {it['area']:<12} {it['info']:<8} {it['title'][:70]}")
-        if len(rows) > 10:
-            print(f"  ... and {len(rows) - 10} more")
-    print(f"open: {len(open_items)}  claimed or queued: {held}  waiting on needs or a full area: {waiting}  blocked: {blocked}")
-    if full:
-        print(f"areas at the cap of {cap}: {', '.join(sorted(full))}")
-    if caller == "integrator":
-        print("yours are the items tagged [tester] or [stack]: builders take the rest")
-    if every:
-        print("claimable now (highest priority first):")
-    elif now and rank(now[0]) == len(lanes):
-        print(f"claimable now (nothing in your lanes: {lanes_text}):")
-    else:
-        print(f"claimable now (your lanes, in order: {lanes_text}):")
-    show(now)
-    if later:
-        print("claimable later, lane by lane (T claim refuses these while an earlier lane has an item for you):")
-        show(later)
-    if not rows and caller == "worker":
-        print("nothing claimable right now: review (T review) or wait (T wait)")
-    elif not rows:
-        print("nothing claimable right now: check the queue (T queue, T next) or wait (T wait)")
-    return 0
+    sys.exit(__doc__)
 
 
 if __name__ == "__main__":
