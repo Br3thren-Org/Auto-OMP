@@ -8,7 +8,7 @@ import sys
 from .board import Board, read
 from .gitrepo import Stop, backlog_ref, check_no_main_checkout, commit_backlog, git, push_main, valid_item
 from .roster import RUNS_DIR, agent_dir, load_team, read_team, run_name, team_file
-from .system import cleaning_up, lock
+from .system import cleaning_up, held_back, lock
 from .texts import SELF
 
 backlog = importlib.import_module("team-backlog")  # no name an import statement takes
@@ -115,7 +115,8 @@ def wontfix(repo, item, reason, *more):
         # main changes: an agent's claim either came first and is respected, or fails now and finds the
         # item closed when it tries again (T claim checks the backlog once more after taking a claim).
         with cleaning_up(give_back):
-            held = board.claim(item, "operator", "")
+            with held_back():  # a signal between the two would leave a claim that nobody knows to give back
+                held = board.claim(item, "operator", "")
             if not held:
                 raise Stop(f"{item} is claimed by {board.owner(item) or 'someone'}: it has to be released first (or let it land)")
             entry = board.entry(item)

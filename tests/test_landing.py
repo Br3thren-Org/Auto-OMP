@@ -1,6 +1,7 @@
 """What landing does that no other test covers."""
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -102,6 +103,88 @@ class Landing(TeamCase, unittest.TestCase):
         open(go, "w").close()
         main = e.sh("git", "rev-parse", "main").stdout
         e.until(lambda: e.sh("git", "rev-parse", "main", cwd=origin, check=False).stdout == main, 20, "main at origin")
+
+    def held(self, e):
+        return os.listdir(f"{e.repo}/.git/auto-team/claims")
+
+    def slow_git(self, e, command, script):
+        """An environment whose git runs a script (bash) before that one of its commands."""
+        d = f"{e.tmp}/git-first"
+        os.mkdir(d)
+        with open(f"{d}/git", "w") as f:
+            f.write(f'#!/bin/bash\nif [[ $1 == {command} ]]; then\n{script}\nfi\nexec {shutil.which("git")} "$@"\n')
+        os.chmod(f"{d}/git", 0o755)
+        return {**e.env, "PATH": f"{d}:{e.env['PATH']}"}
+
+    def test_a_claim_whose_owner_cannot_be_written_is_no_claim(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        for where, argv in ((e.repo, ("wontfix", e.repo, "c1-001", "no")), (f"{e.repo}-coder1", ("claim", "c1-001"))):
+            with self.subTest(argv[0]):  # no file may get any content, as on a full disk
+                r = e.sh("bash", "-c", 'ulimit -f 0; exec "$0" "$@"', f"{e.scripts}/auto-team.sh", *argv, cwd=where, check=False)
+                self.assertEqual((r.returncode, r.stdout, self.held(e)), (1, "", []))
+                self.assertIn("File too large", r.stderr)
+
+    def test_wontfix_told_to_end_while_it_takes_the_claim_leaves_none(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        # TERM before the nth line of the package that runs between the start of cleaning_up and the look at the queue.
+        code = """import os, signal, sys
+sys.path.insert(0, sys.argv[1])
+from autoteam import board, steering
+n, counting = int(sys.argv[3]), False
+def trace(frame, event, _):
+    global n, counting
+    code = frame.f_code
+    if not code.co_filename.startswith(sys.argv[1] + "/autoteam/"):
+        return None
+    if event == "call" and code.co_name in ("cleaning_up", "entry"):
+        counting = code.co_name == "cleaning_up"
+        if not counting:
+            print("taken", os.listdir(sys.argv[2] + "/.git/auto-team/claims"), flush=True)
+            os._exit(0)
+    if counting and event == "line":
+        n -= 1
+        if n == 0:
+            os.kill(os.getpid(), signal.SIGTERM)
+    return trace
+sys.settrace(trace)
+steering.wontfix(sys.argv[2], "c1-001", "no")
+"""
+        left = []
+        for n in range(1, 500):
+            r = e.sh(sys.executable, "-c", code, ROOT, e.repo, str(n), check=False)
+            if r.returncode == 0:
+                break
+            self.assertIn(r.returncode, (143, -signal.SIGTERM), r.stderr)
+            if self.held(e):
+                left.append(n)
+                shutil.rmtree(f"{e.repo}/.git/auto-team/claims/c1-001")
+        self.assertEqual(left, [])
+        self.assertEqual(r.stdout, "taken ['c1-001']\n")
+        self.assertGreater(n, 20)
+
+    def test_wontfix_told_to_end_waits_for_the_git_that_moves_main(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        up, go = f"{e.tmp}/up", f"{e.tmp}/go"
+        self.addCleanup(lambda: open(go, "w").close())
+        env = self.slow_git(e, "update-ref", f": >{up}; while [ ! -e {go} ]; do sleep 0.1; done")
+        p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "wontfix", e.repo, "c1-001", "no"], cwd=e.repo, env=env, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(p.wait)
+        e.until(lambda: os.path.exists(up), 20, "git to start")
+        p.terminate()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            p.wait(1)
+        self.assertEqual(self.held(e), ["c1-001"])
+        open(go, "w").close()
+        self.assertEqual((p.wait(20), self.held(e)), (143, []))
+        self.assertIn("c1-001 WONTFIX(no)", e.sh("git", "show", "main:docs/goals/cycle-1/BACKLOG.md").stdout)
+
+    def test_a_git_that_ends_before_it_has_read_the_backlog_is_reported(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core", rest="works " * 50000)])  # more than a pipe holds
+        r = subprocess.run([f"{e.scripts}/auto-team.sh", "add", e.repo, "core, S, P1: New — it works"], cwd=e.repo, capture_output=True, text=True,
+                           env=self.slow_git(e, "hash-object", "exit 1"))
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("nothing was added; run it again", r.stderr)
 
 
 class Heavy(unittest.TestCase):

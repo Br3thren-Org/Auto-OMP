@@ -120,21 +120,29 @@ def run_holding(held, argv, env=None, **options):
     return as_shell(subprocess.Popen(argv, pass_fds=(held.fileno(),), env=env, **options).wait())
 
 
-def run_apart(argv, **options):
-    """Run a command in a session of its own. If this program is told to end meanwhile (cleaning_up), all of that
-    session is ended first. It has none of this program's locks: one that hangs, or leaves a process behind, holds
-    up nobody."""
-    child, got, before = None, [], {sig: signal.getsignal(sig) for sig in heeded()}
+@contextlib.contextmanager
+def held_back():
+    """What tells this program to end meanwhile is only noted, and does it at the end of this."""
+    got, before = [], {sig: signal.getsignal(sig) for sig in heeded()}
+    for sig in before:
+        signal.signal(sig, lambda s, _: got.append(s))
     try:
-        # A signal between the command's start and the end of this line would leave nobody who knows the command:
-        # until then one is only noted.
-        for sig in before:
-            signal.signal(sig, lambda s, _: got.append(s))
-        child = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL, **options)
+        yield
+    finally:
         for sig, handler in before.items():
             signal.signal(sig, handler)
         if got:
             signal.raise_signal(got[0])
+
+
+def run_apart(argv, **options):
+    """Run a command in a session of its own. If this program is told to end meanwhile (cleaning_up), all of that
+    session is ended first. It has none of this program's locks: one that hangs, or leaves a process behind, holds
+    up nobody."""
+    child = None
+    try:
+        with held_back():  # a signal between the command's start and the end of the line would leave nobody who knows the command
+            child = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL, **options)
         return as_shell(child.wait())
     except BaseException:
         ignore_ends()

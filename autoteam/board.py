@@ -135,8 +135,12 @@ class Board:
             os.mkdir(d)  # of several that try at once, one makes it
         except FileExistsError:
             return False
-        write(os.path.join(d, "owner"), owner + "\n")
-        write(os.path.join(d, "area"), area + "\n")
+        try:
+            write(os.path.join(d, "owner"), owner + "\n")
+            write(os.path.join(d, "area"), area + "\n")
+        except OSError:  # a full disk: nobody would know whose it is, or give it back
+            drop(d)
+            raise
         return True
 
     def release(self, item):

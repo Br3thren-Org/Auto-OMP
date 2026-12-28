@@ -8,27 +8,28 @@ import tempfile
 import time
 
 from .board import drop, read, write
-from .system import as_shell, limited
+from .system import as_shell, held_back, limited
 
 
 class Stop(Exception):
     """Ends the command with this text as its error."""
 
 
-def git(*args, cwd=None, check=False, errors=subprocess.DEVNULL, text=None, env=None):
+def git(*args, cwd=None, check=False, errors=subprocess.DEVNULL, **options):
     """Run git. With check, its failure ends the command, with git's own error. Else errors says where that goes:
-    nowhere, to the caller's stderr (None), or with the output (STDOUT). text: what it reads, if anything."""
+    nowhere, to the caller's stderr (None), or with the output (STDOUT).
+    A signal that tells this program to end does so once git has ended: until then git may be at work on what the
+    program would clean up."""
     if check:
         errors = None
     if errors is None:
         sys.stdout.flush()  # what was said before git's error comes before it
-    # Not subprocess.run: that kills git when this program is interrupted, and a branch git was moving stays locked.
-    p = subprocess.Popen(["git", *args], cwd=cwd, env=env, stdin=None if text is None else subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
-    out = p.communicate(None if text is None else text.encode("utf-8", "surrogateescape"))[0]
-    if check and p.returncode:
+    with held_back():
+        r = subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE, stderr=errors, **options)
+    if check and r.returncode:
         sys.exit(1)
-    # Not decoded by subprocess, which would change line ends.
-    return subprocess.CompletedProcess(p.args, p.returncode, out.decode("utf-8", "surrogateescape"))
+    r.stdout = r.stdout.decode("utf-8", "surrogateescape")  # not by subprocess, which would change line ends
+    return r
 
 
 class Here:
@@ -133,7 +134,9 @@ def commit_backlog(ref, text, message):
             r.check_returncode()
             return r.stdout.rstrip("\n")
         try:
-            blob = made("hash-object", "-w", "--stdin", text=text)
+            write(f"{d}/text", text)
+            with open(f"{d}/text", "rb") as f:  # not through a pipe: a git that ends before it has read it all would end this program
+                blob = made("hash-object", "-w", "--stdin", stdin=f)
             made("read-tree", old)
             made("update-index", "--cacheinfo", f"100644,{blob},{path}")
             commit = made("commit-tree", made("write-tree"), "-p", old, "-m", message)
