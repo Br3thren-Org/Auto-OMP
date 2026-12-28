@@ -8,7 +8,8 @@ rights. It can change or delete whatever you can. Only use projects that live in
 
 - [Install](#install), once
 - [Your first run](#your-first-run)
-- [The commands](#the-commands) and [settings](#settings)
+- [The commands](#the-commands), [removing a run](#removing-a-run), [moving Auto-OMP](#moving-auto-omp) and
+  [settings](#settings)
 - [What is different from Linux](#what-is-different-from-linux)
 - [An unattended PC](#an-unattended-pc)
 - [When a run does not start](#when-a-run-does-not-start)
@@ -80,14 +81,22 @@ open a new window.
 
    For a project you already have, only `cd` to its folder.
 
-2. **Set up omp.** Start it once in the project:
+2. **Set up omp.** Start it once, in your home folder and not in the project: after an early crash the run
+   would otherwise carry on with this session of yours.
 
    ```powershell
+   cd ~
    omp
    ```
 
-   Follow its questions: sign in and choose a model. `/login` and `/model` bring you back to both. Send it a
-   short message to see that it answers, then leave it with `/exit`.
+   Follow its questions and sign in; `/login` brings you back to that. `/model` opens the list of models:
+   choose one there and make it the default. omp keeps the sign-in and the default model for every project.
+   `/model` with a name after it changes only the session you are in, and the run would not use that model.
+   Send omp a short message to see that it answers, then leave it with `/exit` and go back to the project:
+
+   ```powershell
+   cd $HOME\code\my-app
+   ```
 
 3. **Write the goal.** A short one can go straight into the command. For anything longer than a sentence,
    use a file:
@@ -138,6 +147,34 @@ open a new window.
 - After a crash omp is started again and carries on in the same session. When it sits idle with its goal
   unfinished, it is told to go on. The details are those of [the Linux runner](solo-omp.md).
 - State and logs are in `~\.omp\auto-omp`.
+- A run belongs to one project folder and is named after it: `my-app` becomes `omp-my-app`. Only the letters A
+  to Z, digits, `-` and `_` count, and upper and lower case are the same. Two projects whose names come out
+  the same can't both have a run: rename one of the folders before you `start` there, or remove the other run.
+
+### Removing a run
+
+`stop` keeps a run, so that you can `resume` it. To remove it for good, take its name from the first column of
+`list`, here `omp-my-app`, and enter these three. Your project and omp's sessions stay as they are.
+
+```powershell
+~\Auto-OMP\auto-omp.ps1 stop ~\code\my-app
+schtasks /delete /tn \Auto-OMP\omp-my-app /f
+Remove-Item ~\.omp\auto-omp\omp-my-app.*
+```
+
+This also works when the project's folder is gone: give `stop` the path it had, which `list` shows.
+
+### Moving Auto-OMP
+
+Windows starts each run with the `auto-omp.ps1` that you started it with. After moving or renaming the
+`Auto-OMP` folder, run `resume` from its new place for each run that should go on. The agent is restarted and
+carries on:
+
+```powershell
+~\tools\Auto-OMP\auto-omp.ps1 resume ~\code\my-app
+```
+
+Until then `status` says so, and `list` shows the run with `boot:broken`. An update of PowerShell needs nothing.
 
 ## Settings
 
@@ -148,7 +185,15 @@ $env:AUTO_OMP_MODEL = 'provider/model'
 ~\Auto-OMP\auto-omp.ps1 start . '@goal.md'
 ```
 
-They stay set until you close the window. [All settings](settings.md#in-the-environment) has the list, and
+They stay set until you close the window. **An API key is different:** one that you set with `$env:` in the
+window does not reach the run, because Windows starts the run with the variables of your account. Sign in with
+omp's `/login`, or set the key for your account and `resume` or `start` the run:
+
+```powershell
+[Environment]::SetEnvironmentVariable('ANTHROPIC_API_KEY', 'your key', 'User')
+```
+
+[All settings](settings.md#in-the-environment) has the list, and
 [what Windows doesn't have](settings.md#on-windows).
 
 All runs together may use 4 agents, and one run counts as 4. For a second run at the same time, allow more:
@@ -204,6 +249,8 @@ has the reason.
 | `not found on PATH. Install what is missing, then open a new window` | Run the commands it lists, then open a new window. |
 | `is a script, and a goal would not arrive whole through it` | omp was installed another way, and that omp is found first. Remove it with the tool that installed it, for example `npm uninstall -g @oh-my-pi/pi-coding-agent`. Then install omp with the command from [step 3](#install) and open a new window. |
 | `already running` | This project has a run. `attach` to it, or `stop` it first. |
+| `belongs to another project` | Another folder's run has the same name. Rename this project's folder, or [remove the other run](#removing-a-run). |
+| `Auto-OMP is no longer at` | You moved Auto-OMP. Enter the `resume` command it shows. |
 | `agent budget: 4 of 4 agents already in use` | Another run is going. Stop it, or [allow more agents](#settings). |
 | `the run is set up but did not start` | Windows starts it only while you are logged in at the PC. Remote Desktop counts, SSH does not. It starts at your next logon. |
 | `FAILED: config: model ... isn't available` | `AUTO_OMP_MODEL` names a model omp doesn't have. `omp models` lists them. Set the right one and `start` again: `resume` keeps the old one. |

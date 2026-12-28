@@ -57,7 +57,7 @@ The Windows tests need Windows, with PowerShell 7, Git, Python 3 and [psmux](htt
 on `PATH`. From the top of the repo:
 
 ```powershell
-python -B -m unittest discover -s tests/windows -t . -v    # about 8 minutes
+python -B -m unittest discover -s tests/windows -t . -v    # about 11 minutes
 python -B -m unittest tests.windows.test_windows_runner.Runner.test_resume_continues
 ```
 
