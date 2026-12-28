@@ -1,0 +1,43 @@
+"""The team commands: what is called what, what it takes, and how it ends."""
+import os
+import signal
+import sys
+
+from . import agents
+from .gitrepo import Stop
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SELF = os.path.join(HERE, "auto-team.sh")
+COMMANDS = {  # name: (function, how many arguments it needs, its usage)
+    "todo": (agents.todo, 0, ""),
+    "claims": (agents.claims, 0, ""),
+    "mine": (agents.mine, 0, ""),
+    "next": (agents.next_entry, 0, ""),
+    "queue": (agents.queue, 0, ""),
+    "audit": (agents.audit, 0, ""),
+}
+
+
+def main():
+    for s in (sys.stdout, sys.stderr):
+        s.reconfigure(encoding="utf-8", errors="surrogateescape")
+    # As in a shell: a reader that stops early (| head), or Ctrl-C, ends the program without a word.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    name, args = sys.argv[1], [os.fsencode(a).decode("utf-8", "surrogateescape") for a in sys.argv[2:]]
+    run, needs, usage = COMMANDS[name]
+    try:
+        if len(args) < needs:
+            raise Stop(f"usage: {SELF} {usage}")
+        status = run(*args[:needs]) or 0
+        sys.stdout.flush()
+    except Stop as e:
+        sys.stdout.flush()
+        print(f"auto-team: {e}", file=sys.stderr)
+        status = 1
+    except OSError as e:  # a full disk, a directory that may not be written to
+        print(f"auto-team: {e}", file=sys.stderr)
+        status = 1
+    sys.stderr.flush()
+    os._exit(status)  # everything is written: nothing is left for Python to say

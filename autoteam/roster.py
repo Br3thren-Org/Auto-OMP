@@ -1,0 +1,129 @@
+"""A team as recorded: its team file, and the roster with its agents and settings."""
+import os
+import re
+import shlex
+from typing import NamedTuple
+
+TEAM_HOME = os.environ.get("AUTO_TEAM_HOME") or os.path.expanduser("~/.omp/auto-team")
+RUNS_DIR = os.environ.get("AUTO_OMP_LOG_DIR") or os.path.expanduser("~/.omp/auto-omp")
+PATHS = ("protect", "render-paths")  # settings whose lines add up; of every other one the last line counts
+
+
+class Agent(NamedTuple):
+    id: str  # the integrator's is always "tester": its worktree is the main checkout
+    kind: str
+    lanes: str
+    name: str
+    role: str
+
+
+def unquote(word):
+    """What bash reads from a word that printf %q wrote."""
+    if word.startswith("$'") and word.endswith("'"):
+        named = {b"a": b"\a", b"b": b"\b", b"t": b"\t", b"n": b"\n", b"v": b"\v", b"f": b"\f", b"r": b"\r", b"E": b"\x1b"}
+        return os.fsdecode(re.sub(rb"\\([0-7]{3}|.)", lambda m: bytes([int(m[1], 8)]) if len(m[1]) == 3 else named.get(m[1], m[1]),
+                                  os.fsencode(word[2:-1]), flags=re.S))
+    return "".join(shlex.split(word))
+
+
+def read_team(path):
+    """The settings in a team file (REPO, ROSTER, CYCLE ...), or None if there is none."""
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+            pairs = (l.rstrip("\n").partition("=") for l in f)
+            return {k: unquote(v) for k, _, v in pairs if k}
+    except FileNotFoundError:
+        return None
+
+
+class Roster:
+    def __init__(self, path):
+        self.agents, self.values, self.numbers = [], {}, {}
+        with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+            for line in f.read().split("\n"):
+                self._setting(line)
+                self._agent(line.split("#")[0])
+
+    def _setting(self, line):
+        m = re.match(r"\s*@(\S+)\s+(.*\S)\s*$", line, re.A)
+        if m:
+            key, val = m.groups()
+            self.values[key] = f"{self.values[key]} {val}" if key in PATHS and key in self.values else val
+            number = re.match(r"\d+", val, re.A)
+            if number:
+                self.numbers[key] = int(number[0])
+
+    def _agent(self, line):
+        if not line.strip() or line.lstrip().startswith("@"):
+            return
+        name, kind, lanes, role = ([p.strip() for p in line.split("|", 3)] + [""] * 3)[:4]
+        if kind == "integrator":
+            self.agents.insert(0, Agent("tester", kind, "*", name, role))
+        else:
+            self.agents.append(Agent(name, kind, lanes or "*", name, role))
+
+    def value(self, key, default=""):
+        return self.values.get(key, default)
+
+    def number(self, key, default, least=0):
+        """The number a setting starts with, or the default. A later line without a number doesn't count."""
+        n = self.numbers.get(key, default)
+        return n if n >= least else default
+
+
+class Team(NamedTuple):
+    """What the roster says to the calling agent."""
+    repo: str
+    me: str
+    kind: str
+    lanes: str = "*"
+    agents: list = []
+    roster: Roster | None = None
+    area_cap: int = 0
+    batch_cap: int = 60
+    protect: str = ""
+    render: str = ""
+    render_paths: str = ""
+    fresh: bool = True
+    gatekeeper: str = ""  # the first one's name
+
+
+def team(here):
+    me, repo = here.me, here.main
+    kind, lanes = "integrator" if me == "tester" else "builder", "*"
+    recorded = read_team(os.path.join(TEAM_HOME, os.path.basename(repo) + ".team"))
+    if recorded is None:
+        return Team(repo, me, kind, lanes)
+    repo, path = recorded["REPO"], recorded.get("ROSTER", "")
+    if not os.path.isfile(path):  # recorded before rosters existed (CODERS=N): it gets one
+        path = os.path.join(TEAM_HOME, os.path.basename(repo), "roster")
+        if not os.path.isfile(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            gen_roster(int(recorded.get("CODERS") or 3), path)
+    r = Roster(path)
+    for a in r.agents:
+        if a.id == me:
+            kind, lanes = a.kind, a.lanes
+    cap = r.value("batch-cap")
+    return Team(repo, me, kind, lanes, r.agents, r, r.number("area-cap", 0), int(cap) if re.fullmatch("[0-9]+", cap) else 60,
+                r.value("protect"), r.value("render"), r.value("render-paths"), r.value("fresh") != "off",
+                next((a.name for a in r.agents if a.kind == "gatekeeper"), ""))
+
+
+def gen_roster(coders, path):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"# generated: an integrator plus {coders} coders\ntester | integrator | * | Tester and integrator\n")
+        f.writelines(f"coder{n} | builder | * | Coder\n" for n in range(1, coders + 1))
+
+
+def safe(name):
+    """Byte for byte what auto-omp.sh's session_name makes of it."""
+    return re.sub(rb"[^A-Za-z0-9_-]", b"_", name.encode("utf-8", "surrogateescape")).rstrip(b"_").decode()
+
+
+def run_name(directory):
+    return "omp-" + safe(os.path.basename(directory))
+
+
+def agent_dir(repo, agent_id):
+    return repo if agent_id == "tester" else f"{repo}-{agent_id}"

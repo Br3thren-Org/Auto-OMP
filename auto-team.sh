@@ -168,6 +168,11 @@ set -euo pipefail
 
 SELF="$(realpath "$0")"
 HERE="$(dirname "$SELF")"
+# The commands that have moved to Python (autoteam/). The program takes this shell's place, so that the
+# caller's processes look the same as before: session_pid walks up from here.
+case "${1:-}" in
+  todo|claims|mine|next|queue|audit) exec python3 "$HERE/autoteam" "$@" ;;
+esac
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
 RATE_PY="$HERE/team-rate.py"
@@ -2902,10 +2907,6 @@ EOF
     ;;
 
   # ---- agent-facing commands ----
-  todo)
-    whoami_team
-    backlog todo || { [[ $? == 2 ]] && echo "no docs/goals/cycle-*/BACKLOG.md on main: pick work as the project goal says"; }
-    ;;
   claim)
     [[ $# -ge 1 ]] || die "usage: $0 claim <item>"
     valid_item "$1"; t="$(team_dir)"; mkdir -p "$t/claims"; whoami_team
@@ -2933,20 +2934,6 @@ EOF
     else
       die "$1 is already claimed by $(cat "$t/claims/$1/owner" 2>/dev/null || echo someone); pick another item (T todo)"
     fi
-    ;;
-  mine)
-    t="$(team_dir)"; who="$(me)"; found=0
-    for d in "$t"/claims/*/; do
-      [[ -d $d && $(cat "$d/owner" 2>/dev/null) == "$who" ]] || continue
-      found=1; item="$(basename "$d")"
-      if [[ -n $(find "$t/ready" -type f -name "*-$item" 2>/dev/null | head -1) ]]; then st="queued (nothing to do unless it is rejected)"
-      else st="IN PROGRESS: finish it on branch team/$item"; fi
-      printf '%-12s %s\n' "$item" "$st"
-    done
-    for item in $(unfinished_reviews "$who"); do
-      found=1; printf '%-12s %s\n' "$item" "UNFINISHED REVIEW: nobody else can review it while it is yours. Finish it before claiming anything new; T review shows it again"
-    done
-    [[ $found == 1 ]] || echo "(no claims: T todo)"
     ;;
   fresh)
     fresh_session "${1:-5}" || true
@@ -3234,11 +3221,6 @@ EOF
     valid_item "$1"; t="$(team_dir)"
     rm -rf "${t:?}/claims/$1"; echo "[$(date -Is)] $(me) released $1" >>"$t/log"; echo "released $1"
     ;;
-  claims)
-    t="$(team_dir)"; found=0
-    for d in "$t"/claims/*/; do [[ -d $d ]] || continue; found=1; printf '%-12s %-16s %s\n' "$(basename "$d")" "$(cat "$d/owner")" "$(cat "$d/area" 2>/dev/null || true)"; done
-    [[ $found == 1 ]] || echo "(none)"
-    ;;
   submit)
     [[ $# -ge 2 ]] || die "usage: $0 submit <item> \"<note>\""
     valid_item "$1"; t="$(team_dir)"; whoami_team; who="$ME"
@@ -3259,26 +3241,6 @@ EOF
     echo "[$(date -Is)] $who submitted $1 ($branch)" >>"$t/log"
     echo "submitted $1 on $branch"
     maybe_fresh
-    ;;
-  queue)
-    t="$(team_dir)"; found=0; whoami_team
-    if a="$(batch_age)" && [[ -n $a ]]; then
-      echo "team/batch: $(git log --merges --oneline --invert-grep --grep='^Merge main' main..team/batch | wc -l) items, open $(human_min "$a")$( (( a > BATCH_CAP )) && echo " — OVER the ${BATCH_CAP}-minute cap: land what passes now (step 3e)")"
-    fi
-    for f in "$t"/ready/*; do
-      [[ -e $f ]] || continue; found=1
-      printf '[%s] ' "$(item_lane "$(sed -n 's/^item: //p' "$f")")"
-      sed -n '1,4p' "$f" | tr '\n' ' '
-      r="$(sed -n 's/^reviewed-by: //p' "$f")"; [[ -n $r ]] && printf '[reviewed by %s]' "$r"
-      [[ -z $r && -d $t/reviewing/$(sed -n 's/^item: //p' "$f") ]] && printf '[being reviewed]'
-      echo
-    done
-    [[ $found == 1 ]] || echo "(empty)"
-    ;;
-  next)
-    t="$(team_dir)"
-    f="$(find "$t/ready" -type f 2>/dev/null | sort | head -1)"
-    if [[ -z $f ]]; then echo "review queue is empty: T todo lists what you can claim"; else cat "$f"; fi
     ;;
   accept|reject)
     [[ $# -ge 1 ]] || die "usage: $0 $cmd <item> [\"<reason>\"]"
@@ -3432,12 +3394,6 @@ EOF
     exec {fd}>"$t/slots/$((RANDOM % slots))"
     flock "$fd"
     run_heavy "$@"
-    ;;
-  audit)
-    t="$(team_dir)"; f="$t/audit-$(me).sha"
-    if [[ -f $f ]]; then range="$(cat "$f")..main"; else range="main~20..main"; echo "(first audit: the last 20 commits)"; fi
-    out="$(git log --oneline "$range" 2>/dev/null | head -60)"
-    if [[ -z $out ]]; then echo "nothing new on main since your last audit"; else echo "$out"; echo; git diff --stat "$range" 2>/dev/null | tail -1; fi
     ;;
   audited)
     t="$(team_dir)"; git rev-parse main >"$t/audit-$(me).sha"; echo "audited up to $(git rev-parse --short main)"

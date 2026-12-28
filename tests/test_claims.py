@@ -7,30 +7,12 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import Env  # noqa: E402
+from harness import TeamCase, item  # noqa: E402
 
-LEAD = "lead | integrator | * | Owns main\n"
 BACKLOG = "docs/goals/cycle-1/BACKLOG.md"
 
 
-def item(n, area, tags="", rest="works"):
-    return f"c1-00{n} ({area}, S, P0){tags}: Item {n} — {rest}"
-
-
-class Claims(unittest.TestCase):
-    def team(self, roster, items, running=False):
-        e = Env(FAKE_OMP_IDLE="1")
-        self.addCleanup(e.__exit__)
-        e.git_repo(items)
-        e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + roster))
-        if not running:  # most rules need the roster and the worktrees, not running agents
-            e.team("stop", e.repo)
-        return e
-
-    def run_as(self, e, who, *argv, **env):
-        cwd = e.repo if who == "lead" else f"{e.repo}-{who}"
-        return e.sh(os.path.join(e.scripts, "auto-team.sh"), *argv, cwd=cwd, check=False, **env)
-
+class Claims(TeamCase, unittest.TestCase):
     def count(self, e, who):
         """How many items `wait` tells the agent it can claim now (0: it finds nothing new)."""
         out = self.run_as(e, who, "wait", AUTO_TEAM_WAIT="0").stdout
