@@ -1,4 +1,5 @@
 """The team commands: what is called what, what it takes, and how it ends."""
+import contextlib
 import os
 import signal
 import sys
@@ -32,11 +33,9 @@ def main():
             raise Stop(f"usage: {SELF} {usage}")
         status = run(*args[:needs]) or 0
         sys.stdout.flush()
-    except Stop as e:
-        sys.stdout.flush()
-        print(f"auto-team: {e}", file=sys.stderr)
-        status = 1
-    except OSError as e:  # a full disk, a directory that may not be written to
+    except (Stop, OSError) as e:  # OSError: a full disk, a directory that may not be written to
+        with contextlib.suppress(OSError):  # stdout itself may be what failed
+            sys.stdout.flush()
         print(f"auto-team: {e}", file=sys.stderr)
         status = 1
     sys.stderr.flush()

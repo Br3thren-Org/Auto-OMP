@@ -169,9 +169,10 @@ set -euo pipefail
 SELF="$(realpath "$0")"
 HERE="$(dirname "$SELF")"
 # The commands that have moved to Python (autoteam/). The program takes this shell's place, so that the
-# caller's processes look the same as before: session_pid walks up from here.
+# caller's processes look the same as before: session_pid walks up from here. File names are UTF-8 to it
+# in every locale (-X utf8), as they are to git.
 case "${1:-}" in
-  todo|claims|mine|next|queue|audit) exec python3 "$HERE/autoteam" "$@" ;;
+  todo|claims|mine|next|queue|audit) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
