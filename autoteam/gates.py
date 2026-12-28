@@ -261,14 +261,15 @@ def leaving_nothing(check):
     so does what was there before: T land refuses a checkout with changes to tracked files, but not one with files of
     the agent's own (notes, a .env the project forgot to ignore), and the integrator lands from the main checkout."""
     at, had = git("rev-parse", "HEAD").stdout.strip(), untracked()
-    result = check()
-    land_from(at, "--discard-changes")
-    for f in untracked() - had:
-        try:
-            os.remove(f)  # not drop: a link to a directory is one of these files, and a repository (sub/) stays
-        except OSError as e:
-            print(f"auto-team: {e}", file=sys.stderr)
-        if os.path.dirname(f):
-            with contextlib.suppress(OSError):  # the first directory that is not empty
-                os.removedirs(os.path.dirname(f))
-    return result
+    try:
+        return check()
+    finally:  # also if it could not be recorded (a full disk)
+        land_from(at, "--discard-changes")
+        for f in untracked() - had:
+            try:
+                os.remove(f)  # not drop: a link to a directory is one of these files, and a repository (sub/) stays
+            except OSError as e:
+                print(f"auto-team: {e}", file=sys.stderr)
+            if os.path.dirname(f):
+                with contextlib.suppress(OSError):  # the first directory that is not empty
+                    os.removedirs(os.path.dirname(f))

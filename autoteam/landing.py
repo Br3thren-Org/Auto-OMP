@@ -198,17 +198,19 @@ class Landing:
         # the next merge and the next T land.
         tries, check = gate_and_check(team, log, names, "+".join(group), base, merge,
                                       functools.partial(run_holding, self.lock), leaving_nothing)
+        # Back to the base without the changes to tracked files: there were none when the landing began, so they are the
+        # gate's. If one is to a file of the group, git would refuse, and the culprit would never be found.
         if tries:
             print(f"the fast gate failed {tries} times with {names} (log: {log})")
-            land_from(base)
+            land_from(base, "--discard-changes")
             return Attempt("failed", what="the fast gate", log=log)
         if check.status == 1:
             print(f"the page check found problems with {names} (log: {log}{pictures(check.shots)})")
-            land_from(base)
+            land_from(base, "--discard-changes")
             return Attempt("failed", what="the page check", log=log, shots=check.shots)
         if check.status:
             print(f"the page check could not run with {names} ({check.why}; log: {log})")
-            land_from(base)
+            land_from(base, "--discard-changes")
             return Attempt("cannot check", why=check.why)
         move_main(base, merge, "T land")
         mark_done(short(merge), group)

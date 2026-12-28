@@ -343,6 +343,18 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
                 self.assertRegex(r.stderr, r"(?s)index\.lock.*\nauto-team: this checkout cannot go to ")
                 self.assertEqual(len(os.listdir(f"{e.repo}/.git/auto-team/ready")), 2)
 
+    def test_a_gate_that_rewrites_a_file_of_the_group_hides_no_culprit(self):
+        # Git would not leave the merge that has the file while the gate's changes to it are there.
+        e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@gate-retries 0\n@fast-gate echo built >1; [ ! -e 2 ]\n",
+                      [item(1, "core"), item(2, "core")])
+        self.hand_in(e, "coder1", 1)
+        self.hand_in(e, "coder1", 2)
+        r = self.run_as(e, "keeper", "land")
+        self.assertEqual((r.returncode, r.stderr), (1, ""), r.stdout)
+        self.assertIn("LANDED: c1-001", r.stdout)
+        self.assertIn("FAILED: c1-002 fails the fast gate alone", r.stdout)
+        self.assertEqual(e.sh("git", "show", "main:1").stdout, "1\n")
+
     def test_main_moves_only_to_a_commit_that_has_all_of_it(self):
         with Env() as e:
             e.git_repo([item(1, "core")])
@@ -394,6 +406,16 @@ class Gates(unittest.TestCase):
             self.assertEqual((r.stdout, sorted(os.listdir(e.repo))), ("1\n", [".git", "docs", "own", "shut"]))
             self.assertTrue(os.path.exists(f"{e.repo}/docs/goals/cycle-1/BACKLOG.md"))
             self.assertIn("shut/x/f", r.stderr)
+
+    def test_a_page_check_that_cannot_be_recorded_leaves_nothing_either(self):
+        with Env() as e:
+            e.git_repo([item(1, "core")])
+            e.sh("git", "switch", "-q", "--detach")
+            code = ("import sys\nsys.path.insert(0, sys.argv[1])\nfrom autoteam import gates\ndef check():\n"
+                    "    for f in ('new', 'docs/goals/cycle-1/BACKLOG.md'):\n        open(f, 'w').close()\n    raise OSError('the disk is full')\n"
+                    "try:\n    gates.leaving_nothing(check)\nexcept OSError as e:\n    print(e)")
+            self.assertEqual(e.sh(sys.executable, "-c", code, ROOT).stdout, "the disk is full\n")
+            self.assertEqual(e.sh("git", "status", "--porcelain").stdout, "")
 
     def test_a_finding_is_one_whatever_the_check_does_to_the_directory_of_its_pictures(self):
         with Env() as e:
