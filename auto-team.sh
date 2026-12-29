@@ -172,7 +172,7 @@ HERE="$(dirname "$SELF")"
 # caller's processes look the same as before: session_pid walks up from here. File names are UTF-8 to it
 # in every locale (-X utf8), as they are to git.
 case "${1:-}" in
-  todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait|route|__route|budget|fresh) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait|route|__route|advisors|budget|fresh) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
   # These run the user's own commands or git hooks, or auto-omp.sh (cancel, retry), which finds omp on the caller's
   # PATH: they get this shell's environment and not what starting python3 makes of it (autoteam/cli.py).
   heavy|land|land-batch|land-commit|add|wontfix|cancel|retry) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
@@ -2390,14 +2390,6 @@ EOF
     if [[ $mode == --short-advisors ]]; then exec python3 "$RATE_PY" --short --part advisors --window "$win" "${ra[@]}"; fi
     if [[ $mode == --watch ]]; then exec python3 "$RATE_PY" --watch --window "$win" "${ra[@]}"; fi
     exec python3 "$RATE_PY" --window "$win" "${ra[@]}"
-    ;;
-  advisors)
-    [[ $# -ge 1 ]] || die "usage: $0 advisors <repo>"
-    repo="$(repo_root "$1")"; load_team "$repo"
-    write_all_advisors "$repo"
-    m="$(roster_advisor "$ROSTER" builder)"
-    echo "Advisor configs written for ${#IDS[@]} agents (builder advisor model: ${m:-the omp 'advisor' role})."
-    echo "Running agents pick them up when they restart ('$0 stop $repo' then '$0 resume $repo')."
     ;;
   help|*)
     awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"

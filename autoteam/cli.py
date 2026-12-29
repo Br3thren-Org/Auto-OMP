@@ -54,6 +54,7 @@ COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how
     "retry": (life.retry, 2, "retry <repo> <agent>"),
     "route": (life.show_route, 1, "route <repo> [<agent> <fast|balanced|strong | provider/model | auto>]", sys.maxsize),
     "__route": (life.next_route, 2, "__route <repo> <agent>"),  # auto-omp.sh asks for an agent's next session
+    "advisors": (life.advisors, 1, "advisors <repo>"),
     "budget": (budget, 0, "budget [N]", 1),
     "fresh": (life.fresh, 0, "fresh", 1),
 }

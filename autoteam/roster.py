@@ -8,6 +8,7 @@ from .gitrepo import Stop, git, here
 
 TEAM_HOME = os.environ.get("AUTO_TEAM_HOME") or os.path.expanduser("~/.omp/auto-team")
 RUNS_DIR = os.environ.get("AUTO_OMP_LOG_DIR") or os.path.expanduser("~/.omp/auto-omp")
+SPACE = " \t\n\v\f\r\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200a\u2028\u2029\u205f\u3000"  # bash's [[:space:]]: no-break ones stay
 PATHS = ("protect", "render-paths")  # settings whose lines add up; of every other one the last line counts
 
 
@@ -38,9 +39,14 @@ def read_team(path):
         return None
 
 
+def last_field(text):
+    """What bash's read puts in its last variable: a | that ends the text counts as its end if it is the only one."""
+    return text[:-1] if text.find("|") == len(text) - 1 else text
+
+
 class Roster:
     def __init__(self, path):
-        self.path, self.agents, self.values, self.numbers = path, [], {}, {}
+        self.path, self.agents, self.values, self.numbers, self.advisors = path, [], {}, {}, {}
         with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
             for line in f.read().split("\n"):
                 self._setting(line)
@@ -53,12 +59,15 @@ class Roster:
             self.values[key] = f"{self.values[key]} {val}" if key in PATHS and key in self.values else val
             number = re.match(r"\d+", val, re.A)
             if number:
-                self.numbers[key] = int(number[0])
+                self.numbers[key] = number[0]
+            if key == "advisor" and (a := re.match(r"(\S+)\s+([^\s#]+)", val, re.A)):
+                self.advisors[a[1]] = a[2]
 
     def _agent(self, line):
         if not line.strip() or line.lstrip().startswith("@"):
             return
-        name, kind, lanes, role = ([p.strip() for p in line.split("|", 3)] + [""] * 3)[:4]
+        name, kind, lanes, role = ([last_field(p).strip(SPACE) for p in line.split("|", 3)] + [""] * 3)[:4]
+        role = last_field(role)  # bash read it twice
         if kind == "integrator":
             self.agents.insert(0, Agent("tester", kind, "*", name, role))
         else:
@@ -69,13 +78,17 @@ class Roster:
 
     def number(self, key, default, least=0):
         """The number a setting starts with, or the default. A later line without a number doesn't count."""
-        n = self.numbers.get(key, default)
+        n = int(self.numbers.get(key, default))
         return n if n >= least else default
 
     def whole(self, key, default, form="[0-9]+"):
         """The number a setting is, or the default if it is anything else."""
         val = self.value(key)
         return int(val) if re.fullmatch(form, val) else default
+
+    def advisor(self, kind):
+        """The model of the advisor for that kind of agent, else of the one for every kind, else ""."""
+        return self.advisors.get(kind) or self.advisors.get("*", "")
 
 
 class Team(NamedTuple):

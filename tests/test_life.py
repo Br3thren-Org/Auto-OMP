@@ -139,6 +139,38 @@ class Life(TeamCase, unittest.TestCase):
         r = e.team("fresh", "", cwd=os.path.join(e.repo, ".git"))
         self.assertEqual((r.stdout, r.stderr), ("(not running under auto-omp: no fresh session)\n", "fatal: this operation must be run in a work tree\n"))
 
+    def test_a_new_agent_without_a_worktree_ends_advisors(self):
+        e = self.team(TEAM, [item(1, "core")])
+        with open(os.path.join(e.home, ".omp/auto-team/app/roster"), "a") as f:
+            f.write("coder3 | builder | * | Coder\n")
+        r = e.team("advisors", e.repo, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual((r.stdout, r.stderr), ("", f"fatal: cannot change to '{e.repo}-coder3': No such file or directory\n"))
+        self.assertFalse(os.path.exists(f"{e.repo}-coder3"))  # start would take it for the worktree
+
+    def test_advisors_of_a_roster_that_start_has_not_checked(self):
+        e = self.team(TEAM, [item(1, "core")])
+        with open(os.path.join(e.home, ".omp/auto-team/app/roster"), "a") as f:
+            f.write("@advisor * fake/fast\n@advisor-every 05\n")
+        e.team("advisors", e.repo)
+        builder = e.read(f"{e.repo}-coder1/.omp/WATCHDOG.yml")
+        self.assertIn("    reviewInterval: 05\n", builder)
+        e.sh("sed", "-i", "s/coder1 | builder/coder1 | coder/", os.path.join(e.home, ".omp/auto-team/app/roster"))
+        os.remove(f"{e.repo}-coder1/.omp/WATCHDOG.yml")
+        e.team("advisors", e.repo)
+        self.assertEqual(e.read(f"{e.repo}-coder1/.omp/WATCHDOG.yml"), builder)
+        self.assertEqual(e.read(e.repo, ".git/info/exclude").count("/.omp/\n"), 1)
+
+    def test_a_role_is_read_as_bash_read_it(self):
+        with Env() as e:
+            sys.path.insert(0, ROOT)
+            self.addCleanup(sys.path.remove, ROOT)
+            from autoteam.roster import Roster
+            for written, role in (("Role |", "Role"), ("Role | ", "Role "), ("a | b |", "a | b |"), ("|", ""), ("||", "||"),
+                                  ("Role\u00a0", "Role\u00a0"), ("Role\u3000", "Role")):
+                with self.subTest(written):
+                    self.assertEqual(Roster(e.write("roster", f"one | builder | core | {written}\n")).agents[0].role, role)
+
 
 if __name__ == "__main__":
     unittest.main()

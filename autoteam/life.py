@@ -1,13 +1,15 @@
 """The end of an agent's session: its runner (auto-omp.sh) then starts a fresh one, on the model its work calls for.
-And what the operator does with one agent: stop it, start it again, choose its model."""
+And what the operator does with one agent: stop it, start it again, choose its model; and the advisors of them all."""
 import contextlib
 import importlib
 import os
 import re
 import subprocess
+import sys
 
 from .board import Board, read, write
-from .gitrepo import Stop, here
+from .gitrepo import Stop, git, here
+from .goals import watchdog
 from .roster import RUNS_DIR, TEAM_HOME, agent_dir, run_name, team_of
 from .system import end_later, held_back, process, terminal_alive, try_lock
 from .texts import SELF
@@ -186,3 +188,30 @@ def show_route(repo, *change):
     for a in team.agents:
         model, tier, why, fallback = routed(team, a.id)
         print(row(a.name, a.kind, tier, model or "(omp default)", why + (f" (fallback: {fallback})" if fallback else "")))
+
+
+# ---- advisors ----
+def write_advisors(team, home):
+    """Each agent gets .omp/WATCHDOG.yml, kept out of git via info/exclude."""
+    for a in team.agents:
+        d = agent_dir(team.repo, a.id)
+        f = f"{d}/.omp/WATCHDOG.yml"
+        if not git("-C", d, "ls-files", "--error-unmatch", ".omp/WATCHDOG.yml").returncode:
+            print(f"auto-team: {f} is tracked by git; leaving it alone", file=sys.stderr)
+            continue
+        # This also ends the command for an agent whose worktree start has yet to make: a directory made here would be in its way.
+        exclude = git("-C", d, "rev-parse", "--path-format=absolute", "--git-common-dir", check=True).stdout.rstrip("\n") + "/info/exclude"
+        os.makedirs(os.path.dirname(exclude), exist_ok=True)
+        os.makedirs(f"{d}/.omp", exist_ok=True)
+        if "/.omp/" not in read(exclude).split("\n"):
+            write(exclude, "/.omp/\n", "a")
+        write(f"{f}.tmp", watchdog(team, a.kind, f"{home}/{a.id}.md"))
+        os.replace(f"{f}.tmp", f)
+
+
+def advisors(repo):
+    team = team_of(repo)
+    write_advisors(team, f"{TEAM_HOME}/{os.path.basename(team.repo)}")
+    default = "the omp 'advisor' role"
+    print(f"Advisor configs written for {len(team.agents)} agents (builder advisor model: {team.roster.advisor('builder') or default}).\n"
+          f"Running agents pick them up when they restart ('{SELF} stop {team.repo}' then '{SELF} resume {team.repo}').")
