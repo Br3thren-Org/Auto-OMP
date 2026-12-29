@@ -1,7 +1,9 @@
 """What an agent is told when it starts: its role, with the rules it needs, and what its advisors watch for."""
 import re
 
+from .board import read
 from .roster import agent_dir
+from .system import agents_path
 from .texts import SELF
 
 # The wording holds what was learnt from real runs, and every request of an agent carries all of it: change a line only
@@ -445,3 +447,91 @@ instructions: |
     instructions: |
 {indented(working, 6)}"""
     return out
+
+
+def architect_goal(team, brief, cycle):
+    """The operator's brief, then what the handoff will check. Every request of the architect carries this text and it is told
+    nothing else, so each point is one that doctor --handoff holds its work to, in the words team-backlog.py reads a backlog by."""
+    at_once = max(sum(a.kind in ("builder", "reviewer") for a in team.agents), 1)
+    lanes = [l for l in dict.fromkeys(l for a in team.agents for l in a.lanes.split(",")) if l != "*"]
+    area = (f"The area of an item is one of the team's lanes: {', '.join(lanes)}. Agents take items in their own lanes first." if lanes else
+            "The area of an item is a name you choose, one per module (letters, digits, - or _): every agent\n   of this team takes any area.")
+    checks, own = "", team.roster.value("handoff-check")
+    if team.render:
+        checks += (f"\n7. The page check, `{team.render}`, runs in that fresh checkout after the gate, with as much time"
+                   "\n   again, and exits 0: it draws the project's pages and prints what is wrong with them.")
+    if own:
+        checks += f"\n{8 if team.render else 7}. `{own}` exits 0 in that fresh checkout, within the same time. Never edit that command or its file."
+    return brief.replace("\0", "").rstrip("\n") + f"""
+
+# What follows you
+
+You are the architect: one agent preparing this repository for a team of {len(team.agents)} coding agents, which
+takes over once your work passes the checks below. You work alone, in this checkout, on `main`.
+You are running unattended: never ask questions, decide.
+
+The team:
+{team_table(team)}
+
+When your goal is complete these checks run, and the team starts only if none of them fails. If one
+fails you are sent back with its output. So run them yourself before you finish:
+
+    {SELF} doctor {team.repo} --handoff
+
+It prints one line per check. Do what each FAIL line says, and each warn line where you can, commit,
+and run it again until no line is FAIL. Then stop: your goal is complete. If a FAIL is about
+something outside this repository (a remote that does not answer, Docker not running, a program
+that is not installed), you cannot fix it: write it in `docs/goals/BLOCKERS.md`, commit, and stop.
+
+What your work is held to:
+
+1. `docs/goals/cycle-{cycle}/GOAL.md` and `docs/goals/cycle-{cycle}/BACKLOG.md` are on `main`. GOAL.md says what
+   this cycle is to achieve, in under 3500 characters: every agent's request carries it.
+2. Every backlog item is one line, starting at the first column, in exactly one of these two forms:
+       - [ ] c{cycle}-001 (<area>, S|M|L, P0|P1|P2): <title> — <acceptance criterion>
+       - [ ] c{cycle}-002 (<area>, S|M|L, P0|P1|P2): <title> — needs: c{cycle}-001, c{cycle}-NNN. <acceptance criterion>
+   The ids count up from c{cycle}-001, each used once. "needs:" names the items of this backlog that must
+   land before the item can be started; leave it out when there are none. A tag goes between the
+   closing parenthesis and the colon, as in "P1) [stack]: <title>": [stack] only if the criterion
+   cannot be checked without live services, and [tester] only for work on the backlog, progress or
+   blockers files, tagging or releasing. There are no other tags. One long dash per line, with a
+   space on each side. The criterion says how a reviewer checks the item, in 15 characters or more.
+3. {area}
+4. At least {at_once} {"items" if at_once > 1 else "item"} without "needs:" and without [tester], so that every builder and reviewer can
+   start at once.
+5. `{team.fast_gate}` passes within {team.gate_timeout or 15} minutes in a fresh checkout of `main`, with this PATH:
+   {agents_path()}
+6. The main checkout is on `main` with nothing uncommitted or untracked. Push if there is a remote.{checks}
+"""
+
+
+def repair_goal(team, home, attempt, of, printed):
+    """What the architect is sent back with when doctor --handoff fails its work. Its first goal file stays the contract: main
+    has moved since, so that text is not written again."""
+    failed = "\n".join([l for l in printed.split("\n") if l.startswith(("FAIL", "warn", "      "))][:60])
+    text = f"""\
+# Goal: finish the architect's work so that the handoff checks pass
+
+You are the architect of this repository. Your full instructions are in `{home}/architect.md`: read
+that file in full first. You declared the work complete, but the checks it lists failed. This is
+repair {attempt} of {of}. You are running unattended: never ask questions.
+
+Fix the cause of every FAIL below, not the check: never weaken a test or a gate to make it pass, and
+never edit the handoff check's own file. If a failure is outside this repository (a remote that
+does not answer, Docker not running, a missing program), write it in `docs/goals/BLOCKERS.md`,
+commit, and stop: you cannot fix it. Run `{SELF} doctor {team.repo} --handoff` yourself until it passes,
+commit with explicit paths, push if there is a remote, and stop.
+
+## What failed
+
+```text
+{failed}
+```
+"""
+    # More of what the gate and the two checks printed than their FAIL lines carry, for each that failed.
+    for check, kept in (("gate", "gate"), ("page check", "render"), ("handoff check", "check")):
+        said = read(f"{home}/handoff-{kept}.log")
+        if said and re.search(f"^FAIL *{check}:", printed, re.M):
+            last = "\n".join(said.removesuffix("\n").split("\n")[-60:]).replace("\0", "").rstrip("\n")
+            text += f"\n## The last lines of the {check}\n\n```text\n{last}\n```\n"
+    return text

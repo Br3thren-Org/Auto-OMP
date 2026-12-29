@@ -77,10 +77,15 @@ def main_now():
     return short("main")
 
 
+def newest_cycle(at):
+    """The number of the newest docs/goals/cycle-N, as it is written there; "" without one."""
+    return max(re.findall(r"^docs/goals/cycle-([0-9]+)$", git("ls-tree", "-d", "--name-only", "--full-tree", at, "docs/goals/").stdout, re.M), key=int, default="")
+
+
 def newest_backlog(at):
     """The object name of the newest cycle's BACKLOG.md, whether there is one or not; "" without a cycle."""
-    cycles = re.findall(r"^docs/goals/cycle-([0-9]+)$", git("ls-tree", "-d", "--name-only", "--full-tree", at, "docs/goals/").stdout, re.M)
-    return f"{at}:docs/goals/cycle-{max(cycles, key=int)}/BACKLOG.md" if cycles else ""
+    cycle = newest_cycle(at)
+    return f"{at}:docs/goals/cycle-{cycle}/BACKLOG.md" if cycle else ""
 
 
 def backlog_ref(at="main"):

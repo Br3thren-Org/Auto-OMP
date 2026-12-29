@@ -37,13 +37,13 @@ def try_lock(path):
 
 
 @contextlib.contextmanager
-def try_lock_directory(path):
+def lock_directory(path, wait=False):
     """Hold the lock on a directory itself, which needs no file for it: yields whether it is ours, False if somebody else
-    has it. What this program starts does not have it."""
+    has it and this is not to wait for it. What this program starts does not have it."""
     fd = os.open(path, os.O_RDONLY)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
             ours = True
         except BlockingIOError:
             ours = False
@@ -76,6 +76,15 @@ def process(pid):
     except (FileNotFoundError, ProcessLookupError):
         return None
     return int(rest.split()[1]), head.partition("(")[2]
+
+
+def arguments(pid):
+    """A process's command line, [] once it has gone."""
+    try:
+        with open(f"/proc/{pid}/cmdline", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            return f.read().split("\0")[:-1]
+    except (FileNotFoundError, ProcessLookupError):
+        return []
 
 
 def end_later(pid, seconds):
@@ -289,6 +298,15 @@ def pilot_unit(name):
 def start_pilot(name, program):
     """Have a team's autopilot run from now on, also after a restart of the machine. One that is running already stays
     as it is. program: how a shell calls auto-team.sh. Returns systemd's status."""
+    return write_pilot_unit(program) or systemctl("enable", "-q", "--now", pilot_unit(name))
+
+
+def restart_pilot(name, program):
+    """The same, but one that is running starts anew: an older one may not know what this program records for it."""
+    return write_pilot_unit(program) or systemctl("enable", "-q", pilot_unit(name)) or systemctl("restart", pilot_unit(name))
+
+
+def write_pilot_unit(program):
     return write_unit(pilot_unit(""), f"""\
 [Unit]
 Description=Auto-Team autopilot (%i)
@@ -302,7 +320,7 @@ ExecStart={program} __pilot %i
 
 [Install]
 WantedBy=default.target
-""") or systemctl("enable", "-q", "--now", pilot_unit(name))
+""")
 
 
 def stop_pilot(name):

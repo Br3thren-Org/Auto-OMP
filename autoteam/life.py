@@ -14,8 +14,8 @@ from .budget import fits
 from .gitrepo import Stop, git, here, install_batch_guard
 from .goals import goal, watchdog
 from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of
-from .system import (as_shell, cap_heavy_commands, cleaning_up, end_later, end_terminal, held_back, process, say_anyway, start_pilot, stop_pilot,
-                     terminal_alive, try_lock, try_lock_directory)
+from .system import (as_shell, cap_heavy_commands, cleaning_up, end_later, end_terminal, held_back, lock_directory, process, say_anyway, start_pilot, stop_pilot,
+                     terminal_alive, try_lock)
 from .texts import SELF, q
 
 OMP = os.path.join(os.path.dirname(SELF), "auto-omp.sh")
@@ -160,15 +160,33 @@ def stop_agents(top, agents):
             raise Stop(f"could not stop {name}")
 
 
+@contextlib.contextmanager
+def only_one(home):
+    """One start of a team at a time, an architect's too: two (the operator's and the autopilot's) would stop each other's
+    agents. The lock is on the team's directory itself."""
+    with lock_directory(home) as ours:
+        if not ours:
+            raise Stop("another start of this team is under way; try again when it has finished")
+        yield
+
+
+def kept_settings(recorded):
+    """A team recorded for the repository keeps its autopilot settings and its count of cycles."""
+    return {"AUTOPLAN": os.environ.get("AUTO_TEAM_AUTOPLAN") or recorded.get("AUTOPLAN") or "1",
+            "MAX_CYCLES": os.environ.get("AUTO_TEAM_MAX_CYCLES") or recorded.get("MAX_CYCLES") or "0", "CYCLE": recorded.get("CYCLE") or "0"}
+
+
+def run_settings(team, habits, who, **more):
+    """The environment auto-omp.sh is to start a run with: its habits, and whom it asks for the model of each session."""
+    return {**os.environ, "AUTO_OMP_REMIND": habits.card, "AUTO_OMP_REMIND_EVERY": habits.every, "AUTO_OMP_LOOKUPS": habits.lookups,
+            "AUTO_OMP_ROUTER": " ".join(map(q, (SELF, "__route", team.repo, who))) + " ", **more}
+
+
 def start(repo, project, spec=""):
     top = repo_root(repo)
     home = f"{TEAM_HOME}/{os.path.basename(top)}"
     os.makedirs(home, exist_ok=True)
-    # One start at a time: two (the operator's and the autopilot's) would stop each other's agents. The lock is on the
-    # team's directory itself.
-    with try_lock_directory(home) as ours:
-        if not ours:
-            raise Stop("another start of this team is under way; try again when it has finished")
+    with only_one(home):
         start_locked(top, home, project, spec)
 
 
@@ -199,9 +217,8 @@ def start_locked(top, home, project, spec):
                 create(new_goal, *given)
             else:
                 write(new_goal, project + "\n")
-            recorded = read_team(team_file(top)) or {}  # it keeps its autopilot settings and its count of cycles
-            settings = {"AUTOPLAN": os.environ.get("AUTO_TEAM_AUTOPLAN") or recorded.get("AUTOPLAN") or "1",
-                        "MAX_CYCLES": os.environ.get("AUTO_TEAM_MAX_CYCLES") or recorded.get("MAX_CYCLES") or "0", "CYCLE": recorded.get("CYCLE") or "0"}
+            recorded = read_team(team_file(top)) or {}
+            settings = kept_settings(recorded)
             choose_roster(spec, recorded, new)
             check_roster(new)
             if (os.environ.get("AUTO_TEAM_PREFLIGHT") or "1") != "0":
@@ -357,8 +374,7 @@ def habits_or_without(team, home):
 def start_agent(team, agent, home, habits):
     """Returns whether it has started. Without the integrator, which is the first, there is no team: nothing would land, and
     the autopilot would read the last cycle's finished goal as this team's. One of the others is only missing."""
-    env = {**os.environ, "AUTO_OMP_REMIND": habits.card, "AUTO_OMP_REMIND_EVERY": habits.every, "AUTO_OMP_LOOKUPS": habits.lookups,
-           "AUTO_OMP_ROUTER": " ".join(map(q, (SELF, "__route", team.repo, agent.id))) + " ", "AUTO_OMP_AGENTS": "1", "AUTO_OMP_CONFIG": f"{home}/omp.yml"}
+    env = run_settings(team, habits, agent.id, AUTO_OMP_AGENTS="1", AUTO_OMP_CONFIG=f"{home}/omp.yml")
     with held_back():  # an agent that has started is said to have, and one that has not, why
         r = runner("start", agent_dir(team.repo, agent.id), f"@{home}/{agent.id}.md", env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         said = r.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
