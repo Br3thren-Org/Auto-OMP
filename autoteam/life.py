@@ -188,25 +188,25 @@ def is_start(pid, name):
         return False
     for program, command, repo in zip(args, args[1:], args[2:]):
         if os.path.basename(program) == "autoteam" and command in ("start", "architect"):
-            # A relative path is one from where the command was typed, and after its checks a start stands in the repository.
+            # A relative path is one from where the command was typed. After its checks a start stands in the repository, and from
+            # there the path mostly leads nowhere.
             for place in (os.path.join(at, repo), *([] if os.path.isabs(repo) else [at])):
                 with contextlib.suppress(Stop):
-                    if os.path.basename(repo_root(place)) == name:
-                        return True
+                    return os.path.basename(repo_root(place)) == name
     return False
 
 
 @contextlib.contextmanager
 def no_start(top, home):
     """For stop: end a start that is under way, and let none begin meanwhile, as it would go on launching agents behind stop's
-    back. Yields whether there was one. It is not waited for longer than half a minute (AUTO_TEAM_STOP_WAIT): one that is
-    suspended, or hangs in a git hook, must not keep the agents from being stopped."""
+    back. It is not waited for longer than half a minute (AUTO_TEAM_STOP_WAIT): one that is suspended, or hangs in a git hook,
+    must not keep the agents from being stopped."""
     if not os.path.isdir(home):  # a start makes it first of all
-        yield False
+        yield
         return
-    most, began, told, there, name = int(os.environ.get("AUTO_TEAM_STOP_WAIT") or 30), time.monotonic(), None, False, os.path.basename(home)
+    most, began, told, name = int(os.environ.get("AUTO_TEAM_STOP_WAIT") or 30), None, None, os.path.basename(home)
     while True:
-        late = time.monotonic() - began >= most
+        late = began is not None and time.monotonic() - began >= most
         with lock_directory(home) as ours:
             if ours:
                 drop(f"{home}/starting")  # one that was killed may have left it
@@ -216,13 +216,15 @@ def no_start(top, home):
                           f"then run '{SELF} stop {top}' again. Stopping the agents all the same." if told and is_start(told, name) else
                           f"Another command (start, architect or stop) has been working on this team for {most} s. If it is a start, it may go on launching agents: "
                           f"'{SELF} status {top}' shows those that are up. Stopping the agents all the same.")
-                yield there
+                yield
                 return
-        there = True
+        if began is None:
+            stop_pilot(name)  # if the start is the autopilot's own, it goes with it
+            began = time.monotonic()
         pid = int(read(f"{home}/starting") or 0)
         if pid != told and is_start(pid, name):
-            print("A start of this team is under way: ending it first.")
             tell_to_end(pid)  # it finishes with the agent it is at, and records that it was cut short
+            print("A start of this team is under way: ending it first.")
             told = pid
         time.sleep(0.2)
 
@@ -449,12 +451,9 @@ def start_agent(team, agent, home, habits):
 def stop(repo):
     top = repo_root(repo)
     name = os.path.basename(top)
-    if os.path.isfile(team_file(top)):
-        stop_pilot(name)  # before the lock: a start of its own goes with it
-    with no_start(top, f"{TEAM_HOME}/{name}") as cut_short:
+    with no_start(top, f"{TEAM_HOME}/{name}"):
         team = team_of(repo, moved=True)  # the pilot and the agents in the worktrees still run
-        if cut_short:
-            stop_pilot(name)  # the start may have switched it on just before it ended
+        stop_pilot(name)  # only now: until it ends, a start may switch it on
         dirs = checkouts(team)
         for d in dirs:
             runner("stop", d)

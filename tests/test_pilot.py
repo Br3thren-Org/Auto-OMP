@@ -94,6 +94,13 @@ class Pilot(test_handoff.Case):
         """Whether nothing is left of a start: neither the file that names it nor its lock."""
         return not os.path.exists(self.home(e, "starting")) and not e.sh("flock", "-n", self.home(e), "true", check=False).returncode
 
+    def told(self, stop):
+        """Wait until a stop has told the start to end: it says so afterwards."""
+        for line in stop.stdout:
+            if line == self.ENDING + "\n":
+                return
+        self.fail("stop has ended no start")
+
     def test_a_stop_ends_a_start_that_is_under_way(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.a_team(e)
@@ -101,10 +108,9 @@ class Pilot(test_handoff.Case):
             start = self.begin(e, "start", e.repo, "y", PATH=self.hold(e, "systemctl", "*enable*omp-app-coder1.service*"))
             self.held(e)
             stop = self.begin(e, "stop", e.repo)
-            time.sleep(1)
+            self.told(stop)
             self.go(e)
             self.assertEqual((start.wait(60), stop.wait(60)), (143, 0))
-            self.assertIn(self.ENDING, stop.stdout.read())
             time.sleep(1)
             self.assertEqual(self.up(e), [])
             self.assertIn("(status 143)", e.read(self.home(e, "start-failed")))  # the pilot has no team to read
@@ -121,10 +127,9 @@ class Pilot(test_handoff.Case):
             p = self.begin(e, "architect", "app", "Prepare it", cwd=e.home, PATH=self.hold(e, "systemctl", "*enable*omp-app.service*"))
             self.held(e)
             stop = self.begin(e, "stop", e.repo)
-            time.sleep(1)
+            self.told(stop)
             self.go(e)
             self.assertEqual((p.wait(60), stop.wait(60)), (143, 0))
-            self.assertIn(self.ENDING, stop.stdout.read())
             time.sleep(1)
             self.assertEqual((self.up(e), self.free(e)), ([], True))
 
@@ -146,10 +151,23 @@ class Pilot(test_handoff.Case):
             start = self.begin(e, "start", e.repo, "y", PATH=self.hold(e, "systemctl", "*enable*auto-team-pilot*"))
             self.held(e)
             stop = self.begin(e, "stop", e.repo)
-            time.sleep(1)
+            self.told(stop)
             self.go(e)
             self.assertEqual((start.wait(60), stop.wait(60)), (143, 0))
             self.assertEqual((os.path.exists(unit), self.up(e), self.free(e)), (False, [], True))
+
+    def test_a_start_that_gets_through_while_stop_stops_the_autopilot(self):
+        with Env(FAKE_OMP_IDLE="1", AUTO_TEAM_AUTOPLAN="1") as e:
+            self.a_team(e)
+            e.team("stop", e.repo)
+            # stop's first look at the autopilot comes just before the start switches it on, and ends when that start has ended.
+            path = self.wrap(e, "systemctl", f'case "$*" in *enable*auto-team-pilot*) : >{e.tmp}/at; until [[ -e {e.tmp}/go || ! -d {e.tmp} ]]; do sleep 0.05; done ;;\n'
+                             f'  *disable*auto-team-pilot*) [[ -e {e.tmp}/go ]] || {{ systemctl "$@"; : >{e.tmp}/go; exec flock {self.home(e)} true; }} ;; esac')
+            start = self.begin(e, "start", e.repo, "y", PATH=path)
+            self.held(e)
+            e.team("stop", e.repo, PATH=path)
+            self.assertEqual(start.wait(60), 0)
+            self.assertEqual((os.path.exists(f"{e.home}/.fake-systemd/auto-team-pilot@app.service"), self.up(e), self.free(e)), (False, [], True))
 
     def test_a_stop_does_not_wait_for_ever_for_a_start_that_is_suspended(self):
         with Env(FAKE_OMP_IDLE="1") as e:
@@ -181,13 +199,14 @@ class Pilot(test_handoff.Case):
             os.mkdir(e.home + "/other")
             e.sh("git", "init", "-q", cwd=e.home + "/other")
             sleep = sys.executable, "-c", "import time; time.sleep(300)"
-            for argv in (sleep, (*sleep, "/x/autoteam", "start", e.home + "/other", "x"), (*sleep, "/x/autoteam", "stop", e.repo)):
+            for argv, at in ((sleep, e.home), ((*sleep, "/x/autoteam", "start", e.home + "/other", "x"), e.home), ((*sleep, "/x/autoteam", "start", "../other", "x"), e.repo),
+                             ((*sleep, "/x/autoteam", "stop", e.repo), e.home)):
                 with self.subTest(argv[3:]):
                     if not os.path.isdir(self.home(e)):
                         self.a_team(e)
                     else:
                         e.team("start", e.repo, "x")
-                    p = subprocess.Popen(argv, cwd=e.home)
+                    p = subprocess.Popen(argv, cwd=at)
                     self.addCleanup(p.wait)
                     self.addCleanup(p.kill)
                     with open(self.home(e, "starting"), "w") as f:

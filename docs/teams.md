@@ -47,7 +47,8 @@ that can't be started is named with the reason, and the team starts without it.
 `stop` ends a `start` or `architect` that is under way first: that one finishes with the agent it is at and
 ends, and then every agent is stopped. If it is still there after 30 seconds (suspended with Ctrl-Z, say),
 `stop` prints its process number and how to end it, and stops the agents all the same; such a start may go on
-launching agents when it wakes up. While `stop` is at work, a new `start` is refused.
+launching agents when it wakes up. While `stop` is at work, a new `start` is refused. After `stop` has ended a
+`start` early, `resume` starts nothing: it prints the `start` command that starts the team.
 
 Teams are told apart by the repository's directory name. If a team of another repository with the same name
 is running, `start` refuses and says where: stop that team first, or rename one of the directories.
