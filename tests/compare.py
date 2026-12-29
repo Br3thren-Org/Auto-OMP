@@ -8,12 +8,13 @@ The new checkout is this one unless another is named. Status 1 if anything diffe
 """
 import argparse
 import difflib
+import glob
 import os
 import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import ROOT, Env  # noqa: E402
+from harness import ROOT, TESTS, Env  # noqa: E402
 
 TEAM = """lead | integrator | * | Owns main
 coder1 | builder | core,ui | Coder
@@ -182,6 +183,48 @@ SCENARIOS = {
         ("lead", "git remote remove origin; echo x >.git/auto-team/push-failed; git commit -q --allow-empty -m e; T land-batch")]),
     "land-without-a-team": ("", [*ready("c1-001"), ("lead", "rm ~/.omp/auto-team/*.team; T add \"$PWD\" 'core, S, P1: No — y'; T wontfix \"$PWD\" c1-005 x; T land-commit \"$PWD\" team/c1-001"), ("keeper", "T land c1-001"),
         ("lead", "T land  c1-001"), ("lead", "T land-batch  c1-001")]),
+    # ---- step 3: the operator's commands. "$PWD" is the repository.
+    "start-usage": ("", [("lead", "T start; T start \"$PWD\"; T start /tmp x; T start \"$PWD\" x 0; T start \"$PWD\" x many; T start \"$PWD\" x @nothing"), ("lead", "T start \"$PWD\" @nothing"),
+        ("lead", "for r in 'a | integrator' $'a | integrator\\nb | builder\\nc | integrator' 'b | builder' $'a | integrator\\nB | builder' $'a | integrator\\nb | builder\\nb | builder' $'a | integrator\\ntester | builder'"
+                 " $'a | integrator\\nb | cook' $'a | integrator\\nb | builder | x y' $'a | integrator\\nb | builder\\n@route builder strong\\n@model fast x' ''; do printf '%s\\n' \"$r\" >../r; T start \"$PWD\" x @../r; echo \"= $?\"; done; ls -a ~/.omp/auto-team/app")]),
+    "start": ("@fast-gate true\n", [("lead", "T start \"$PWD\" 'Goal ü'"), ("lead", "T start \"$PWD\" again 2"), ("lead", "T stop \"$PWD\""), ("lead", "AUTO_TEAM_AUTOPLAN=1 AUTO_TEAM_MAX_CYCLES=3 T start \"$PWD\" 'With the autopilot' 2"),
+        ("lead", "T stop \"$PWD\"; echo KEY=1 >.env; printf 'From a file' >../goal; mkdir -p sub; cd sub; env -u AUTO_TEAM_AUTOPLAN \"$TEAM\" start .. @../../goal @../../../roster; ls -a ../../app-coder1"), ("lead", "T stop \"$PWD\"; T start \"$PWD\" @../goal"), ("lead", "cd /; T stop ~/app; T resume ~/app")]),
+    "start-over-a-solo-run": ("", [("lead", "AUTO_OMP_AGENTS=2 \"$(dirname \"$TEAM\")/auto-omp.sh\" start \"$PWD\" alone >/dev/null; AUTO_AGENT_BUDGET=5 T start \"$PWD\" x"), ("lead", "AUTO_AGENT_BUDGET=6 T start \"$PWD\" x 5"), ("lead", "T budget")]),
+    "start-refused-by-the-checks": ("@needs no-such-tool\n", [("lead", "T start \"$PWD\" x"), ("lead", "AUTO_TEAM_PREFLIGHT=0 T start \"$PWD\" x"), ("lead", "sed -i 's/@needs.*/@remind nothing.md/' ../../roster; T start \"$PWD\" x @../../roster; AUTO_TEAM_PREFLIGHT=0 T start \"$PWD\" x @../../roster"),
+        ("lead", "sed -i 's/@remind.*/@remind general/' ../../roster; T start \"$PWD\" x @../../roster")]),
+    "start-cut-short": ("", [("lead", "git worktree remove --force ../app-scout; echo x >../app-scout; T start \"$PWD\" x"), ("lead", "T resume \"$PWD\""), ("lead", "rm ../app-scout; T start \"$PWD\" x")]),
+    "start-an-old-team": ("", [("lead", "sed -i '/^ROSTER/d; $a CODERS=2' ~/.omp/auto-team/*.team; rm -r ~/.omp/auto-team/app; T start \"$PWD\" x"), ("lead", "T stop \"$PWD\"; rm ~/.omp/auto-team/*.team; T stop \"$PWD\"; T resume \"$PWD\"; T advisors \"$PWD\"; T route \"$PWD\"; T cancel \"$PWD\" lead")]),
+    "start-a-large-team": ("a1 | builder\na2 | builder\n", [("lead", "T resume \"$PWD\"")]),
+    "goals-of-a-small-team": ("=boss | integrator | * | Leads: `code` $HOME \\\\n %s\none | builder | ui,*,core | Role | with bars\n", []),
+    "goals-without-builders": ("=boss | integrator\nkeep | gatekeeper | core\nlook | auditor | docs,api\n@render make look\n@protect docs/ops 'x y'\n@land-max 3\n@batch-cap 90\n", []),
+    "goals-with-every-line": ("two | builder | core,ui | Coder\nmore | reviewer | *,docs\n@fast-gate make 'a b' && echo \"`date`\"\n@render python3 look.py $X\n@render-paths site/ docs/*.png\n@protect Makefile\n@protect ops/\n@remind general\n"
+                              "@remind-every 7 # often\n@lookups strict\n@context-cap 0\n@advisor * fake/fast\n@advisor builder fake/strong # best\n@advisor auditor off\n@advisor-every 5\n@model strong fake/strong\n@route builder strong\n", []),
+    "advisors": ("", [("lead", "T advisors; printf '@advisor reviewer fake/fast\\n' >>~/.omp/auto-team/app/roster; T advisors \"$PWD\""), ("lead", "sed -i 's/@advisor.*/@advisor * off/' ~/.omp/auto-team/app/roster; mkdir -p .omp; git add -f .omp; T advisors \"$PWD\"")]),
+    "stop-and-resume": ("", [("lead", "T stop; T resume"), ("lead", "T stop /tmp"), ("lead", "T route /tmp"), ("lead", "T resume \"$PWD\""), ("lead", "T resume \"$PWD\""), ("lead", "sed -i 's/^AUTOPLAN.*/AUTOPLAN=1/' ~/.omp/auto-team/app.team; T resume \"$PWD\""), ("lead", "T stop \"$PWD\"; T stop \"$PWD\""),
+        ("lead", "AUTO_AGENT_BUDGET=2 T resume \"$PWD\"")]),
+    "cancel-and-retry": ("", [("lead", "T cancel; T retry \"$PWD\"; T cancel \"$PWD\" nobody; T cancel \"$PWD\" coder1; T retry \"$PWD\" coder1"), ("lead", "T retry \"$PWD\" coder1; T cancel \"$PWD\" coder1; T cancel \"$PWD\" coder1"),
+        ("lead", "T resume \"$PWD\" >/dev/null; exec 9>.git/auto-team/.land.lock; flock 9; T cancel \"$PWD\" keeper 9>&-; T cancel \"$PWD\" lead 9>&-; T cancel \"$PWD\" scout 9>&-; exec 9>&-; T cancel \"$PWD\" keeper; T cancel \"$PWD\" tester"),
+        ("lead", "echo why >~/.omp/auto-omp/omp-app-coder2.failed; T cancel \"$PWD\" coder2; T retry \"$PWD\" coder2"), ("lead", ": >~/.omp/auto-omp/omp-app-coder2.done; T cancel \"$PWD\" coder2; T cancel \"$PWD\" eyes; rm ~/.omp/auto-omp/omp-app-eyes.dir; T retry \"$PWD\" eyes; T cancel \"$PWD\" coder2; T stop \"$PWD\"; T retry \"$PWD\" coder2")]),
+    "architect-phase": ("", [("lead", "sed -i 's/^PHASE.*/PHASE=architect/' ~/.omp/auto-team/app.team; T resume \"$PWD\"; for s in held 'failed: x' working; do echo \"$s\" >~/.omp/auto-team/app/architect; T resume \"$PWD\"; done; T stop \"$PWD\""), ("lead", "echo 3 >~/.omp/auto-team/app/handoff-cycle; T start \"$PWD\" x")]),
+    "routes": ("@model fast fake/fast\n@model strong fake/strong\n@fallback strong fake/balanced\n@route builder fast\n@route prio:P0 strong\n", [
+        ("lead", "T route; T route \"$PWD\" coder1; T route \"$PWD\""), ("coder1", "T claim c1-001"), ("lead", "T route \"$PWD\" coder2 strong; T route \"$PWD\" lead fake/x:high; T route \"$PWD\" tester balanced; T route \"$PWD\" scout 'a b'; T route \"$PWD\" no one"),
+        ("lead", "T route \"$PWD\" coder2 auto; T __route \"$PWD\" coder1; T __route \"$PWD\" tester; T __route \"$PWD\" architect; cd /; T __route ~/app coder2")]),
+    "budget": ("", [("lead", "T budget; T budget 0; T budget x; T budget 7; T budget; AUTO_AGENT_BUDGET= T budget"), ("lead", "T resume \"$PWD\" >/dev/null; T budget")]),
+    "fresh": ("", [("coder1", "T fresh; T fresh 1"), ("coder1", "cd / && T fresh"), ("lead", "rm ~/.omp/auto-omp/omp-app.dir; T fresh")]),
+    "doctor": ("", [("lead", "T doctor; T doctor /tmp; T doctor \"$PWD\" --nonsense; T doctor \"$PWD\" @nothing"), ("lead", "T doctor \"$PWD\""), ("lead", "mv ~/.omp/auto-team/app.team ..; T doctor \"$PWD\"; mkdir -p sub; cd sub; T doctor .. @../../../roster; mv ../../app.team ~/.omp/auto-team/"),
+        ("lead", "git init -q --bare ../origin.git; git remote add origin \"$PWD/../origin.git\"; T doctor \"$PWD\" | grep push; mv ../origin.git ../gone; T doctor \"$PWD\" | grep push; mv ../gone ../origin.git"),
+        ("lead", "printf '@needs git no-such-tool # and\\n@remind-every 3\\n@protect Makefile docs /etc ../out # note\\n@render-paths site docs\\n@render make look\\n' >>~/.omp/auto-team/app/roster; T doctor \"$PWD\""),
+        ("lead", on_main("printf -- '- [ ] c1-001 (core): Odd\\n - [ ] c1-009 (core, S, P1): Indented — works\\n- [ ] c1-001 (core, S, P1) [stack]: Twice — needs: c1-404. Works\\n' >>docs/goals/cycle-1/BACKLOG.md") + "; PATH=$PWD/..:$PATH; printf '#!/bin/sh\\necho down >&2; exit 1\\n' >../docker; chmod +x ../docker; T doctor \"$PWD\""),
+        ("lead", on_main("git rm -rq docs") + "; T doctor \"$PWD\"")]),
+    "doctor-page-check-lines": ("", [("lead", "for r in 'nothing-here x' './look x' 'docs/goals/cycle-1/BACKLOG.md' '/no/such' 'A=1 B=\"x y\" true' '\"$X\" y' 'cd docs && true' 'if true; then true; fi' '../only-mine'; do sed -i '/^@render/d' ~/.omp/auto-team/app/roster; echo \"@render $r\" >>~/.omp/auto-team/app/roster; T doctor \"$PWD\" | grep render; done"),
+        ("lead", "printf '#!/bin/sh\\n' >../mine; chmod +x ../mine; sed -i 's/^@render.*/@render mine now/' ~/.omp/auto-team/app/roster; PATH=$PWD/..:$PATH T doctor \"$PWD\" | grep render")]),
+    "doctor-gate": ("@fast-gate pwd >~/where; echo in the gate; [ ! -e bad.txt ]\n@render bash ~/render.sh\n@render-paths site/\n", [("lead", SAYS.format("echo looked; echo x >made; git add made; echo p >$AUTO_TEAM_SHOTS/p.png; exit 0") + "; T doctor \"$PWD\" --gate | tail -4"),
+        ("lead", SAYS.format("echo bad page; exit 1") + "; AUTO_TEAM_CHROME=/x T doctor \"$PWD\" --gate | tail -4"), ("lead", "echo x >.git/auto-team/render-failed; " + SAYS.format("echo y; exit 4") + "; T doctor \"$PWD\" --gate | tail -4; " + SAYS.format("exit 0") + "; T doctor \"$PWD\" --gate | tail -2"),
+        ("lead", on_main("echo x >bad.txt") + "; T doctor \"$PWD\" --gate | tail -4; git worktree list | wc -l")]),
+    "doctor-handoff": ("@fast-gate echo $PATH; true\n@render bash ~/render.sh\n@handoff-check ./check.sh now\n", [("lead", SAYS.format("echo seen; exit 0") + "; T doctor \"$PWD\" --handoff"), ("lead", "git switch -q --detach; T doctor \"$PWD\" --handoff --gate | grep tree"),
+        ("lead", on_main("printf '#!/bin/sh\\necho checking $1; [ -e done ]\\n' >check.sh; chmod +x check.sh; echo Ship it >docs/goals/cycle-1/GOAL.md") + "; git switch -q main; echo \"$(git rev-parse main) check.sh\" >~/.omp/auto-team/app/handoff-seal; echo 1 >~/.omp/auto-team/app/handoff-cycle; T doctor \"$PWD\" --handoff"),
+        ("lead", "echo x >done; T doctor \"$PWD\" --handoff | grep tree; git add done; git commit -qm done; T doctor \"$PWD\" --handoff"), ("lead", "echo '# softer' >>check.sh; git commit -qam softer; echo 2 >~/.omp/auto-team/app/handoff-cycle; T doctor \"$PWD\" --handoff --gate | grep -E 'cycle|handoff'")]),
+    "batch-guard": ("@batch-cap 0\n", [*ready("c1-001"), ("lead", "git merge -q --no-ff -m 'Merge c1-001' review/c1-001; echo b >b; git add b; git commit -qm 'not now'; git merge -q --no-ff -m x main")]),
 }
 OUTSIDE = "outside a repository every command now says so in the same single line"
 # Two spaces below: the same command elsewhere is not meant to differ.
@@ -195,11 +238,14 @@ MEANT = {  # what was typed: why Python answers differently. Such a step is show
     "T land 001": "an id is the whole id: bash landed c1-001 for it",
     "T land-commit /tmp main": TWICE,
     "T add /tmp 'core, S, P1: T — c'": TWICE,
+    "T stop /tmp": TWICE,
+    "T route /tmp": TWICE,
+    "T start \"$PWD\" @nothing": "one line says that the goal's file cannot be read; bash showed cp's own error before it",
     "git merge -q --no-ff -m 'Merge c1-003' review/c1-003; T land-batch c1-009 c1-003":
         "bash stopped without a word after main had moved, because c1-009 is not in the queue, and c1-003 kept its claim and its entry",
     "T land  c1-001": "without a recorded team nobody knows the gate: it says so, where bash stopped with an unbound variable",
 }
-REPO_NAMES = {"roster-forms": "my app's ü"}  # the others are called app
+REPO_NAMES = {"roster-forms": "my app's ü", "goals-of-a-small-team": "my app's #ü"}  # the others are called app
 
 
 SPOKEN = r"(land-batch-|land-|shots/)1\d{9}"  # a log's or a picture directory's name
@@ -207,14 +253,33 @@ SPOKEN = r"(land-batch-|land-|shots/)1\d{9}"  # a log's or a picture directory's
 
 def clean(text, e, who_scripts):
     """The text without what differs between any two runs: places, times, and queue entries' numbers."""
-    text = text.replace(who_scripts, "<scripts>").replace(e.tmp, "<tmp>")
+    text = text.replace(TESTS, "<tests>").replace(who_scripts, "<scripts>").replace(e.tmp, "<tmp>")
     text = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d", "<time>", text)
     text = re.sub(r"\b1\d{18}-", "<n>-", text)
     text = re.sub(SPOKEN, r"\1<time>", text)
     text = re.sub(r"\bopen (\d+h)?\d+m\b", "open <age>", text)
     text = re.sub(r"-land\.\w{6,8}\b", "-land.<x>", text)
     text = re.sub(r"^(\S*/auto-team\.sh|\S+: line \d+): line \d+:", "<bash>:", text, flags=re.M)
+    text = re.sub(r"/tmp/tmp\.\w{10}\b|/tmp/tmp\w{8}\b", "<temporary>", text)
+    text = re.sub(r"(/started|/handoff-since)\n1\d{9}\n", r"\1\n<time>\n", text)
     return re.sub(r"(refused-\S+|render-failed|push-failed)( *\n)1\d{9}\n", r"\1\2<time>\n", text)
+
+
+# What a start writes outside .git/auto-team: the team's own files, the runs' settings and goals, the units and
+# what systemctl was asked, the hooks. Not the runs' logs and sessions: they go on by themselves.
+STARTED = (".omp/auto-team/**/*", ".omp/auto-omp/*.env", ".omp/auto-omp/*.goal.md", ".omp/auto-omp/*.dir", ".omp/auto-omp/*.card.md", ".config/systemd/user/*",
+           ".config/auto-omp/*", ".fake-systemd/calls", "*/.omp/WATCHDOG.yml", "*/.env", "*/.git/info/exclude", "*/.git/hooks/pre-*[!e]")
+
+
+def started(e):
+    """The files of STARTED with what they say; a program is marked."""
+    out = []
+    for f in sorted({f for pattern in STARTED for f in glob.glob(pattern, root_dir=e.home, recursive=True)}):
+        path = os.path.join(e.home, f)
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8", errors="backslashreplace") as text:
+                out.append(f"~/{f}{' (runs)' * os.access(path, os.X_OK)}\n{text.read()}")
+    return "\n".join(out)
 
 
 def files(e):
@@ -231,7 +296,7 @@ def files(e):
                     out.append(f"{os.path.normpath(os.path.join(rel, n))}\n{f.read()}")
     for show in (("for-each-ref", "--format=%(refname) %(objectname)"), ("worktree", "list"), ("status", "--porcelain")):
         out.append(e.sh("git", *show).stdout)
-    return "\n".join(out)
+    return "\n".join([*out, started(e)])
 
 
 def play(scripts, name):
@@ -246,9 +311,8 @@ def play(scripts, name):
         roster = extra[1:] if extra.startswith("=") else TEAM + extra
         with open(os.path.join(e.tmp, "roster"), "w", encoding="utf-8") as f:
             f.write(roster)
-        e.team("start", e.repo, "Build it", "@" + os.path.join(e.tmp, "roster"), AUTO_TEAM_PREFLIGHT="0")
-        e.team("stop", e.repo)
-        out = [["the team's start", clean(files(e), e, e.scripts)]]
+        said = [e.team("start", e.repo, "Build it", "@" + os.path.join(e.tmp, "roster"), AUTO_TEAM_PREFLIGHT="0"), e.team("stop", e.repo)]
+        out = [["the team's start", clean("".join(r.stdout + r.stderr for r in said) + files(e), e, e.scripts)]]
         for who, line in steps:
             cwd = e.repo if who == "lead" else f"{e.repo}-{who}"
             r = e.sh("bash", "-c", 'T() { "$TEAM" "$@"; }\n' + line, cwd=cwd, check=False, TEAM=os.path.join(e.scripts, "auto-team.sh"))
