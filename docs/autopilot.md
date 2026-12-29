@@ -71,6 +71,9 @@ status 3; with fewer than 10 open items it is no plan (status 1), whatever else 
     problem: autopilot: the team did not start: fatal: '/home/you/code/my-app-coder1' is a missing but already registered worktree; use 'add -f' to override, or 'prune' or 'remove' to clear (all that this start printed is in /home/you/.omp/auto-team/my-app/pilot.log) — fix that, then: ./auto-team.sh start /home/you/code/my-app @/home/you/code/my-app/docs/goals/cycle-2/GOAL.md
   ```
 
+  If you start the team while the pilot plans, your start counts: the pilot leaves that team alone, says
+  so in its log, and the plan stays unused in `docs/goals/cycle-N/`.
+
   Only a `start` that gets through ends the wait. `resume` does not: such a team has no run of its
   cycle to continue, so `resume` starts nothing and prints the same `start` command. After a start
   of your own that ended early, the reason is where you ran it.

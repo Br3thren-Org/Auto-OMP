@@ -179,6 +179,34 @@ class PlannedCycle(Case):
             self.assertEqual(e.read(e.home, ".omp/auto-team/app/goal.md"), "The goal.\n")
             e.team("stop", e.repo)
 
+    def test_a_team_started_by_hand_while_the_pilot_planned_is_left_alone(self):
+        slow = 'touch "$HOME/planning"; until [[ -e $HOME/go || ! -d $HOME ]]; do sleep 0.1; done; ' + PLAN
+        unreadable = GOOD + "  - [ ] c2-011 (core, S, P0): Indented — it does what item 11 says\n"
+        for fails, backlog in ((False, GOOD), (False, unreadable), (True, GOOD)):
+            with self.subTest(fails=fails, readable=backlog == GOOD), \
+                 Env(AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PILOT_POLL="0.5", AUTO_TEAM_PILOT_SETTLE="3", FAKE_OMP_PLAN=slow) as e:
+                self.finished_team(e, backlog)
+                self.pilot(e)
+                e.until(lambda: os.path.exists(e.home + "/planning"), 60, "the planner")
+                start, home = ("start", e.repo, "By hand"), e.home + "/.omp/auto-team/app"
+                if fails:  # a start that ends early: a worktree's place is taken
+                    start += ("@" + e.write("roster", ROSTER + "new | builder | * | Coder\n"),)
+                    open(e.repo + "-new", "w").close()
+                self.assertEqual(e.team(*start, check=False, AUTO_TEAM_PREFLIGHT="0").returncode != 0, fails)  # nothing is open on main yet
+                failed = e.read(home, "start-failed")
+                open(e.home + "/go", "w").close()
+                e.until(lambda: "started by hand" in self.log(e), 60, "the pilot to see it")
+                self.assertRegex(self.log(e), r"(?m)^\[[^]]+\] the team was started by hand while cycle 1 was planned; .*/docs/goals/cycle-2/GOAL.md")
+                time.sleep(5)  # past the settle time, and several passes of the pilot more
+                log = self.log(e)
+                self.assertEqual((log.count("planning cycle"), log.count("started by hand")), (1, 1))
+                self.assertNotIn("Team of", log)
+                self.assertTrue(os.path.exists(e.repo + "/docs/goals/cycle-2/GOAL.md"))
+                self.assertEqual((e.read(home, "goal.md"), e.read(home, "start-failed"), os.path.exists(home + "/plan-failed")), ("By hand\n", failed, False))
+                self.assertIn("CYCLE=0\n", e.read(e.home, ".omp/auto-team/app.team"))
+                self.assertEqual(e.tmux("auto-omp-app", "has-session", check=False).returncode != 0, fails)
+                e.team("stop", e.repo)
+
     def test_resume_does_not_start_a_team_whose_start_did_not_complete(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             e.git_repo(["c1-001 (core, S, P0): Only — it does what the only item says"])

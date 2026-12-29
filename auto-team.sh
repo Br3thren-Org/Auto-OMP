@@ -914,6 +914,7 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
         exit 0
       fi
       note "team finished its goal; stopping it and planning cycle $((CYCLE + 1))"
+      was="$(cat "$TEAM_HOME/$name/started" 2>/dev/null || true)"
       for ((i = 0; i < ${#IDS[@]}; i++)); do "$AUTO_OMP" stop "$(agent_dir "$REPO" "${IDS[i]}")" >>"$log" 2>&1 || true; done
       # Archive the old cycle's coordination state and put every checkout back on main.
       t="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team"
@@ -942,6 +943,12 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
         fi
       done
       rc=0; goal="$("$HERE/auto-plan.sh" "$REPO" omp "$TEAM_HOME/$name/goal.md" 2>>"$log")" || rc=$?
+      # Planning takes many minutes, and a start by hand meanwhile has the last word: this one would stop all of that
+      # team. Whether it got through ('started' is another), is under way or ended early ('start-failed'), the plan waits for nobody.
+      if (( rc == 0 || rc == 3 )) && [[ -e $TEAM_HOME/$name/start-failed || $(cat "$TEAM_HOME/$name/started" 2>/dev/null) != "$was" ]]; then
+        note "the team was started by hand while cycle $((CYCLE + 1)) was planned; leaving it as it is now. The plan stays unused: $goal"
+        continue
+      fi
       if (( rc == 3 )); then
         # Still out of the planner's format after its one repair. Only what a plain doctor fails holds
         # the team back: an idle team costs more than a cycle worked from loosely written lines.
