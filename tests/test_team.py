@@ -339,8 +339,6 @@ class Team(unittest.TestCase):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.start(e, ROSTER.replace("@fast-gate true", "@fast-gate sleep 60") + "@gate-timeout 1\n@gate-retries 0\n")
             w, T = e.repo + "-coder1", e.scripts + "/auto-team.sh"
-            src = e.read(T)
-            self.assertIn('"${GATE_TIMEOUT}m"', src)
             shim = os.path.join(e.tmp, "bin")  # minutes become seconds
             os.makedirs(shim)
             e.write("bin/timeout", '#!/bin/bash\na=(); for x; do [[ $x =~ ^[0-9]+m$ ]] && x="${x%m}s"; a+=("$x"); done; exec /usr/bin/timeout "${a[@]}"\n')

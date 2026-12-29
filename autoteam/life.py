@@ -1,17 +1,21 @@
 """The end of an agent's session: its runner (auto-omp.sh) then starts a fresh one, on the model its work calls for.
-And what the operator does: stop and resume the team, or one agent, choose its model; and the advisors of them all."""
+And what the operator does: start, stop and resume the team, or one agent, choose its model; and the advisors of them all."""
 import contextlib
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 
-from .board import Board, read, write
+from . import doctor
+from .board import Board, drop, read, write
+from .budget import fits, live_runs
 from .gitrepo import Stop, git, here, install_batch_guard
-from .goals import watchdog
-from .roster import RUNS_DIR, TEAM_HOME, agent_dir, route, run_name, safe, team_of
-from .system import cap_heavy_commands, end_later, end_terminal, held_back, process, start_pilot, stop_pilot, terminal_alive, try_lock
+from .goals import goal, watchdog
+from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of
+from .system import (as_shell, cap_heavy_commands, cleaning_up, end_later, end_terminal, held_back, process, say_anyway, start_pilot, stop_pilot,
+                     terminal_alive, try_lock)
 from .texts import SELF, q
 
 OMP = os.path.join(os.path.dirname(SELF), "auto-omp.sh")
@@ -102,6 +106,165 @@ def runner(verb, directory, *args, **options):
     is half started or half stopped is nobody's."""
     with held_back():
         return subprocess.run([OMP, verb, directory, *args], **options)
+
+
+def start(repo, project, spec=""):
+    top = repo_root(repo)
+    name = os.path.basename(top)
+    home = f"{TEAM_HOME}/{name}"
+    os.makedirs(home, exist_ok=True)
+    # The goal and the roster are written beside the recorded ones and replace them only once nothing can refuse the
+    # start any more: a refused start leaves a running team as it was.
+    new, new_goal, failed = f"{home}/roster.new", f"{home}/goal.md.new", f"{home}/start-failed"
+    begun, status = False, 1  # begun: start-failed is written, and not every agent is started
+
+    def ended():
+        drop(new)
+        drop(new_goal)
+        if begun:
+            write(failed, f"this start ended with an error (status {status}) before every agent was running; what it printed is where it was run\n", "a")
+    with cleaning_up(ended):
+        try:
+            # Relative paths are the caller's: they are read before the checks go to the repository.
+            again = os.path.abspath(project[1:]) if project.startswith("@") else f"{home}/goal.md"
+            if project.startswith("@"):
+                try:
+                    with open(project[1:], "rb") as f, open(new_goal, "wb") as out:  # not copyfile, which refuses a pipe
+                        shutil.copyfileobj(f, out)
+                except OSError:
+                    raise Stop(f"cannot read {project[1:]}") from None
+            else:
+                write(new_goal, project + "\n")
+            recorded = read_team(team_file(top)) or {}  # it keeps its autopilot settings and its count of cycles
+            settings = {"AUTOPLAN": os.environ.get("AUTO_TEAM_AUTOPLAN") or recorded.get("AUTOPLAN") or "1",
+                        "MAX_CYCLES": os.environ.get("AUTO_TEAM_MAX_CYCLES") or recorded.get("MAX_CYCLES") or "0", "CYCLE": recorded.get("CYCLE") or "0"}
+            choose_roster(spec, recorded, new)
+            check_roster(new)
+            if (os.environ.get("AUTO_TEAM_PREFLIGHT") or "1") != "0":
+                preflight(top, new)
+            size, solo = len(Roster(new).agents), run_name(top)
+            # The run on this checkout is stopped just below, so it doesn't count against the budget.
+            if not fits(size, f"omp:{solo}"):
+                raise Stop(f"not enough agent budget for a team of {size} (see '{SELF} budget')")
+            # A solo run on the same checkout would fight the integrator: stop it (its work stays in the tree).
+            if any(run == f"omp:{solo}" for _, run in live_runs()):
+                print(f"Stopping the solo run '{solo}' (the integrator takes over its checkout and any uncommitted work).")
+                stopped = runner("stop", top, stdout=subprocess.DEVNULL).returncode
+                if stopped:
+                    sys.exit(as_shell(stopped))
+            # From here until every agent is started the pilot must leave this team alone: the newest goal in the main
+            # checkout is still the one the run before completed (an architect's, the last cycle's integrator's), and the
+            # pilot would read it as this team's and plan the next cycle over this one. start-failed holds it: line 1 is
+            # the command that starts this team, and whatever ends a start early adds why. It goes when a start gets
+            # through, so one that fails keeps the pilot waiting.
+            with held_back():
+                os.replace(new, f"{home}/roster")
+                os.replace(new_goal, f"{home}/goal.md")
+                write(failed, f"{SELF} start {top} @{again}\n")
+                begun = True
+            save_team(top, f"{home}/roster", settings)
+            # This start ends an architect's part, and a wait for a plan to be fixed: what they recorded goes (the pilot
+            # writes plan-failed through plan-failed.new, which would bring it back).
+            for f in ("architect", "handoff-since", "handoff-repairs", "handoff-seal", "handoff-cycle", "plan-failed", "plan-failed.new"):
+                drop(f"{home}/{f}")
+            launch(team_of(top), home)
+            write(f"{home}/started", f"{int(time.time())}\n")
+            with held_back():
+                drop(failed)  # every agent is started: the pilot may read this team from now on
+                begun = False
+            if settings["AUTOPLAN"] == "1":
+                refused = start_pilot(name, q(SELF))
+                if refused:
+                    sys.exit(refused)
+            print(f"Team of {size} running on {top}. '{SELF} status {top}' to check on it, '{SELF} view {top}' to watch it.")
+            if settings["AUTOPLAN"] == "1":
+                print("Autopilot on: when the team finishes, it plans the next cycle and restarts the team.")
+        except SystemExit as e:
+            status = e.code if isinstance(e.code, int) else 1
+            raise
+
+
+def choose_roster(spec, recorded, out):
+    """Write the roster a start is to use: the file given, or one for so many coders, else the recorded one."""
+    if spec.startswith("@"):
+        check_roster(spec[1:])
+        shutil.copy(spec[1:], out)
+    elif spec:
+        if not re.fullmatch("[1-9][0-9]?", spec):
+            raise Stop("the third argument is a number of coders (1-99) or @roster-file")
+        gen_roster(int(spec), out)
+    elif os.path.isfile(recorded.get("ROSTER", "")):
+        shutil.copy(recorded["ROSTER"], out)
+    else:
+        gen_roster(int(recorded.get("CODERS") or 3), out)
+
+
+def preflight(repo, roster):
+    """Stop unless the doctor's checks pass."""
+    report = doctor.Report(show=False)
+    doctor.checks(repo, roster, "none", report)
+    if report.fails:
+        print("\n".join(report.lines), file=sys.stderr)
+        raise Stop(f"not starting the team: fix each FAIL above ('{SELF} doctor {repo}' runs the checks again), or set AUTO_TEAM_PREFLIGHT=0 to start anyway")
+    for line in report.lines:
+        if line.startswith("warn"):
+            say_anyway(line)
+
+
+def launch(team, home):
+    """Everything an agent finds when it starts, and then the agents."""
+    habits = habits_or_without(team, home)
+    cap_heavy_commands()
+    install_batch_guard()
+    # omp settings for every agent: no subagents, no desktop notifications (nobody is at these sessions, and a team
+    # would send one per turn), and compact the context above the cap.
+    cap = team.roster.numbers.get("context-cap", "150000")
+    write(f"{home}/omp.yml", "task:\n  maxRecursionDepth: 0\n" + "".join(f'{k}:\n  notify: "off"\n' for k in ("completion", "ask", "pty", "error"))
+          + (f"compaction:\n  thresholdTokens: {cap}\n" if int(cap) else ""))
+    for d in ("claims", "ready"):
+        os.makedirs(f"{team.dir}/{d}", exist_ok=True)
+    env_file = f"{team.repo}/.env"
+    for a in team.agents[1:]:
+        d = agent_dir(team.repo, a.id)
+        if not os.path.isdir(d):
+            refused = git("worktree", "add", "-q", "--detach", d, "main", errors=None).returncode
+            if refused:
+                sys.exit(as_shell(refused))
+            print(f"Created worktree {d}")
+        if os.path.isfile(env_file) and not os.path.exists(f"{d}/.env"):
+            with open(env_file, "rb") as f, open(f"{d}/.env", "xb") as out:  # x: not through a link that main has, out of the worktree
+                shutil.copymode(env_file, f"{d}/.env")
+                shutil.copyfileobj(f, out)
+    write_advisors(team, home)
+    project = read(f"{home}/goal.md")
+    for a in team.agents:
+        write(f"{home}/{a.id}.md", goal(team, a, project))
+        # Stagger the launches so a big team doesn't hit the provider all in the same second.
+        if len(team.agents) > 6 and a.id != "tester":
+            time.sleep(2)
+        start_agent(team, a, home, habits)
+
+
+def habits_or_without(team, home):
+    """For a start that nothing but a real obstacle may stop (the autopilot's): a habit that makes no sense is left out,
+    said here and kept in habits-off, from which status shows it until a start has nothing to leave out."""
+    habits = team.roster.habits(team.repo)
+    if habits.why:
+        write(f"{home}/habits-off", habits.why + "\n")
+        print(f"warn  habits: {habits.why}; starting without it")
+    else:
+        drop(f"{home}/habits-off")
+    return habits
+
+
+def start_agent(team, agent, home, habits):
+    env = {**os.environ, "AUTO_OMP_REMIND": habits.card, "AUTO_OMP_REMIND_EVERY": habits.every, "AUTO_OMP_LOOKUPS": habits.lookups,
+           "AUTO_OMP_ROUTER": " ".join(map(q, (SELF, "__route", team.repo, agent.id))) + " ", "AUTO_OMP_AGENTS": "1", "AUTO_OMP_CONFIG": f"{home}/omp.yml"}
+    with held_back():  # an agent that has started is said to have
+        r = runner("start", agent_dir(team.repo, agent.id), f"@{home}/{agent.id}.md", env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        for line in r.stdout.decode("utf-8", "surrogateescape").split("\n"):
+            if line.startswith("Started"):
+                say_anyway(line)  # a reader that has gone must not leave the team half started
 
 
 def stop(repo):

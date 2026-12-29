@@ -51,6 +51,7 @@ COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how
     "wontfix": (steering.wontfix, 3, 'wontfix <repo> <item> "<reason>"', 1),
     "land-commit": (steering.land_commit, 2, "land-commit <repo> <branch-or-commit> [--no-gate]", sys.maxsize),
     "doctor": (doctor.doctor, 1, doctor.USAGE, sys.maxsize),
+    "start": (life.start, 2, "start <repo> <goal-text | @goal-file> [coders | @roster-file]", 1),
     "stop": (life.stop, 1, "stop <repo>"),
     "resume": (life.resume, 1, "resume <repo>"),
     "cancel": (life.cancel, 2, "cancel <repo> <agent>"),
@@ -73,7 +74,7 @@ def main():
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     name, args = sys.argv[1], [os.fsencode(a).decode("utf-8", "surrogateescape") for a in sys.argv[2:]]
     run, needs, usage, *more = COMMANDS[name]
-    if name in ("land", "land-batch", "land-commit", "add", "wontfix", "doctor", "stop", "resume"):  # these take their time: what they say is seen at once, also in a pipe
+    if name in ("land", "land-batch", "land-commit", "add", "wontfix", "doctor", "start", "stop", "resume"):  # these take their time: what they say is seen at once, also in a pipe
         sys.stdout.reconfigure(line_buffering=True)
     try:
         if len(args) < needs:

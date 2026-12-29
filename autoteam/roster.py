@@ -6,8 +6,9 @@ import shlex
 import sys
 from typing import NamedTuple
 
-from .board import read
+from .board import read, write
 from .gitrepo import Stop, git, here
+from .texts import q
 
 route = importlib.import_module("team-route")  # no name an import statement takes
 TEAM_HOME = os.environ.get("AUTO_TEAM_HOME") or os.path.expanduser("~/.omp/auto-team")
@@ -185,6 +186,13 @@ class Team(NamedTuple):
 
 def team_file(repo):
     return os.path.join(TEAM_HOME, os.path.basename(repo) + ".team")
+
+
+def save_team(repo, roster, settings):
+    """PHASE is architect while one agent prepares the repo for the team (a file without it is a team's), and HOLD is 1
+    if the team then waits for the operator's start."""
+    s = {"REPO": repo, "ROSTER": roster, "AUTOPLAN": "1", "MAX_CYCLES": "0", "CYCLE": "0", "PHASE": "team", "HOLD": "0", **settings}
+    write(team_file(repo), "".join(f"{k}={q(v)}\n" for k, v in s.items()))
 
 
 def own_kind(me):

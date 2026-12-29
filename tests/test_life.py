@@ -90,6 +90,87 @@ class Life(TeamCase, unittest.TestCase):
                 self.assertIn("in use: 3", e.sh(then, "budget").stdout)
                 e.sh(then, "stop", e.repo)
 
+    def test_a_start_told_to_end_holds_the_autopilot_and_can_be_made_again(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo([item(1, "core")])
+            many = "".join(f"c{n} | builder | * | C\n" for n in range(7))  # more than six start two seconds apart
+            argv = ["start", e.repo, "Build it", "@" + e.write("roster", LEAD + many)]
+            p = subprocess.Popen([f"{e.scripts}/auto-team.sh", *argv], cwd=e.repo, env=e.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(p.kill)
+            e.until(lambda: os.path.exists(f"{e.runs}/omp-app-c1.dir"), 40, "the third agent")
+            p.terminate()
+            self.assertEqual(p.wait(20), 143)
+            home = f"{e.home}/.omp/auto-team/app"
+            command, *why = e.read(home, "start-failed").splitlines()
+            self.assertEqual(command, f"{e.scripts}/auto-team.sh start {e.repo} @{home}/goal.md")
+            self.assertRegex("\n".join(why), r"^this start ended with an error \(status 143\) before every agent was running")
+            self.assertEqual([f for f in os.listdir(home) if f.endswith(".new")], [])
+            e.team(*argv)
+            self.assertFalse(os.path.exists(f"{home}/start-failed"))
+            self.assertEqual(len([f for f in os.listdir(e.runs) if f.endswith(".dir")]), 8)
+            e.team("stop", e.repo)
+
+    def test_agents_get_the_omp_that_the_caller_s_shell_finds(self):
+        # python3 may be a script of a version manager, which puts directories of its own first in PATH.
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo([item(1, "core")])
+            for d, script in (("manager", f'#!/bin/bash\nPATH="{e.tmp}/other:$PATH" exec {shutil.which("python3")} "$@"\n'), ("other", None)):
+                os.mkdir(f"{e.tmp}/{d}")
+                f = f"{e.tmp}/{d}/{'python3' if script else 'omp'}"
+                if script:
+                    with open(f, "w") as out:
+                        out.write(script)
+                    os.chmod(f, 0o755)
+                else:
+                    shutil.copy(shutil.which("omp", path=e.env["PATH"]), f)
+            e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM), PATH=f"{e.tmp}/manager:{e.env['PATH']}")
+            self.assertIn(f"OMP_BIN={shutil.which('omp', path=e.env['PATH'])}\n", e.read(e.runs, "omp-app-coder1.env"))
+            e.team("stop", e.repo)
+
+    def test_a_start_goes_on_when_nobody_reads_which_agents_have_started(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo([item(1, "core")])
+            roster = e.write("roster", LEAD + TEAM + "@remind-every 3\n")  # a second warning, after the one about origin
+            e.team("start", e.repo, "Build it", "@" + roster)  # makes the worktrees: that is said by the start itself
+            e.team("stop", e.repo)
+            r = e.sh("bash", "-c", '"$@" | head -1; echo ${PIPESTATUS[0]}', "_", f"{e.scripts}/auto-team.sh", "start", e.repo, "Build it")
+            self.assertRegex(r.stdout, r"\Awarn .*\n141\n\Z")  # it ends of the last line, when all is done
+            self.assertEqual((r.stderr, self.up(e)), ("", ["", "-coder1", "-coder2"]))
+            self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
+            e.team("stop", e.repo)
+
+    def test_a_goal_may_come_through_a_pipe(self):
+        e = self.team(TEAM, [item(1, "core")])
+        for how in ('printf "Piped\\r\\n\\n" | "$0" start "$1" @/dev/stdin', '"$0" start "$1" @<(printf "Piped\\r\\n\\n")'):
+            with self.subTest(how):
+                e.sh("bash", "-c", how, f"{e.scripts}/auto-team.sh", e.repo)
+                with open(f"{e.home}/.omp/auto-team/app/coder1.md", "rb") as f:
+                    self.assertTrue(f.read().endswith(b"\n\nPiped\r\n\n"))
+                e.team("stop", e.repo)
+
+    def test_a_link_on_main_does_not_lead_the_env_file_out_of_a_worktree(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo([item(1, "core")])
+            e.sh("bash", "-c", f"git switch -q main && ln -s {e.tmp}/outside .env && git add -f .env && git commit -qm link && rm .env && echo KEY=1 >.env")
+            r = e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM), check=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(f"{e.repo}-coder1/.env", r.stderr)
+            self.assertEqual((os.path.exists(f"{e.tmp}/outside"), self.up(e)), (False, []))
+            self.assertIn("(status 1)", e.read(e.home, ".omp/auto-team/app/start-failed"))
+
+    def test_a_start_ends_when_systemd_refuses_the_autopilot(self):
+        with Env(FAKE_OMP_IDLE="1", AUTO_TEAM_AUTOPLAN="1") as e:
+            e.git_repo([item(1, "core")])
+            os.mkdir(f"{e.tmp}/bin")
+            real = shutil.which("systemctl", path=e.env["PATH"])
+            os.chmod(e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in *enable*auto-team-pilot*) echo "no $*" >&2; exit 5 ;; esac\nexec {real} "$@"\n'), 0o755)
+            r = e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM), check=False, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+            self.assertEqual((r.returncode, r.stderr), (5, "no --user enable -q --now auto-team-pilot@app.service\n"))
+            self.assertNotIn("Team of", r.stdout)
+            self.assertEqual(self.up(e), ["", "-coder1", "-coder2"])  # the team works, with nobody to plan the next cycle
+            self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
+            e.team("stop", e.repo)
+
     def test_a_resume_ends_when_systemd_refuses_the_autopilot(self):
         e = self.team(TEAM, [item(1, "core")])
         e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")

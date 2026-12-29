@@ -225,13 +225,14 @@ class Checks(Case):
             e.git_repo(ITEMS)
             self.origin(e)
             hangs = 'echo $$ >"$HOME/pid"; exec sleep 300'
-            stand_ins = (("push", lambda: self.fake(e, "git", f'[[ $1 != push ]] || {{ {hangs}; }}\nexec {shutil.which("git")} "$@"')),
-                         ("python", lambda: self.agents_have(e, "python3", hangs)))  # it is asked before the push, so it comes second here
-            for check, stand_in in stand_ins:
+            roster = "@" + e.write("roster", ROSTER)
+            push = lambda: self.fake(e, "git", f'[[ $1 != push ]] || {{ {hangs}; }}\nexec {shutil.which("git")} "$@"')
+            for check, stand_in, *command in (("push", push, "doctor", e.repo, roster), ("push", push, "start", e.repo, "Build it", roster),
+                                              ("python", lambda: self.agents_have(e, "python3", hangs), "doctor", e.repo, roster)):  # it is asked before the push
                 stand_in()
                 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-                    with self.subTest(check=check, sig=sig):
-                        p = subprocess.Popen([e.scripts + "/auto-team.sh", "doctor", e.repo, "@" + e.write("roster", ROSTER)], cwd=e.repo, env=e.env,
+                    with self.subTest(command[0], check=check, sig=sig):
+                        p = subprocess.Popen([e.scripts + "/auto-team.sh", *command], cwd=e.repo, env=e.env,
                                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         self.addCleanup(p.kill)
                         e.until(lambda: e.read(e.home, "pid").strip(), 60, "the check to run")
@@ -240,6 +241,8 @@ class Checks(Case):
                         p.send_signal(sig)  # to the program alone
                         self.assertEqual(p.wait(30), 128 + sig)
                         self.assertFalse(os.path.exists(f"/proc/{pid}"))
+                if command[0] == "start":  # nothing was recorded, and nothing holds the autopilot
+                    self.assertEqual(os.listdir(e.home + "/.omp/auto-team/app"), [])
 
     def test_a_roster_path_through_a_link(self):
         with self.env() as e:

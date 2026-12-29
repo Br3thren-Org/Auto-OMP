@@ -6,6 +6,7 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import time
 
 from ..texts import SELF
@@ -195,6 +196,16 @@ def end_session(leader):
             if subprocess.run(["pgrep", "-s", str(leader.pid)], stdout=subprocess.DEVNULL).returncode:
                 return
             time.sleep(0.1)
+
+
+def say_anyway(text):
+    """Print a line that may be lost: if nobody reads what the program says any more (| head), that does not end it here,
+    but at the next line it prints as usual."""
+    sys.stdout.flush()
+    before = signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    with contextlib.suppress(OSError):
+        os.write(sys.stdout.fileno(), f"{text}\n".encode("utf-8", "surrogateescape"))  # print would keep it and try again
+    signal.signal(signal.SIGPIPE, before)
 
 
 @contextlib.contextmanager
