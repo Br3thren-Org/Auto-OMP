@@ -68,7 +68,7 @@ def end_later(pid, seconds):
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-HEAVY_SLICE = "auto-team-heavy.slice"  # auto-team.sh writes it at the start of a team
+HEAVY_SLICE = "auto-team-heavy.slice"  # cap_heavy_commands writes it
 ENDS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # what tells a program to end
 HELD = "AUTO_TEAM_HELD"  # how run_holding tells T heavy which of its open files is the lock
 
@@ -223,6 +223,70 @@ def cleaning_up(clean):
                 signal.raise_signal(signal.SIGPIPE)
 
 
+UNITS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "systemd/user")
+
+
+def systemctl(*args, quiet=False):
+    """Ask the user's systemd. Returns its status."""
+    return as_shell(subprocess.run(["systemctl", "--user", *args], stderr=subprocess.DEVNULL if quiet else None).returncode)
+
+
+def write_unit(name, text, quiet=False):
+    """Write a unit unless it says that already, and have systemd read it. Returns systemd's status, 0 if it wasn't asked."""
+    path = f"{UNITS}/{name}"
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+            if f.read() == text:
+                return 0
+    except FileNotFoundError:
+        os.makedirs(UNITS, exist_ok=True)
+    new = f"{path}.{os.getpid()}"  # another team may be starting at the same moment
+    with open(new, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+        f.write(text)
+    os.replace(new, path)
+    return systemctl("daemon-reload", quiet=quiet)
+
+
+def cap_heavy_commands():
+    """The slice every T heavy command runs in: together they get at most AUTO_TEAM_HEAVY_CPU percent of one core
+    (default 70% of the machine) and a low CPU weight, so tests and builds can't starve the agents or the desktop
+    however many threads each one starts."""
+    most = os.environ.get("AUTO_TEAM_HEAVY_CPU") or cpus() * 70
+    write_unit(HEAVY_SLICE, f"[Unit]\nDescription=Auto-OMP team: tests and builds (T heavy)\n\n[Slice]\nCPUQuota={most}%\nCPUWeight=40\nIOWeight=40\n", quiet=True)
+
+
+def pilot_unit(name):
+    return f"auto-team-pilot@{name}.service"
+
+
+def start_pilot(name, program):
+    """Have a team's autopilot run from now on, also after a restart of the machine. One that is running already stays
+    as it is. program: how a shell calls auto-team.sh. Returns systemd's status."""
+    return write_unit(pilot_unit(""), f"""\
+[Unit]
+Description=Auto-Team autopilot (%i)
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=60
+Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart={program} __pilot %i
+
+[Install]
+WantedBy=default.target
+""") or systemctl("enable", "-q", "--now", pilot_unit(name))
+
+
+def stop_pilot(name):
+    systemctl("disable", "-q", "--now", pilot_unit(name), quiet=True)
+
+
+def end_terminal(server):
+    """End a tmux server and all that runs in it."""
+    subprocess.run(["tmux", "-L", server, "kill-server"], stderr=subprocess.DEVNULL)
+
+
 def cpus():
     return len(os.sched_getaffinity(0))
 
@@ -243,8 +307,7 @@ def heavy_command(run, argv):
     be reached. Its scope is named after the agent's run, so that stopping the agent stops its tests too
     (auto-omp.sh __kill)."""
     argv = gently(argv)
-    units = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "systemd/user")
-    if os.path.isfile(f"{units}/{HEAVY_SLICE}") and not subprocess.run(
+    if os.path.isfile(f"{UNITS}/{HEAVY_SLICE}") and not subprocess.run(
             ["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         scope = f"auto-heavy:{run}:{os.getpid()}-{time.monotonic_ns() % 32768}"
         return ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--slice={HEAVY_SLICE}", f"--unit={scope}", "--", *argv]

@@ -13,9 +13,9 @@ TEAM = "coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n"
 
 
 class Life(TeamCase, unittest.TestCase):
-    def up(self, e):
+    def up(self, e, **where):
         """The agents whose terminal session is there."""
-        return [n for n in ("", "-coder1", "-coder2") if not e.tmux(f"auto-omp-app{n}", "has-session", check=False).returncode]
+        return [n for n in ("", "-coder1", "-coder2") if not e.tmux(f"auto-omp-app{n}", "has-session", check=False, **where).returncode]
 
     def test_a_cancelled_gatekeeper_leaves_no_lock(self):
         e = self.team(TEAM + "keeper | gatekeeper | * | Lands\n", [item(1, "core")], running=True)
@@ -62,6 +62,70 @@ class Life(TeamCase, unittest.TestCase):
                 self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", f"auto-team: {says}\n"))
         e.team("budget", "7", "more")
         self.assertEqual(e.read(e.home, ".config/auto-omp/budget"), "7\n")
+
+    def test_the_old_and_the_new_program_run_one_team(self):
+        old = os.environ.get("OLD_TEAM") or f"{ROOT}/auto-team.sh"
+        for first, then in ((old, f"{ROOT}/auto-team.sh"), (f"{ROOT}/auto-team.sh", old)):
+            with self.subTest(started_by=first), Env(FAKE_OMP_IDLE="1") as e:
+                e.git_repo([item(1, "core")])
+                e.sh(first, "start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM))
+                self.assertEqual(self.up(e), ["", "-coder1", "-coder2"])
+                e.sh(then, "cancel", e.repo, "coder1")
+                self.assertEqual(self.up(e), ["", "-coder2"])
+                e.sh(first, "retry", e.repo, "coder1")
+                e.sh(then, "route", e.repo, "coder1", "fake/strong")
+                self.assertIn("fake/strong", e.sh(first, "route", e.repo).stdout)
+                e.sh(then, "stop", e.repo)
+                self.assertEqual(self.up(e), [])
+                e.sh(first, "resume", e.repo)
+                self.assertEqual(self.up(e), ["", "-coder1", "-coder2"])
+                self.assertIn("in use: 3", e.sh(then, "budget").stdout)
+                e.sh(then, "stop", e.repo)
+
+    def test_a_resume_ends_when_systemd_refuses_the_autopilot(self):
+        e = self.team(TEAM, [item(1, "core")])
+        e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
+        os.remove(f"{e.home}/.config/systemd/user/auto-team-heavy.slice")
+        os.mkdir(f"{e.tmp}/bin")
+        real = shutil.which("systemctl", path=e.env["PATH"])
+        for refused, status, says in (("*daemon-reload", 4, "no --user daemon-reload\n"),
+                                      ("*enable*auto-team-pilot*", 5, "no --user enable -q --now auto-team-pilot@app.service\n")):
+            with self.subTest(refused):  # for the slice alone it does not matter, and nothing is said
+                os.chmod(e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in {refused}) echo "no $*" >&2; exit {status} ;; esac\nexec {real} "$@"\n'), 0o755)
+                r = e.team("resume", e.repo, check=False, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (status, "", says))
+                self.assertEqual(self.up(e), [])
+
+    def test_a_resume_leaves_the_projects_hooks_alone(self):
+        e = self.team(TEAM, [item(1, "core")])
+        hooks = f"{e.repo}/.git/hooks"
+        ours = e.read(hooks, "pre-commit")
+        self.assertIn("auto-team batch guard", ours)
+
+        def resumed(commit, merge):
+            for name, text in (("pre-commit", commit), ("pre-merge-commit", merge)):
+                with open(f"{hooks}/{name}", "w") as f:
+                    f.write(text)
+            e.team("resume", e.repo)
+            e.team("stop", e.repo)
+            return e.read(hooks, "pre-commit"), e.read(hooks, "pre-merge-commit")
+        self.assertEqual(resumed("#!/bin/sh\n", "# auto-team batch guard, an older one\n"), ("#!/bin/sh\n", ours))
+        e.sh("git", "config", "core.hooksPath", "")  # as good as none
+        self.assertEqual(resumed("# auto-team batch guard, an older one\n", ours), (ours, ours))
+        e.sh("git", "config", "core.hooksPath", "own")
+        self.assertEqual(resumed("# auto-team batch guard, an older one\n", ours), ("# auto-team batch guard, an older one\n", ours))
+
+    def test_a_stop_after_the_repository_has_moved(self):
+        e = self.team(TEAM, [item(1, "core")], running=True)
+        e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
+        e.team("resume", e.repo)
+        pilot = f"{e.home}/.fake-systemd/auto-team-pilot@app.service"
+        self.assertTrue(os.path.exists(pilot))
+        os.mkdir(f"{e.home}/new")
+        os.rename(e.repo, f"{e.home}/new/app")
+        r = e.team("stop", f"{e.home}/new/app", cwd=e.home)
+        self.assertEqual(r.stderr, f"auto-omp: no such directory: {e.repo}\n")
+        self.assertEqual((self.up(e, cwd=e.home), os.path.exists(pilot)), ([""], False))
 
     def test_a_budget_that_is_no_number_says_what_it_takes(self):
         with Env(AUTO_AGENT_BUDGET="many") as e:

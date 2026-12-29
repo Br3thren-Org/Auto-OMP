@@ -1,17 +1,18 @@
 """The end of an agent's session: its runner (auto-omp.sh) then starts a fresh one, on the model its work calls for.
-And what the operator does with one agent: stop it, start it again, choose its model; and the advisors of them all."""
+And what the operator does: stop and resume the team, or one agent, choose its model; and the advisors of them all."""
 import contextlib
 import os
 import re
 import subprocess
 import sys
+import time
 
 from .board import Board, read, write
-from .gitrepo import Stop, git, here
+from .gitrepo import Stop, git, here, install_batch_guard
 from .goals import watchdog
-from .roster import RUNS_DIR, TEAM_HOME, agent_dir, route, run_name, team_of
-from .system import end_later, held_back, process, terminal_alive, try_lock
-from .texts import SELF
+from .roster import RUNS_DIR, TEAM_HOME, agent_dir, route, run_name, safe, team_of
+from .system import cap_heavy_commands, end_later, end_terminal, held_back, process, start_pilot, stop_pilot, terminal_alive, try_lock
+from .texts import SELF, q
 
 OMP = os.path.join(os.path.dirname(SELF), "auto-omp.sh")
 
@@ -95,12 +96,77 @@ def fresh(delay=""):
     fresh_session(delay or "5")
 
 
-# ---- one agent at a time, for the operator ----
+# ---- for the operator ----
 def runner(verb, directory, *args, **options):
     """Have auto-omp.sh do something with one agent's run. What tells this program to end waits until it has: a run that
     is half started or half stopped is nobody's."""
     with held_back():
         return subprocess.run([OMP, verb, directory, *args], **options)
+
+
+def stop(repo):
+    team = team_of(repo, moved=True)  # the pilot and the agents in the worktrees still run
+    name = os.path.basename(team.repo)
+    stop_pilot(name)
+    for d in checkouts(team):
+        runner("stop", d)
+    end_terminal("auto-team-view-" + safe(name))
+
+
+def resume(repo):
+    team = team_of(repo)
+    name = os.path.basename(team.repo)
+    home, architect = f"{TEAM_HOME}/{name}", team.settings.get("PHASE") == "architect"
+    why = no_run_to_continue(team, home)
+    if why:
+        print(f"Nothing to resume: {why}")
+        return
+    autopilot = (team.settings.get("AUTOPLAN") or "1") == "1"
+    if not architect:
+        cap_heavy_commands()
+        install_batch_guard()
+        if autopilot:
+            write(f"{home}/started", f"{int(time.time())}\n")
+    # The pilot hands the architect's work over whether the autopilot is on or off.
+    if architect or autopilot:
+        status = start_pilot(name, q(SELF))
+        if status:
+            sys.exit(status)
+    dirs = checkouts(team)
+    for n, d in enumerate(dirs):
+        if n and len(dirs) > 6:  # as in start: not all at the provider in the same second
+            time.sleep(2)
+        runner("resume", d)  # one that can't be (the budget) doesn't keep the others from it
+
+
+def checkouts(team):
+    """Where the team's agents work. In the architect's part the roster's were never started: there is the architect's
+    run in the main checkout."""
+    return [team.repo] if team.settings.get("PHASE") == "architect" else [agent_dir(team.repo, a.id) for a in team.agents]
+
+
+def no_run_to_continue(team, home):
+    """Why there is nothing to resume, and what to do instead; "" if there is a run to continue."""
+    if team.settings.get("PHASE") == "architect":
+        # Not started, held or given up: the next step is another command.
+        at = read(f"{home}/architect").rstrip("\n")
+        if not at:
+            return f"the architect did not start. Run '{SELF} architect {team.repo} <brief | @brief-file>' again."
+        if at == "held":
+            cycle = read(f"{home}/handoff-cycle").rstrip("\n")
+            return ("the architect's work passed the checks and the team waits for you. "
+                    f"'{SELF} start {team.repo} @{team.repo}/docs/goals/cycle-{cycle}/GOAL.md' starts it.")
+        if at.startswith("failed:"):
+            return (f"the handoff gave up ('{SELF} status {team.repo}' shows why). Fix that, then "
+                    f"'{SELF} architect {team.repo} --resume' has the checks run again.")
+    # A team whose start is under way or ended early has no run of its cycle to continue: what its checkouts have on
+    # record is the run before (an architect's, the last cycle's), and resuming that would give the pilot a finished
+    # team to plan over. The way on is the start, so the wait stays.
+    elif os.path.exists(f"{home}/start-failed"):
+        command = read(f"{home}/start-failed").partition("\n")[0]
+        return ("a start of this team is under way or ended before every agent was running, so there is no run of this cycle to continue. "
+                f"'{command}' starts the team ('{SELF} status {team.repo}' shows what stopped the last start).")
+    return ""
 
 
 def find_agent(team, who):

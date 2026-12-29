@@ -173,9 +173,9 @@ HERE="$(dirname "$SELF")"
 # in every locale (-X utf8), as they are to git.
 case "${1:-}" in
   todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait|route|__route|advisors|budget|fresh) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
-  # These run the user's own commands or git hooks, or auto-omp.sh (cancel, retry), which finds omp on the caller's
-  # PATH: they get this shell's environment and not what starting python3 makes of it (autoteam/cli.py).
-  heavy|land|land-batch|land-commit|add|wontfix|cancel|retry|doctor) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  # These run the user's own commands or git hooks, or auto-omp.sh (stop, resume, cancel, retry), which finds omp on
+  # the caller's PATH: they get this shell's environment and not what starting python3 makes of it (autoteam/cli.py).
+  heavy|land|land-batch|land-commit|add|wontfix|stop|resume|cancel|retry|doctor) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
@@ -2008,49 +2008,6 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       # Without the checks: a remote that is down for a minute must not end an unattended run.
       start_team "$goal" || true
     done
-    ;;
-  stop|resume)
-    [[ $# -ge 1 ]] || die "usage: $0 $cmd <repo>"
-    load_team "$(repo_root "$1")"; name="$(basename "$REPO")"
-    if [[ ${PHASE:-team} == architect ]]; then
-      # The roster's agents were never started: there is the architect's run, and the pilot that
-      # hands its work over whether the autopilot is on or off.
-      if [[ $cmd == stop ]]; then
-        systemctl --user disable -q --now "$(pilot_unit "$name")" 2>/dev/null || true
-        "$AUTO_OMP" stop "$REPO" || true
-      else
-        # Not started, held or given up: there is no run to continue, and the next step is another command.
-        case "$(cat "$TEAM_HOME/$name/architect" 2>/dev/null || true)" in
-          "") echo "Nothing to resume: the architect did not start. Run '$0 architect $REPO <brief | @brief-file>' again."; exit 0 ;;
-          held) echo "Nothing to resume: the architect's work passed the checks and the team waits for you. '$0 start $REPO @$REPO/docs/goals/cycle-$(cat "$TEAM_HOME/$name/handoff-cycle" 2>/dev/null || true)/GOAL.md' starts it."; exit 0 ;;
-          failed:*) echo "Nothing to resume: the handoff gave up ('$0 status $REPO' shows why). Fix that, then '$0 architect $REPO --resume' has the checks run again."; exit 0 ;;
-        esac
-        install_pilot_unit
-        systemctl --user enable -q --now "$(pilot_unit "$name")"
-        "$AUTO_OMP" resume "$REPO" || true
-      fi
-    else
-      # A team whose start is under way or ended early has no run of its cycle to continue: what its
-      # checkouts have on record is the run before (an architect's, the last cycle's), and resuming
-      # that would give the pilot a finished team to plan over. The way on is the start, so the wait stays.
-      if [[ $cmd == resume && -e $TEAM_HOME/$name/start-failed ]]; then
-        echo "Nothing to resume: a start of this team is under way or ended before every agent was running, so there is no run of this cycle to continue. '$(head -n 1 "$TEAM_HOME/$name/start-failed")' starts the team ('$0 status $REPO' shows what stopped the last start)."
-        exit 0
-      fi
-      [[ $cmd == resume ]] && { install_heavy_slice; install_batch_guard "$REPO"; }
-      if [[ $cmd == stop ]]; then
-        systemctl --user disable -q --now "$(pilot_unit "$name")" 2>/dev/null || true
-      elif [[ ${AUTOPLAN:-1} == 1 ]]; then
-        install_pilot_unit
-        date +%s >"$TEAM_HOME/$name/started"
-        systemctl --user enable -q --now "$(pilot_unit "$name")"
-      fi
-      for ((i = 0; i < ${#IDS[@]}; i++)); do
-        [[ $cmd == resume && $i -gt 0 && ${#IDS[@]} -gt 6 ]] && sleep 2
-        "$AUTO_OMP" "$cmd" "$(agent_dir "$REPO" "${IDS[i]}")" || true
-      done
-    fi
-    [[ $cmd == stop ]] && tmux -L "$(view_name "$REPO")" kill-server 2>/dev/null || true
     ;;
   status)
     [[ $# -ge 1 ]] || die "usage: $0 status <repo> [--json]"

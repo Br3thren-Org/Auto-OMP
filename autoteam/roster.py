@@ -226,13 +226,14 @@ def repo_root(repo):
     return r.stdout.rstrip("\n")
 
 
-def team_of(repo):
+def team_of(repo, moved=False):
     """The team recorded for a repository, for a command of the operator's, who may stand anywhere: the program goes to
-    the team's repository. Another repository of the same name has this team file too, and the team is where it says."""
+    the team's repository. Another repository of the same name has this team file too, and the team is where it says.
+    moved: also if nothing is there any more; the program then goes to repo."""
     top = repo_root(repo)
     recorded = read_team(team_file(top))
     if recorded:
-        os.chdir(recorded["REPO"])
+        os.chdir(top if moved and not os.path.isdir(recorded["REPO"]) else recorded["REPO"])
     return load_team(top)
 
 
