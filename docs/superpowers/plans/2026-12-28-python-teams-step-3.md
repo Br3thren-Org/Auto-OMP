@@ -35,8 +35,12 @@
 | `start` told to end halfway (TERM, HUP, Ctrl-C sent to it alone) | ends after the current agent; `start-failed` holds the autopilot, but doesn't say why. Ctrl-C sent to it alone is ignored | ends the same way with 128 and the signal's number, and `start-failed` says why |
 | `doctor --gate` told to end while the fast gate runs (TERM sent to it alone) | ends at once and leaves the gate running, for up to its time limit, with nobody watching | ends the gate, takes its worktree away, and ends with 128 and the signal's number |
 | A budget that is no number (`AUTO_AGENT_BUDGET=many`) | `unbound variable` | says what it takes |
+| An empty budget file, or a number with spaces around it | counts as 0; accepted | says what it takes |
+| `start` on a running team (task 6) | restarts the integrator only | stops all of the team's agents first; refused while something lands, while another `start` is under way, or if a run it would replace belongs to another directory |
+| `start` whose integrator is refused (omp not on `PATH`, `AUTO_OMP_MODEL=x`) | `Team of N running`, status 0 | ends with the reason and status 1; the autopilot waits |
+| `start` with another agent refused | not a word | says which and why, and how many run |
 
-The first three are in `MEANT` or `OUTSIDE`; the others have a test, except the last.
+The first three are in `MEANT` or `OUTSIDE`, and so is one step of `start` on a running team; the others have a test.
 
 **Left for step 6, on purpose:** the spec wants the agents' texts to name the team's own gate instead of `make test`. That changes what every agent is told, so it doesn't belong in a step whose proof is that no byte changes.
 
@@ -72,7 +76,7 @@ The operator decided on 29 December: `start` stops the running agents first. Tas
 
 `agent-budget.sh` stays: `auto-omp.sh`, `auto-claude.sh` and the commands still in bash source it. So do these functions, which `architect`, the autopilot, `status`, `list` and `view` call: `roster_agents roster_settings roster_check gen_roster load_roster load_team save_team habit_settings habits_or_without install_pilot_unit restart_pilot install_batch_guard lanes_text team_table lanes_of_team backlog_ref goal_size backlog_lint batch_age human_min cycle_no find_agent`. They go with their last caller, in steps 4 and 5. The small functions `safe run_name agent_dir team_file repo_root pilot_unit` also exist twice, in the package and in `auto-team.sh`, until step 5.
 
-Left for step 4, with the autopilot and `architect`: `architect` takes `start`'s lock; the autopilot's handover also stops agents that no roster names; a `stop` during a `start` ends that start, which today goes on launching; and `start-failed` is no longer left beside a running team, when the autopilot's own start is refused in the last moment of the operator's.
+Left for step 4, with the autopilot and `architect`: `architect` takes `start`'s lock; the autopilot's handover also stops agents that no roster names; a `stop` during a `start` ends that start, which today goes on launching; and `start-failed` is no longer left beside a running team, when the autopilot's own start is refused in the last moment of the operator's; and the autopilot also looks for a start by hand between checking a repaired backlog and starting the team.
 
 The code below was tried before it was written down: with the doctor still in bash, 66 steps of the comparison, 0 differ, and 182 existing tests pass.
 
