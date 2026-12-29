@@ -40,11 +40,11 @@ The first three are in `MEANT` or `OUTSIDE`; the others have a test, except the 
 
 **Left for step 6, on purpose:** the spec wants the agents' texts to name the team's own gate instead of `make test`. That changes what every agent is told, so it doesn't belong in a step whose proof is that no byte changes.
 
-## A decision for the operator
+## The operator's decision
 
 **`start` on a running team restarts only the integrator.** The other agents keep running on the goal and settings they had. An agent that the new roster no longer names runs on, and `stop` doesn't find it any more. `start` reports `Team of 3 running` all the same. Seen on dev-box with `da4526f`: two of three agents still had the first goal, and the one taken out of the roster was still up after `stop`.
 
-This plan keeps that, because the step promises no changes. The proposal, as a commit of its own after task 5 if the operator wants it: `start` stops every running agent of the recorded team first, the way it already stops the integrator, and names them. Claims, branches and worktrees stay, as with `stop`. The autopilot already does this before each of its own starts, so nothing changes for it.
+The operator decided on 29 December: `start` stops the running agents first. Tasks 1 to 5 keep the old behaviour, because their proof is that nothing changes. Task 6 changes it, as a commit of its own. The autopilot already stops the team before each of its own starts, so nothing changes for it.
 
 ## Review Focus
 
@@ -784,7 +784,7 @@ An agent that can't be resumed (the budget) doesn't keep the others from it, and
   - **Then `start-failed` is written, before the team file,** and goes only when every agent is started. While it is there the autopilot reads nothing. If it came later, the autopilot could see a new team file with the last cycle's finished goal, and plan over the team.
   - Relative paths are the caller's: the goal and the roster are read, and the goal's full path is worked out, before `checks` goes to the repository.
   - `git worktree add` that fails ends the start with git's own error and status, which `start-failed` then has.
-  - An agent that is running already is left as it is, without a word (`auto-omp.sh` refuses, and only its `Started` line is shown). See "A decision for the operator".
+  - An agent that is running already is left as it is, without a word (`auto-omp.sh` refuses, and only its `Started` line is shown). Task 6 changes that.
 
 ```python
 def save_team(repo, roster, settings):
@@ -948,6 +948,89 @@ def start_agent(team, agent, home, habits):
 `tests.test_life tests.test_doctor tests.test_landing tests.test_agents` on Python 3.10 and 3.14 — Expected: OK.
 
 - [ ] **Step 7: Commit** `feat(team): starting a team runs from Python`
+
+---
+
+### Task 6: `start` on a running team
+
+Not in the spec: the operator asked for it. The one task that changes what a command does.
+
+**Files:**
+- Modify: `autoteam/life.py`, `budget.py`, `tests/compare.py` (`MEANT`), `docs/teams.md`
+- Test: `tests/test_life.py`
+
+**What it does.** Once nothing can refuse the start any more, `start` stops every running agent of this repository's team, says which, and only then starts the new ones: all of them get the new goal and settings. Claims, branches, worktrees and inboxes stay, as with `stop`.
+
+- **Whose agents.** Not by the recorded roster: a start that was cut short, or one by the old program, may have left agents that no roster names any more. A run belongs to the team if its directory (`<run>.dir`) is a checkout of this repository (`git worktree list --porcelain`) and its settings (`<run>.env`) have a `ROUTER` with ` __route `. A solo run that somebody started in a worktree of their own has none and is left alone. A run counts while its terminal is up, also when it is marked failed or done: `auto-omp.sh start` refuses those too.
+- **A running landing is not cut off.** If there are such agents, the landing lock is taken (`try_lock`) before anything is changed and held until they have stopped; if a landing has it, the start is refused with cancel's text: `a landing is in progress; try again when it's finished`. A refused start still leaves the running team as it was.
+- **The budget** doesn't count the runs about to be stopped: `fits(want, but)` takes all of them.
+- **The order.** The agents are stopped after `start-failed`, the roster and the team file are written, and before the first launch: a start that ends in between leaves the autopilot waiting, and the next `start` finds whoever is still up. An agent that cannot be stopped ends the start with `could not stop <name>`.
+- **What it says:** `Stopping the running team first: tester, coder1, coder2 (their claims, branches and worktrees stay).` With only a run in the main checkout (a solo run, an architect's) everything is as before, with its old message.
+- **`stop`** ends the same leftovers, after the roster's agents: today nothing does.
+
+- [ ] **Step 1: Write the failing tests.**
+
+```python
+    def goal_of(self, e, agent):
+        return "second" if "Second goal" in e.read(e.runs, f"omp-app{agent}.goal.md") else "first"
+
+    def test_a_start_on_a_running_team_restarts_all_of_it(self):
+        with Env(FAKE_OMP_IDLE="1", AUTO_AGENT_BUDGET="3") as e:  # the budget has room for one team, not for two
+            e.git_repo([item(1, "core")])
+            e.team("start", e.repo, "First goal", "@" + e.write("roster", LEAD + TEAM))
+            e.sh("bash", "-c", '"$0" claim c1-001', f"{e.scripts}/auto-team.sh", cwd=f"{e.repo}-coder2")
+            said = e.team("start", e.repo, "Second goal", "@" + e.write("roster", LEAD + TEAM.splitlines()[0] + "\n")).stdout
+            self.assertIn("Stopping the running team first: tester, coder1, coder2 (their claims, branches and worktrees stay).", said)
+            self.assertEqual(self.up(e), ["", "-coder1"])
+            self.assertEqual([self.goal_of(e, a) for a in ("", "-coder1")], ["second", "second"])
+            self.assertIn("coder2", e.team("claims", cwd=e.repo).stdout)
+            self.assertTrue(os.path.isdir(f"{e.repo}-coder2"))
+            e.team("stop", e.repo)
+
+    def test_a_refused_start_leaves_the_running_team_alone(self):
+        e = self.team(TEAM, [item(1, "core")], running=True)
+        goal = e.read(e.runs, "omp-app-coder1.goal.md")
+        for why, start in (("not enough agent budget", lambda: e.team("start", e.repo, "Second goal", "9", check=False, AUTO_AGENT_BUDGET="5")),
+                           ("a landing is in progress", lambda: e.sh("flock", f"{e.repo}/.git/auto-team/.land.lock", f"{e.scripts}/auto-team.sh", "start", e.repo, "Second goal", check=False))):
+            with self.subTest(why):
+                r = start()
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(why, r.stderr)
+                self.assertEqual(self.up(e), ["", "-coder1", "-coder2"])
+                self.assertEqual(e.read(e.runs, "omp-app-coder1.goal.md"), goal)
+                self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
+        e.team("stop", e.repo)
+
+    def test_agents_no_roster_names_any_more_are_found_and_a_solo_run_is_not(self):
+        e = self.team(TEAM, [item(1, "core")], running=True)
+        e.sh("git", "worktree", "add", "-q", "--detach", f"{e.repo}-mine")
+        e.sh(f"{e.scripts}/auto-omp.sh", "start", f"{e.repo}-mine", "My own", AUTO_OMP_AGENTS="1")
+        roster = f"{e.home}/.omp/auto-team/app/roster"
+        kept = [l for l in e.read(roster).splitlines(keepends=True) if not l.startswith("coder2")]
+        for command in (("start", e.repo, "Second goal"), ("stop", e.repo)):
+            with self.subTest(command[0]):
+                with open(roster, "w") as f:  # as after a start with the old program: coder2 runs, and no roster names it
+                    f.writelines(kept)
+                self.assertIn("-coder2", self.up(e))
+                e.team(*command)
+                self.assertNotIn("-coder2", self.up(e))
+                self.assertEqual(e.tmux("auto-omp-app-mine", "has-session", check=False).returncode, 0)
+                if command[0] == "start":  # and once more for stop
+                    e.team("start", e.repo, "Third goal", "@" + e.write("roster", LEAD + TEAM))
+        e.sh(f"{e.scripts}/auto-omp.sh", "stop", f"{e.repo}-mine")
+```
+
+The harness decides details (`e.sh` with an environment, whether `self.team` has a roster file there); what each test proves is fixed.
+
+- [ ] **Step 2: Run them.** Expected: FAIL. In the first one `coder2` is still up and `coder1` has the first goal; in the second one only the landing part fails; in the third one `coder2` stays up.
+- [ ] **Step 3: Write it.** The step `T start "$PWD" again 2` of the scenario `start`, and any other step that starts a running team again, gets its line in `MEANT`: `a start on a running team stops all of its agents first: bash restarted the integrator only`. A step that shows something else than this is a mistake in the code.
+- [ ] **Step 4: Documentation:** `docs/teams.md` says next to `start` what it does with a running team.
+- [ ] **Step 5: Run**
+
+`OLD_TEAM=/tmp/ao-step2/auto-team.sh python3 -B -m unittest tests.test_life tests.test_handoff tests.test_team` — Expected: OK.
+`python3 -B tests/compare.py /tmp/ao-step2 --only start --only start-usage --only start-over-a-solo-run --only start-refused-by-the-checks --only start-cut-short --only start-an-old-team --only start-a-large-team --only stop-and-resume --only architect-phase` — Expected: `0 differ`.
+
+- [ ] **Step 6: Commit** `fix(team): start on a running team restarts all of it`
 
 ---
 
