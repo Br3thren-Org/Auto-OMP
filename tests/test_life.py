@@ -549,6 +549,22 @@ class Life(TeamCase, unittest.TestCase):
         self.assertEqual(self.up(e), [""])
         e.team("stop", e.repo)
 
+    def test_a_terminal_server_that_outlived_its_session_is_no_agent(self):
+        with Env(FAKE_OMP_IDLE="1", AUTO_AGENT_BUDGET="3") as e:
+            e.git_repo([item(1, "core")])
+            start = "start", e.repo, "x", "@" + e.write("roster", LEAD + TEAM)
+            e.team(*start)
+            self.assertIn("in use: 3\n", e.team("budget").stdout)
+            e.team("stop", e.repo)
+            for a in ("-coder1", "-coder2"):
+                e.tmux(f"auto-omp-app{a}", "start-server", ";", "set-option", "-s", "exit-empty", "off")
+                self.assertNotEqual(e.tmux(f"auto-omp-app{a}", "has-session", check=False).returncode, 0)
+                self.assertEqual(e.tmux(f"auto-omp-app{a}", "show-options", "-sv", "exit-empty").stdout, "off\n")  # the server is there
+            self.assertIn("in use: 0\n", e.team("budget").stdout)
+            self.assertNotIn("Stopping the running team", e.team(*start).stdout)
+            self.assertEqual(self.up(e), ["", "-coder1", "-coder2"])
+            e.team("stop", e.repo)
+
     def test_a_budget_that_is_no_number_says_what_it_takes(self):
         with Env(AUTO_AGENT_BUDGET="many") as e:
             r = e.team("budget", check=False)

@@ -53,13 +53,14 @@ def lock_directory(path, wait=False):
 
 
 def terminal_alive(server):
-    """Whether a tmux server of that name (tmux -L) answers."""
+    """Whether a tmux server of that name (tmux -L) has a session. One can outlive its last session, for days: only an answer
+    is not enough."""
     with socket.socket(socket.AF_UNIX) as s:
         try:
             s.connect(os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", server))
-            return True
         except OSError:
             return False
+    return bool(subprocess.run(["tmux", "-L", server, "list-sessions"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout)
 
 
 def in_a_run():
