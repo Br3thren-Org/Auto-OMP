@@ -172,10 +172,10 @@ HERE="$(dirname "$SELF")"
 # caller's processes look the same as before: session_pid walks up from here. File names are UTF-8 to it
 # in every locale (-X utf8), as they are to git.
 case "${1:-}" in
-  todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait|route|__route|budget|fresh) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
   # These run the user's own commands or git hooks, which get this shell's environment and not what starting python3
   # makes of it (autoteam/cli.py).
-  heavy|land|land-batch|land-commit|add|wontfix) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  heavy|land|land-batch|land-commit|add|wontfix|cancel|retry) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
@@ -569,31 +569,6 @@ leaving_nothing() {  # <command...>
   done < <(git ls-files -z --others --exclude-standard)
   return "$rc"
 }
-# The calling session's process: the topmost omp above this shell (omp's helpers are called omp too).
-session_pid() {
-  local p=$$ top=""
-  while p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"; [[ -n $p && $p -gt 1 ]]; do
-    [[ $(ps -o comm= -p "$p" 2>/dev/null) != omp ]] || top="$p"
-  done
-  echo "$top"
-}
-run_state() { echo "$RUNS_DIR/$(run_name "$(git rev-parse --show-toplevel)")"; }  # the caller's run: its files' path without the ending
-# End this agent's omp session shortly; its runner (auto-omp.sh) starts a fresh session from the
-# role goal because the run's .started marker is gone. .ending names the session that is going.
-fresh_session() {  # [delay]
-  local st pid; st="$(run_state)"
-  [[ -e $st.dir ]] || { echo "(not running under auto-omp: no fresh session)"; return 1; }
-  pid="$(session_pid)"
-  [[ -n $pid ]] || { echo "(no omp process above this shell: no fresh session)"; return 1; }
-  rm -f "$st.started"; echo "$pid" >"$st.ending"
-  setsid bash -c "sleep ${1:-20}; kill -TERM $pid" </dev/null >/dev/null 2>&1 &
-  echo "This session ends in ${1:-20} s; a fresh one starts from your role goal (your claims, branches and inbox carry over). Start nothing new now."
-}
-
-# ---- model routing (team-route.py has the rules) ----
-routed() { python3 -B "$ROUTE_PY" resolve "$ROSTER" "$TEAM_HOME/$(basename "$1")/overrides" \
-  "$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)/auto-team" "$2"; }  # <repo> <agent id>
-
 # ---- role prompts ----
 lanes_text() { if [[ $1 == '*' ]]; then echo "any area"; else echo "${1//\*/any other area}"; fi; }
 team_table() {  # agents with the same kind, lanes and role share a line: every request carries this text
@@ -1095,15 +1070,14 @@ state_py() {  # <command> [args...]
 # The cycle the team is working on: the newest docs/goals/cycle-N on main, the N in its item ids.
 # CYCLE is something else: how many cycles the autopilot has planned, which is what MAX_CYCLES caps.
 cycle_no() { git -C "$REPO" ls-tree -d --name-only main docs/goals/ 2>/dev/null | sed -n 's|.*/cycle-\([0-9]\{1,\}\)$|\1|p' | sort -n | tail -1 || true; }
-find_agent() {  # <agent>: sets WHO (roster index), AGENT_DIR and RUN, or dies
+find_agent() {  # <agent>: sets WHO (roster index), or dies
   local i
   for i in "${!IDS[@]}"; do
     [[ $1 == "${IDS[i]}" || $1 == "${NAMES[i]}" ]] || continue
-    WHO="$i"; AGENT_DIR="$(agent_dir "$REPO" "${IDS[i]}")"; RUN="$(run_name "$AGENT_DIR")"; return 0
+    WHO="$i"; return 0
   done
   die "no agent '$1' in this team (agents: ${NAMES[*]})"
 }
-team_log() { echo "[$(date -Is)] $*" >>"$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team/log"; }
 # doctor's page check runs apart from the script: in a session of its own, so that all of it can be
 # stopped, and as a job the script waits for, because bash acts on a signal at once while it waits for
 # a job, but only after a foreground command has ended.
@@ -2260,9 +2234,6 @@ EOF
     load_team "$1"
     state_py watch --view "$2" --out "$TEAM_HOME/$(basename "$REPO")/state.json"
     ;;
-  __route)  # <repo> <agent id>: the model for its next session (called by auto-omp.sh)
-    load_team "$1"; routed "$REPO" "$2"
-    ;;
   __ui)  # <repo> <view server> <action> [agent | click range] [client]: what the view's keys and buttons do
     load_team "$1"; v="$2"; act="${3:-}"; arg="${4:-}"; client="${5:-}"
     vt() { tmux -L "$v" "$@"; }
@@ -2383,30 +2354,6 @@ EOF
       *) die "unknown view action '$act'" ;;
     esac
     ;;
-  cancel|retry)
-    [[ $# -ge 2 ]] || die "usage: $0 $cmd <repo> <agent>"
-    load_team "$(repo_root "$1")"; find_agent "$2"; name="${NAMES[WHO]}"; st="$RUNS_DIR/$RUN"
-    up=0; tmux -L "auto-$RUN" has-session -t "$RUN" 2>/dev/null && up=1
-    if [[ $cmd == cancel ]]; then
-      (( up )) || die "$name isn't running"
-      [[ ! -e $st.done && ! -e $st.failed ]] || die "$name has already ended"
-      if [[ ${KINDS[WHO]} == gatekeeper || ${KINDS[WHO]} == integrator ]]; then
-        # Hold the landing lock while stopping it, so it is never cut off between moving main and its records.
-        lock="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team/.land.lock"
-        exec {lk}>"$lock"; flock -n "$lk" || die "a landing is in progress; try again when it's finished"
-      fi
-      "$AUTO_OMP" stop "$AGENT_DIR" >/dev/null || die "could not stop $name"
-      team_log "operator cancelled $name"
-      echo "stopped $name; its claims, branch and worktree are kept ('$0 retry $REPO $name' starts it again)"
-    else
-      (( ! up )) || [[ -e $st.failed || -e $st.blocked ]] || die "$name is running; cancel it first"
-      [[ ! -e $st.done ]] || die "$name has finished its goal"
-      [[ -e $st.dir ]] || die "$name was never started: $0 start"
-      "$AUTO_OMP" resume "$AGENT_DIR" >/dev/null || die "could not start $name"
-      team_log "operator retried $name"
-      echo "started $name again"
-    fi
-    ;;
   logs)
     [[ $# -ge 2 ]] || die "usage: $0 logs <repo> <agent> [--follow]"
     load_team "$(repo_root "$1")"
@@ -2417,26 +2364,6 @@ EOF
     load_team "$(repo_root "$1")"
     [[ ${2:-24} =~ ^[0-9]+$ ]] || die "hours must be a number"
     state_py report --hours "${2:-24}"
-    ;;
-  route)
-    [[ $# -eq 1 || $# -eq 3 ]] || die "usage: $0 route <repo> [<agent> <fast|balanced|strong | provider/model | auto>]"
-    load_team "$(repo_root "$1")"; f="$TEAM_HOME/$(basename "$REPO")/overrides"
-    if [[ $# -eq 3 ]]; then
-      find_agent "$2"; id="${IDS[WHO]}"
-      case "$3" in
-        auto) ;;
-        fast|balanced|strong) grep -qE "^[[:space:]]*@model[[:space:]]+$3[[:space:]]" "$ROSTER" || die "the roster has no '@model $3 <provider/model>' line" ;;
-        *) [[ $3 =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._:/@+-]+$ ]] || die "'$3' is neither a tier nor a <provider/model>" ;;
-      esac
-      { grep -v "^$id"$'\t' "$f" 2>/dev/null || true; [[ $3 == auto ]] || printf '%s\t%s\n' "$id" "$3"; } >"$f.tmp"
-      mv "$f.tmp" "$f"
-      echo "${NAMES[WHO]}: $3, from its next session"
-    fi
-    printf '%-12s %-10s %-9s %-40s %s\n' agent kind tier "next session's model" why
-    for i in "${!IDS[@]}"; do
-      IFS=$'\x1f' read -r m tier why fb < <(routed "$REPO" "${IDS[i]}" | tr '\t' '\037')
-      printf '%-12s %-10s %-9s %-40s %s\n' "${NAMES[i]}" "${KINDS[i]}" "$tier" "${m:-(omp default)}" "$why${fb:+ (fallback: $fb)}"
-    done
     ;;
   attach)
     [[ $# -ge 1 ]] || die "usage: $0 attach <repo> [agent]"
@@ -2471,21 +2398,6 @@ EOF
     m="$(roster_advisor "$ROSTER" builder)"
     echo "Advisor configs written for ${#IDS[@]} agents (builder advisor model: ${m:-the omp 'advisor' role})."
     echo "Running agents pick them up when they restart ('$0 stop $repo' then '$0 resume $repo')."
-    ;;
-  budget)
-    f="${XDG_CONFIG_HOME:-$HOME/.config}/auto-omp/budget"
-    if [[ $# -ge 1 ]]; then
-      [[ $1 =~ ^[1-9][0-9]*$ ]] || die "usage: $0 budget [N]"
-      mkdir -p "$(dirname "$f")"; echo "$1" >"$f"; echo "agent budget set to $1 ($f)"
-    else
-      echo "agent budget: $AGENT_BUDGET$( [[ -n ${AUTO_AGENT_BUDGET:-} ]] && echo " (from AUTO_AGENT_BUDGET)" || { [[ -f $f ]] && echo " (from $f)" || echo " (default)"; })"
-      echo "in use: $(live_runs | awk '{s+=$1} END {print s+0}')"
-    fi
-    ;;
-
-  # ---- agent-facing commands ----
-  fresh)
-    fresh_session "${1:-5}" || true
     ;;
   help|*)
     awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"

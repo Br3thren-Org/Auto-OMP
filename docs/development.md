@@ -5,7 +5,7 @@
 | File | What it does |
 | --- | --- |
 | `auto-team.sh` | A team of omp agents on one repo; also the tool the agents call (`T`) |
-| `autoteam/` | The Python package that runs the agents' commands (all but `T fresh`), landings and steering (`add`, `wontfix`, `land-commit`); `auto-team.sh` starts it |
+| `autoteam/` | The Python package that runs the agents' commands, landings, steering (`add`, `wontfix`, `land-commit`), and `cancel`, `retry`, `route` and `budget`; `auto-team.sh` starts it |
 | `auto-omp.sh` | A single omp agent in goal mode |
 | `auto-claude.sh` | A single Claude Code agent driven by `/goal` |
 | `auto-plan.sh` | A one-shot planner that writes the next cycle's goal and backlog |

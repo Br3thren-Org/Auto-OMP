@@ -20,7 +20,8 @@ def take_back_environment():
 if "AUTO_TEAM_ENV" in os.environ:  # first of all: the modules below read the environment when they are imported
     take_back_environment()
 
-from . import agents, landing, steering  # noqa: E402
+from . import agents, landing, life, steering  # noqa: E402
+from .budget import budget  # noqa: E402
 from .gitrepo import Stop  # noqa: E402
 from .heavy import heavy  # noqa: E402
 from .texts import SELF  # noqa: E402
@@ -49,6 +50,12 @@ COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how
     "add": (steering.add, 2, 'add <repo> "<area>, S|M|L, P0|P1|P2[ [stack]| [tester]]: <title> — <criterion>"... (or @file, one item per line)', sys.maxsize),
     "wontfix": (steering.wontfix, 3, 'wontfix <repo> <item> "<reason>"', 1),
     "land-commit": (steering.land_commit, 2, "land-commit <repo> <branch-or-commit> [--no-gate]", sys.maxsize),
+    "cancel": (life.cancel, 2, "cancel <repo> <agent>"),
+    "retry": (life.retry, 2, "retry <repo> <agent>"),
+    "route": (life.show_route, 1, "route <repo> [<agent> <fast|balanced|strong | provider/model | auto>]", sys.maxsize),
+    "__route": (life.next_route, 2, "__route <repo> <agent>"),  # auto-omp.sh asks for an agent's next session
+    "budget": (budget, 0, "budget [N]", 1),
+    "fresh": (life.fresh, 0, "fresh", 1),
 }
 
 

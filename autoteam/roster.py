@@ -4,7 +4,7 @@ import re
 import shlex
 from typing import NamedTuple
 
-from .gitrepo import Stop, here
+from .gitrepo import Stop, git, here
 
 TEAM_HOME = os.environ.get("AUTO_TEAM_HOME") or os.path.expanduser("~/.omp/auto-team")
 RUNS_DIR = os.environ.get("AUTO_OMP_LOG_DIR") or os.path.expanduser("~/.omp/auto-omp")
@@ -135,6 +135,23 @@ def load_team(repo):
                 r.value("protect"), r.value("render"), r.value("render-paths"), r.value("fresh") != "off",
                 next((a.name for a in r.agents if a.kind == "gatekeeper"), ""), recorded, r.value("fast-gate", "make test"),
                 r.whole("gate-retries", 1), r.number("gate-timeout", 0), r.whole("land-max", 6, "[1-9][0-9]*"))
+
+
+def repo_root(repo):
+    r = git("-C", repo, "rev-parse", "--show-toplevel")
+    if r.returncode:
+        raise Stop(f"not a git repository: {repo}")
+    return r.stdout.rstrip("\n")
+
+
+def team_of(repo):
+    """The team recorded for a repository, for a command of the operator's, who may stand anywhere: the program goes to
+    the team's repository. Another repository of the same name has this team file too, and the team is where it says."""
+    top = repo_root(repo)
+    recorded = read_team(team_file(top))
+    if recorded:
+        os.chdir(recorded["REPO"])
+    return load_team(top)
 
 
 def gen_roster(coders, path):
