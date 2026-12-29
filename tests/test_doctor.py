@@ -220,6 +220,37 @@ class Checks(Case):
             self.has(out, "FAIL", "push: .*failed: no answer from origin within 30 s;")
             self.assertEqual(rc, 1)
 
+    def test_a_check_that_is_interrupted_leaves_nothing_running(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            self.origin(e)
+            hangs = 'echo $$ >"$HOME/pid"; exec sleep 300'
+            stand_ins = (("push", lambda: self.fake(e, "git", f'[[ $1 != push ]] || {{ {hangs}; }}\nexec {shutil.which("git")} "$@"')),
+                         ("python", lambda: self.agents_have(e, "python3", hangs)))  # it is asked before the push, so it comes second here
+            for check, stand_in in stand_ins:
+                stand_in()
+                for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                    with self.subTest(check=check, sig=sig):
+                        p = subprocess.Popen([e.scripts + "/auto-team.sh", "doctor", e.repo, "@" + e.write("roster", ROSTER)], cwd=e.repo, env=e.env,
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        self.addCleanup(p.kill)
+                        e.until(lambda: e.read(e.home, "pid").strip(), 60, "the check to run")
+                        pid = e.read(e.home, "pid").strip()
+                        os.remove(e.home + "/pid")
+                        p.send_signal(sig)  # to the program alone
+                        self.assertEqual(p.wait(30), 128 + sig)
+                        self.assertFalse(os.path.exists(f"/proc/{pid}"))
+
+    def test_a_roster_path_through_a_link(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            os.makedirs(e.tmp + "/there/sub")
+            os.symlink(e.tmp + "/there/sub", e.tmp + "/link")
+            e.write("there/roster", ROSTER + "@needs no-such-tool-a\n")
+            e.write("roster", ROSTER)
+            r = e.team("doctor", e.repo, "@link/../roster", check=False, cwd=e.tmp)
+            self.has(r.stdout, "FAIL", "tools: .*no-such-tool-a")  # there/roster, as the system reads the path
+
     def test_a_roster_path_relative_to_another_directory(self):
         with self.env() as e:
             e.git_repo(ITEMS)
@@ -263,6 +294,15 @@ class Checks(Case):
             self.has(self.doctor(e)[1], "ok", "workflow scope:")
             e.sh("git", "config", "--global", "--unset-all", GH_HELPER)
             self.hasnt(self.doctor(e)[1], "workflow scope:")  # another helper holds the credentials
+
+    def test_workflow_scope_that_gh_does_not_show_warns(self):
+        with self.env(GIT_ALLOW_PROTOCOL="file") as e:
+            e.git_repo(ITEMS)
+            self.put(e, ".github/workflows/ci.yml", "on: push\n")
+            e.sh("git", "remote", "add", "origin", "https://github.com/example/app.git")
+            e.sh("git", "config", "--global", GH_HELPER, "!/usr/bin/gh auth git-credential")
+            self.fake(e, "gh", "echo 'You are not logged into any GitHub hosts.' >&2; exit 1")
+            self.has(self.doctor(e)[1], "warn", r"workflow scope: 'gh auth status' shows no token scopes \(not logged in, or a token without scopes\), so they were not checked$")
 
     def test_workflow_scope_without_gh_warns(self):
         with self.env(path=self.path_without("gh"), GIT_ALLOW_PROTOCOL="file") as e:
@@ -352,6 +392,20 @@ class Checks(Case):
             rc, out = self.doctor(e, "--gate", roster=roster)
             self.has(out, "ok", "gate: ")
             self.assertEqual(rc, 0, out)
+            self.assertEqual(len(e.sh("git", "worktree", "list").stdout.splitlines()), 1)
+
+    def test_a_worktree_that_cannot_be_made_fails_the_gate(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            hook = e.repo + "/.git/hooks/post-checkout"
+            with open(hook, "w") as f:
+                f.write("#!/bin/sh\necho 'one line'\necho 'no room' >&2\nexit 3\n")
+            os.chmod(hook, 0o755)
+            rc, out = self.doctor(e, "--gate", roster=ROSTER.replace("@fast-gate true", '@fast-gate echo x >"$HOME/gate-ran"') + "@render true\n")
+            self.has(out, "FAIL", "gate: could not check out main in a temporary worktree: no room$")
+            self.assertEqual((rc, out.count("FAIL")), (1, 1), out)
+            self.hasnt(out, "page check:")
+            self.assertFalse(os.path.exists(e.home + "/gate-ran"))
             self.assertEqual(len(e.sh("git", "worktree", "list").stdout.splitlines()), 1)
 
     def test_the_gates_time_limit_is_the_rosters(self):
@@ -485,6 +539,16 @@ class Handoff(Case):
                 rc, out = self.doctor(e, flag)
                 self.has(out, "FAIL", "backlog format: the check of docs/goals/cycle-1/BACKLOG.md did not finish")
                 self.assertEqual(rc, 1, out)
+
+    def test_a_backlog_check_that_dies_before_it_has_read_a_long_backlog(self):
+        with self.env() as e:
+            self.repo(e)
+            self.put_on_main(e, "docs/goals/cycle-1/BACKLOG.md", "".join(f"- [ ] {i}\n" for i in ITEMS) + "A line of notes.\n" * 20000)  # more than a pipe holds
+            self.fake(e, "python3", 'case " $* " in *"team-backlog.py doctor "*) exit 1 ;; esac\nexec ' + sys.executable + ' "$@"')
+            rc, out = self.doctor(e)
+            self.has(out, "FAIL", "backlog: could not be read")
+            self.has(out, "ok", "python: ")  # the checks go on
+            self.assertEqual(rc, 1, out)
 
     def test_the_backlog_must_be_the_cycle_that_was_to_be_written(self):
         with self.env() as e:
@@ -791,6 +855,16 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
                     self.assertEqual(os.listdir(e.env["TMPDIR"]), [])
                     self.nothing_left(e)
                     os.remove(f"{e.home}/gate-pid")
+
+    def test_what_the_page_check_stages_is_not_there_for_the_handoffs_check(self):
+        with self.env() as e:
+            self.repo(e, **{".gitignore": "*.out\n", "docs/goals/cycle-1/GOAL.md": "The goal.\n"})
+            e.sh("git", "switch", "-q", "main")
+            roster = self.GATED + "@render echo x >page.out; git add -f page.out\n@handoff-check test ! -e page.out\n"  # ignored, but staged
+            rc, out = self.doctor(e, "--handoff", roster=roster)
+            self.has(out, "ok", "page check: ")
+            self.has(out, "ok", "handoff check: ")
+            self.assertEqual(rc, 0, out)
 
     def test_handoff_runs_it_as_the_team_would(self):
         with self.env() as e:

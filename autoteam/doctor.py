@@ -11,7 +11,7 @@ from .board import clear, drop, read, write
 from .gates import leaving_nothing, render_check, split
 from .gitrepo import Stop, backlog_ref, git, here, push_error
 from .roster import SPACE, TEAM_HOME, Roster, Team, check_roster, load_team, repo_root, team_file
-from .system import agents_path, as_shell, cleaning_up, gently, held_back, limited, run_apart, shell, timed_out, within
+from .system import agents_path, cleaning_up, gently, held_back, limited, output_of, run_apart, shell, timed_out, within
 from .texts import SELF, q
 
 USAGE = "doctor <repo> [@roster-file] [--gate | --handoff]"
@@ -76,7 +76,7 @@ def go(directory):
 def checks(repo, roster, mode, report):
     """All checks, for the roster file or without one (""). mode: "none", "gate" (the fast gate and the page check run
     too) or "handoff" (and the handoff's checks). It goes to the top of the repository and stays there."""
-    roster = roster and os.path.abspath(roster)  # it may be relative to where the command was run
+    roster = roster and os.path.realpath(roster)  # it may be relative to where the command was run
     go(repo)
     if mode == "handoff":
         check_tree(report)
@@ -107,11 +107,9 @@ def checks(repo, roster, mode, report):
 
 
 def printed(argv, **options):
-    """Run a short command that has its own time limit, or needs none: (its status, what it printed). Not subprocess.run:
-    that kills only the limit's program when this one is told to end, and the command would go on without a limit."""
-    p = subprocess.Popen(argv, stdout=subprocess.PIPE, **options)
-    out = p.communicate()[0].decode("utf-8", "surrogateescape").rstrip("\n")
-    return as_shell(p.returncode), out
+    """Run a short command (output_of): (its status, what it printed)."""
+    status, out = output_of(argv, **options)
+    return status, out.decode("utf-8", "surrogateescape").rstrip("\n")
 
 
 def printed_apart(argv, **options):
@@ -173,10 +171,13 @@ def check_backlog(ref, roster, strict, report):
     size, name = goal_size(ref), ref.removeprefix("main:")
     if size < 0 and not strict:
         size = -2
-    # A process of its own: if it stops on the file, that is a FAIL and not the end of the checks.
-    r = subprocess.run(["python3", "-B", f"{SCRIPTS}/team-backlog.py", "doctor", name, str(size), str(int(strict)),
-                        *(f"{a.name}:{a.kind}:{a.lanes}" for a in roster.agents)],
-                       input=git("show", ref, errors=None).stdout.encode("utf-8", "surrogateescape"), stdout=subprocess.PIPE)
+    # A process of its own: if it stops on the file, that is a FAIL and not the end of the checks. It does not get the text
+    # through a pipe: one that ends before it has read it all would end this program.
+    with tempfile.TemporaryFile() as f:
+        f.write(git("show", ref, errors=None).stdout.encode("utf-8", "surrogateescape"))
+        f.seek(0)
+        r = subprocess.run(["python3", "-B", f"{SCRIPTS}/team-backlog.py", "doctor", name, str(size), str(int(strict)),
+                            *(f"{a.name}:{a.kind}:{a.lanes}" for a in roster.agents)], stdin=f, stdout=subprocess.PIPE)
     stack, seen = 0, set()
     for line in r.stdout.decode("utf-8", "surrogateescape").split("\n")[:-1]:
         level, _, text = line.partition(" ")
@@ -206,7 +207,7 @@ def check_python(report):
         report.say("FAIL", f"python: there is no python3 on the agents' PATH ({path}), and {fix}")
         return
     # Through a shell, which has a status for a python3 that cannot be started at all.
-    status, version = printed(["bash", "-c", 'PATH=$1 "$0" -c "$2"', own, path,
+    status, version = printed(["bash", "-c", 'PATH=$1 exec "$0" -c "$2"', own, path,
                                'import sys; print("%d.%d.%d" % tuple(sys.version_info[:3])); sys.exit(sys.version_info < (3, 10))'], stderr=subprocess.DEVNULL)
     if not status:
         report.say("ok", f"python: the agents' python3 is {version} ({own})")

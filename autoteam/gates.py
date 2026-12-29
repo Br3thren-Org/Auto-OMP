@@ -303,8 +303,8 @@ def leaving_nothing(log, check):
     try:
         return check()
     finally:  # also if it could not be recorded (a full disk)
-        git("reset", "-q")
         if log:
+            git("reset", "-q")
             go_back(at, log)
         else:
             git("switch", "-q", "--discard-changes", "--detach", at, errors=None)

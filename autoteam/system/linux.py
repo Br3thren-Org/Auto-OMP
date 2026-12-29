@@ -160,6 +160,30 @@ def run_apart(argv, **options):
         raise
 
 
+def output_of(argv, **options):
+    """Run a command that has its own time limit, or needs none: (its status, what it printed). If this program is told
+    to end meanwhile, the command is ended first: TERM, which timeout passes on to what it runs, and KILL if it is still
+    there after 10 s. Not subprocess.run: that kills only timeout, and the command would go on without a limit."""
+    child = None
+    try:
+        with held_back():  # as in run_apart
+            child = subprocess.Popen(argv, stdout=subprocess.PIPE, **options)
+        out = child.communicate()[0]
+        return as_shell(child.returncode), out
+    except BaseException:
+        ignore_ends()
+        if child:
+            child.terminate()
+            try:
+                child.wait(10)
+            except subprocess.TimeoutExpired:
+                if os.getpgid(child.pid) == child.pid:  # timeout, which moves to a group of its own
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.kill()
+                child.wait()
+        raise
+
+
 def end_session(leader):
     """TERM to all of a session, then KILL to what is left of it after 10 s. By the session, not the process group:
     timeout, which T heavy runs, moves to a group of its own."""
