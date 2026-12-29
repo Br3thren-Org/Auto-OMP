@@ -31,6 +31,140 @@ class Life(TeamCase, unittest.TestCase):
         e.until(lambda: os.path.exists(reached) or p.poll() is not None, 60, "systemctl to be called")
         return p, lambda: e.write("go", "")
 
+    def goal_of(self, e, agent):
+        return "second" if "Second goal" in e.read(e.runs, f"omp-app{agent}.goal.md") else "first"
+
+    def free(self, e, path):
+        return not e.sh("flock", "-n", path, "true", check=False).returncode
+
+    def test_a_start_on_a_running_team_restarts_all_of_it(self):
+        with Env(FAKE_OMP_IDLE="1", AUTO_AGENT_BUDGET="3") as e:  # the budget has room for one team, not for two
+            e.git_repo([item(1, "core")])
+            e.team("start", e.repo, "First goal", "@" + e.write("roster", LEAD + TEAM))
+            self.run_as(e, "coder2", "claim", "c1-001")
+            with open(f"{e.runs}/omp-app-coder1.done", "w"):  # its terminal is still there
+                pass
+            said = e.team("start", e.repo, "Second goal", "@" + e.write("roster", LEAD + TEAM.splitlines()[0] + "\n")).stdout
+            self.assertIn("Stopping the running team first: tester, coder1, coder2 (their claims, branches and worktrees stay).\n", said)
+            self.assertNotIn("solo run", said)
+            self.assertEqual(self.up(e), ["", "-coder1"])
+            self.assertEqual([self.goal_of(e, a) for a in ("", "-coder1")], ["second", "second"])
+            self.assertFalse(os.path.exists(f"{e.runs}/omp-app-coder1.done"))
+            self.assertIn("coder2", e.team("claims").stdout)
+            self.assertTrue(os.path.isdir(f"{e.repo}-coder2"))
+            # The locks of a start are free again: neither the agents nor systemd have them.
+            self.assertEqual([self.free(e, f) for f in (f"{e.home}/.omp/auto-team/app", f"{e.repo}/.git/auto-team/.land.lock")], [True, True])
+            e.team("stop", e.repo)
+
+    def test_a_refused_start_leaves_the_running_team_alone(self):
+        e = self.team(TEAM, [item(1, "core")], running=True)
+        home, start = f"{e.home}/.omp/auto-team/app", (f"{e.scripts}/auto-team.sh", "start", e.repo, "Second goal")
+
+        def recorded():
+            return {f: e.read(home, f) for f in os.listdir(home)}, e.read(home + ".team"), e.read(e.runs, "omp-app-coder1.goal.md")
+        before = recorded()
+        for why, argv, env in (("not enough agent budget for a team of 10", (*start, "9"), {"AUTO_AGENT_BUDGET": "5"}),
+                               ("a landing is in progress; try again when it's finished\n", ("flock", f"{e.repo}/.git/auto-team/.land.lock", *start), {}),
+                               ("another start of this team is under way; try again when it has finished\n", ("flock", home, *start), {})):
+            with self.subTest(why):
+                r = e.sh(*argv, check=False, **env)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"auto-team: {why}", r.stderr)
+                self.assertNotIn("Stopping", r.stdout)
+                self.assertEqual(self.up(e), ["", "-coder1", "-coder2"])
+                self.assertEqual(recorded(), before)
+        e.team("stop", e.repo)
+
+    def test_agents_no_roster_names_any_more_are_found_and_a_solo_run_is_not(self):
+        e = self.team(TEAM, [item(1, "core")], running=True)
+        e.sh("git", "worktree", "add", "-q", "--detach", f"{e.repo}-mine")
+        e.omp("start", f"{e.repo}-mine", "My own", AUTO_OMP_AGENTS="1")
+        roster = f"{e.home}/.omp/auto-team/app/roster"
+        kept = [l for l in e.read(roster).splitlines(keepends=True) if not l.startswith("coder2")]
+        for command in (("start", e.repo, "Second goal"), ("stop", e.repo)):
+            with self.subTest(command[0]):
+                with open(roster, "w") as f:  # as after a start with the old program: coder2 runs, and no roster names it
+                    f.writelines(kept)
+                self.assertIn("-coder2", self.up(e))
+                e.team(*command)
+                self.assertNotIn("-coder2", self.up(e))
+                self.assertEqual(e.tmux("auto-omp-app-mine", "has-session", check=False).returncode, 0)
+                if command[0] == "start":  # and once more for stop
+                    e.team("start", e.repo, "Third goal", "@" + e.write("roster", LEAD + TEAM))
+        e.omp("stop", f"{e.repo}-mine")
+
+    def test_a_second_start_is_refused_while_one_is_under_way(self):
+        e = self.team(TEAM, [item(1, "core")], running=True)
+        home = f"{e.home}/.omp/auto-team/app"
+        p, go = self.held(e, "*enable*omp-app-coder1.service*", "start", e.repo, "Second goal")
+        files = {f: e.read(home, f) for f in os.listdir(home)}
+        self.assertIn("start-failed", files)
+        r = e.team("start", e.repo, "Third goal", check=False)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "auto-team: another start of this team is under way; try again when it has finished\n"))
+        self.assertEqual({f: e.read(home, f) for f in os.listdir(home)}, files)
+        go()
+        self.assertEqual(p.wait(60), 0)
+        self.assertEqual((self.up(e), self.goal_of(e, "-coder2")), (["", "-coder1", "-coder2"], "second"))
+        self.assertFalse(os.path.exists(f"{home}/start-failed"))
+        e.team("stop", e.repo)
+
+    def test_a_start_that_ends_while_it_stops_the_team_can_be_made_again(self):
+        four = "".join(f"coder{n} | builder | * | Coder\n" for n in range(1, 5))
+        e = self.team(four, [item(1, "core")], running=True)
+        failed, land = f"{e.home}/.omp/auto-team/app/start-failed", f"{e.repo}/.git/auto-team/.land.lock"
+
+        def up():
+            return [a for a in ("", *(f"-coder{n}" for n in range(1, 5))) if not e.tmux(f"auto-omp-app{a}", "has-session", check=False).returncode]
+        # Told to end while the third of five is being stopped: that one has stopped, the others work on.
+        p, go = self.held(e, "*disable*omp-app-coder2.service*", "start", e.repo, "Second goal")
+        self.assertEqual(up(), ["-coder2", "-coder3", "-coder4"])
+        self.assertFalse(self.free(e, land))
+        p.send_signal(signal.SIGTERM)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            p.wait(1)
+        with open(failed, "w") as f:  # what an autopilot whose own start was refused meanwhile writes there
+            f.write("start with a plan\nauto-team: another start of this team is under way\n")
+        go()
+        self.assertEqual(p.wait(60), 143)
+        self.assertEqual((up(), self.free(e, land)), (["-coder3", "-coder4"], True))
+        command, why = e.read(failed).splitlines()
+        self.assertEqual(command, f"{e.scripts}/auto-team.sh start {e.repo} @{e.home}/.omp/auto-team/app/goal.md")
+        self.assertRegex(why, r"^this start ended with an error \(status 143\)")
+        # One that cannot be stopped.
+        e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in *disable*omp-app-coder4*) exit 1 ;; esac\nexec {shutil.which("systemctl", path=e.env["PATH"])} "$@"\n')
+        r = e.team("start", e.repo, "Second goal", check=False, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+        self.assertEqual((r.returncode, r.stderr), (1, "auto-team: could not stop coder4\n"))
+        self.assertIn("Stopping the running team first: coder3, coder4 (", r.stdout)
+        self.assertEqual(up(), ["-coder4"])
+        self.assertIn("(status 1)", e.read(failed))
+        # What start-failed names gets through, and all of them have the goal of the starts that did not.
+        e.team("start", e.repo, f"@{e.home}/.omp/auto-team/app/goal.md")
+        self.assertEqual(up(), ["", "-coder1", "-coder2", "-coder3", "-coder4"])
+        self.assertEqual({self.goal_of(e, a) for a in up()}, {"second"})
+        self.assertFalse(os.path.exists(failed))
+        # A worktree that cannot be made, when all have stopped.
+        e.write("app-new", "in the way")
+        os.rename(f"{e.tmp}/app-new", f"{e.repo}-new")
+        argv = "start", e.repo, "Second goal", "@" + e.write("roster", LEAD + four + "new | builder | * | Coder\n")
+        self.assertNotEqual(e.team(*argv, check=False).returncode, 0)
+        self.assertEqual((up(), os.path.exists(failed)), ([], True))
+        os.remove(f"{e.repo}-new")
+        e.team(*argv)
+        self.assertEqual(up(), ["", "-coder1", "-coder2", "-coder3", "-coder4"])
+        e.team("stop", e.repo)
+
+    def test_a_solo_run_that_has_ended_makes_room_for_the_integrator(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo([item(1, "core")])
+            e.omp("start", e.repo, "My own")
+            with open(f"{e.runs}/omp-app.done", "w"):  # its terminal waits for Enter
+                pass
+            said = e.team("start", e.repo, "Second goal", "@" + e.write("roster", LEAD + TEAM)).stdout
+            self.assertIn("Stopping the solo run 'omp-app' (", said)
+            self.assertNotIn("Stopping the running team", said)
+            self.assertEqual((self.up(e), self.goal_of(e, "")), (["", "-coder1", "-coder2"], "second"))
+            e.team("stop", e.repo)
+
     def test_a_cancelled_gatekeeper_leaves_no_lock(self):
         e = self.team(TEAM + "keeper | gatekeeper | * | Lands\n", [item(1, "core")], running=True)
         e.team("cancel", e.repo, "keeper")
@@ -329,7 +463,7 @@ class Life(TeamCase, unittest.TestCase):
                     asked = [e.sh(*argv, str(want), but, check=False, AUTO_AGENT_BUDGET=most) for argv in (
                         ("bash", "-c", f'source "{ROOT}/agent-budget.sh"; check_budget "$@"', "_"),
                         (sys.executable, "-B", "-c", f"import sys\nsys.path.insert(0, {ROOT!r})\nfrom autoteam.budget import fits\n"
-                                                     "sys.exit(not fits(int(sys.argv[1]), sys.argv[2]))"))]
+                                                     "sys.exit(not fits(int(sys.argv[1]), sys.argv[2:]))"))]
                     old, new = ((r.returncode, r.stdout, r.stderr) for r in asked)
                     self.assertEqual(new, old)
                     self.assertEqual(new[0], 0 if fits else 1)

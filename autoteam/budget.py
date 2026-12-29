@@ -44,10 +44,10 @@ def live_runs():
     return runs
 
 
-def fits(want, but=""):
-    """Whether so many more agents fit, not counting one run (the one being restarted). If not, it says why."""
+def fits(want, but=()):
+    """Whether so many more agents fit, not counting some runs (those about to be stopped). If not, it says why."""
     runs, (most, _) = live_runs(), limit()
-    used = sum(n for n, run in runs if run != but)
+    used = sum(n for n, run in runs if run not in but)
     if used + want <= most:
         return True
     print(f"agent budget: {used} of {most} agents already in use, and this run needs {want}. Live runs:", file=sys.stderr)

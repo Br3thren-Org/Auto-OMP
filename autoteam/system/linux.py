@@ -36,6 +36,22 @@ def try_lock(path):
         return None
 
 
+@contextlib.contextmanager
+def try_lock_directory(path):
+    """Hold the lock on a directory itself, which needs no file for it: yields whether it is ours, False if somebody else
+    has it. What this program starts does not have it."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            ours = True
+        except BlockingIOError:
+            ours = False
+        yield ours
+    finally:
+        os.close(fd)
+
+
 def terminal_alive(server):
     """Whether a tmux server of that name (tmux -L) answers."""
     with socket.socket(socket.AF_UNIX) as s:

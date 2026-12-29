@@ -36,6 +36,12 @@ On this page: [the commands](#the-commands),
 
 Without a third argument, `start` reuses the team's last roster (or 3 coders for a new team).
 
+If the team is running, `start` stops all of its agents and then starts the new ones, so every agent gets
+the new goal and settings. Claims, branches, worktrees and unread messages stay, as with `stop`; what an
+agent was doing at that moment is cut off. While something is landing on `main`, or another `start` of the
+team is under way, it refuses and the team runs on: try again when that has finished. If `start` ends
+early, some agents may be stopped and others still on the old goal; run it again, and it stops those first.
+
 More on [`architect`](architect.md), [`doctor`](doctor.md), [`view`, `status`, `logs` and `rate`](view.md), [`add`,
 `wontfix` and `land-commit`](steering.md), and [`route`](models.md#choosing-models-per-role).
 
