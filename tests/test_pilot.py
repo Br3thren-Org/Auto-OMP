@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_handoff  # noqa: E402  (not its classes by name: their tests would run here too)
-from test_handoff import GOOD, PLAN, ROSTER, WRITE, Env  # noqa: E402
+from test_handoff import GOOD, PLAN, ROSTER, WRITE, Env, end  # noqa: E402
 
 AGENTS = "", "-coder1", "-coder2", "-keeper"
 
@@ -395,6 +395,110 @@ class Pilot(test_handoff.Case):
             self.assertRegex(self.log(e), "(?m)^auto-team: .*Permission denied: '.*/shots' -> ")
             e.until(lambda: "Team of 4 running" in self.log(e), 60, "the team")
             e.team("stop", e.repo)
+
+    def test_a_start_by_hand_that_hangs_is_said_once_and_shows(self):
+        held, ended = "holds the autopilot up", "that held the autopilot up has ended"
+        for where in ("checks", "launch"):
+            with self.subTest(where), Env(**self.ON) as e:
+                self.a_team(e)
+                self.finish(e)
+                if where == "checks":
+                    by_hand, pipe = self.slow(e, "start", AUTO_TEAM_PREFLIGHT="0")
+                else:
+                    by_hand = self.begin(e, "start", e.repo, "By hand", AUTO_TEAM_PREFLIGHT="0", PATH=self.hold(e, "systemctl", "*enable*omp-app-coder1.service*"))
+                    self.held(e)
+                env = dict(AUTO_TEAM_PILOT_HELD="1", AUTO_TEAM_PILOT_SETTLE="600" if where == "launch" else "60")
+                p = self.pilot(e, **env)
+                e.until(lambda: held in self.log(e), 30, "the line")
+                time.sleep(2)
+                self.assertEqual(self.log(e).count("\n"), 1)
+                self.assertRegex(self.status(e), "problem: autopilot: .*" + held)
+                if where == "launch":  # what an autopilot has said, the next one takes back
+                    end(p)
+                    self.pilot(e, **env)
+                    self.go(e)
+                else:
+                    self.let_go(pipe)
+                self.assertEqual(by_hand.wait(60), 0)
+                e.until(lambda: ended in self.log(e), 30, "the end of it")
+                self.assertNotIn("problem: ", self.status(e))
+                self.assertEqual((self.log(e).count("\n"), self.up(e), e.read(self.home(e, "goal.md"))), (2, list(AGENTS), "By hand\n"))
+                e.team("stop", e.repo)
+
+    def test_a_start_by_hand_that_hangs_after_the_planning(self):
+        slow = 'touch "$HOME/planning"; until [[ -e $HOME/go || ! -d $HOME ]]; do sleep 0.1; done; ' + PLAN
+        with Env(**{**self.ON, "FAKE_OMP_PLAN": slow}) as e:
+            self.a_team(e)
+            self.finish(e)
+            self.pilot(e, AUTO_TEAM_PILOT_HELD="1", AUTO_TEAM_PILOT_SETTLE="600")
+            e.until(lambda: os.path.exists(e.home + "/planning"), 60, "the planner")
+            by_hand, pipe = self.slow(e, "start", AUTO_TEAM_PREFLIGHT="0")
+            open(e.home + "/go", "w").close()
+            e.until(lambda: "holds the autopilot up" in self.log(e), 30, "the line")
+            time.sleep(2)
+            self.assertEqual(self.log(e).count("holds the autopilot up"), 1)
+            self.assertIn("problem: autopilot: ", self.status(e))
+            self.let_go(pipe)
+            self.assertEqual(by_hand.wait(60), 0)
+            e.until(lambda: "started by hand while cycle 1 was planned" in self.log(e), 30, "the pilot to see it")
+            self.assertNotIn("problem: ", self.status(e))
+            self.assertEqual((self.up(e), e.read(self.home(e, "goal.md"))), (list(AGENTS), "By hand\n"))
+            e.team("stop", e.repo)
+
+    def test_a_start_cut_short_in_the_architects_part_is_not_checked_over(self):
+        with Env(**self.ON) as e:
+            self.checked_work(e)
+            command = f"{e.scripts}/auto-team.sh start {e.repo} @x"
+            with open(self.home(e, "start-failed"), "w") as f:
+                f.write(command + "\n")  # killed before it recorded the team
+            self.pilot(e)
+            e.until(lambda: "problem: autopilot: the team did not start: " in self.status(e), 30, "the problem")
+            time.sleep(1)
+            self.assertEqual((self.log(e), self.state(e)), ("", "working"))
+            e.team("stop", e.repo)
+
+    def test_the_pilots_own_start_cut_short_in_the_architects_part(self):
+        with Env(**self.ON) as e:
+            self.checked_work(e)
+            failed = self.home(e, "start-failed")
+            self.pilot(e, PATH=self.wrap(e, "python3", f'case "$*" in *"/autoteam start "*) echo "{e.scripts}/auto-team.sh start $5 $6" >{failed}; echo "auto-team: no space"; exit 1 ;; esac'))
+            e.until(lambda: "the team did not start (above)" in self.log(e), 60, "the pilot to say so")
+            time.sleep(1)
+            self.assertEqual(self.log(e).count("running the checks"), 1)
+            self.assertIn("problem: autopilot: the team did not start: auto-team: no space", self.status(e))
+            self.assertIn(f"/auto-team.sh start {e.repo} @{e.repo}/docs/goals/cycle-1/GOAL.md\n", e.read(failed))
+            e.team("stop", e.repo)
+
+    def test_the_pilots_own_start_fails_and_an_architect_has_begun(self):
+        with Env(**self.ON) as e:
+            self.a_team(e)
+            self.finish(e)
+            by_hand = shlex.join([e.scripts + "/auto-team.sh", "architect", e.repo, "By hand"])
+            self.pilot(e, PATH=self.wrap(e, "python3", f'case "$*" in *"/autoteam start "*) {by_hand} >/dev/null 2>&1 </dev/null; echo "auto-team: no space"; exit 1 ;; esac'))
+            e.until(lambda: "auto-team: no space\n" in self.log(e), 90, "the start to fail")
+            e.until(lambda: "by hand meanwhile; leaving it as it is now" in self.log(e), 10, "the pilot to say so")
+            self.assertEqual((self.state(e), self.up(e), os.path.exists(self.home(e, "start-failed"))), ("working", [""], False))
+            e.team("stop", e.repo)
+
+    def test_systemd_refuses_the_autopilot_at_its_own_start(self):
+        with Env(**self.ON) as e:
+            self.a_team(e)
+            self.finish(e)
+            self.pilot(e, AUTO_TEAM_PILOT_SETTLE="600", PATH=self.wrap(e, "systemctl", 'case "$*" in *enable*auto-team-pilot*) echo "no" >&2; exit 5 ;; esac'))
+            e.until(lambda: "every agent has been started, by this start (its error is above) or by one by hand" in self.log(e), 90, "the pilot to say so")
+            self.assertEqual((self.up(e), os.path.exists(self.home(e, "start-failed"))), (list(AGENTS), False))
+            self.assertNotIn("problem: ", self.status(e))
+            e.team("stop", e.repo)
+
+    def test_failures_that_no_file_can_hold(self):
+        with Env() as e:
+            d = f"{e.home}/.omp/agent/sessions/-app"
+            os.makedirs(d)
+            with open(d + "/s.jsonl", "w") as f:
+                f.write('{"message":{"role":"toolResult","content":[{"type":"text","text":"FAILED a::b \\ud83d cut\\nFAILED c::d \\u00fc"}]}}\n')
+            ask = "import sys; sys.path.insert(0, sys.argv[1]); from autoteam import batch, board; board.write(sys.argv[2], repr(batch.session_failures(sys.argv[3])))"
+            e.sh(sys.executable, "-c", ask, test_handoff.harness.ROOT, e.tmp + "/said", e.repo)
+            self.assertEqual(e.read(e.tmp, "said"), "['FAILED a::b ? cut', 'FAILED c::d ü']")
 
     def test_a_start_that_was_killed_is_a_problem_that_shows(self):
         with Env(**self.ON) as e:

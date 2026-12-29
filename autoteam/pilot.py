@@ -17,9 +17,10 @@ from .life import UNDER_WAY, runner, running
 from .planner import FORMAT, PLAN
 from .roster import TEAM_HOME, agent_dir, load_team, read_team, team_file
 from .system import lock_directory, output_of, stop_pilot
-from .texts import SELF
+from .texts import SELF, duration
 
 RETRY = 1200  # seconds after a planning that failed
+HELD_UP = "holds the autopilot up"
 
 
 def pilot(name):
@@ -35,6 +36,10 @@ class Pilot:
         self.over = False
         self.idle = 0  # passes since the integrator finished and the board was empty
         self.capped = None  # of which start of the team it has said that MAX_CYCLES is reached
+        # Whether it has said that a start by hand holds it up (or the pilot before this one has, and nothing since), and since
+        # when one does.
+        self.said = HELD_UP in read(f"{self.home}/pilot.log").rstrip("\n").rpartition("\n")[2]
+        self.held_since = time.monotonic() if self.said else None
 
     # ---- what every pass begins with ----
     def look(self):
@@ -42,6 +47,9 @@ class Pilot:
         moved the team since."""
         if not os.path.isfile(team_file(self.name)):
             raise Stop(f"no team recorded for {self.name}")
+        if self.held_since is not None:
+            with self.if_alone():  # only to see whether it is over: this pass may not ask again
+                pass
         # Before anything is read of the team: a start by hand that gets through later makes it another one.
         self.started = self.state("started")
         repo = self.recorded()["REPO"]
@@ -60,11 +68,12 @@ class Pilot:
                 self.wait_for_plan()
             else:
                 enforce_cap(self.team, self.note)
-                if self.finished():
-                    self.next_cycle()
+                busy = self.finished()
+                if busy is not None:
+                    self.next_cycle(busy)
         if self.not_needed():
-            with self.alone():
-                if self.not_needed():
+            with self.if_alone() as ours:
+                if ours and self.not_needed():
                     # For good: a unit that only exits is started again by systemd every few minutes.
                     stop_pilot(self.name)
                     self.over = True
@@ -79,7 +88,7 @@ class Pilot:
         left nobody to say why it ended, and 'status' would go on taking it for one that is under way."""
         failed = f"{self.home}/start-failed"
         if read(failed).count("\n") == 1:
-            with lock_directory(self.home) as ours:
+            with self.if_alone() as ours:
                 command = read(failed)
                 if ours and command.count("\n") == 1:
                     self.replace(failed, command + "this start was killed before every agent was running\n")
@@ -108,11 +117,40 @@ class Pilot:
         return self.recorded().get("PHASE") == "architect"
 
     # ---- what is done by hand meanwhile ----
+    @contextlib.contextmanager
+    def if_alone(self):
+        """For what must not happen beside a start or an architect by hand: yields False if one is under way, and the pass is to
+        end then; else none begins meanwhile. What the pilot has read before may be another team's now: ask by_hand() first.
+        Not for long, as such a command is refused as long as the pilot has this lock, and never around the pilot's own start."""
+        with lock_directory(self.home) as ours:
+            self.held_up(not ours)
+            yield ours
+
+    @contextlib.contextmanager
     def alone(self):
-        """For what must not happen beside a start or an architect by hand: one that is under way is waited for, and none
-        begins meanwhile. What the pilot has read before may be another team's now: ask by_hand() first. Not for long, as
-        such a command is refused as long as the pilot has this lock, and never around the pilot's own start."""
-        return lock_directory(self.home, wait=True)
+        """The same where ending the pass would lose something (a plan, the checks): one that is under way is waited for."""
+        while True:
+            with self.if_alone() as ours:
+                if ours:
+                    yield
+                    return
+            time.sleep(1)
+
+    def held_up(self, held):
+        """A command by hand can hang (Ctrl-Z, a hook, systemd), and nothing is planned or started until it ends. After some
+        minutes that is said, once, and when it is over too. 'status' takes a log that ends on a line with "failed" for a problem."""
+        if held:
+            if self.held_since is None:
+                self.held_since = time.monotonic()
+            seconds = time.monotonic() - self.held_since
+            if not self.said and seconds >= float(os.environ.get("AUTO_TEAM_PILOT_HELD") or 300):
+                self.said = True
+                self.note(f"a start or architect by hand, under way for {duration(int(seconds / 60))}, {HELD_UP}: if it hangs, end it and run it again "
+                          "(nothing is planned or started until it has got through or failed)")
+            return
+        if self.said:
+            self.note("the start or architect by hand that held the autopilot up has ended")
+        self.said, self.held_since = False, None
 
     def by_hand(self):
         """Whether somebody has started the team, or an architect, since this pass began: a start got through ('started' is
@@ -146,14 +184,18 @@ class Pilot:
                     self.note("the other start has ended without starting anything; starting the team again")
                     continue
                 failed = self.state("start-failed").partition("\n")[0]
-                if self.state("started") != self.started or failed not in ("", command):
-                    self.note("the team has been started since; leaving it as it is now")
-                elif not self.architect_recorded():
+                theirs, architect = failed not in ("", command), self.architect_recorded()
+                if theirs or architect and not failed and self.by_hand():
+                    self.note("the team, or an architect, was started by hand meanwhile; leaving it as it is now")
+                elif self.state("started") != self.started:
+                    # Its own start may end with an error after that: systemd refused the autopilot's unit.
+                    self.note("every agent has been started, by this start (its error is above) or by one by hand; leaving the team as it is now")
+                elif failed or not architect:
                     self.replace(f"{self.home}/start-failed", "\n".join([command, *lines[-5:], f"(all that this start printed is in {self.home}/pilot.log)"]) + "\n")
                     # 'status' and the view show this from start-failed. The line does not say "failed": they take a log that ends on
                     # that word for a problem, and it would still end on it after the operator's start.
                     self.note(f"the team did not start (above); nothing more is planned or started until that is fixed and you run '{command}'")
-                elif not self.by_hand():
+                else:
                     # Refused before it recorded anything: this is still the architect's part, and 'status' shows it from there.
                     write(f"{self.home}/architect", f"failed: could not start the team: {lines[-1]}\n")
                     self.note(f"the checks pass but the team did not start (above); nothing is running. Fix that, then {self.again()} has it started again "
@@ -183,8 +225,8 @@ class Pilot:
         refused = self.refused_plan(goal, lines)
         if not passes and read(f"{self.home}/plan-failed") == refused:
             return
-        with self.alone():
-            if self.by_hand():
+        with self.if_alone() as ours:
+            if not ours or self.by_hand():
                 return
             if not passes:
                 self.replace(f"{self.home}/plan-failed", refused)
@@ -196,40 +238,45 @@ class Pilot:
 
     # ---- has it finished? ----
     def finished(self):
+        """The agents that are still active although there is nothing left to do, mostly none; None if the team has not finished."""
         # Give a fresh team time to open its new sessions before reading their state.
         if time.time() - int(self.state("started") or 0) <= int(os.environ.get("AUTO_TEAM_PILOT_SETTLE") or 600):
-            return False
+            self.idle = 0
+            return None
         if goal_state(self.team.repo) != "complete":
             self.idle = 0
-            return False
+            return None
         busy = [a.id for a in self.team.agents[1:] if goal_state(agent_dir(self.team.repo, a.id)) == "active"]
         if busy:
             # An agent can keep its goal open with nothing left to do (e.g. waiting on a tester-only item). Once the integrator
             # is done and the board has stayed empty for 10 minutes, hand over.
             self.idle = 0 if board_busy(self.team.dir) else self.idle + 1
             if self.idle < 5:
-                return False
-        self.idle = 0
+                return None
         most = int(self.team.settings.get("MAX_CYCLES") or 0)
-        last = most and self.cycle() >= most
+        if not most or self.cycle() < most:
+            return busy
         # At the last cycle it stays: systemd would start it again, to say all of this again, every few minutes.
-        if last and self.capped == self.started:
-            return False
-        if busy:
-            self.note(f"integrator finished and the board has been empty for 10 minutes; still-active agents: {' '.join(busy)}")
-        if last:
+        if self.capped != self.started:
+            self.name_active(busy)
             self.note(f"team finished; reached AUTO_TEAM_MAX_CYCLES={most}, not planning more")
             self.capped = self.started
-        return not last
+        return None
+
+    def name_active(self, busy):
+        if busy:
+            self.note(f"integrator finished and the board has been empty for 10 minutes; still-active agents: {' '.join(busy)}")
 
     # ---- the handover ----
-    def next_cycle(self):
+    def next_cycle(self, busy):
         repo, n = self.team.repo, self.cycle() + 1
         dirs = [agent_dir(repo, a.id) for a in self.team.agents]
         with open(f"{self.home}/pilot.log", "ab") as log:
-            with self.alone():
-                if self.by_hand():  # the finished team was the one before
+            with self.if_alone() as ours:
+                if not ours or self.by_hand():  # the finished team was the one before
                     return
+                self.idle = 0
+                self.name_active(busy)
                 self.note(f"team finished its goal; stopping it and planning cycle {n}")
                 for d in [*dirs, *(d for d in running(repo).values() if d not in dirs)]:
                     runner("stop", d, stdout=log, stderr=log)
@@ -320,6 +367,10 @@ class Pilot:
         """Once the architect's goal is complete, run the handoff's checks and act on what they say. Each outcome is logged with
         what the operator runs next, and 'status' shows it."""
         repo, at = self.team.repo, f"{self.home}/architect"
+        # A start that is under way, or ended before it recorded the team: as with a team, wait for one that gets through.
+        if os.path.exists(f"{self.home}/start-failed"):
+            self.cut_off()
+            return
         was, since = self.state("architect"), self.state("handoff-since")
         # Nothing yet: 'architect' is still starting it. held, failed: the operator's move.
         if was in ("", "held") or was.startswith("failed:"):
@@ -327,8 +378,8 @@ class Pilot:
         with open(f"{self.home}/pilot.log", "ab") as log:
             if goal_state(repo, since or "0", stderr=log) != "complete":
                 return
-        with self.alone():
-            if (self.state("architect"), self.state("handoff-since")) != (was, since):
+        with self.if_alone() as ours:
+            if not ours or (self.state("architect"), self.state("handoff-since")) != (was, since):
                 return  # a start or a new architect by hand: that goal is not its own
             write(at, "checking\n")
             self.note(f"the architect's goal is complete; running the checks ('{SELF} doctor {repo} --handoff')")

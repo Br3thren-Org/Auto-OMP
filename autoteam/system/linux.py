@@ -37,13 +37,13 @@ def try_lock(path):
 
 
 @contextlib.contextmanager
-def lock_directory(path, wait=False):
+def lock_directory(path):
     """Hold the lock on a directory itself, which needs no file for it: yields whether it is ours, False if somebody else
-    has it and this is not to wait for it. What this program starts does not have it."""
+    has it. What this program starts does not have it."""
     fd = os.open(path, os.O_RDONLY)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             ours = True
         except BlockingIOError:
             ours = False

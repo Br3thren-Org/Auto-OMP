@@ -139,7 +139,8 @@ def session_failures(repo):
                 for block in said.get("content") or []:
                     for line in (block.get("text") or "").splitlines():
                         if FAILURE.fullmatch(line):
-                            line = line.strip()[:200]
+                            # An emoji that was cut in two is half a character, which no file can hold.
+                            line = line.strip()[:200].encode("utf-8", "replace").decode()
                             seen.pop(line, None)
                             seen[line] = True
     return list(seen)[-12:]
