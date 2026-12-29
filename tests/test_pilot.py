@@ -1,9 +1,10 @@
-"""The autopilot, the architect and 'stop' when several of them act at once, and when they are told to end."""
+"""The autopilot, the architect and 'stop' when several of them act at once, and when they are told to end; and the batch cap's hook."""
 import os
 import shlex
 import signal
 import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -75,6 +76,52 @@ class Pilot(test_handoff.Case):
                     with open(f"{e.home}/.omp/auto-team/app/architect", "w") as f:
                         f.write("failed: x\n")
             e.team("stop", e.repo)
+
+    def test_an_architect_gets_the_overlay_that_the_caller_means(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.bare_repo(e)
+            overlay = e.write("mine.yml", "task: {}\n")
+            e.team("architect", e.repo, "Prepare it", cwd=e.tmp, AUTO_OMP_CONFIG="mine.yml")
+            self.assertIn(f"\nOMP_CONFIG={overlay}\n", e.read(e.runs, "omp-app.env"))
+            e.team("stop", e.repo)
+
+    def test_an_empty_argument_of_architect_is_no_roster(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.bare_repo(e)
+            self.assertIn("the team of 3 starts by itself", e.team("architect", e.repo, "Prepare it", "", "2").stdout)
+            e.team("stop", e.repo)
+            self.assertIn("usage: ", e.team("architect", e.repo, "Prepare it", "2", "", check=False).stderr)
+
+    def test_a_batch_over_the_cap_takes_no_items_and_no_fixes(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.a_team(e)
+            e.team("stop", e.repo)
+            e.sh("git", "switch", "-q", "--detach", "main")  # team/batch is checked out in a worktree, whose .git is a file
+
+            def git(*argv, **env):
+                r = e.sh("git", *argv, cwd=e.repo + "-coder1", check=False, **env)
+                return r.returncode, r.stderr
+            e.sh("bash", "-ec", "for b in one two; do git switch -qc $b main; echo $b >$b; git add $b; git commit -qm $b; done; git switch -q team/batch; "
+                 'git update-ref refs/heads/main "$(git commit-tree -p main -m later main^{tree})"', cwd=e.repo + "-coder1")
+            self.assertEqual(git("merge", "-q", "--no-ff", "-m", "Item one", "one", GIT_COMMITTER_DATE=f"@{int(time.time()) - 7200} +0000"), (0, ""))
+            for argv in (("merge", "-q", "--no-ff", "-m", "Item two", "two"), ("commit", "-qm", "Item two")):  # and as a merge that was resolved
+                status, said = git(*argv)
+                self.assertEqual(status, 1)
+                self.assertIn("team/batch has been open 2h0m, past the 60-minute cap, so no new items go into it.\n", said)
+            git("merge", "--abort")
+            self.assertEqual(git("merge", "-q", "--no-ff", "-m", "Merge main", "main"), (0, ""))
+            with open(e.repo + "-coder1/one", "w") as f:
+                f.write("fixed")
+            status, said = git("commit", "-qam", "a fix")
+            self.assertEqual(status, 1)
+            self.assertIn("team/batch has been open 2h0m, past the 60-minute cap, so it takes no fixes:\n", said)
+            git("checkout", "HEAD", "--", ".")
+            with open(e.repo + "-coder1/docs/goals/cycle-1/BACKLOG.md", "a") as f:
+                f.write("- [ ] c1-002 (core, S, P0): A failure — it is gone\n")
+            self.assertEqual(git("commit", "-qam", "a failure no item owns"), (0, ""))
+            self.assertEqual(git("revert", "--no-edit", "-m", "1", "HEAD~2")[0], 0)
+            self.assertEqual(e.sh("git", "log", "--first-parent", "--format=%s", "main..team/batch").stdout.splitlines(),
+                             ['Revert "Item one"', "a failure no item owns", "Merge main", "Item one"])
 
 
 if __name__ == "__main__":

@@ -24,12 +24,16 @@ def architect(repo, brief, *options):
     home = f"{TEAM_HOME}/{os.path.basename(top)}"
     if brief == "--resume" and not options:
         return send_back(top, home)
-    given = [o for o in options if o != "--hold"]
-    if not brief or brief.startswith("--") or len(given) > 1:
+    spec = ""
+    for given in (o for o in options if o != "--hold"):
+        if spec:
+            raise Stop(f"usage: {SELF} {USAGE}")
+        spec = given
+    if not brief or brief.startswith("--"):
         raise Stop(f"usage: {SELF} {USAGE}")
     os.makedirs(home, exist_ok=True)
     with only_one(home):
-        return begin(top, home, brief, *given, hold="--hold" in options)
+        return begin(top, home, brief, spec, hold="--hold" in options)
 
 
 def send_back(top, home):
@@ -50,7 +54,7 @@ def send_back(top, home):
     return status
 
 
-def begin(top, home, brief, spec="", hold=False):
+def begin(top, home, brief, spec, hold):
     # As in start: the roster and the brief replace the recorded ones only once nothing can refuse.
     new, new_brief = f"{home}/roster.new", f"{home}/brief.md.new"
 
@@ -71,6 +75,9 @@ def begin(top, home, brief, spec="", hold=False):
         else:
             choose_roster(spec, recorded, new)
         check_roster(new)
+        overlay = os.environ.get("AUTO_OMP_CONFIG")
+        if overlay:  # auto-omp.sh would look for a relative one where this program goes now
+            os.environ["AUTO_OMP_CONFIG"] = os.path.realpath(overlay)
         os.chdir(top)
         roster = Roster(new)
         wrong, size = roster.habits(top).why, len(roster.agents)
