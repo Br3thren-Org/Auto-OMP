@@ -229,11 +229,12 @@ def repo_root(repo):
 def team_of(repo, moved=False):
     """The team recorded for a repository, for a command of the operator's, who may stand anywhere: the program goes to
     the team's repository. Another repository of the same name has this team file too, and the team is where it says.
-    moved: also if nothing is there any more; the program then goes to repo."""
+    moved: also if no repository is there any more; the program then goes to repo."""
     top = repo_root(repo)
     recorded = read_team(team_file(top))
     if recorded:
-        os.chdir(top if moved and not os.path.isdir(recorded["REPO"]) else recorded["REPO"])
+        gone = moved and git("-C", recorded["REPO"], "rev-parse", "--git-dir").returncode
+        os.chdir(top if gone else recorded["REPO"])
     return load_team(top)
 
 

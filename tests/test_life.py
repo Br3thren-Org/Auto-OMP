@@ -17,6 +17,20 @@ class Life(TeamCase, unittest.TestCase):
         """The agents whose terminal session is there."""
         return [n for n in ("", "-coder1", "-coder2") if not e.tmux(f"auto-omp-app{n}", "has-session", check=False, **where).returncode]
 
+    def held(self, e, call, *argv):
+        """A team command that has got as far as a call of systemctl (a shell pattern), which waits: (its process, what
+        lets it go on)."""
+        reached, go = f"{e.tmp}/reached", f"{e.tmp}/go"
+        os.mkdir(f"{e.tmp}/bin")
+        os.chmod(e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in {call}) : >{reached}; until [ -e {go} ]; do sleep 0.1; done ;; esac\n'
+                                          f'exec {shutil.which("systemctl", path=e.env["PATH"])} "$@"\n'), 0o755)
+        p = subprocess.Popen([f"{e.scripts}/auto-team.sh", *argv], env={**e.env, "PATH": f"{e.tmp}/bin:{e.env['PATH']}"},
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(p.communicate)
+        self.addCleanup(e.write, "go", "")
+        e.until(lambda: os.path.exists(reached) or p.poll() is not None, 60, "systemctl to be called")
+        return p, lambda: e.write("go", "")
+
     def test_a_cancelled_gatekeeper_leaves_no_lock(self):
         e = self.team(TEAM + "keeper | gatekeeper | * | Lands\n", [item(1, "core")], running=True)
         e.team("cancel", e.repo, "keeper")
@@ -25,21 +39,14 @@ class Life(TeamCase, unittest.TestCase):
 
     def test_a_cancel_holds_the_landing_lock_until_the_agent_has_stopped(self):
         e = self.team(TEAM + "keeper | gatekeeper | * | Lands\n", [item(1, "core")], running=True)
-        reached, go, free = f"{e.tmp}/reached", f"{e.tmp}/go", ("flock", "-n", f"{e.repo}/.git/auto-team/.land.lock", "true")
-        os.mkdir(f"{e.tmp}/bin")
-        os.chmod(e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in *disable*) : >{reached}; until [ -e {go} ]; do sleep 0.1; done ;; esac\n'
-                                          f'exec {shutil.which("systemctl", path=e.env["PATH"])} "$@"\n'), 0o755)
-        p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "cancel", e.repo, "keeper"], env={**e.env, "PATH": f"{e.tmp}/bin:{e.env['PATH']}"},
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.addCleanup(p.communicate)
-        self.addCleanup(e.write, "go", "")
-        e.until(lambda: os.path.exists(reached) or p.poll() is not None, 60, "the stop to begin")
+        free = ("flock", "-n", f"{e.repo}/.git/auto-team/.land.lock", "true")
+        p, go = self.held(e, "*disable*", "cancel", e.repo, "keeper")
         self.assertEqual(e.sh(*free, check=False).returncode, 1)
         p.send_signal(signal.SIGTERM)
         with self.assertRaises(subprocess.TimeoutExpired):  # it only notes the signal: the lock is still held
             p.wait(1)
         self.assertEqual(e.sh(*free, check=False).returncode, 1)
-        e.write("go", "")
+        go()
         self.assertEqual(p.wait(60), -signal.SIGTERM)
         self.assertNotEqual(e.tmux("auto-omp-app-keeper", "has-session", check=False).returncode, 0)
         e.sh(*free)
@@ -64,6 +71,7 @@ class Life(TeamCase, unittest.TestCase):
         self.assertEqual(e.read(e.home, ".config/auto-omp/budget"), "7\n")
 
     def test_the_old_and_the_new_program_run_one_team(self):
+        """Only with OLD_TEAM set (the auto-team.sh of before) are these two programs; without it one does it all."""
         old = os.environ.get("OLD_TEAM") or f"{ROOT}/auto-team.sh"
         for first, then in ((old, f"{ROOT}/auto-team.sh"), (f"{ROOT}/auto-team.sh", old)):
             with self.subTest(started_by=first), Env(FAKE_OMP_IDLE="1") as e:
@@ -116,16 +124,33 @@ class Life(TeamCase, unittest.TestCase):
         self.assertEqual(resumed("# auto-team batch guard, an older one\n", ours), ("# auto-team batch guard, an older one\n", ours))
 
     def test_a_stop_after_the_repository_has_moved(self):
-        e = self.team(TEAM, [item(1, "core")], running=True)
-        e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
-        e.team("resume", e.repo)
-        pilot = f"{e.home}/.fake-systemd/auto-team-pilot@app.service"
-        self.assertTrue(os.path.exists(pilot))
-        os.mkdir(f"{e.home}/new")
-        os.rename(e.repo, f"{e.home}/new/app")
-        r = e.team("stop", f"{e.home}/new/app", cwd=e.home)
-        self.assertEqual(r.stderr, f"auto-omp: no such directory: {e.repo}\n")
-        self.assertEqual((self.up(e, cwd=e.home), os.path.exists(pilot)), ([""], False))
+        for again in (False, True):  # whether something has made the old path again
+            with self.subTest(again=again):
+                e = self.team(TEAM, [item(1, "core")], running=True)
+                e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
+                e.team("resume", e.repo)
+                pilot = f"{e.home}/.fake-systemd/auto-team-pilot@app.service"
+                self.assertTrue(os.path.exists(pilot))
+                os.mkdir(f"{e.home}/new")
+                os.rename(e.repo, f"{e.home}/new/app")
+                if again:
+                    os.mkdir(e.repo)
+                r = e.team("stop", f"{e.home}/new/app", cwd=e.home, check=False)
+                # auto-omp.sh finds a run by its directory: without one the integrator's stays.
+                self.assertEqual((r.returncode, r.stderr), (0, "" if again else f"auto-omp: no such directory: {e.repo}\n"))
+                self.assertEqual((self.up(e, cwd=e.home), os.path.exists(pilot)), ([] if again else [""], False))
+
+    def test_a_resume_told_to_end_finishes_the_agent_it_is_at(self):
+        e = self.team(TEAM, [item(1, "core")])
+        p, go = self.held(e, "*restart*auto-omp@omp-app.service*", "resume", e.repo)
+        p.send_signal(signal.SIGTERM)
+        with self.assertRaises(subprocess.TimeoutExpired):  # it only notes the signal
+            p.wait(1)
+        go()
+        self.assertEqual(p.wait(60), -signal.SIGTERM)  # 143 in a shell
+        self.assertEqual(p.stdout.read(), b"Resumed 'omp-app'\n")
+        self.assertEqual(self.up(e), [""])
+        e.team("stop", e.repo)
 
     def test_a_budget_that_is_no_number_says_what_it_takes(self):
         with Env(AUTO_AGENT_BUDGET="many") as e:
