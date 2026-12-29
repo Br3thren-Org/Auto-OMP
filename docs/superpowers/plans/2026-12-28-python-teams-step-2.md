@@ -754,4 +754,6 @@ Only after a real cycle has run on step 1; when that is enough is the operator's
    A running one keeps its old code: it does not recognise `autoteam land` as a landing and could end the integrator's session in the middle of one. Starting the team again does not do it: `enable --now` leaves a running autopilot alone.
 6. `T todo`, `T claims` and `T queue` in the live repo, and `T heavy true`: they change nothing. Then watch the first landing: `main` moves, the item is DONE and pushed, and its claim is gone.
 
+The live copy is on the branch `live/step-1` since 29 December: step 1 and one commit (`15d41a3`) that keeps the old `T land` from dropping commits of `main`. The files of this step replace that commit, which they don't need. Going back is to `15d41a3`, not to `db8804d`.
+
 Going back also needs a moment without a landing: a new landing that is under way would call the old `T heavy`, which gives its gate the landing lock. With the files of the commit before: `auto-team.sh` first, then `autoteam/` swapped back, then `team-backlog.py`. The autopilot can stay as it is: its new pattern knows both programs.
