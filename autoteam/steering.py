@@ -10,7 +10,8 @@ import tempfile
 from .board import Board, clear, read
 from .gates import forget_records, gate_and_check, landing_log, pictures, tail
 from .gitrepo import Stop, backlog_ref, check_no_main_checkout, commit_backlog, git, main_now, move_main, push_main, short, valid_item
-from .roster import RUNS_DIR, agent_dir, load_team, read_team, run_name, safe, team_file
+from .life import OMP
+from .roster import RUNS_DIR, agent_dir, run_name, safe, team_of
 from .system import cleaning_up, held_back, in_a_run, lock, run_apart
 from .texts import SELF
 
@@ -21,14 +22,7 @@ backlog = importlib.import_module("team-backlog")  # no name an import statement
 def steer(repo):
     """The team of a repository, for a command that changes main from outside it. So it does what a landing does:
     nobody has main checked out, and the landing lock is held until the command ends."""
-    r = git("-C", repo, "rev-parse", "--show-toplevel")
-    if r.returncode:
-        raise Stop(f"not a git repository: {repo}")
-    top = r.stdout.rstrip("\n")
-    recorded = read_team(team_file(top))
-    if recorded:  # first of all: another repository of the same name has this team file too, and the team is where it says
-        os.chdir(recorded["REPO"])
-    team = load_team(top)
+    team = team_of(repo)
     os.makedirs(team.dir, exist_ok=True)
     check_no_main_checkout()
     with lock(f"{team.dir}/.land.lock", "waiting for the landing lock (a landing is in progress)..."):
@@ -80,8 +74,7 @@ def add(repo, *new):
 
 def warn_at_the_end(team, ids, path):
     """Say so if the cycle is ending: what was added will most likely not be built in it."""
-    omp = os.path.join(os.path.dirname(SELF), "auto-omp.sh")
-    if subprocess.run([omp, "goal-state", team.repo], stdout=subprocess.PIPE).stdout.strip() != b"complete":
+    if subprocess.run([OMP, "goal-state", team.repo], stdout=subprocess.PIPE).stdout.strip() != b"complete":
         return
     print(f"auto-team: warning: the integrator has completed this cycle's goal, so the cycle is ending and {ids} will most likely not be built in it.",
           file=sys.stderr)

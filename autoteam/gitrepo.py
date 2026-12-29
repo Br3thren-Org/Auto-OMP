@@ -9,6 +9,7 @@ import time
 
 from .board import drop, read, write
 from .system import as_shell, held_back, limited
+from .texts import SELF, q
 
 
 class Stop(Exception):
@@ -111,6 +112,20 @@ def batch_age():
 
 def batch_size():
     return int(git("rev-list", "--count", *BATCH, check=True).stdout)
+
+
+def install_batch_guard():
+    """Enforce the batch cap in git: hooks in the shared hooks directory (every worktree uses it) refuse a new item
+    merge into an over-cap team/batch. Only our own hooks are written; a project's are left alone."""
+    if git("config", "core.hooksPath").stdout.rstrip("\n"):
+        return
+    hooks = f"{here().common}/hooks"
+    os.makedirs(hooks, exist_ok=True)
+    for name in ("pre-merge-commit", "pre-commit"):
+        f = f"{hooks}/{name}"
+        if not os.path.exists(f) or "auto-team batch guard" in read(f):
+            write(f, f"#!/bin/sh\n# auto-team batch guard: no new items into an over-cap team/batch\nexec {q(SELF)} __batch-guard\n")
+            os.chmod(f, os.stat(f).st_mode | 0o111)
 
 
 def push_error(text):

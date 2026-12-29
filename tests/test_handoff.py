@@ -1,6 +1,7 @@
 """The pilot's handovers: from a planner to the team, and from an architect to the team."""
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -46,8 +47,8 @@ class Env(harness.Env):
 
 
 class Case(unittest.TestCase):
-    def pilot(self, e):
-        p = subprocess.Popen([e.scripts + "/auto-team.sh", "__pilot", "app"], env=e.env, cwd=e.repo, start_new_session=True,
+    def pilot(self, e, **env):
+        p = subprocess.Popen([e.scripts + "/auto-team.sh", "__pilot", "app"], env={**e.env, **env}, cwd=e.repo, start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         e.pilots.append(p)
         return p
@@ -149,9 +150,10 @@ class PlannedCycle(Case):
     def test_a_planned_cycle_the_team_did_not_start_on_is_not_planned_over(self):
         with Env(AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_PLAN=PLAN) as e:
             self.finished_team(e, GOOD)
-            # A worktree git still has on record though its directory is gone: the pilot's start fails on it.
+            # A file where a worktree has to be: the pilot's start fails on it.
             e.omp("stop", e.repo + "-coder1")
             shutil.rmtree(e.repo + "-coder1")
+            open(e.repo + "-coder1", "w").close()
             p = self.pilot(e)
             failed = e.home + "/.omp/auto-team/app/start-failed"
             e.until(lambda: os.path.exists(failed), 120, "the start to fail")
@@ -172,12 +174,67 @@ class PlannedCycle(Case):
             time.sleep(3)
             self.assertEqual(self.log(e).count("planning cycle"), 1)
             # With the cause gone, the command the alert names starts the team on the cycle that was planned.
-            end(p); e.sh("git", "worktree", "prune")
+            end(p); os.remove(e.repo + "-coder1")
             e.team(*start)
             self.assertFalse(os.path.exists(failed))
             self.assertNotIn("problem: ", self.status(e))
             self.assertEqual(e.read(e.home, ".omp/auto-team/app/goal.md"), "The goal.\n")
             e.team("stop", e.repo)
+
+    def test_a_team_started_by_hand_while_the_pilot_planned_is_left_alone(self):
+        slow = 'touch "$HOME/planning"; until [[ -e $HOME/go || ! -d $HOME ]]; do sleep 0.1; done; ' + PLAN
+        unreadable = GOOD + "  - [ ] c2-011 (core, S, P0): Indented — it does what item 11 says\n"
+        for fails, backlog in ((False, GOOD), (False, unreadable), (True, GOOD)):
+            with self.subTest(fails=fails, readable=backlog == GOOD), \
+                 Env(AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PILOT_POLL="0.5", AUTO_TEAM_PILOT_SETTLE="3", FAKE_OMP_PLAN=slow) as e:
+                self.finished_team(e, backlog)
+                self.pilot(e)
+                e.until(lambda: os.path.exists(e.home + "/planning"), 60, "the planner")
+                start, home = ("start", e.repo, "By hand"), e.home + "/.omp/auto-team/app"
+                if fails:  # a start that ends early: a worktree's place is taken
+                    start += ("@" + e.write("roster", ROSTER + "new | builder | * | Coder\n"),)
+                    open(e.repo + "-new", "w").close()
+                self.assertEqual(e.team(*start, check=False, AUTO_TEAM_PREFLIGHT="0").returncode != 0, fails)  # nothing is open on main yet
+                failed = e.read(home, "start-failed")
+                open(e.home + "/go", "w").close()
+                e.until(lambda: "started by hand" in self.log(e), 60, "the pilot to see it")
+                self.assertRegex(self.log(e), r"(?m)^\[[^]]+\] the team was started by hand while cycle 1 was planned; .*/docs/goals/cycle-2/GOAL.md is not used; .* on main.*/docs/goals/cycle-2/BACKLOG.md$")
+                time.sleep(5)  # past the settle time, and several passes of the pilot more
+                log = self.log(e)
+                self.assertEqual((log.count("planning cycle"), log.count("started by hand")), (1, 1))
+                self.assertNotIn("Team of", log)
+                self.assertTrue(os.path.exists(e.repo + "/docs/goals/cycle-2/GOAL.md"))
+                self.assertEqual((e.read(home, "goal.md"), e.read(home, "start-failed"), os.path.exists(home + "/plan-failed")), ("By hand\n", failed, False))
+                self.assertIn("CYCLE=0\n", e.read(e.home, ".omp/auto-team/app.team"))
+                self.assertEqual(e.tmux("auto-omp-app", "has-session", check=False).returncode != 0, fails)
+                e.team("stop", e.repo)
+
+    def test_a_team_started_by_hand_while_the_pilot_looks_at_the_finished_one_is_left_alone(self):
+        agents = "", "-coder1", "-coder2", "-keeper"
+        for fails in (False, True):
+            with self.subTest(fails=fails), Env(AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_PLAN=PLAN) as e:
+                self.finished_team(e, GOOD)
+                for a in agents:
+                    e.until(lambda: e.omp("goal-state", e.repo + a).stdout == "complete\n", 60, "the team to finish")
+                start = [e.scripts + "/auto-team.sh", "start", e.repo, "By hand"]
+                if fails:  # a start that ends early: a worktree's place is taken
+                    start.append("@" + e.write("roster", ROSTER + "new | builder | * | Coder\n"))
+                    open(e.repo + "-new", "w").close()
+                # The start by hand is made while the pilot asks for the last agent's goal, so what the pilot knows is all
+                # of the old team. Its next sleep then says that it is through with this pass.
+                os.mkdir(e.tmp + "/bin")
+                by_hand, passed = e.tmp + "/by-hand", e.tmp + "/passed"
+                for name, text in (("python3", f'case "$*" in *" goal-state {e.repo}-keeper") [ -e {by_hand} ] || {{\n'
+                                               f'  said=$(python3 "$@"); AUTO_TEAM_PREFLIGHT=0 {shlex.join(start)} >/dev/null 2>&1; echo $? >{by_hand}; echo "$said"; exit\n}} ;; esac\n'),
+                                   ("sleep", f"[ ! -e {by_hand} ] || : >{passed}\n")):
+                    os.chmod(e.write("bin/" + name, f'#!/bin/sh\nPATH={shlex.quote(e.env["PATH"])}\n{text}exec {name} "$@"\n'), 0o755)
+                self.pilot(e, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+                e.until(lambda: os.path.exists(passed), 120, "the pilot's next pass")
+                self.assertEqual(e.read(by_hand) != "0\n", fails)
+                self.assertNotIn("planning cycle", self.log(e))
+                self.assertEqual([a for a in agents if not e.tmux("auto-omp-app" + a, "has-session", check=False).returncode], [] if fails else list(agents))
+                self.assertEqual(e.read(e.home, ".omp/auto-team/app/goal.md"), "By hand\n")
+                e.team("stop", e.repo)
 
     def test_resume_does_not_start_a_team_whose_start_did_not_complete(self):
         with Env(FAKE_OMP_IDLE="1") as e:
@@ -477,9 +534,8 @@ class Handover(Case):
             self.bare_repo(e)
             with open(e.home + "/next-backlog", "w") as f:
                 f.write(GOOD)
-            # A worktree git still has on record though its directory is gone: 'start' fails on it, after the team file is written.
-            e.sh("git", "worktree", "add", "-q", "--detach", e.repo + "-coder1", "main")
-            shutil.rmtree(e.repo + "-coder1")
+            # A file where a worktree has to be: 'start' fails on it, after the team file is written.
+            open(e.repo + "-coder1", "w").close()
             self.architect(e)
             p = self.pilot(e)
             failed = e.home + "/.omp/auto-team/app/start-failed"
@@ -503,7 +559,7 @@ class Handover(Case):
             end(p)
             self.assertNotEqual(e.team(*start, check=False).returncode, 0)
             self.assertTrue(os.path.exists(failed))
-            e.sh("git", "worktree", "prune")
+            os.remove(e.repo + "-coder1")
             e.team(*start)
             self.assertFalse(os.path.exists(failed))
             self.assertEqual(e.tmux("auto-omp-app-coder1", "has-session", "-t", "omp-app-coder1", check=False).returncode, 0)
@@ -559,8 +615,7 @@ class Handover(Case):
     def test_a_start_by_hand_that_fails_late_holds_the_pilot(self):
         with Env(FAKE_OMP_ARCHITECT=WRITE, **self.BY_HAND) as e:
             start = self.waiting_for_a_start_by_hand(e, "held", "--hold")
-            e.sh("git", "worktree", "add", "-q", "--detach", e.repo + "-coder1", "main")
-            shutil.rmtree(e.repo + "-coder1")  # on git's record, gone from the disk: 'start' fails on it after recording the team
+            open(e.repo + "-coder1", "w").close()  # in the worktree's place: 'start' fails on it after recording the team
             self.assertNotEqual(e.team(*start, check=False).returncode, 0)
             failed = e.read(e.home, ".omp/auto-team/app/start-failed").splitlines()
             self.assertEqual(failed[0], e.scripts + "/auto-team.sh " + " ".join(start))
@@ -571,7 +626,7 @@ class Handover(Case):
             time.sleep(5)
             self.assertNotIn("planning cycle", self.log(e))
             self.assertFalse(os.path.isdir(e.repo + "/docs/goals/cycle-2"))
-            e.sh("git", "worktree", "prune")
+            os.remove(e.repo + "-coder1")
             e.team(*start)
             self.left_to_work(e)
             e.team("stop", e.repo)

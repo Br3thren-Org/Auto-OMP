@@ -5,7 +5,8 @@
 | File | What it does |
 | --- | --- |
 | `auto-team.sh` | A team of omp agents on one repo; also the tool the agents call (`T`) |
-| `autoteam/` | The Python package that runs the agents' commands (all but `T fresh`), landings and steering (`add`, `wontfix`, `land-commit`); `auto-team.sh` starts it |
+| `autoteam/` | The Python package that runs the agents' commands, landings, steering (`add`, `wontfix`, `land-commit`), and `start`, `stop`, `resume`, `doctor`, `cancel`, `retry`, `route`, `advisors` and `budget`; `auto-team.sh` starts it, and still runs the autopilot, `architect`, and what shows a team (`status`, `view`, `logs` and the like) itself |
+| `autoteam/goals.py` | What the team's agents and their advisors are told: a change to these texts is made here |
 | `auto-omp.sh` | A single omp agent in goal mode |
 | `auto-claude.sh` | A single Claude Code agent driven by `/goal` |
 | `auto-plan.sh` | A one-shot planner that writes the next cycle's goal and backlog |
@@ -42,7 +43,7 @@ scripts have no Windows version.
 ## Tests and benchmark
 
 ```bash
-python3 -B -m unittest discover tests          # about 17 minutes; needs git and tmux
+python3 -B -m unittest discover tests          # about 21 minutes; needs git and tmux
 python3 -B tests/bench.py                      # this checkout
 git worktree add /tmp/base 22a2a01             # the commit to compare with
 python3 -B tests/bench.py --scripts /tmp/base --trials 3 team

@@ -295,14 +295,19 @@ def leaving_nothing(log, check):
     node_modules), and so does what was there before: T land refuses a checkout with changes to tracked files, but not
     one with files of the agent's own (notes, a .env the project forgot to ignore), and the integrator lands from the
     main checkout. If the gate before it or the command has only staged such a file, it is still one of those: hence the
-    resets."""
-    git("reset", "-q")
+    resets. log: the landing's. None for a worktree that nobody works in (the doctor's): nothing is put aside there, and
+    what the gate has staged goes too."""
+    if log:
+        git("reset", "-q")
     at, had = git("rev-parse", "HEAD").stdout.strip(), set(untracked())
     try:
         return check()
     finally:  # also if it could not be recorded (a full disk)
-        git("reset", "-q")
-        go_back(at, log)
+        if log:
+            git("reset", "-q")
+            go_back(at, log)
+        else:
+            git("switch", "-q", "--discard-changes", "--detach", at, errors=None)
         for f in set(untracked()) - had:
             try:
                 os.remove(f)  # not drop: a link to a directory is one of these files, and a repository (sub/) stays

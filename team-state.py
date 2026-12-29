@@ -442,7 +442,7 @@ class Team:
                      "text": omp.clean(f"the plan for cycle {n.group(1) if n else '?'} is not in the team's format: {why}"),
                      "action": f"fix {os.path.dirname(plan[0])}/BACKLOG.md on main; the team starts when it passes (auto-team.sh doctor shows every problem)"}
         # A start of the team that ended before every agent was running: the pilot waits for one that
-        # gets through. auto-team.sh writes the command when a start begins and why when it ends early,
+        # gets through. autoteam/life.py writes the command when a start begins and why when it ends early,
         # so the command alone is a start under way, which is no problem. The reason shown is from the
         # last line that names an error on.
         failed = route.read(self.home, self.name, "start-failed").splitlines()

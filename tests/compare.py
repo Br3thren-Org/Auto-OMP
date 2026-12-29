@@ -187,11 +187,12 @@ SCENARIOS = {
     "start-usage": ("", [("lead", "T start; T start \"$PWD\"; T start /tmp x; T start \"$PWD\" x 0; T start \"$PWD\" x many; T start \"$PWD\" x @nothing"), ("lead", "T start \"$PWD\" @nothing"),
         ("lead", "for r in 'a | integrator' $'a | integrator\\nb | builder\\nc | integrator' 'b | builder' $'a | integrator\\nB | builder' $'a | integrator\\nb | builder\\nb | builder' $'a | integrator\\ntester | builder'"
                  " $'a | integrator\\nb | cook' $'a | integrator\\nb | builder | x y' $'a | integrator\\nb | builder\\n@route builder strong\\n@model fast x' ''; do printf '%s\\n' \"$r\" >../r; T start \"$PWD\" x @../r; echo \"= $?\"; done; ls -a ~/.omp/auto-team/app")]),
-    "start": ("@fast-gate true\n", [("lead", "T start \"$PWD\" 'Goal ü'"), ("lead", "T start \"$PWD\" again 2"), ("lead", "T stop \"$PWD\""), ("lead", "AUTO_TEAM_AUTOPLAN=1 AUTO_TEAM_MAX_CYCLES=3 T start \"$PWD\" 'With the autopilot' 2"),
+    "start": ("@fast-gate true\n", [("lead", "T start \"$PWD\" 'Goal ü'"), ("lead", "T stop \"$PWD\""), ("lead", "AUTO_TEAM_AUTOPLAN=1 AUTO_TEAM_MAX_CYCLES=3 T start \"$PWD\" 'With the autopilot' 2"),
         ("lead", "T stop \"$PWD\"; echo KEY=1 >.env; printf 'From a file' >../goal; mkdir -p sub; cd sub; env -u AUTO_TEAM_AUTOPLAN \"$TEAM\" start .. @../../goal @../../../roster; ls -a ../../app-coder1"), ("lead", "T stop \"$PWD\"; T start \"$PWD\" @../goal"), ("lead", "cd /; T stop ~/app; T resume ~/app")]),
+    "start-on-a-running-team": ("@fast-gate true\n", [("lead", "T start \"$PWD\" 'Goal ü'"), ("lead", "T start \"$PWD\" again 2")]),  # by itself: every later step would differ too
     "start-over-a-solo-run": ("", [("lead", "AUTO_OMP_AGENTS=2 \"$(dirname \"$TEAM\")/auto-omp.sh\" start \"$PWD\" alone >/dev/null; AUTO_AGENT_BUDGET=5 T start \"$PWD\" x"), ("lead", "AUTO_AGENT_BUDGET=6 T start \"$PWD\" x 5"), ("lead", "T budget")]),
-    "start-refused-by-the-checks": ("@needs no-such-tool\n", [("lead", "T start \"$PWD\" x"), ("lead", "AUTO_TEAM_PREFLIGHT=0 T start \"$PWD\" x"), ("lead", "sed -i 's/@needs.*/@remind nothing.md/' ../../roster; T start \"$PWD\" x @../../roster; AUTO_TEAM_PREFLIGHT=0 T start \"$PWD\" x @../../roster"),
-        ("lead", "sed -i 's/@remind.*/@remind general/' ../../roster; T start \"$PWD\" x @../../roster")]),
+    "start-refused-by-the-checks": ("@needs no-such-tool\n", [("lead", "T start \"$PWD\" x"), ("lead", "AUTO_TEAM_PREFLIGHT=0 T start \"$PWD\" x"), ("lead", "T stop \"$PWD\""), ("lead", "sed -i 's/@needs.*/@remind nothing.md/' ../../roster; T start \"$PWD\" x @../../roster; AUTO_TEAM_PREFLIGHT=0 T start \"$PWD\" x @../../roster"),
+        ("lead", "T stop \"$PWD\""), ("lead", "sed -i 's/@remind.*/@remind general/' ../../roster; T start \"$PWD\" x @../../roster")]),
     "start-cut-short": ("", [("lead", "git worktree remove --force ../app-scout; echo x >../app-scout; T start \"$PWD\" x"), ("lead", "T resume \"$PWD\""), ("lead", "rm ../app-scout; T start \"$PWD\" x")]),
     "start-an-old-team": ("", [("lead", "sed -i '/^ROSTER/d; $a CODERS=2' ~/.omp/auto-team/*.team; rm -r ~/.omp/auto-team/app; T start \"$PWD\" x"), ("lead", "T stop \"$PWD\"; rm ~/.omp/auto-team/*.team; T stop \"$PWD\"; T resume \"$PWD\"; T advisors \"$PWD\"; T route \"$PWD\"; T cancel \"$PWD\" lead")]),
     "start-a-large-team": ("a1 | builder\na2 | builder\n", [("lead", "T resume \"$PWD\"")]),
@@ -229,6 +230,7 @@ SCENARIOS = {
 OUTSIDE = "outside a repository every command now says so in the same single line"
 # Two spaces below: the same command elsewhere is not meant to differ.
 TWICE = "bash went on after its first error and printed a second one"
+RESTARTS = "a start on a running team stops all of its agents first: bash restarted the integrator only"
 MEANT = {  # what was typed: why Python answers differently. Such a step is shown, and does not count.
     "cd / && T todo": OUTSIDE,
     "T accept 001": "an id is the whole id: bash took c1-001 for it",
@@ -241,6 +243,8 @@ MEANT = {  # what was typed: why Python answers differently. Such a step is show
     "T stop /tmp": TWICE,
     "T route /tmp": TWICE,
     "T start \"$PWD\" @nothing": "one line says that the goal's file cannot be read; bash showed cp's own error before it",
+    "T start \"$PWD\" again 2": RESTARTS,
+    "T; echo $?; T nonsense | head -3; T help | tail -2": "the help says in one line more what start does with a running team",
     "git merge -q --no-ff -m 'Merge c1-003' review/c1-003; T land-batch c1-009 c1-003":
         "bash stopped without a word after main had moved, because c1-009 is not in the queue, and c1-003 kept its claim and its entry",
     "T land  c1-001": "without a recorded team nobody knows the gate: it says so, where bash stopped with an unbound variable",

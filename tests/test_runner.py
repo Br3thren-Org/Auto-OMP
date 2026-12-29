@@ -106,6 +106,13 @@ class Runner(unittest.TestCase):
             self.assertEqual([x["delay"] for x in self.events(e, "restart")], ["1", "2"])
             self.assertEqual(e.team("budget").stdout.splitlines()[-1], "in use: 0")
 
+    def test_a_stop_of_nothing_does_not_say_that_it_stopped(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.start(e)
+            r = e.omp("stop", "", check=False)  # where it is run for bash up to 5.2, and no directory for a later one
+            up = not e.tmux("auto-omp-app", "has-session", check=False).returncode
+            self.assertEqual(("stopped" in r.stdout, r.returncode == 0), (not up, not up), r.stderr)
+
     def test_planned_fresh_session_skips_the_crash_delay(self):
         with Env(AUTO_OMP_RESTART_DELAY="30") as e:
             self.start(e, AUTO_OMP_BIN=self.crash_bin(e, f'[[ $* == *--goal* ]] && [[ ! -e {e.tmp}/again ]] && {{ touch {e.tmp}/again; rm -f "$HOME/.omp/auto-omp/omp-app.started"; exit 143; }}\nsleep 99'))

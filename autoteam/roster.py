@@ -1,13 +1,19 @@
 """A team as recorded: its team file, and the roster with its agents and settings."""
+import importlib
 import os
 import re
 import shlex
+import sys
 from typing import NamedTuple
 
-from .gitrepo import Stop, here
+from .board import read, write
+from .gitrepo import Stop, git, here
+from .texts import q
 
+route = importlib.import_module("team-route")  # no name an import statement takes
 TEAM_HOME = os.environ.get("AUTO_TEAM_HOME") or os.path.expanduser("~/.omp/auto-team")
 RUNS_DIR = os.environ.get("AUTO_OMP_LOG_DIR") or os.path.expanduser("~/.omp/auto-omp")
+SPACE = " \t\n\v\f\r\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200a\u2028\u2029\u205f\u3000"  # bash's [[:space:]]: no-break ones stay
 PATHS = ("protect", "render-paths")  # settings whose lines add up; of every other one the last line counts
 
 
@@ -38,9 +44,14 @@ def read_team(path):
         return None
 
 
+def last_field(text):
+    """What bash's read puts in its last variable: a | that ends the text counts as its end if it is the only one."""
+    return text[:-1] if text.find("|") == len(text) - 1 else text
+
+
 class Roster:
     def __init__(self, path):
-        self.path, self.agents, self.values, self.numbers = path, [], {}, {}
+        self.path, self.agents, self.values, self.numbers, self.advisors = path, [], {}, {}, {}
         with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
             for line in f.read().split("\n"):
                 self._setting(line)
@@ -53,15 +64,18 @@ class Roster:
             self.values[key] = f"{self.values[key]} {val}" if key in PATHS and key in self.values else val
             number = re.match(r"\d+", val, re.A)
             if number:
-                self.numbers[key] = int(number[0])
+                self.numbers[key] = number[0]
+            if key == "advisor" and (a := re.match(r"(\S+)\s+([^\s#]+)", val, re.A)):
+                self.advisors[a[1]] = a[2]
 
     def _agent(self, line):
         if not line.strip() or line.lstrip().startswith("@"):
             return
-        name, kind, lanes, role = ([p.strip() for p in line.split("|", 3)] + [""] * 3)[:4]
+        name, kind, lanes, role = ([last_field(p).strip(SPACE) for p in line.split("|", 3)] + [""] * 3)[:4]
+        role = last_field(role)  # bash read it twice
         if kind == "integrator":
             self.agents.insert(0, Agent("tester", kind, "*", name, role))
-        else:
+        elif name:
             self.agents.append(Agent(name, kind, lanes or "*", name, role))
 
     def value(self, key, default=""):
@@ -69,13 +83,82 @@ class Roster:
 
     def number(self, key, default, least=0):
         """The number a setting starts with, or the default. A later line without a number doesn't count."""
-        n = self.numbers.get(key, default)
+        n = int(self.numbers.get(key, default))
         return n if n >= least else default
 
     def whole(self, key, default, form="[0-9]+"):
         """The number a setting is, or the default if it is anything else."""
         val = self.value(key)
         return int(val) if re.fullmatch(form, val) else default
+
+    def advisor(self, kind):
+        """The model of the advisor for that kind of agent, else of the one for every kind, else ""."""
+        return self.advisors.get(kind) or self.advisors.get("*", "")
+
+    def habits(self, repo):
+        """The tool habits, as auto-omp.sh takes them. A line that makes no sense counts as not there, and why says what
+        is wrong with it. repo: where a card's relative path starts."""
+        def word(key, default=""):
+            return re.split(f"[{SPACE}]#", self.value(key, default))[0].strip(SPACE)
+        card, every, lookups, wrong = word("remind"), word("remind-every", "15"), word("lookups"), []
+        if card == "off":
+            card = ""
+        elif card and card != "general":
+            card = os.path.join(repo, os.path.expanduser(card) if card.startswith("~/") else card)
+            if not (os.path.isfile(card) and os.access(card, os.R_OK) and read(card).strip(SPACE)):
+                wrong.append(f"@remind: no such card, or nothing in it: {card} (it takes 'general', or a file in the repo)")
+                card = ""
+        if not re.fullmatch("[1-9][0-9]*", every):
+            wrong.append(f"@remind-every takes a number of tool results, 1 or more, not '{every}'")
+            every = "15"
+        if lookups == "off":
+            lookups = ""
+        if lookups not in ("", "strict"):
+            wrong.append(f"@lookups takes 'strict' or 'off', not '{lookups}'")
+            lookups = ""
+        return Habits(card, every, lookups, "; ".join(wrong))
+
+
+class Habits(NamedTuple):
+    card: str  # "", "general" or the card's path
+    every: str
+    lookups: str  # "" or "strict"
+    why: str = ""  # what is wrong with the lines, if anything
+
+
+KINDS = ("integrator", "builder", "reviewer", "auditor", "gatekeeper")
+
+
+def check_roster(path):
+    """Stop unless a team can start on the roster."""
+    if not os.path.isfile(path):
+        raise Stop(f"no roster file: {path}")
+    seen, leads = set(), 0
+    for line in read(path).split("\n"):
+        line = line.split("#")[0].strip(SPACE)
+        if not line or line.startswith("@"):
+            continue
+        name, kind, lanes = ([p.strip(SPACE) for p in line.split("|", 3)] + [""] * 2)[:3]
+        if not re.fullmatch("[a-z][a-z0-9_]{0,15}", name):
+            raise Stop(f"roster: bad name '{name}' (lowercase letters, digits, _; at most 16)")
+        if name in seen:
+            raise Stop(f"roster: duplicate name '{name}'")
+        seen.add(name)
+        if kind not in KINDS:
+            raise Stop(f"roster: '{name}' has unknown kind '{kind}' (integrator, builder, reviewer, auditor or gatekeeper)")
+        if kind == "integrator":
+            leads += 1
+        elif name == "tester":
+            raise Stop("roster: only the integrator may be called 'tester'")
+        if lanes and not re.fullmatch(r"([A-Za-z0-9_-]+|\*)(,([A-Za-z0-9_-]+|\*))*", lanes):
+            raise Stop(f"roster: '{name}' has bad lanes '{lanes}'")
+    if leads != 1:
+        raise Stop(f"roster: needs exactly one integrator (found {leads})")
+    if len(seen) < 2:
+        raise Stop("roster: needs the integrator plus at least one other agent")
+    errors = route.load(path)[1]
+    if errors:
+        sys.exit("roster: " + "\n  ".join(errors))
 
 
 class Team(NamedTuple):
@@ -103,6 +186,13 @@ class Team(NamedTuple):
 
 def team_file(repo):
     return os.path.join(TEAM_HOME, os.path.basename(repo) + ".team")
+
+
+def save_team(repo, roster, settings):
+    """PHASE is architect while one agent prepares the repo for the team (a file without it is a team's), and HOLD is 1
+    if the team then waits for the operator's start."""
+    s = {"REPO": repo, "ROSTER": roster, "AUTOPLAN": "1", "MAX_CYCLES": "0", "CYCLE": "0", "PHASE": "team", "HOLD": "0", **settings}
+    write(team_file(repo), "".join(f"{k}={q(v)}\n" for k, v in s.items()))
 
 
 def own_kind(me):
@@ -135,6 +225,25 @@ def load_team(repo):
                 r.value("protect"), r.value("render"), r.value("render-paths"), r.value("fresh") != "off",
                 next((a.name for a in r.agents if a.kind == "gatekeeper"), ""), recorded, r.value("fast-gate", "make test"),
                 r.whole("gate-retries", 1), r.number("gate-timeout", 0), r.whole("land-max", 6, "[1-9][0-9]*"))
+
+
+def repo_root(repo):
+    r = git("-C", repo, "rev-parse", "--show-toplevel")
+    if r.returncode:
+        raise Stop(f"not a git repository: {repo}")
+    return r.stdout.rstrip("\n")
+
+
+def team_of(repo, moved=False):
+    """The team recorded for a repository, for a command of the operator's, who may stand anywhere: the program goes to
+    the team's repository. Another repository of the same name has this team file too, and the team is where it says.
+    moved: also if no repository is there any more; the program then goes to repo."""
+    top = repo_root(repo)
+    recorded = read_team(team_file(top))
+    if recorded:
+        gone = moved and git("-C", recorded["REPO"], "rev-parse", "--git-dir").returncode
+        os.chdir(top if gone else recorded["REPO"])
+    return load_team(top)
 
 
 def gen_roster(coders, path):

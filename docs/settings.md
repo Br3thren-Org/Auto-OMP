@@ -122,7 +122,7 @@ as well, and would otherwise look in another place, or count and limit different
 | `AUTO_PLAN_CLAUDE_MODEL` | the planner's model with Claude | `sonnet` |
 | `AUTO_AGENT_BUDGET` | the [agent budget](models.md#agent-budget), over the number `budget N` wrote; shell too | 4 |
 | `AUTO_OMP_LOG_DIR` | where omp runs keep state and logs; shell too | `~/.omp/auto-omp` |
-| `AUTO_TEAM_HOME` | where teams keep theirs; shell too | `~/.omp/auto-team` |
+| `AUTO_TEAM_HOME` | where teams keep theirs, as a full path; shell too | `~/.omp/auto-team` |
 | `AUTO_CLAUDE_PROFILE`, `AUTO_CLAUDE_STATE_DIR` | Claude Code's profile, and the runs' state; shell too | `~/.claude-auto`, `<profile>/auto-claude` |
 
 `AUTO_TEAM_CHROME` names the page check's browser. Put it in the roster's `@render` line

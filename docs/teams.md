@@ -36,13 +36,24 @@ On this page: [the commands](#the-commands),
 
 Without a third argument, `start` reuses the team's last roster (or 3 coders for a new team).
 
+If the team is running, `start` stops all of its agents and then starts the new ones, so every agent gets
+the new goal and settings. Claims, branches, worktrees and unread messages stay, as with `stop`; what an
+agent was doing at that moment is cut off. While something is landing on `main`, or another `start` of the
+team is under way, it refuses and the team runs on: try again when that has finished. If `start` ends
+early, some agents may be stopped and others still on the old goal; run it again, and it stops those first.
+If the integrator can't be started, `start` ends there with the reason, and no agent runs. Any other agent
+that can't be started is named with the reason, and the team starts without it.
+
+Teams are told apart by the repository's directory name. If a team of another repository with the same name
+is running, `start` refuses and says where: stop that team first, or rename one of the directories.
+
 More on [`architect`](architect.md), [`doctor`](doctor.md), [`view`, `status`, `logs` and `rate`](view.md), [`add`,
 `wontfix` and `land-commit`](steering.md), and [`route`](models.md#choosing-models-per-role).
 
 ## What the team expects from your repo
 
 The role prompts assume a few conventions. Adapt your repo to them, or edit the prompts in
-`auto-team.sh`:
+`autoteam/goals.py`:
 
 - **`make test`** runs the fast checks (lint, types, unit tests) without containers.
 - **Slow or live checks** (image builds, a compose stack, integration, browser tests against the stack)

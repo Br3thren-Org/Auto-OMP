@@ -2,10 +2,14 @@
 import contextlib
 import fcntl
 import os
+import re
 import signal
 import socket
 import subprocess
+import sys
 import time
+
+from ..texts import SELF
 
 
 @contextlib.contextmanager
@@ -30,6 +34,22 @@ def try_lock(path):
     except BlockingIOError:
         f.close()
         return None
+
+
+@contextlib.contextmanager
+def try_lock_directory(path):
+    """Hold the lock on a directory itself, which needs no file for it: yields whether it is ours, False if somebody else
+    has it. What this program starts does not have it."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            ours = True
+        except BlockingIOError:
+            ours = False
+        yield ours
+    finally:
+        os.close(fd)
 
 
 def terminal_alive(server):
@@ -65,7 +85,7 @@ def end_later(pid, seconds):
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-HEAVY_SLICE = "auto-team-heavy.slice"  # auto-team.sh writes it at the start of a team
+HEAVY_SLICE = "auto-team-heavy.slice"  # cap_heavy_commands writes it
 ENDS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # what tells a program to end
 HELD = "AUTO_TEAM_HELD"  # how run_holding tells T heavy which of its open files is the lock
 
@@ -157,6 +177,30 @@ def run_apart(argv, **options):
         raise
 
 
+def output_of(argv, **options):
+    """Run a command that has its own time limit, or needs none: (its status, what it printed). If this program is told
+    to end meanwhile, the command is ended first: TERM, which timeout passes on to what it runs, and KILL if it is still
+    there after 10 s. Not subprocess.run: that kills only timeout, and the command would go on without a limit."""
+    child = None
+    try:
+        with held_back():  # as in run_apart
+            child = subprocess.Popen(argv, stdout=subprocess.PIPE, **options)
+        out = child.communicate()[0]
+        return as_shell(child.returncode), out
+    except BaseException:
+        ignore_ends()
+        if child:
+            child.terminate()
+            try:
+                child.wait(10)
+            except subprocess.TimeoutExpired:
+                if os.getpgid(child.pid) == child.pid:  # timeout, which moves to a group of its own
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.kill()
+                child.wait()
+        raise
+
+
 def end_session(leader):
     """TERM to all of a session, then KILL to what is left of it after 10 s. By the session, not the process group:
     timeout, which T heavy runs, moves to a group of its own."""
@@ -168,6 +212,16 @@ def end_session(leader):
             if subprocess.run(["pgrep", "-s", str(leader.pid)], stdout=subprocess.DEVNULL).returncode:
                 return
             time.sleep(0.1)
+
+
+def say_anyway(text):
+    """Print a line that may be lost: if nobody reads what the program says any more (| head), that does not end it here,
+    but at the next line it prints as usual."""
+    sys.stdout.flush()
+    before = signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    with contextlib.suppress(OSError):
+        os.write(sys.stdout.fileno(), f"{text}\n".encode("utf-8", "surrogateescape"))  # print would keep it and try again
+    signal.signal(signal.SIGPIPE, before)
 
 
 @contextlib.contextmanager
@@ -196,17 +250,91 @@ def cleaning_up(clean):
                 signal.raise_signal(signal.SIGPIPE)
 
 
+UNITS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "systemd/user")
+
+
+def systemctl(*args, quiet=False):
+    """Ask the user's systemd. Returns its status."""
+    return as_shell(subprocess.run(["systemctl", "--user", *args], stderr=subprocess.DEVNULL if quiet else None).returncode)
+
+
+def write_unit(name, text, quiet=False):
+    """Write a unit unless it says that already, and have systemd read it. Returns systemd's status, 0 if it wasn't asked."""
+    path = f"{UNITS}/{name}"
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+            if f.read() == text:
+                return 0
+    except FileNotFoundError:
+        os.makedirs(UNITS, exist_ok=True)
+    new = f"{path}.{os.getpid()}"  # another team may be starting at the same moment
+    with open(new, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+        f.write(text)
+    os.replace(new, path)
+    return systemctl("daemon-reload", quiet=quiet)
+
+
+def cap_heavy_commands():
+    """The slice every T heavy command runs in: together they get at most AUTO_TEAM_HEAVY_CPU percent of one core
+    (default 70% of the machine) and a low CPU weight, so tests and builds can't starve the agents or the desktop
+    however many threads each one starts."""
+    most = os.environ.get("AUTO_TEAM_HEAVY_CPU") or cpus() * 70
+    write_unit(HEAVY_SLICE, f"[Unit]\nDescription=Auto-OMP team: tests and builds (T heavy)\n\n[Slice]\nCPUQuota={most}%\nCPUWeight=40\nIOWeight=40\n", quiet=True)
+
+
+def pilot_unit(name):
+    return f"auto-team-pilot@{name}.service"
+
+
+def start_pilot(name, program):
+    """Have a team's autopilot run from now on, also after a restart of the machine. One that is running already stays
+    as it is. program: how a shell calls auto-team.sh. Returns systemd's status."""
+    return write_unit(pilot_unit(""), f"""\
+[Unit]
+Description=Auto-Team autopilot (%i)
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=60
+Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart={program} __pilot %i
+
+[Install]
+WantedBy=default.target
+""") or systemctl("enable", "-q", "--now", pilot_unit(name))
+
+
+def stop_pilot(name):
+    systemctl("disable", "-q", "--now", pilot_unit(name), quiet=True)
+
+
+def end_terminal(server):
+    """End a tmux server and all that runs in it."""
+    subprocess.run(["tmux", "-L", server, "kill-server"], stderr=subprocess.DEVNULL)
+
+
 def cpus():
     return len(os.sched_getaffinity(0))
+
+
+def agents_path():
+    """The PATH the agents' units run with. agent-budget.sh has it, for bash too."""
+    with open(os.path.join(os.path.dirname(SELF), "agent-budget.sh"), encoding="utf-8") as f:
+        return re.search("^AGENT_PATH='(.*)'$", f.read(), re.M)[1].replace("%h", os.path.expanduser("~"))
+
+
+def gently(argv):
+    """A test or build command that gives way to the agents."""
+    return ["nice", "-n", "10", *argv]
 
 
 def heavy_command(run, argv):
     """A test or build command at nice 10, and in the slice that caps them all together when the user's systemd can
     be reached. Its scope is named after the agent's run, so that stopping the agent stops its tests too
     (auto-omp.sh __kill)."""
-    argv = ["nice", "-n", "10", *argv]
-    units = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "systemd/user")
-    if os.path.isfile(f"{units}/{HEAVY_SLICE}") and not subprocess.run(
+    argv = gently(argv)
+    if os.path.isfile(f"{UNITS}/{HEAVY_SLICE}") and not subprocess.run(
             ["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         scope = f"auto-heavy:{run}:{os.getpid()}-{time.monotonic_ns() % 32768}"
         return ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--slice={HEAVY_SLICE}", f"--unit={scope}", "--", *argv]
@@ -216,6 +344,16 @@ def heavy_command(run, argv):
 def limited(minutes, argv):
     """A command that is told to end after so many minutes, and made to 30 s later; 0 for no limit."""
     return ["timeout", "--kill-after=30", f"{minutes}m", *argv] if minutes else argv
+
+
+def within(seconds, argv):
+    """A command that is told to end after so many seconds; its status is then 124."""
+    return ["timeout", str(seconds), *argv]
+
+
+def timed_out(status):
+    """Whether limited() ended a command: 124, or 137 for one that had to be made to end."""
+    return status in (124, 137)
 
 
 def shell(command):
