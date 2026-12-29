@@ -173,8 +173,8 @@ HERE="$(dirname "$SELF")"
 # in every locale (-X utf8), as they are to git.
 case "${1:-}" in
   todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait|route|__route|budget|fresh) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
-  # These run the user's own commands or git hooks, which get this shell's environment and not what starting python3
-  # makes of it (autoteam/cli.py).
+  # These run the user's own commands or git hooks, or auto-omp.sh (cancel, retry), which finds omp on the caller's
+  # PATH: they get this shell's environment and not what starting python3 makes of it (autoteam/cli.py).
   heavy|land|land-batch|land-commit|add|wontfix|cancel|retry) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 AUTO_OMP="$HERE/auto-omp.sh"

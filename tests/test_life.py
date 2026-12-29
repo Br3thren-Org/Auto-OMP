@@ -1,6 +1,7 @@
 """What starting and stopping a team does that no other test covers."""
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import unittest
@@ -20,6 +21,28 @@ class Life(TeamCase, unittest.TestCase):
         e = self.team(TEAM + "keeper | gatekeeper | * | Lands\n", [item(1, "core")], running=True)
         e.team("cancel", e.repo, "keeper")
         self.assertEqual(e.sh("flock", "-n", f"{e.repo}/.git/auto-team/.land.lock", "echo", "free").stdout, "free\n")
+        e.team("stop", e.repo)
+
+    def test_a_cancel_holds_the_landing_lock_until_the_agent_has_stopped(self):
+        e = self.team(TEAM + "keeper | gatekeeper | * | Lands\n", [item(1, "core")], running=True)
+        reached, go, free = f"{e.tmp}/reached", f"{e.tmp}/go", ("flock", "-n", f"{e.repo}/.git/auto-team/.land.lock", "true")
+        os.mkdir(f"{e.tmp}/bin")
+        os.chmod(e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in *disable*) : >{reached}; until [ -e {go} ]; do sleep 0.1; done ;; esac\n'
+                                          f'exec {shutil.which("systemctl", path=e.env["PATH"])} "$@"\n'), 0o755)
+        p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "cancel", e.repo, "keeper"], env={**e.env, "PATH": f"{e.tmp}/bin:{e.env['PATH']}"},
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(p.communicate)
+        self.addCleanup(e.write, "go", "")
+        e.until(lambda: os.path.exists(reached) or p.poll() is not None, 60, "the stop to begin")
+        self.assertEqual(e.sh(*free, check=False).returncode, 1)
+        p.send_signal(signal.SIGTERM)
+        with self.assertRaises(subprocess.TimeoutExpired):  # it only notes the signal: the lock is still held
+            p.wait(1)
+        self.assertEqual(e.sh(*free, check=False).returncode, 1)
+        e.write("go", "")
+        self.assertEqual(p.wait(60), -signal.SIGTERM)
+        self.assertNotEqual(e.tmux("auto-omp-app-keeper", "has-session", check=False).returncode, 0)
+        e.sh(*free)
         e.team("stop", e.repo)
 
     def test_how_many_arguments_a_command_takes(self):
@@ -45,6 +68,42 @@ class Life(TeamCase, unittest.TestCase):
             r = e.team("budget", check=False)
             self.assertEqual((r.returncode, r.stdout), (1, ""))
             self.assertEqual(r.stderr, "auto-team: the agent budget is 'many' (from AUTO_AGENT_BUDGET), but it takes a whole number of agents\n")
+
+    def test_a_budget_file_counts_if_it_is_there(self):
+        with Env(AUTO_AGENT_BUDGET="") as e:
+            file = os.path.join(e.home, ".config/auto-omp/budget")
+            os.makedirs(file)  # one that cannot be read
+            self.assertEqual(e.team("budget").stdout, "agent budget: 4 (default)\nin use: 0\n")
+            os.rmdir(file)
+            self.assertEqual(e.team("budget").stdout, "agent budget: 4 (default)\nin use: 0\n")
+            for text in ("", " \n"):
+                with self.subTest(text):
+                    with open(file, "w") as f:
+                        f.write(text)
+                    r = e.team("budget", check=False)
+                    self.assertEqual((r.returncode, r.stdout, r.stderr),
+                                     (1, "", f"auto-team: the agent budget is '' (from {file}), but it takes a whole number of agents\n"))
+            e.team("budget", "7")
+            self.assertEqual(e.team("budget").stdout, f"agent budget: 7 (from {file})\nin use: 0\n")
+
+    def test_what_fits_the_budget_is_what_the_solo_runners_say(self):
+        with Env() as e:
+            for d, server, name, settings in ((e.runs, "auto-", "omp-a", "AGENTS=3\n"), (e.runs, "auto-", "omp-b", "OMP_BIN=x\n"),
+                                              (f"{e.home}/.claude-auto/auto-claude", "auto-claude-", "c", "AGENTS=2\n")):
+                os.makedirs(d, exist_ok=True)
+                with open(f"{d}/{name}.env", "w") as f:
+                    f.write(settings)
+                e.tmux(server + name, "new-session", "-d", "-s", name, "sleep 300")
+            for want, but, most, fits in ((1, "", "10", True), (2, "", "10", False), (5, "omp:omp-b", "10", True), (6, "omp:omp-b", "10", False),
+                                          (3, "claude:c", "10", True), (4, "claude:c", "10", False)):
+                with self.subTest(want=want, but=but):
+                    asked = [e.sh(*argv, str(want), but, check=False, AUTO_AGENT_BUDGET=most) for argv in (
+                        ("bash", "-c", f'source "{ROOT}/agent-budget.sh"; check_budget "$@"', "_"),
+                        (sys.executable, "-B", "-c", f"import sys\nsys.path.insert(0, {ROOT!r})\nfrom autoteam.budget import fits\n"
+                                                     "sys.exit(not fits(int(sys.argv[1]), sys.argv[2]))"))]
+                    old, new = ((r.returncode, r.stdout, r.stderr) for r in asked)
+                    self.assertEqual(new, old)
+                    self.assertEqual(new[0], 0 if fits else 1)
 
     def test_an_override_keeps_the_others(self):
         e = self.team(TEAM, [item(1, "core")])
