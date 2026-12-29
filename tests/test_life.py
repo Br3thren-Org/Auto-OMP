@@ -4,6 +4,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -564,6 +565,23 @@ class Life(TeamCase, unittest.TestCase):
             self.assertIn("in use: 0\n", e.team("budget").stdout)
             self.assertNotIn("Stopping the running team", e.team(*start).stdout)
             self.assertEqual(self.up(e), ["", "-coder1", "-coder2"])
+            e.team("stop", e.repo)
+
+    def test_a_session_of_the_agents_own_on_its_server_is_no_agent(self):
+        with Env(FAKE_OMP_IDLE="1", AUTO_AGENT_BUDGET="3") as e:
+            e.git_repo([item(1, "core")])
+            start = "start", e.repo, "x", "@" + e.write("roster", LEAD + TEAM)
+            e.team(*start)
+            e.team("stop", e.repo)
+            for own in ("omp-app-coder1-tests", "0"):  # an agent's own "tmux new -d", still there when its run has gone; tmux takes the start of a name too
+                e.tmux("auto-omp-app-coder1", "kill-server", check=False)
+                time.sleep(0.5)
+                e.tmux("auto-omp-app-coder1", "new-session", "-d", "-s", own, "sleep 300")
+                with self.subTest(own):
+                    self.assertIn("in use: 0\n", e.team("budget").stdout)
+                    self.assertIn("coder1 isn't running", e.team("cancel", e.repo, "coder1", check=False).stderr)
+            self.assertNotIn("Stopping the running team", e.team(*start).stdout)
+            self.assertEqual(e.tmux("auto-omp-app-coder1", "has-session", "-t", "=omp-app-coder1", check=False).returncode, 0)
             e.team("stop", e.repo)
 
     def test_a_budget_that_is_no_number_says_what_it_takes(self):

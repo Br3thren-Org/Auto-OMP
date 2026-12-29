@@ -38,7 +38,7 @@ def live_runs():
         for f in sorted(glob.glob(f"{glob.escape(directory)}/*.env")):
             run = f.removesuffix(".env")
             name = os.path.basename(run)
-            if not any(os.path.exists(f"{run}.{end}") for end in ended) and terminal_alive(server + name):
+            if not any(os.path.exists(f"{run}.{end}") for end in ended) and terminal_alive(server + name, name):
                 m = re.search(r"^AGENTS=([0-9]+)", read(f), re.M)
                 runs.append((int(m[1]) if m else 4, f"{runner}:{name}"))
     return runs

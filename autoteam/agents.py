@@ -35,7 +35,7 @@ def builders_running(team):
     for a in team.agents:
         if a.kind in ("builder", "reviewer"):
             run = run_name(agent_dir(team.repo, a.id))
-            if not any(os.path.exists(f"{RUNS_DIR}/{run}.{end}") for end in ("done", "failed")) and terminal_alive(f"auto-{run}"):
+            if not any(os.path.exists(f"{RUNS_DIR}/{run}.{end}") for end in ("done", "failed")) and terminal_alive(f"auto-{run}", run):
                 return True
     return False
 

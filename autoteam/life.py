@@ -109,6 +109,11 @@ def runner(verb, directory, *args, **options):
         return subprocess.run([OMP, verb, directory, *args], **options)
 
 
+def is_up(run):
+    """Whether a run's terminal is up."""
+    return terminal_alive("auto-" + run, run)
+
+
 def running(repo):
     """The agents of a repository's team whose terminal is up, as {run: its directory}: for the caller, who stands in the
     repository. Not by the roster: a start that was cut short, or one by an older version, may have left agents that no
@@ -123,7 +128,7 @@ def running(repo):
         directory = read(f"{run}.dir").rstrip("\n")
         asks = (read_team(f"{run}.env") or {}).get("ROUTER", "")
         ours = " __route " in asks if os.path.realpath(directory) in trees else f" __route {q(repo)} " in asks and not os.path.exists(directory)
-        if ours and terminal_alive("auto-" + os.path.basename(run)):
+        if ours and is_up(os.path.basename(run)):
             found[os.path.basename(run)] = directory
     return found
 
@@ -136,7 +141,7 @@ def check_names(top, roster, agents):
         directory = agent_dir(top, a.id)
         run = run_name(directory)
         there = read(f"{RUNS_DIR}/{run}.dir").rstrip("\n")
-        if not there or os.path.realpath(there) == os.path.realpath(directory) or not terminal_alive("auto-" + run):
+        if not there or os.path.realpath(there) == os.path.realpath(directory) or not is_up(run):
             continue
         if os.path.exists(there) if a.id == "tester" else run not in agents:
             raise Stop(f"{run} is running in {there}, and this team's {a.name} would have the same name: "
@@ -287,7 +292,7 @@ def start_locked(top, home, project, spec):
                 if agents.keys() == {solo}:
                     agents = {}  # an architect's, or all that is left of a team: as a solo run
                 # A solo run on the same checkout would fight the integrator: stop it (its work stays in the tree).
-                if solo not in agents and terminal_alive("auto-" + solo):
+                if solo not in agents and is_up(solo):
                     print(f"Stopping the solo run '{solo}' (the integrator takes over its checkout and any uncommitted work).")
                     stopped = runner("stop", top, stdout=subprocess.DEVNULL).returncode
                     if stopped:
@@ -528,7 +533,7 @@ def cancel(repo, who):
     a = find_agent(team, who)
     d = agent_dir(team.repo, a.id)
     run = f"{RUNS_DIR}/{run_name(d)}"
-    if not terminal_alive("auto-" + run_name(d)):
+    if not is_up(run_name(d)):
         raise Stop(f"{a.name} isn't running")
     if os.path.exists(f"{run}.done") or os.path.exists(f"{run}.failed"):
         raise Stop(f"{a.name} has already ended")
@@ -546,7 +551,7 @@ def retry(repo, who):
     a = find_agent(team, who)
     d = agent_dir(team.repo, a.id)
     run = f"{RUNS_DIR}/{run_name(d)}"
-    if terminal_alive("auto-" + run_name(d)) and not (os.path.exists(f"{run}.failed") or os.path.exists(f"{run}.blocked")):
+    if is_up(run_name(d)) and not (os.path.exists(f"{run}.failed") or os.path.exists(f"{run}.blocked")):
         raise Stop(f"{a.name} is running; cancel it first")
     if os.path.exists(f"{run}.done"):
         raise Stop(f"{a.name} has finished its goal")
