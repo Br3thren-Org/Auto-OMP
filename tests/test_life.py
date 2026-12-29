@@ -158,6 +158,65 @@ class Life(TeamCase, unittest.TestCase):
             self.assertEqual((os.path.exists(f"{e.tmp}/outside"), self.up(e)), (False, []))
             self.assertIn("(status 1)", e.read(e.home, ".omp/auto-team/app/start-failed"))
 
+    def test_an_env_file_that_cannot_be_copied_whole_is_not_there(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo([item(1, "core")])
+            keys = "KEY=1\n" * 400000
+            with open(f"{e.repo}/.env", "w") as f:
+                f.write(keys)
+            argv = [f"{e.scripts}/auto-team.sh", "start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM)]
+            r = e.sh("bash", "-c", 'ulimit -f 1000; "$@"', "_", *argv, check=False)  # as on a full disk: 1 MB and no more
+            self.assertEqual((r.returncode, self.up(e)), (1, []), r.stderr)
+            self.assertIn("(status 1)", e.read(e.home, ".omp/auto-team/app/start-failed"))
+            self.assertFalse(os.path.exists(f"{e.repo}-coder1/.env"))  # the next start would leave it as it is
+            e.sh(*argv)
+            self.assertEqual(e.read(f"{e.repo}-coder1/.env"), keys)
+            e.team("stop", e.repo)
+
+    def test_a_goal_that_cannot_be_written_is_not_one_that_cannot_be_read(self):
+        e = self.team(TEAM, [item(1, "core")])
+        home = f"{e.home}/.omp/auto-team/app"
+        goal = e.write("goal", "Build it\n")
+        os.chmod(home, 0o555)
+        self.addCleanup(os.chmod, home, 0o755)
+        r = e.team("start", e.repo, "@" + goal, check=False)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", f"auto-team: [Errno 13] Permission denied: '{home}/goal.md.new'\n"))
+        r = e.team("start", e.repo, f"@{e.tmp}/nothing", check=False)
+        self.assertEqual((r.returncode, r.stderr), (1, f"auto-team: cannot read {e.tmp}/nothing\n"))
+
+    def test_copies_have_the_mode_that_the_caller_s_umask_allows(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo([item(1, "core")])
+            roster, goal, env = e.write("roster", LEAD + TEAM), e.write("goal", "Build it"), f"{e.repo}/.env"
+            with open(env, "w") as f:
+                f.write("KEY=1\n")
+            home = f"{e.home}/.omp/auto-team/app"
+            copies = f"{home}/roster", f"{home}/goal.md", f"{e.repo}-coder1/.env"
+            for mode, umask, copied in ((0o644, "077", 0o600), (0o440, "022", 0o440)):
+                with self.subTest(umask=umask):
+                    for f in (roster, goal, env):
+                        os.chmod(f, mode)
+                    e.sh("bash", "-c", f'umask {umask}; "$@"', "_", f"{e.scripts}/auto-team.sh", "start", e.repo, "@" + goal, "@" + roster)
+                    self.assertEqual([oct(os.stat(f).st_mode & 0o777) for f in copies], [oct(copied)] * 3)
+                    e.team("stop", e.repo)
+                    os.remove(copies[2])
+
+    def test_what_tells_a_start_or_a_resume_to_end_waits_until_the_autopilot_runs(self):
+        for command, ends in (("start", 143), ("resume", -signal.SIGTERM)):  # 143 for both in a shell
+            with self.subTest(command):
+                e = self.team(TEAM, [item(1, "core")])
+                e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
+                e.env["AUTO_TEAM_AUTOPLAN"] = ""
+                p, go = self.held(e, "*enable*auto-team-pilot*", command, e.repo, *["Build it"] * (command == "start"))
+                p.send_signal(signal.SIGTERM)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    p.wait(1)
+                go()
+                self.assertEqual(p.wait(60), ends)
+                self.assertTrue(os.path.exists(f"{e.home}/.fake-systemd/auto-team-pilot@app.service"))
+                self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
+                e.team("stop", e.repo)
+
     def test_a_start_ends_when_systemd_refuses_the_autopilot(self):
         with Env(FAKE_OMP_IDLE="1", AUTO_TEAM_AUTOPLAN="1") as e:
             e.git_repo([item(1, "core")])

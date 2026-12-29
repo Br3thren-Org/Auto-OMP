@@ -459,19 +459,6 @@ backlog_lint() {
   gsize="$(goal_size "$ref")"; (( $1 || gsize >= 0 )) || gsize=-2  # as doctor passes it (autoteam/doctor.py)
   git show "$ref" | python3 -B "$BACKLOG_PY" lint "${ref#main:}" "$gsize" "$1" "${agents[@]}"
 }
-# ---- role prompts ----
-lanes_text() { if [[ $1 == '*' ]]; then echo "any area"; else echo "${1//\*/any other area}"; fi; }
-team_table() {  # agents with the same kind, lanes and role share a line: every request carries this text
-  local i j names seen=" "
-  for i in "${!IDS[@]}"; do
-    [[ $seen == *" $i "* ]] && continue
-    names="${NAMES[i]}"
-    for ((j = i + 1; j < ${#IDS[@]}; j++)); do
-      [[ "${KINDS[j]}|${LANES[j]}|${ROLES[j]}" == "${KINDS[i]}|${LANES[i]}|${ROLES[i]}" ]] && { names+=", ${NAMES[j]}"; seen+="$j "; }
-    done
-    printf -- '- %s (%s; %s)%s\n' "$names" "${KINDS[i]}" "$(lanes_text "${LANES[i]}")" "${ROLES[i]:+: ${ROLES[i]}}"
-  done
-}
 
 # omp keeps each project's sessions in ~/.omp/agent/sessions/-<path under $HOME with / as ->.
 session_dir() { local p="${1#"$HOME"/}"; echo "${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/sessions/-${p//\//-}"; }
@@ -509,6 +496,18 @@ lanes_of_team() {  # the lanes the roster names, each once, in the roster's orde
     seen+="$l,"; out+="${out:+, }$l"
   done < <(printf '%s\n' "${LANES[@]}" | tr ',' '\n')
   echo "$out"
+}
+lanes_text() { if [[ $1 == '*' ]]; then echo "any area"; else echo "${1//\*/any other area}"; fi; }
+team_table() {  # agents with the same kind, lanes and role share a line: every request carries this text
+  local i j names seen=" "
+  for i in "${!IDS[@]}"; do
+    [[ $seen == *" $i "* ]] && continue
+    names="${NAMES[i]}"
+    for ((j = i + 1; j < ${#IDS[@]}; j++)); do
+      [[ "${KINDS[j]}|${LANES[j]}|${ROLES[j]}" == "${KINDS[i]}|${LANES[i]}|${ROLES[i]}" ]] && { names+=", ${NAMES[j]}"; seen+="$j "; }
+    done
+    printf -- '- %s (%s; %s)%s\n' "$names" "${KINDS[i]}" "$(lanes_text "${LANES[i]}")" "${ROLES[i]:+: ${ROLES[i]}}"
+  done
 }
 # The architect's goal: the operator's brief, then what the handoff will check. Every request of the
 # architect carries this text and it is told nothing else, so each point is one that doctor --handoff

@@ -3,7 +3,6 @@ And what the operator does: start, stop and resume the team, or one agent, choos
 import contextlib
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -116,6 +115,8 @@ def start(repo, project, spec=""):
     # The goal and the roster are written beside the recorded ones and replace them only once nothing can refuse the
     # start any more: a refused start leaves a running team as it was.
     new, new_goal, failed = f"{home}/roster.new", f"{home}/goal.md.new", f"{home}/start-failed"
+    drop(new)  # a start that was killed may have left them
+    drop(new_goal)
     begun, status = False, 1  # begun: start-failed is written, and not every agent is started
 
     def ended():
@@ -129,10 +130,10 @@ def start(repo, project, spec=""):
             again = os.path.abspath(project[1:]) if project.startswith("@") else f"{home}/goal.md"
             if project.startswith("@"):
                 try:
-                    with open(project[1:], "rb") as f, open(new_goal, "wb") as out:  # not copyfile, which refuses a pipe
-                        shutil.copyfileobj(f, out)
+                    given = contents(project[1:])
                 except OSError:
                     raise Stop(f"cannot read {project[1:]}") from None
+                create(new_goal, *given)
             else:
                 write(new_goal, project + "\n")
             recorded = read_team(team_file(top)) or {}  # it keeps its autopilot settings and its count of cycles
@@ -169,13 +170,12 @@ def start(repo, project, spec=""):
                 drop(f"{home}/{f}")
             launch(team_of(top), home)
             write(f"{home}/started", f"{int(time.time())}\n")
-            with held_back():
+            with held_back():  # what ends the program in here would leave a team without its autopilot, and no reason
                 drop(failed)  # every agent is started: the pilot may read this team from now on
                 begun = False
-            if settings["AUTOPLAN"] == "1":
-                refused = start_pilot(name, q(SELF))
-                if refused:
-                    sys.exit(refused)
+                refused = settings["AUTOPLAN"] == "1" and start_pilot(name, q(SELF))
+            if refused:
+                sys.exit(refused)
             print(f"Team of {size} running on {top}. '{SELF} status {top}' to check on it, '{SELF} view {top}' to watch it.")
             if settings["AUTOPLAN"] == "1":
                 print("Autopilot on: when the team finishes, it plans the next cycle and restarts the team.")
@@ -184,17 +184,35 @@ def start(repo, project, spec=""):
             raise
 
 
+def contents(path):
+    """What is in a file, or comes through a pipe, and the file's mode."""
+    with open(path, "rb") as f:
+        return f.read(), os.fstat(f.fileno()).st_mode & 0o777
+
+
+def create(path, text, mode):
+    """Make a file that is not there yet, not even as a link that leads nowhere: whole, or not at all. As with cp, the
+    caller's umask has a say in its mode."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with open(fd, "wb") as f:
+            f.write(text)
+    except BaseException:
+        drop(path)
+        raise
+
+
 def choose_roster(spec, recorded, out):
     """Write the roster a start is to use: the file given, or one for so many coders, else the recorded one."""
     if spec.startswith("@"):
         check_roster(spec[1:])
-        shutil.copy(spec[1:], out)
+        create(out, *contents(spec[1:]))
     elif spec:
         if not re.fullmatch("[1-9][0-9]?", spec):
             raise Stop("the third argument is a number of coders (1-99) or @roster-file")
         gen_roster(int(spec), out)
     elif os.path.isfile(recorded.get("ROSTER", "")):
-        shutil.copy(recorded["ROSTER"], out)
+        create(out, *contents(recorded["ROSTER"]))
     else:
         gen_roster(int(recorded.get("CODERS") or 3), out)
 
@@ -232,9 +250,8 @@ def launch(team, home):
                 sys.exit(as_shell(refused))
             print(f"Created worktree {d}")
         if os.path.isfile(env_file) and not os.path.exists(f"{d}/.env"):
-            with open(env_file, "rb") as f, open(f"{d}/.env", "xb") as out:  # x: not through a link that main has, out of the worktree
-                shutil.copymode(env_file, f"{d}/.env")
-                shutil.copyfileobj(f, out)
+            with held_back():  # half a file would stay: the next start leaves one that is there as it is
+                create(f"{d}/.env", *contents(env_file))
     write_advisors(team, home)
     project = read(f"{home}/goal.md")
     for a in team.agents:
@@ -292,7 +309,8 @@ def resume(repo):
             write(f"{home}/started", f"{int(time.time())}\n")
     # The pilot hands the architect's work over whether the autopilot is on or off.
     if architect or autopilot:
-        status = start_pilot(name, q(SELF))
+        with held_back():
+            status = start_pilot(name, q(SELF))
         if status:
             sys.exit(status)
     dirs = checkouts(team)
