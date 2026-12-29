@@ -149,9 +149,10 @@ class PlannedCycle(Case):
     def test_a_planned_cycle_the_team_did_not_start_on_is_not_planned_over(self):
         with Env(AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_PLAN=PLAN) as e:
             self.finished_team(e, GOOD)
-            # A worktree git still has on record though its directory is gone: the pilot's start fails on it.
+            # A file where a worktree has to be: the pilot's start fails on it.
             e.omp("stop", e.repo + "-coder1")
             shutil.rmtree(e.repo + "-coder1")
+            open(e.repo + "-coder1", "w").close()
             p = self.pilot(e)
             failed = e.home + "/.omp/auto-team/app/start-failed"
             e.until(lambda: os.path.exists(failed), 120, "the start to fail")
@@ -172,7 +173,7 @@ class PlannedCycle(Case):
             time.sleep(3)
             self.assertEqual(self.log(e).count("planning cycle"), 1)
             # With the cause gone, the command the alert names starts the team on the cycle that was planned.
-            end(p); e.sh("git", "worktree", "prune")
+            end(p); os.remove(e.repo + "-coder1")
             e.team(*start)
             self.assertFalse(os.path.exists(failed))
             self.assertNotIn("problem: ", self.status(e))
@@ -196,7 +197,7 @@ class PlannedCycle(Case):
                 failed = e.read(home, "start-failed")
                 open(e.home + "/go", "w").close()
                 e.until(lambda: "started by hand" in self.log(e), 60, "the pilot to see it")
-                self.assertRegex(self.log(e), r"(?m)^\[[^]]+\] the team was started by hand while cycle 1 was planned; .*/docs/goals/cycle-2/GOAL.md")
+                self.assertRegex(self.log(e), r"(?m)^\[[^]]+\] the team was started by hand while cycle 1 was planned; .*/docs/goals/cycle-2/GOAL.md is not used; .* on main.*/docs/goals/cycle-2/BACKLOG.md$")
                 time.sleep(5)  # past the settle time, and several passes of the pilot more
                 log = self.log(e)
                 self.assertEqual((log.count("planning cycle"), log.count("started by hand")), (1, 1))
@@ -505,9 +506,8 @@ class Handover(Case):
             self.bare_repo(e)
             with open(e.home + "/next-backlog", "w") as f:
                 f.write(GOOD)
-            # A worktree git still has on record though its directory is gone: 'start' fails on it, after the team file is written.
-            e.sh("git", "worktree", "add", "-q", "--detach", e.repo + "-coder1", "main")
-            shutil.rmtree(e.repo + "-coder1")
+            # A file where a worktree has to be: 'start' fails on it, after the team file is written.
+            open(e.repo + "-coder1", "w").close()
             self.architect(e)
             p = self.pilot(e)
             failed = e.home + "/.omp/auto-team/app/start-failed"
@@ -531,7 +531,7 @@ class Handover(Case):
             end(p)
             self.assertNotEqual(e.team(*start, check=False).returncode, 0)
             self.assertTrue(os.path.exists(failed))
-            e.sh("git", "worktree", "prune")
+            os.remove(e.repo + "-coder1")
             e.team(*start)
             self.assertFalse(os.path.exists(failed))
             self.assertEqual(e.tmux("auto-omp-app-coder1", "has-session", "-t", "omp-app-coder1", check=False).returncode, 0)
@@ -587,8 +587,7 @@ class Handover(Case):
     def test_a_start_by_hand_that_fails_late_holds_the_pilot(self):
         with Env(FAKE_OMP_ARCHITECT=WRITE, **self.BY_HAND) as e:
             start = self.waiting_for_a_start_by_hand(e, "held", "--hold")
-            e.sh("git", "worktree", "add", "-q", "--detach", e.repo + "-coder1", "main")
-            shutil.rmtree(e.repo + "-coder1")  # on git's record, gone from the disk: 'start' fails on it after recording the team
+            open(e.repo + "-coder1", "w").close()  # in the worktree's place: 'start' fails on it after recording the team
             self.assertNotEqual(e.team(*start, check=False).returncode, 0)
             failed = e.read(e.home, ".omp/auto-team/app/start-failed").splitlines()
             self.assertEqual(failed[0], e.scripts + "/auto-team.sh " + " ".join(start))
@@ -599,7 +598,7 @@ class Handover(Case):
             time.sleep(5)
             self.assertNotIn("planning cycle", self.log(e))
             self.assertFalse(os.path.isdir(e.repo + "/docs/goals/cycle-2"))
-            e.sh("git", "worktree", "prune")
+            os.remove(e.repo + "-coder1")
             e.team(*start)
             self.left_to_work(e)
             e.team("stop", e.repo)

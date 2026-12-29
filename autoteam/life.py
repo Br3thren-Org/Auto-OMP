@@ -320,7 +320,8 @@ def launch(team, home):
     for a in team.agents[1:]:
         d = agent_dir(team.repo, a.id)
         if not os.path.isdir(d):
-            refused = git("worktree", "add", "-q", "--detach", d, "main", errors=None).returncode
+            # -f: also one that was deleted and that git still has on record. What is in the way at that path is refused all the same.
+            refused = git("worktree", "add", "-f", "-q", "--detach", d, "main", errors=None).returncode
             if refused:
                 sys.exit(as_shell(refused))
             print(f"Created worktree {d}")

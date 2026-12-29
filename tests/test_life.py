@@ -231,8 +231,6 @@ class Life(TeamCase, unittest.TestCase):
         one = LEAD + TEAM.splitlines()[0] + "\n"
         for pruned in (False, True):
             for command in ("start", "start without it", "stop", "stop without it"):
-                if (pruned, command) == (False, "start"):
-                    continue  # git refuses to make a worktree that it still has on record: the start ends with its error
                 with self.subTest(command, pruned=pruned):
                     e = self.team(TEAM, [item(1, "core")], running=True)
                     shutil.rmtree(f"{e.repo}-coder2")
@@ -243,6 +241,7 @@ class Life(TeamCase, unittest.TestCase):
                         self.assertIn("Stopping the running team first: tester, coder1, coder2 (", r.stdout)
                         self.assertEqual(self.up(e), ["", "-coder1"] + ["-coder2"] * ("without" not in command))
                         self.assertEqual({self.goal_of(e, a) for a in self.up(e)}, {"second"})
+                        self.assertEqual(os.path.exists(f"{e.repo}-coder2/.git"), "without" not in command)
                         e.team("stop", e.repo)
                     else:
                         if "without" in command:

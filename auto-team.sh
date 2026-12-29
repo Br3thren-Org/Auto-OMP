@@ -944,9 +944,9 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       done
       rc=0; goal="$("$HERE/auto-plan.sh" "$REPO" omp "$TEAM_HOME/$name/goal.md" 2>>"$log")" || rc=$?
       # Planning takes many minutes, and a start by hand meanwhile has the last word: this one would stop all of that
-      # team. Whether it got through ('started' is another), is under way or ended early ('start-failed'), the plan waits for nobody.
+      # team. It got through ('started' is another), or it is under way or ended early ('start-failed').
       if (( rc == 0 || rc == 3 )) && [[ -e $TEAM_HOME/$name/start-failed || $(cat "$TEAM_HOME/$name/started" 2>/dev/null) != "$was" ]]; then
-        note "the team was started by hand while cycle $((CYCLE + 1)) was planned; leaving it as it is now. The plan stays unused: $goal"
+        note "the team was started by hand while cycle $((CYCLE + 1)) was planned; leaving it as it is now. It keeps its goal, and $goal is not used; but the planned backlog is on main, and the team takes its items from there: ${goal%/*}/BACKLOG.md"
         continue
       fi
       if (( rc == 3 )); then

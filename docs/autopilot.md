@@ -68,11 +68,13 @@ status 3; with fewer than 10 open items it is no plan (status 1), whatever else 
   problem line gives the reason and the command to run once that is fixed:
 
   ```text
-    problem: autopilot: the team did not start: fatal: '/home/you/code/my-app-coder1' is a missing but already registered worktree; use 'add -f' to override, or 'prune' or 'remove' to clear (all that this start printed is in /home/you/.omp/auto-team/my-app/pilot.log) — fix that, then: ./auto-team.sh start /home/you/code/my-app @/home/you/code/my-app/docs/goals/cycle-2/GOAL.md
+    problem: autopilot: the team did not start: fatal: '/home/you/code/my-app-coder1' already exists (all that this start printed is in /home/you/.omp/auto-team/my-app/pilot.log) — fix that, then: ./auto-team.sh start /home/you/code/my-app @/home/you/code/my-app/docs/goals/cycle-2/GOAL.md
   ```
 
-  If you start the team while the pilot plans, your start counts: the pilot leaves that team alone, says
-  so in its log, and the plan stays unused in `docs/goals/cycle-N/`.
+  If you start the team while the pilot plans, your start counts: the pilot leaves that team alone and says
+  so in its log. The team keeps the goal you gave it, and the planned `docs/goals/cycle-N/GOAL.md` isn't
+  used. The planned `docs/goals/cycle-N/BACKLOG.md` is on main all the same, and the team takes its items
+  from it, because `T todo` reads the newest backlog there.
 
   Only a `start` that gets through ends the wait. `resume` does not: such a team has no run of its
   cycle to continue, so `resume` starts nothing and prints the same `start` command. After a start
