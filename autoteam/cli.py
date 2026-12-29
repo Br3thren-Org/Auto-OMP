@@ -25,6 +25,7 @@ from .architect import USAGE, architect  # noqa: E402
 from .budget import budget  # noqa: E402
 from .gitrepo import Stop  # noqa: E402
 from .heavy import heavy  # noqa: E402
+from .pilot import pilot  # noqa: E402
 from .planner import planner  # noqa: E402
 from .texts import SELF  # noqa: E402
 
@@ -65,6 +66,7 @@ COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how
     "budget": (budget, 0, "budget [N]", 1),
     "fresh": (life.fresh, 0, "fresh", 1),
     "__batch-guard": (batch.guard, 0, ""),  # git runs it (install_batch_guard)
+    "__pilot": (pilot, 1, "__pilot <name>"),  # systemd runs it
     "__plan": (planner, 0, "", sys.maxsize),  # auto-plan.sh
 }
 
@@ -79,7 +81,7 @@ def main():
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     name, args = sys.argv[1], [os.fsencode(a).decode("utf-8", "surrogateescape") for a in sys.argv[2:]]
     run, needs, usage, *more = COMMANDS[name]
-    if name in ("land", "land-batch", "land-commit", "add", "wontfix", "doctor", "start", "architect", "stop", "resume"):  # these take their time: what they say is seen at once, also in a pipe
+    if name in ("land", "land-batch", "land-commit", "add", "wontfix", "doctor", "start", "architect", "stop", "resume", "__pilot"):  # these take their time: what they say is seen at once, also in a pipe
         sys.stdout.reconfigure(line_buffering=True)
     try:
         if len(args) < needs:

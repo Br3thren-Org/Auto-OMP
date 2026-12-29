@@ -22,8 +22,8 @@ class Landing(TeamCase, unittest.TestCase):
         self.addCleanup(p.communicate)
         self.addCleanup(p.terminate)  # which ends the sleep too
         self.assertEqual(p.stdout.readline(), "up\n")
-        ask = 'source <(sed -n "/^integrator_running() {/,/^}/p" "$0"); integrator_running "$1"'
-        self.assertRegex(e.sh("bash", "-c", ask, T, str(os.getpid())).stdout, r"auto-?team\S* heavy")
+        ask = "import os, sys; sys.path.insert(0, sys.argv[1]); from autoteam import batch; print(batch.busy_with(int(sys.argv[2])))"
+        self.assertRegex(e.sh(sys.executable, "-c", ask, ROOT, str(os.getpid())).stdout, r"auto-?team\S* heavy")
 
     def test_the_backlog_is_found_below_the_top_of_a_checkout(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core"), item(2, "core") + " needs: c1-001"])

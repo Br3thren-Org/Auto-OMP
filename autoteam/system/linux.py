@@ -37,13 +37,13 @@ def try_lock(path):
 
 
 @contextlib.contextmanager
-def lock_directory(path):
+def lock_directory(path, wait=False):
     """Hold the lock on a directory itself, which needs no file for it: yields whether it is ours, False if somebody else
-    has it. What this program starts does not have it."""
+    has it and this is not to wait for it. What this program starts does not have it."""
     fd = os.open(path, os.O_RDONLY)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
             ours = True
         except BlockingIOError:
             ours = False
@@ -86,6 +86,32 @@ def arguments(pid):
             return f.read().split("\0")[:-1]
     except (FileNotFoundError, ProcessLookupError):
         return []
+
+
+def processes():
+    """Every process, as {its number: (its parent, its name)}."""
+    return {int(n): p for n in os.listdir("/proc") if n.isdigit() and (p := process(n))}
+
+
+def below(pid):
+    """What a process has started, and what that has: (its name, its command line) of each."""
+    every = processes()
+    todo = [pid]
+    for parent in todo:
+        for child, (of, name) in every.items():
+            if of == parent:
+                todo.append(child)
+                yield name, arguments(child)
+
+
+def sessions_in(directory):
+    """The omp sessions that work in a directory: not omp's helpers, which are called omp too."""
+    every = processes()
+    for pid, (parent, name) in every.items():
+        if name == "omp" and every.get(parent, (0, ""))[1] != "omp":
+            with contextlib.suppress(OSError):  # it has gone, or is another user's
+                if os.readlink(f"/proc/{pid}/cwd") == directory:
+                    yield pid
 
 
 def end_later(pid, seconds):

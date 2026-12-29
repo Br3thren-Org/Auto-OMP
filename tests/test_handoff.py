@@ -221,12 +221,12 @@ class PlannedCycle(Case):
                     start.append("@" + e.write("roster", ROSTER + "new | builder | * | Coder\n"))
                     open(e.repo + "-new", "w").close()
                 # The start by hand is made while the pilot asks for the last agent's goal, so what the pilot knows is all
-                # of the old team. Its next sleep then says that it is through with this pass.
+                # of the old team. The first thing it asks git in its next pass says that it is through with this one.
                 os.mkdir(e.tmp + "/bin")
                 by_hand, passed = e.tmp + "/by-hand", e.tmp + "/passed"
                 for name, text in (("python3", f'case "$*" in *" goal-state {e.repo}-keeper") [ -e {by_hand} ] || {{\n'
                                                f'  said=$(python3 "$@"); AUTO_TEAM_PREFLIGHT=0 {shlex.join(start)} >/dev/null 2>&1; echo $? >{by_hand}; echo "$said"; exit\n}} ;; esac\n'),
-                                   ("sleep", f"[ ! -e {by_hand} ] || : >{passed}\n")):
+                                   ("git", f'case "$*" in *"config core.hooksPath") [ ! -e {by_hand} ] || : >{passed} ;; esac\n')):
                     os.chmod(e.write("bin/" + name, f'#!/bin/sh\nPATH={shlex.quote(e.env["PATH"])}\n{text}exec {name} "$@"\n'), 0o755)
                 self.pilot(e, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
                 e.until(lambda: os.path.exists(passed), 120, "the pilot's next pass")

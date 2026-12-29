@@ -1,4 +1,5 @@
 """The autopilot, the architect and 'stop' when several of them act at once, and when they are told to end; and the batch cap's hook."""
+import contextlib
 import os
 import shlex
 import signal
@@ -9,10 +10,18 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_handoff  # noqa: E402  (not its classes by name: their tests would run here too)
-from test_handoff import ROSTER, Env  # noqa: E402
+from test_handoff import GOOD, PLAN, ROSTER, WRITE, Env  # noqa: E402
+
+AGENTS = "", "-coder1", "-coder2", "-keeper"
 
 
 class Pilot(test_handoff.Case):
+    def home(self, e, *name):
+        return os.path.join(e.home, ".omp/auto-team/app", *name)
+
+    def up(self, e):
+        return [a for a in (*AGENTS, "-new") if not e.tmux("auto-omp-app" + a, "has-session", check=False).returncode]
+
     def wrap(self, e, name, text):
         """Put a program of that name before the real one, which it then becomes. Returns the PATH that has it."""
         os.makedirs(e.tmp + "/bin", exist_ok=True)
@@ -39,6 +48,20 @@ class Pilot(test_handoff.Case):
     def a_team(self, e, items=("c1-001 (core, S, P0): Only — it does what the only item says",)):
         e.git_repo(items)
         e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
+
+    def finish(self, e):
+        """What the pilot reads of a team that has completed its goal, of agents that do nothing (FAKE_OMP_IDLE)."""
+        for a in AGENTS:
+            d = f"{e.home}/.omp/agent/sessions/-app{a}"
+            os.makedirs(d, exist_ok=True)
+            with open(d + "/s.jsonl", "w") as f:
+                f.write('{"type":"mode_change","mode":"goal","data":{"goal":{"id":"g","objective":"x","status":"complete"}}}\n')
+        with open(self.home(e, "started"), "w") as f:
+            f.write("0")
+        with open(e.home + "/next-backlog", "w") as f:
+            f.write(GOOD)
+
+    ON = dict(AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PILOT_POLL="0.3", FAKE_OMP_IDLE="1", FAKE_OMP_PLAN=PLAN)
 
     def test_a_planner_told_to_end_leaves_no_agent(self):
         with Env(FAKE_OMP_PLAN='echo $$ >"$HOME/planner"; exec sleep 300') as e:
@@ -122,6 +145,273 @@ class Pilot(test_handoff.Case):
             self.assertEqual(git("revert", "--no-edit", "-m", "1", "HEAD~2")[0], 0)
             self.assertEqual(e.sh("git", "log", "--first-parent", "--format=%s", "main..team/batch").stdout.splitlines(),
                              ['Revert "Item one"', "a failure no item owns", "Merge main", "Item one"])
+
+    def test_the_handover_stops_agents_that_no_roster_names(self):
+        with Env(**self.ON) as e:
+            self.a_team(e)
+            roster = self.home(e, "roster")
+            text = e.read(roster)
+            with open(roster, "w") as f:
+                f.write(text.replace("coder2 | builder | * | Coder\n", ""))
+            self.finish(e)
+            path = self.hold(e, "git", "*'status --porcelain'*")  # its first look at a checkout, when all are stopped
+            self.pilot(e, PATH=path)
+            self.held(e)
+            self.assertEqual(self.up(e), [])
+            self.go(e)
+            e.until(lambda: "Team of 3 running" in self.log(e), 60, "the team")
+            e.team("stop", e.repo)
+
+    def test_a_start_by_hand_at_the_moment_of_the_pilots_own_leaves_no_problem(self):
+        with Env(**self.ON) as e:
+            self.a_team(e)
+            self.finish(e)
+            # The pilot has seen that nobody started the team, and now finds the operator's start under way. That one is through
+            # just before the pilot learns that its own was refused.
+            by_hand = f"{e.tmp}/by-hand"
+            path = self.wrap(e, "python3", f'case "$*" in *"/autoteam start "*) [[ -e {by_hand} ]] || {{ : >{by_hand}\n'
+                             f'  AUTO_TEAM_PREFLIGHT=0 PATH={shlex.quote(self.hold(e, "systemctl", "*enable*omp-app-coder1.service*"))} {shlex.join([e.scripts + "/auto-team.sh", "start", e.repo, "By hand"])} >{by_hand} 2>&1 &\n'
+                             f'  until [[ -e {e.tmp}/at ]]; do sleep 0.05; done; python3 "$@"; s=$?; : >{e.tmp}/go\n'
+                             f'  until grep -q "Team of" {by_hand}; do sleep 0.05; done; exit $s; }} ;; esac')
+            self.pilot(e, PATH=path, AUTO_TEAM_PILOT_SETTLE="600")
+            e.until(lambda: "Team of" in e.read(by_hand), 90, "both starts to end")
+            time.sleep(2)
+            self.assertIn("another start of this team is under way", self.log(e))
+            self.assertFalse(os.path.exists(self.home(e, "start-failed")))
+            self.assertEqual((self.up(e), e.read(self.home(e, "goal.md"))), (list(AGENTS), "By hand\n"))
+            self.assertNotIn("problem: autopilot", self.status(e))
+            e.team("stop", e.repo)
+
+    def test_a_start_by_hand_while_the_pilot_reads_a_repaired_backlog(self):
+        with Env(**self.ON) as e:
+            self.a_team(e)
+            self.finish(e)
+            with open(self.home(e, "plan-failed"), "w") as f:
+                f.write(f"{e.repo}/docs/goals/cycle-1/GOAL.md\nFAIL x\n")
+            once = f"{e.tmp}/once"
+            path = self.wrap(e, "python3", f'case "$*" in *"team-backlog.py lint"*) [[ -e {once} ]] || {{ : >{once}; AUTO_TEAM_PREFLIGHT=0 '
+                             f'{shlex.join([e.scripts + "/auto-team.sh", "start", e.repo, "By hand"])} >/dev/null 2>&1 </dev/null; echo done >{once}; }} ;; esac')
+            self.pilot(e, PATH=path, AUTO_TEAM_PILOT_SETTLE="600")
+            e.until(lambda: e.read(once) == "done\n", 90, "the start by hand")
+            time.sleep(3)
+            self.assertEqual((e.read(self.home(e, "goal.md")), self.log(e)), ("By hand\n", ""))
+            self.assertIn("CYCLE=0\n", e.read(e.home, ".omp/auto-team/app.team"))
+            e.team("stop", e.repo)
+
+    def test_at_the_last_cycle_it_says_so_once_and_stays(self):
+        with Env(**self.ON, AUTO_TEAM_MAX_CYCLES="1") as e:
+            self.a_team(e)
+            self.finish(e)
+            f = e.home + "/.omp/auto-team/app.team"
+            text = e.read(f)
+            with open(f, "w") as out:
+                out.write(text.replace("CYCLE=0", "CYCLE=1"))
+            p = self.pilot(e)
+            e.until(lambda: "reached AUTO_TEAM_MAX_CYCLES=1" in self.log(e), 60, "the last cycle")
+            time.sleep(2)
+            self.assertIsNone(p.poll())  # systemd would start it again, to say so again
+            self.assertEqual(self.log(e).count("reached"), 1)
+            self.assertEqual(self.up(e), list(AGENTS))
+            with open(f, "w") as out:  # what a start with a higher number records
+                out.write(text)
+            e.until(lambda: "planned cycle 1" in self.log(e), 60, "the next cycle")
+            e.team("stop", e.repo)
+
+    def test_a_repository_that_moves_under_its_autopilot(self):
+        with Env(**self.ON) as e:
+            self.a_team(e)
+            e.team("stop", e.repo)
+            with open(self.home(e, "started"), "w") as f:
+                f.write(str(int(time.time())))
+            # It stands still from the end of a pass at the old place until the team is up at the new one: a pass in between finds no
+            # repository and ends the pilot, and here is no systemd to start it again.
+            p = self.pilot(e, PATH=self.wrap(e, "git", f'case "$*" in *main..team/batch*) : >{e.tmp}/passed ;; esac'), AUTO_TEAM_PILOT_POLL="3")
+            e.until(lambda: os.path.exists(e.tmp + "/passed"), 30, "a pass at the old place")
+            os.kill(p.pid, signal.SIGSTOP)
+            os.mkdir(e.home + "/new")
+            for a in AGENTS:
+                os.rename(e.repo + a, f"{e.home}/new/app{a}")
+            e.repo = e.home + "/new/app"
+            e.sh("git", "worktree", "repair", *(e.repo + a for a in AGENTS[1:]))
+            e.team("start", e.repo, "x", AUTO_TEAM_PREFLIGHT="0")
+            os.kill(p.pid, signal.SIGCONT)
+            for a in AGENTS:
+                os.makedirs(f"{e.home}/.omp/agent/sessions/-new-app{a}", exist_ok=True)
+                with open(f"{e.home}/.omp/agent/sessions/-new-app{a}/s.jsonl", "w") as f:
+                    f.write('{"type":"mode_change","mode":"goal","data":{"goal":{"id":"g","objective":"x","status":"complete"}}}\n')
+            with open(e.home + "/next-backlog", "w") as f:
+                f.write(GOOD)
+            with open(self.home(e, "started"), "w") as f:
+                f.write("0")
+            e.until(lambda: "Team of 4 running" in self.log(e), 90, "the next cycle at the new place")
+            self.assertTrue(os.path.isdir(e.repo + "/.git/auto-team/archive"))
+            e.team("stop", e.repo)
+
+    def slow(self, e, command, **env):
+        """A start or an architect by hand that has the lock on the team and waits for its text, which comes through a pipe:
+        (it, the pipe's open end)."""
+        pipe = f"{e.tmp}/pipe"
+        os.mkfifo(pipe)
+        p = self.begin(e, command, e.repo, "@" + pipe, **env)
+        end = []
+
+        def read():
+            with contextlib.suppress(OSError):  # nobody reads it yet
+                end.append(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+            return end
+        e.until(read, 30, "the command by hand to read its text")
+        return p, end[0]
+
+    def let_go(self, pipe):
+        os.write(pipe, b"By hand\n")
+        os.close(pipe)
+
+    def refused_once(self, e, command, **env):
+        """A pilot whose own start of the team is refused, because at that moment a command by hand has the lock."""
+        started, tried = e.tmp + "/started", e.tmp + "/tried"
+        path = self.wrap(e, "python3", f'case "$*" in *"/autoteam start "*) [[ -e {tried} ]] || {{ : >{started}; until [[ -e {e.tmp}/go ]]; do sleep 0.05; done\n'
+                         f'  python3 "$@"; s=$?; : >{tried}; exit $s; }} ;; esac')
+        pilot = self.pilot(e, PATH=path, AUTO_TEAM_PILOT_SETTLE="600")
+        e.until(lambda: os.path.exists(started), 90, "the pilot's own start")
+        by_hand, pipe = self.slow(e, command, **env)
+        self.go(e)
+        e.until(lambda: os.path.exists(tried), 60, "the pilot's start to be refused")
+        time.sleep(1)
+        return pilot, by_hand, pipe
+
+    def test_the_pilots_start_refused_because_of_a_command_that_is_refused_itself(self):
+        for command in ("architect", "start"):
+            with self.subTest(command), Env(**self.ON) as e:
+                self.a_team(e)
+                self.finish(e)
+                _, by_hand, pipe = self.refused_once(e, command, AUTO_AGENT_BUDGET="2", AUTO_TEAM_PREFLIGHT="0")
+                self.assertFalse(os.path.exists(self.home(e, "start-failed")))
+                self.let_go(pipe)
+                self.assertEqual(by_hand.wait(30), 1)
+                self.assertIn("agent budget", by_hand.stdout.read())
+                e.until(lambda: "Team of 4 running" in self.log(e), 60, "the team")
+                self.assertFalse(os.path.exists(self.home(e, "start-failed")))
+                self.assertEqual((self.up(e), e.read(self.home(e, "goal.md"))), (list(AGENTS), "The goal.\n"))
+                self.assertIn("CYCLE=1\n", e.read(e.home, ".omp/auto-team/app.team"))
+                self.assertNotIn("problem: ", self.status(e))
+                e.team("stop", e.repo)
+
+    def checked_work(self, e):
+        """An architect's work that passes the checks, with nothing running that would write to its session."""
+        self.bare_repo(e)
+        self.architect(e)
+        e.sh("bash", "-c", WRITE)
+        time.sleep(1)
+        self.finish(e)
+
+    def test_an_architect_by_hand_at_the_moment_of_the_handover(self):
+        for fits in (False, True):
+            with self.subTest(fits=fits), Env(**self.ON) as e:
+                self.checked_work(e)
+                _, by_hand, pipe = self.refused_once(e, "architect", AUTO_AGENT_BUDGET="50" if fits else "2")
+                self.let_go(pipe)
+                self.assertEqual(by_hand.wait(30), 0 if fits else 1)
+                if fits:  # it has the last word: what the pilot was at is over
+                    time.sleep(2)
+                    self.assertEqual((self.state(e), self.up(e), e.read(self.home(e, "brief.md"))), ("working", [""], "By hand\n"))
+                    self.assertNotIn("Team of", self.log(e))
+                    self.assertNotIn("problem: ", self.status(e))
+                else:
+                    e.until(lambda: "the checks pass; started the team" in self.log(e), 60, "the team")
+                    self.assertEqual((self.state(e), self.up(e)), ("", list(AGENTS)))
+                self.assertFalse(os.path.exists(self.home(e, "start-failed")))
+                e.team("stop", e.repo)
+
+    def test_a_start_by_hand_that_is_still_checking_when_the_team_has_finished(self):
+        with Env(**self.ON) as e:
+            self.a_team(e)
+            by_hand, pipe = self.slow(e, "start", AUTO_TEAM_PREFLIGHT="0")
+            self.finish(e)
+            self.pilot(e, AUTO_TEAM_PILOT_SETTLE="600")
+            time.sleep(4)  # several passes: it has seen that the team has finished
+            self.assertEqual(self.up(e), list(AGENTS))
+            self.let_go(pipe)
+            self.assertEqual(by_hand.wait(60), 0)
+            time.sleep(2)
+            self.assertEqual((self.log(e), self.up(e), e.read(self.home(e, "goal.md"))), ("", list(AGENTS), "By hand\n"))
+            e.team("stop", e.repo)
+
+    def test_an_autopilot_switched_on_while_the_architects_work_is_checked(self):
+        with Env(**{**self.ON, "AUTO_TEAM_AUTOPLAN": "0"}) as e:
+            self.checked_work(e)
+            pilot = self.pilot(e, PATH=self.hold(e, "python3", '*"/autoteam doctor "*'))
+            self.held(e)
+            e.team("start", e.repo, "By hand", AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PREFLIGHT="0")
+            asked = len(self.systemd(e))
+            self.go(e)
+            e.until(lambda: "taken over by hand" in self.log(e), 60, "the pilot to see it")
+            time.sleep(2)
+            self.assertIsNone(pilot.poll())
+            self.assertEqual(self.systemd(e)[asked:], [])
+            e.team("stop", e.repo)
+
+    def test_a_start_by_hand_while_a_plan_that_comes_to_nothing_is_made(self):
+        slow = 'touch "$HOME/planning"; until [[ -e $HOME/go || ! -d $HOME ]]; do sleep 0.1; done; false'
+        with Env(**{**self.ON, "FAKE_OMP_PLAN": slow}) as e:
+            self.a_team(e)
+            self.finish(e)
+            self.pilot(e, AUTO_TEAM_PILOT_SETTLE="600")
+            e.until(lambda: os.path.exists(e.home + "/planning"), 60, "the planner")
+            e.team("start", e.repo, "By hand", AUTO_TEAM_PREFLIGHT="0")
+            open(e.home + "/go", "w").close()
+            e.until(lambda: "started by hand" in self.log(e), 30, "the pilot to see it")
+            self.assertNotIn("retrying", self.log(e))
+            self.assertNotIn("problem: ", self.status(e))
+            self.assertEqual(self.up(e), list(AGENTS))
+            e.team("stop", e.repo)
+
+    def test_at_the_last_cycle_an_agent_that_is_still_active_is_named_once(self):
+        with Env(**self.ON, AUTO_TEAM_MAX_CYCLES="1") as e:
+            self.a_team(e)
+            self.finish(e)
+            with open(e.home + "/.omp/agent/sessions/-app-coder1/s.jsonl", "a") as f:
+                f.write('{"type":"mode_change","mode":"goal","data":{"goal":{"id":"g","objective":"x","status":"active"}}}\n')
+            f = e.home + "/.omp/auto-team/app.team"
+            text = e.read(f)
+            with open(f, "w") as out:
+                out.write(text.replace("CYCLE=0", "CYCLE=1"))
+            passes = e.tmp + "/passes"
+            self.pilot(e, PATH=self.wrap(e, "git", f'case "$*" in *"config core.hooksPath") echo >>{passes} ;; esac'))
+            e.until(lambda: "reached" in self.log(e), 60, "the last cycle")
+            said, at = self.log(e), len(e.read(passes))
+            self.assertIn("still-active agents: coder1\n", said)
+            e.until(lambda: len(e.read(passes)) > at + 6, 60, "six passes more")
+            self.assertEqual(self.log(e), said)
+            e.team("stop", e.repo)
+
+    def test_what_cannot_be_archived_does_not_stop_the_handover(self):
+        with Env(**self.ON) as e:
+            self.a_team(e)
+            self.finish(e)
+            shots = e.repo + "/.git/auto-team/shots"
+            os.mkdir(shots, 0o555)  # as if a command that ran as root had made it: it cannot move to another directory
+            self.pilot(e)
+            e.until(lambda: "planned cycle 1" in self.log(e), 60, "the next cycle")
+            self.assertRegex(self.log(e), "(?m)^auto-team: .*Permission denied: '.*/shots' -> ")
+            e.until(lambda: "Team of 4 running" in self.log(e), 60, "the team")
+            e.team("stop", e.repo)
+
+    def test_a_start_that_was_killed_is_a_problem_that_shows(self):
+        with Env(**self.ON) as e:
+            self.a_team(e)
+            self.finish(e)
+            command = f"{e.scripts}/auto-team.sh start {e.repo} @{self.home(e, 'goal.md')}"
+            with open(self.home(e, "start-failed"), "w") as f:
+                f.write(command + "\n")  # all that a start under way has written: nobody is left to say why it ended
+            self.assertNotIn("problem: ", self.status(e))
+            p = self.pilot(e)
+            e.until(lambda: "problem: autopilot: the team did not start: " in self.status(e), 30, "the problem")
+            self.assertIn("then: " + command, self.status(e))
+            time.sleep(1)
+            self.assertEqual((p.poll(), self.log(e), self.up(e)), (None, "", list(AGENTS)))
+            e.team("start", e.repo, "x", AUTO_TEAM_PREFLIGHT="0")
+            self.assertNotIn("problem: ", self.status(e))
+            e.team("stop", e.repo)
 
 
 if __name__ == "__main__":

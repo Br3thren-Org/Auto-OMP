@@ -19,6 +19,7 @@ from .system import (as_shell, cap_heavy_commands, cleaning_up, end_later, end_t
 from .texts import SELF, q
 
 OMP = os.path.join(os.path.dirname(SELF), "auto-omp.sh")
+UNDER_WAY = "another start of this team is under way; try again when it has finished"
 
 
 def run_state():
@@ -166,7 +167,7 @@ def only_one(home):
     agents. The lock is on the team's directory itself."""
     with lock_directory(home) as ours:
         if not ours:
-            raise Stop("another start of this team is under way; try again when it has finished")
+            raise Stop(UNDER_WAY)
         yield
 
 
@@ -203,7 +204,6 @@ def start_locked(top, home, project, spec):
         drop(new)
         drop(new_goal)
         if begun:
-            # All of it anew: an autopilot whose start was refused because of this one has put its own command there.
             write(failed, f"{command}{why}this start ended with an error (status {status}) before every agent was running; what it printed is where it was run\n")
     with cleaning_up(ended):
         try:
