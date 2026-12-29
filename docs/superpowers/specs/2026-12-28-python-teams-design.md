@@ -1,6 +1,6 @@
 # Teams in Python, for Linux and Windows
 
-Status: steps 1 and 2 of six are built and merged (#28, #30). The operator chose Python for both systems over a second version in PowerShell and
+Status: steps 1 to 3 of six are built, and steps 1 and 2 merged (#28, #30). The operator chose Python for both systems over a second version in PowerShell and
 over Go. A trial of what is new on Windows has passed; its results are at the end.
 
 ## Problem
@@ -46,9 +46,13 @@ A package `autoteam/` beside the scripts. Each module has one job, and only `sys
 | `roster.py` | reads and checks the roster and its settings |
 | `board.py` | claims, queue, rejects, inboxes, team log: the files under `.git/auto-team` |
 | `gitrepo.py` | every git call: worktrees, merges, moving `main`, pushing |
-| `landing.py` | `land`, `land-batch`, `land-commit`, gates, reruns, finding the item at fault, `@protect`, the page check |
+| `gates.py` | the fast gate, the page check and `@protect`, for landings and the doctor |
+| `landing.py` | `land`, `land-batch`, reruns, finding the item at fault |
+| `steering.py` | `add`, `wontfix`, `land-commit`: the operator's changes to main |
 | `heavy.py` | the CPU slots and running a command so that nothing of it stays behind |
-| `texts.py` | what agents are told: goals, rules, messages |
+| `goals.py` | what agents and their advisors are told: goals, rules |
+| `texts.py` | small pieces of messages: quoting, lists, durations |
+| `budget.py` | the agent budget and the runs that count against it |
 | `life.py` | `start`, `stop`, `resume`, `cancel`, `retry`, worktrees, advisors, routes, fresh sessions |
 | `pilot.py` | the autopilot: watching, planning the next cycle, the architect's handoff |
 | `doctor.py` | the checks before a start |

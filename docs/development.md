@@ -5,7 +5,8 @@
 | File | What it does |
 | --- | --- |
 | `auto-team.sh` | A team of omp agents on one repo; also the tool the agents call (`T`) |
-| `autoteam/` | The Python package that runs the agents' commands, landings, steering (`add`, `wontfix`, `land-commit`), and `doctor`, `cancel`, `retry`, `route`, `advisors` and `budget`; `auto-team.sh` starts it |
+| `autoteam/` | The Python package that runs the agents' commands, landings, steering (`add`, `wontfix`, `land-commit`), and `start`, `stop`, `resume`, `doctor`, `cancel`, `retry`, `route`, `advisors` and `budget`; `auto-team.sh` starts it, and still runs the autopilot, `architect`, and what shows a team (`status`, `view`, `logs` and the like) itself |
+| `autoteam/goals.py` | What the team's agents and their advisors are told: a change to these texts is made here |
 | `auto-omp.sh` | A single omp agent in goal mode |
 | `auto-claude.sh` | A single Claude Code agent driven by `/goal` |
 | `auto-plan.sh` | A one-shot planner that writes the next cycle's goal and backlog |
