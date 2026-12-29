@@ -43,7 +43,7 @@ scripts have no Windows version.
 ## Tests and benchmark
 
 ```bash
-python3 -B -m unittest discover tests          # about 17 minutes; needs git and tmux
+python3 -B -m unittest discover tests          # about 21 minutes; needs git and tmux
 python3 -B tests/bench.py                      # this checkout
 git worktree add /tmp/base 22a2a01             # the commit to compare with
 python3 -B tests/bench.py --scripts /tmp/base --trials 3 team

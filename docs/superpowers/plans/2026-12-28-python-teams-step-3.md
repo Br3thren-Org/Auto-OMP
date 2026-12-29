@@ -70,7 +70,9 @@ The operator decided on 29 December: `start` stops the running agents first. Tas
 | `tests/compare.py` | has the scenarios already, tried with `da4526f` against itself: 453 steps, 0 differ |
 | `tests/test_life.py` | new: the Review Focus, and what else no test covers |
 
-`agent-budget.sh` stays: `auto-omp.sh`, `auto-claude.sh` and the commands still in bash source it. So do these functions, which `architect`, the autopilot, `status`, `list` and `view` call: `roster_agents roster_settings roster_check gen_roster load_roster load_team save_team habit_settings habits_or_without install_pilot_unit restart_pilot install_batch_guard lanes_text team_table lanes_of_team backlog_ref goal_size backlog_lint batch_age human_min cycle_no find_agent`. They go with their last caller, in steps 4 and 5.
+`agent-budget.sh` stays: `auto-omp.sh`, `auto-claude.sh` and the commands still in bash source it. So do these functions, which `architect`, the autopilot, `status`, `list` and `view` call: `roster_agents roster_settings roster_check gen_roster load_roster load_team save_team habit_settings habits_or_without install_pilot_unit restart_pilot install_batch_guard lanes_text team_table lanes_of_team backlog_ref goal_size backlog_lint batch_age human_min cycle_no find_agent`. They go with their last caller, in steps 4 and 5. The small functions `safe run_name agent_dir team_file repo_root pilot_unit` also exist twice, in the package and in `auto-team.sh`, until step 5.
+
+Left for step 4, with the autopilot and `architect`: `architect` takes `start`'s lock; the autopilot's handover also stops agents that no roster names; a `stop` during a `start` ends that start, which today goes on launching; and `start-failed` is no longer left beside a running team, when the autopilot's own start is refused in the last moment of the operator's.
 
 The code below was tried before it was written down: with the doctor still in bash, 66 steps of the comparison, 0 differ, and 182 existing tests pass.
 
@@ -1036,10 +1038,21 @@ The harness decides details (`e.sh` with an environment, whether `self.team` has
 
 ## Putting it on the live copy
 
-Only after a real cycle has run on step 2; when that is enough is the operator's decision. Then with the operator's word, while the team neither lands nor plans, and as in step 2's plan: files from `git archive` of the merged commit, `autoteam/` swapped in one step, `auto-team.sh` last, renamed into place.
+Only after a real cycle has run on step 2, or both steps at once: the operator's decision. Then, with the operator's word, and while the team neither lands nor plans and no `start` is under way:
 
-- Running agents are not touched: they call `auto-team.sh` afresh each time, also for the model of their next session (`__route`). Their goals and advisor files change only at the next `start` or `resume`, and then to the same bytes.
-- The autopilot needs no restart: its own code doesn't change in this step, and it calls `start` and `doctor` as programs.
-- Afterwards, from the live repository: `doctor`, `route` and `budget`, which change nothing, and compare them with what they said before.
+1. In the live repository, note what `doctor`, `route` and `budget` say. They change nothing.
+2. Take the files from `git archive` of the merged commit, not from a working tree, and unpack them beside their places, the package as `autoteam.new`. Remove an older `autoteam.new` first.
+3. `team-backlog.py`, if step 2 isn't live yet (its plan says what fails until 6), and `team-state.py`, each renamed into place.
+4. `auto-omp.sh`, renamed into place and never written in place: the loops of the running agents read that file.
+5. `autoteam/` swapped in one step, with the command in step 2's plan. After the swap `autoteam.new` is the old directory: keep it, for going back.
+6. `auto-team.sh` last, renamed into place.
+7. Restart the autopilot of each running team, never while it plans: `systemctl --user restart auto-team-pilot@<repo>`. Its loop has changed: an old one would call the new `start` after its planning without looking whether somebody has started the team meanwhile, and that `start` stops all of it.
+8. `doctor`, `route` and `budget` again, and compare them with 1.
 
-Going back: `auto-team.sh` first, then `autoteam/` swapped back. The files are the same.
+What changes for a running team, and when:
+
+- Its agents are not touched: they call `auto-team.sh` afresh each time, also for the model of their next session (`__route`).
+- Goals and advisors' files are written anew at the next `start`, the advisors' files also by `advisors`. A `resume` writes neither.
+- The first `start` on a running team now stops all of it, not only the integrator.
+
+Going back is the reverse order, also with no `start` under way: `auto-team.sh` first, then `autoteam/` swapped back. The new `auto-omp.sh` and a running autopilot may stay. `start` on a running team then restarts only the integrator again. If step 2 goes too, back to `15d41a3`, as step 2's plan says.
