@@ -78,7 +78,7 @@ The ones about `git commit` and `cp` are in `MEANT`. The first six and `auto-pla
 | --- | --- |
 | The new scenarios, bash against Python | 61 steps, 0 differ but the four meant |
 | The whole comparison | 518 steps, 0 differ |
-| The whole suite | 543 tests, 1 skipped as before, 1 failure:  expects another file name in an error. Task 4 has the change, with which that test passes |
+| The whole suite | 543 tests, 1 skipped as before, 1 failure: one in `tests/test_life.py` expects another file name in an error. Task 4 has the change, with which that test passes |
 | Python 3.10 and 3.14 | 49 tests of the autopilot, the architect and the planner, OK on both |
 | Goals and prompts of 600 made-up teams | 1,200 goals of architects and 579 prompts of planners, not one byte different |
 | `tests/test_pilot.py` | 8 tests, all pass with Python. Seven fail with bash, each on one of the differences; the eighth (a repository that moves) holds for both |
