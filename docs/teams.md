@@ -41,6 +41,10 @@ the new goal and settings. Claims, branches, worktrees and unread messages stay,
 agent was doing at that moment is cut off. While something is landing on `main`, or another `start` of the
 team is under way, it refuses and the team runs on: try again when that has finished. If `start` ends
 early, some agents may be stopped and others still on the old goal; run it again, and it stops those first.
+An agent that can't be started is named with the reason, and the others start without it.
+
+Teams are told apart by the repository's directory name. If a team of another repository with the same name
+is running, `start` refuses and says where: stop that team first, or rename one of the directories.
 
 More on [`architect`](architect.md), [`doctor`](doctor.md), [`view`, `status`, `logs` and `rate`](view.md), [`add`,
 `wontfix` and `land-commit`](steering.md), and [`route`](models.md#choosing-models-per-role).

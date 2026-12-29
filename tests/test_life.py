@@ -153,6 +153,113 @@ class Life(TeamCase, unittest.TestCase):
         self.assertEqual(up(), ["", "-coder1", "-coder2", "-coder3", "-coder4"])
         e.team("stop", e.repo)
 
+    def another(self, e, path):
+        """Another repository, which e then stands in; returns the one before."""
+        before, e.repo = e.repo, path
+        os.makedirs(path)
+        e.git_repo([item(1, "core")])
+        return before
+
+    def test_a_start_leaves_a_team_of_another_repository_of_the_same_name_alone(self):
+        e = self.team(TEAM, [item(1, "core")], running=True)
+        home = f"{e.home}/.omp/auto-team/app"
+
+        def recorded():
+            return ({f: e.read(home, f) for f in os.listdir(home)}, e.read(home + ".team"),
+                    {f: e.read(e.runs, f) for f in os.listdir(e.runs) if f.endswith((".dir", ".env", ".goal.md"))}, e.read(e.home, ".fake-systemd/calls"))
+        before, roster = recorded(), "@" + e.write("other", LEAD + TEAM)
+        first = self.another(e, f"{e.home}/y/app")
+        for gone, runs_in in (("", first), ("omp-app", f"{first}-coder1")):  # and with its integrator stopped
+            with self.subTest(runs_in):
+                if gone:
+                    e.omp("stop", first)
+                    before = recorded()
+                r = e.team("start", e.repo, "Second goal", roster, check=False)
+                self.assertEqual((r.returncode, "Stopping" in r.stdout), (1, False))
+                self.assertIn(f"is running in {runs_in}, ", r.stderr)
+                self.assertEqual(self.up(e), ([] if gone else [""]) + ["-coder1", "-coder2"])
+                self.assertEqual(recorded(), before)
+                self.assertFalse(os.path.exists(f"{e.repo}-coder1"))
+        e.team("stop", first)
+
+    def test_a_repository_that_has_moved_can_be_started_at_its_new_place(self):
+        e = self.team(TEAM, [item(1, "core")], running=True)  # the worktrees stay where they are
+        os.mkdir(f"{e.home}/new")
+        os.rename(e.repo, f"{e.home}/new/app")
+        e.repo = f"{e.home}/new/app"
+        e.team("start", e.repo, "Second goal")
+        self.assertEqual([e.read(e.runs, f"omp-app{a}.dir") for a in self.up(e)], [f"{e.repo}{a}\n" for a in ("", "-coder1", "-coder2")])
+        self.assertEqual({self.goal_of(e, a) for a in self.up(e)}, {"second"})
+        e.team("stop", e.repo)
+
+    def test_a_repository_with_an_odd_name_behind_a_link(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            os.mkdir(f"{e.home}/real")
+            os.symlink(f"{e.home}/real", f"{e.home}/link")
+            self.another(e, f"{e.home}/link/my app's ü")
+            runs = ["omp-my_app_s", "omp-my_app_s___-coder1", "omp-my_app_s___-coder2"]
+
+            def up():
+                return [r for r in runs if not e.tmux(f"auto-{r}", "has-session", check=False).returncode]
+            e.team("start", e.repo, "First goal", "@" + e.write("roster", LEAD + TEAM))
+            self.assertEqual(up(), runs)
+            shutil.rmtree(f"{e.repo}-coder2")
+            e.sh("git", "worktree", "prune")
+            said = e.team("start", e.repo, "Second goal", "@" + e.write("roster", LEAD + TEAM.splitlines()[0] + "\n")).stdout
+            self.assertIn("Stopping the running team first: tester, coder1, coder2 (", said)
+            self.assertEqual(up(), runs[:2])
+            self.assertIn("Second goal", e.read(e.runs, runs[1] + ".goal.md"))
+            e.team("stop", e.repo)
+            self.assertEqual(up(), [])
+
+    def test_a_team_in_a_repository_whose_name_begins_the_same_is_left_alone(self):
+        e = self.team(TEAM, [item(1, "core")], running=True)
+        app = self.another(e, e.repo + "-foo")
+        e.team("start", e.repo, "Of foo", "@" + e.write("foo", LEAD + TEAM))
+
+        def foo():
+            return [a for a in ("", "-coder1", "-coder2") if not e.tmux(f"auto-omp-app-foo{a}", "has-session", check=False).returncode
+                    and "Of foo" in e.read(e.runs, f"omp-app-foo{a}.goal.md")]
+        said = e.team("start", app, "Second goal").stdout
+        self.assertIn("Stopping the running team first: tester, coder1, coder2 (", said)
+        self.assertEqual(foo(), ["", "-coder1", "-coder2"])
+        e.team("stop", app)
+        self.assertEqual((self.up(e), foo()), ([], ["", "-coder1", "-coder2"]))
+        e.team("stop", e.repo)
+
+    def test_an_agent_whose_worktree_is_gone_is_stopped(self):
+        one = LEAD + TEAM.splitlines()[0] + "\n"
+        for pruned in (False, True):
+            for command in ("start", "start without it", "stop", "stop without it"):
+                if (pruned, command) == (False, "start"):
+                    continue  # git refuses to make a worktree that it still has on record: the start ends with its error
+                with self.subTest(command, pruned=pruned):
+                    e = self.team(TEAM, [item(1, "core")], running=True)
+                    shutil.rmtree(f"{e.repo}-coder2")
+                    if pruned:
+                        e.sh("git", "worktree", "prune")
+                    if command.startswith("start"):
+                        r = e.team("start", e.repo, "Second goal", "@" + e.write("roster", one if "without" in command else LEAD + TEAM))
+                        self.assertIn("Stopping the running team first: tester, coder1, coder2 (", r.stdout)
+                        self.assertEqual(self.up(e), ["", "-coder1"] + ["-coder2"] * ("without" not in command))
+                        self.assertEqual({self.goal_of(e, a) for a in self.up(e)}, {"second"})
+                        e.team("stop", e.repo)
+                    else:
+                        if "without" in command:
+                            with open(f"{e.home}/.omp/auto-team/app/roster", "w") as f:
+                                f.write(one)
+                        self.assertEqual(e.team("stop", e.repo).stderr, "")
+                    self.assertEqual(self.up(e), [])
+
+    def test_an_agent_that_does_not_start_is_said_with_the_reason(self):
+        e = self.team(TEAM, [item(1, "core")])
+        e.omp("start", f"{e.repo}-coder1", "My own", AUTO_OMP_AGENTS="1")  # a solo run in that agent's worktree
+        r = e.team("start", e.repo, "Second goal")
+        self.assertIn(f"coder1 did not start: auto-omp: already running — attach with: {e.scripts}/auto-omp.sh attach {e.repo}-coder1 (or stop it first)\n", r.stdout)
+        self.assertEqual([self.goal_of(e, a) for a in ("", "-coder1", "-coder2")], ["second", "first", "second"])
+        self.assertIn("Team of 3 running", r.stdout)
+        e.team("stop", e.repo)
+
     def test_a_solo_run_that_has_ended_makes_room_for_the_integrator(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             e.git_repo([item(1, "core")])
@@ -410,9 +517,8 @@ class Life(TeamCase, unittest.TestCase):
                 if again:
                     os.mkdir(e.repo)
                 r = e.team("stop", f"{e.home}/new/app", cwd=e.home, check=False)
-                # auto-omp.sh finds a run by its directory: without one the integrator's stays.
-                self.assertEqual((r.returncode, r.stderr), (0, "" if again else f"auto-omp: no such directory: {e.repo}\n"))
-                self.assertEqual((self.up(e, cwd=e.home), os.path.exists(pilot)), ([] if again else [""], False))
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual((self.up(e, cwd=e.home), os.path.exists(pilot)), ([], False))
 
     def test_a_resume_told_to_end_finishes_the_agent_it_is_at(self):
         e = self.team(TEAM, [item(1, "core")])

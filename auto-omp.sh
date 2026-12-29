@@ -52,9 +52,10 @@ STRICT_LOOKUPS="$(dirname "$SELF")/strict-lookups.yml"
 
 die() { echo "auto-omp: $*" >&2; exit 1; }
 
+run_name() { echo "omp-$(basename -- "$1" | tr -c 'A-Za-z0-9_-' '_' | sed 's/_*$//')"; }
 session_name() {
   local dir; dir="$(cd "$1" 2>/dev/null && pwd)" || die "no such directory: $1"
-  echo "omp-$(basename "$dir" | tr -c 'A-Za-z0-9_-' '_' | sed 's/_*$//')"
+  run_name "$dir"
 }
 # One tmux server per project, so stopping one unit can't take others down.
 tm() { local name="$1"; shift; tmux -L "auto-$name" "$@"; }
@@ -331,7 +332,9 @@ case "$cmd" in
     ;;
   stop)
     [[ $# -ge 1 ]] || die "usage: $0 stop <project-dir>"
-    name="$(session_name "$1")"
+    # A run goes on when its directory is deleted: then the one on record for that path is meant.
+    name="$(run_name "$1")"
+    [[ ! -d $1 && "$(cat "$STATE_DIR/$name.dir" 2>/dev/null)" == "${1%/}" ]] || name="$(session_name "$1")"
     systemctl --user disable --now "$(unit "$name")" && echo "stopped (won't restart at boot; '$0 resume' to continue)"
     ;;
   status)

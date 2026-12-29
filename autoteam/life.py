@@ -108,21 +108,38 @@ def runner(verb, directory, *args, **options):
         return subprocess.run([OMP, verb, directory, *args], **options)
 
 
-def running():
-    """The agents of this repository's team whose terminal is up, as {run: its directory}: for the caller, who stands in the
+def running(repo):
+    """The agents of a repository's team whose terminal is up, as {run: its directory}: for the caller, who stands in the
     repository. Not by the roster: a start that was cut short, or one by an older version, may have left agents that no
     roster names any more. An agent's run is in a checkout of this repository and asks the roster for its model; a solo
-    run in a worktree of somebody's own does not. One that is marked done or failed counts too: while its terminal is
-    up, auto-omp.sh starts nothing in its place."""
+    run in a worktree of somebody's own does not. If the directory is gone, git may not know it any more: what the run
+    asks names the repository. One that is marked done or failed counts too: while its terminal is up, auto-omp.sh
+    starts nothing in its place."""
     trees = {os.path.realpath(line.removeprefix("worktree ")) for line in git("worktree", "list", "--porcelain", check=True).stdout.split("\n")
              if line.startswith("worktree ")}
     found = {}
     for run in sorted(f.removesuffix(".dir") for f in glob.glob(f"{glob.escape(RUNS_DIR)}/*.dir")):
         directory = read(f"{run}.dir").rstrip("\n")
-        if (os.path.realpath(directory) in trees and " __route " in (read_team(f"{run}.env") or {}).get("ROUTER", "")
-                and terminal_alive("auto-" + os.path.basename(run))):
+        asks = (read_team(f"{run}.env") or {}).get("ROUTER", "")
+        ours = " __route " in asks if os.path.realpath(directory) in trees else f" __route {q(repo)} " in asks and not os.path.exists(directory)
+        if ours and terminal_alive("auto-" + os.path.basename(run)):
             found[os.path.basename(run)] = directory
     return found
+
+
+def check_names(top, roster, agents):
+    """Stop if a run that this team would replace is somebody else's: runs are named after the directory's name alone, so
+    another repository of the same name has the same ones. agents: this team's own, which make way. The main checkout may
+    have moved: then its run's directory is gone."""
+    for a in roster.agents:
+        directory = agent_dir(top, a.id)
+        run = run_name(directory)
+        there = read(f"{RUNS_DIR}/{run}.dir").rstrip("\n")
+        if not there or os.path.realpath(there) == os.path.realpath(directory) or not terminal_alive("auto-" + run):
+            continue
+        if os.path.exists(there) if a.id == "tester" else run not in agents:
+            raise Stop(f"{run} is running in {there}, and this team's {a.name} would have the same name: "
+                       "stop what runs there first, or give one of the two directories another name")
 
 
 def no_landing(team_dir):
@@ -190,7 +207,9 @@ def start_locked(top, home, project, spec):
             if (os.environ.get("AUTO_TEAM_PREFLIGHT") or "1") != "0":
                 preflight(top, new)
             os.chdir(top)
-            size, solo, agents = len(Roster(new).agents), run_name(top), running()
+            roster, solo, agents = Roster(new), run_name(top), running(top)
+            size = len(roster.agents)
+            check_names(top, roster, agents)
             # What is stopped below doesn't count against the budget.
             if not fits(size, {f"omp:{run}" for run in (solo, *agents)}):
                 raise Stop(f"not enough agent budget for a team of {size} (see '{SELF} budget')")
@@ -333,11 +352,15 @@ def habits_or_without(team, home):
 def start_agent(team, agent, home, habits):
     env = {**os.environ, "AUTO_OMP_REMIND": habits.card, "AUTO_OMP_REMIND_EVERY": habits.every, "AUTO_OMP_LOOKUPS": habits.lookups,
            "AUTO_OMP_ROUTER": " ".join(map(q, (SELF, "__route", team.repo, agent.id))) + " ", "AUTO_OMP_AGENTS": "1", "AUTO_OMP_CONFIG": f"{home}/omp.yml"}
-    with held_back():  # an agent that has started is said to have
+    with held_back():  # an agent that has started is said to have, and one that has not, why
         r = runner("start", agent_dir(team.repo, agent.id), f"@{home}/{agent.id}.md", env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        for line in r.stdout.decode("utf-8", "surrogateescape").split("\n"):
+        said = r.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
+        # say_anyway: a reader that has gone must not leave the team half started.
+        if r.returncode:
+            say_anyway(f"{agent.name} did not start: {said}")
+        for line in said.split("\n"):
             if line.startswith("Started"):
-                say_anyway(line)  # a reader that has gone must not leave the team half started
+                say_anyway(line)
 
 
 def stop(repo):
@@ -347,7 +370,7 @@ def stop(repo):
     dirs = checkouts(team)
     for d in dirs:
         runner("stop", d)
-    for d in running().values():
+    for d in running(team.repo).values():
         if d not in dirs:
             runner("stop", d)
     end_terminal("auto-team-view-" + safe(name))
