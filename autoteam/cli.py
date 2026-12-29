@@ -24,6 +24,7 @@ from . import agents, doctor, landing, life, steering  # noqa: E402
 from .budget import budget  # noqa: E402
 from .gitrepo import Stop  # noqa: E402
 from .heavy import heavy  # noqa: E402
+from .planner import planner  # noqa: E402
 from .texts import SELF  # noqa: E402
 
 COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how many more it may be given, if any)
@@ -61,6 +62,7 @@ COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how
     "advisors": (life.advisors, 1, "advisors <repo>"),
     "budget": (budget, 0, "budget [N]", 1),
     "fresh": (life.fresh, 0, "fresh", 1),
+    "__plan": (planner, 0, "", sys.maxsize),  # auto-plan.sh
 }
 
 

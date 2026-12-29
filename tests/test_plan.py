@@ -87,6 +87,22 @@ class Plan(unittest.TestCase):
             rc, out, prompts = self.planner(e, self.NINE + '; echo "  - [ ] c2-010 (core, S, P0): Indented — it does what item 10 says" >>$d/BACKLOG.md')
             self.assertEqual((rc, len(prompts), out), (1, 2, ""))
 
+    def test_a_repair_that_leaves_a_file_the_check_stops_on_is_still_a_plan(self):
+        with Env(PYTHONIOENCODING="utf-8:strict") as e:  # as in every locale but C
+            rc, out, prompts = self.planner(e, f"{self.BAD}; [[ $n == 1 ]] || printf '\\377\\n' >>$d/BACKLOG.md")
+            self.assertEqual((rc, len(prompts)), (3, 2))
+            self.assertTrue(out.strip().endswith("docs/goals/cycle-2/GOAL.md"), out)
+
+    def test_the_planner_starts_in_the_repo_with_a_text_it_can_be_given(self):
+        with Env() as e:
+            e.git_repo(["c1-001 (core, S, P0): x"])
+            goal = e.write("goal", "before\0after\n")
+            os.makedirs(e.tmp + "/bin")
+            os.chmod(e.write("bin/omp", f'#!/bin/bash\ntr "\\0" "\\n" </proc/$$/environ >"{e.tmp}/env"\nprintf "%s" "${{@: -1}}" >"{e.tmp}/prompt"\nexit 1\n'), 0o755)
+            e.sh(e.scripts + "/auto-plan.sh", e.repo, "omp", goal, cwd=e.home, check=False, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+            self.assertIn(f"PWD={e.repo}", e.read(e.tmp, "env").splitlines())
+            self.assertTrue(e.read(e.tmp, "prompt").endswith("\nbeforeafter"))
+
     def test_the_prompt_says_lanes_are_an_order(self):
         with Env() as e:
             p = self.plan(e, ROSTER.replace("coder1 | builder | *", "coder1 | builder | core,*"))
