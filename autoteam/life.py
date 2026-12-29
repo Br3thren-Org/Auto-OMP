@@ -1,7 +1,6 @@
 """The end of an agent's session: its runner (auto-omp.sh) then starts a fresh one, on the model its work calls for.
 And what the operator does with one agent: stop it, start it again, choose its model; and the advisors of them all."""
 import contextlib
-import importlib
 import os
 import re
 import subprocess
@@ -10,11 +9,10 @@ import sys
 from .board import Board, read, write
 from .gitrepo import Stop, git, here
 from .goals import watchdog
-from .roster import RUNS_DIR, TEAM_HOME, agent_dir, run_name, team_of
+from .roster import RUNS_DIR, TEAM_HOME, agent_dir, route, run_name, team_of
 from .system import end_later, held_back, process, terminal_alive, try_lock
 from .texts import SELF
 
-route = importlib.import_module("team-route")  # no name an import statement takes
 OMP = os.path.join(os.path.dirname(SELF), "auto-omp.sh")
 
 

@@ -1,11 +1,15 @@
 """A team as recorded: its team file, and the roster with its agents and settings."""
+import importlib
 import os
 import re
 import shlex
+import sys
 from typing import NamedTuple
 
+from .board import read
 from .gitrepo import Stop, git, here
 
+route = importlib.import_module("team-route")  # no name an import statement takes
 TEAM_HOME = os.environ.get("AUTO_TEAM_HOME") or os.path.expanduser("~/.omp/auto-team")
 RUNS_DIR = os.environ.get("AUTO_OMP_LOG_DIR") or os.path.expanduser("~/.omp/auto-omp")
 SPACE = " \t\n\v\f\r\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200a\u2028\u2029\u205f\u3000"  # bash's [[:space:]]: no-break ones stay
@@ -70,7 +74,7 @@ class Roster:
         role = last_field(role)  # bash read it twice
         if kind == "integrator":
             self.agents.insert(0, Agent("tester", kind, "*", name, role))
-        else:
+        elif name:
             self.agents.append(Agent(name, kind, lanes or "*", name, role))
 
     def value(self, key, default=""):
@@ -89,6 +93,71 @@ class Roster:
     def advisor(self, kind):
         """The model of the advisor for that kind of agent, else of the one for every kind, else ""."""
         return self.advisors.get(kind) or self.advisors.get("*", "")
+
+    def habits(self, repo):
+        """The tool habits, as auto-omp.sh takes them. A line that makes no sense counts as not there, and why says what
+        is wrong with it. repo: where a card's relative path starts."""
+        def word(key, default=""):
+            return re.split(f"[{SPACE}]#", self.value(key, default))[0].strip(SPACE)
+        card, every, lookups, wrong = word("remind"), word("remind-every", "15"), word("lookups"), []
+        if card == "off":
+            card = ""
+        elif card and card != "general":
+            card = os.path.join(repo, os.path.expanduser(card) if card.startswith("~/") else card)
+            if not (os.path.isfile(card) and os.access(card, os.R_OK) and read(card).strip(SPACE)):
+                wrong.append(f"@remind: no such card, or nothing in it: {card} (it takes 'general', or a file in the repo)")
+                card = ""
+        if not re.fullmatch("[1-9][0-9]*", every):
+            wrong.append(f"@remind-every takes a number of tool results, 1 or more, not '{every}'")
+            every = "15"
+        if lookups == "off":
+            lookups = ""
+        if lookups not in ("", "strict"):
+            wrong.append(f"@lookups takes 'strict' or 'off', not '{lookups}'")
+            lookups = ""
+        return Habits(card, every, lookups, "; ".join(wrong))
+
+
+class Habits(NamedTuple):
+    card: str  # "", "general" or the card's path
+    every: str
+    lookups: str  # "" or "strict"
+    why: str = ""  # what is wrong with the lines, if anything
+
+
+KINDS = ("integrator", "builder", "reviewer", "auditor", "gatekeeper")
+
+
+def check_roster(path):
+    """Stop unless a team can start on the roster."""
+    if not os.path.isfile(path):
+        raise Stop(f"no roster file: {path}")
+    seen, leads = set(), 0
+    for line in read(path).split("\n"):
+        line = line.split("#")[0].strip(SPACE)
+        if not line or line.startswith("@"):
+            continue
+        name, kind, lanes = ([p.strip(SPACE) for p in line.split("|", 3)] + [""] * 2)[:3]
+        if not re.fullmatch("[a-z][a-z0-9_]{0,15}", name):
+            raise Stop(f"roster: bad name '{name}' (lowercase letters, digits, _; at most 16)")
+        if name in seen:
+            raise Stop(f"roster: duplicate name '{name}'")
+        seen.add(name)
+        if kind not in KINDS:
+            raise Stop(f"roster: '{name}' has unknown kind '{kind}' (integrator, builder, reviewer, auditor or gatekeeper)")
+        if kind == "integrator":
+            leads += 1
+        elif name == "tester":
+            raise Stop("roster: only the integrator may be called 'tester'")
+        if lanes and not re.fullmatch(r"([A-Za-z0-9_-]+|\*)(,([A-Za-z0-9_-]+|\*))*", lanes):
+            raise Stop(f"roster: '{name}' has bad lanes '{lanes}'")
+    if leads != 1:
+        raise Stop(f"roster: needs exactly one integrator (found {leads})")
+    if len(seen) < 2:
+        raise Stop("roster: needs the integrator plus at least one other agent")
+    errors = route.load(path)[1]
+    if errors:
+        sys.exit("roster: " + "\n  ".join(errors))
 
 
 class Team(NamedTuple):

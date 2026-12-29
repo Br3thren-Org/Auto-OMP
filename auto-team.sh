@@ -175,7 +175,7 @@ case "${1:-}" in
   todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait|route|__route|advisors|budget|fresh) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
   # These run the user's own commands or git hooks, or auto-omp.sh (cancel, retry), which finds omp on the caller's
   # PATH: they get this shell's environment and not what starting python3 makes of it (autoteam/cli.py).
-  heavy|land|land-batch|land-commit|add|wontfix|cancel|retry) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  heavy|land|land-batch|land-commit|add|wontfix|cancel|retry|doctor) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
@@ -2008,20 +2008,6 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
       # Without the checks: a remote that is down for a minute must not end an unattended run.
       start_team "$goal" || true
     done
-    ;;
-  doctor)
-    [[ $# -ge 1 ]] || die "usage: $0 doctor <repo> [@roster-file] [--gate | --handoff]"
-    repo="$(repo_root "$1")"; roster=""; mode=none
-    for a in "${@:2}"; do
-      case "$a" in
-        --gate) [[ $mode == handoff ]] || mode=gate ;;  # --handoff runs the gate too
-        --handoff) mode=handoff ;;
-        @*) roster="${a#@}"; roster_check "$roster" ;;
-        *) die "usage: $0 doctor <repo> [@roster-file] [--gate | --handoff]" ;;
-      esac
-    done
-    if [[ -z $roster && -f $(team_file "$repo") ]]; then load_team "$repo"; roster="$ROSTER"; fi
-    doctor_checks "$repo" "$roster" "$mode" || exit 1
     ;;
   stop|resume)
     [[ $# -ge 1 ]] || die "usage: $0 $cmd <repo>"

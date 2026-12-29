@@ -774,6 +774,24 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
                     if roster == self.RENDER:
                         os.remove(gate)
 
+    def test_a_gate_that_is_interrupted_leaves_nothing(self):
+        with self.env() as e:
+            self.repo(e)
+            roster = self.GATED.replace("@fast-gate ", '@fast-gate echo $$ >"$HOME/gate-pid"; exec sleep 300; ')
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                with self.subTest(sig=sig):
+                    p = subprocess.Popen([e.scripts + "/auto-team.sh", "doctor", e.repo, "@" + e.write("roster", roster), "--gate"], cwd=e.repo, env=e.env,
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    self.addCleanup(p.kill)
+                    e.until(lambda: e.read(e.home, "gate-pid").strip(), 60, "the gate to run")
+                    gate = e.read(e.home, "gate-pid").strip()
+                    p.send_signal(sig)  # to the program alone: a service manager, a kill
+                    self.assertEqual(p.wait(30), 128 + sig)
+                    self.assertFalse(os.path.exists(f"/proc/{gate}"))
+                    self.assertEqual(os.listdir(e.env["TMPDIR"]), [])
+                    self.nothing_left(e)
+                    os.remove(f"{e.home}/gate-pid")
+
     def test_handoff_runs_it_as_the_team_would(self):
         with self.env() as e:
             self.repo(e, **{"docs/goals/cycle-1/GOAL.md": "The goal.\n"})

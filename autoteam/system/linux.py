@@ -2,10 +2,13 @@
 import contextlib
 import fcntl
 import os
+import re
 import signal
 import socket
 import subprocess
 import time
+
+from ..texts import SELF
 
 
 @contextlib.contextmanager
@@ -200,11 +203,22 @@ def cpus():
     return len(os.sched_getaffinity(0))
 
 
+def agents_path():
+    """The PATH the agents' units run with. agent-budget.sh has it, for bash too."""
+    with open(os.path.join(os.path.dirname(SELF), "agent-budget.sh"), encoding="utf-8") as f:
+        return re.search("^AGENT_PATH='(.*)'$", f.read(), re.M)[1].replace("%h", os.path.expanduser("~"))
+
+
+def gently(argv):
+    """A test or build command that gives way to the agents."""
+    return ["nice", "-n", "10", *argv]
+
+
 def heavy_command(run, argv):
     """A test or build command at nice 10, and in the slice that caps them all together when the user's systemd can
     be reached. Its scope is named after the agent's run, so that stopping the agent stops its tests too
     (auto-omp.sh __kill)."""
-    argv = ["nice", "-n", "10", *argv]
+    argv = gently(argv)
     units = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "systemd/user")
     if os.path.isfile(f"{units}/{HEAVY_SLICE}") and not subprocess.run(
             ["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
@@ -216,6 +230,16 @@ def heavy_command(run, argv):
 def limited(minutes, argv):
     """A command that is told to end after so many minutes, and made to 30 s later; 0 for no limit."""
     return ["timeout", "--kill-after=30", f"{minutes}m", *argv] if minutes else argv
+
+
+def within(seconds, argv):
+    """A command that is told to end after so many seconds; its status is then 124."""
+    return ["timeout", str(seconds), *argv]
+
+
+def timed_out(status):
+    """Whether limited() ended a command: 124, or 137 for one that had to be made to end."""
+    return status in (124, 137)
 
 
 def shell(command):
