@@ -32,7 +32,9 @@
 
 | What | bash | Python |
 | --- | --- | --- |
-| `stop` while a `start` of the team is under way | stops what is up; the `start` goes on and leaves the rest of the team running | ends the `start` first (it finishes with the agent it is at), then stops everybody |
+| `stop` while a `start` of the team is under way | stops what is up; the `start` goes on and leaves the rest of the team running | ends the `start` first (it finishes with the agent it is at), then stops everybody. An `architect` that is starting too. If it is still there after 30 seconds, `stop` names the process and stops the agents all the same |
+| `stop` during the first `start` of a repository, before that has recorded a team | `no team recorded`; the `start` goes on | ends the `start`, then says the same |
+| `start` or `architect` while `stop` is at work | both go on | the `start` is refused, as a second `start` is |
 | `architect` while a `start` is under way, and the other way round | both go on, and stop each other's agents | the second one is refused, as a second `start` is |
 | The handover to the next cycle, with agents that the roster no longer names | they run on beside the next cycle's team | stopped with the others |
 | The autopilot's own start is refused because the operator's gets through at that moment | `status` names a failed start beside a running team, until the next start | nothing is left behind, and the log says so |
@@ -44,8 +46,26 @@
 | A roster with Windows line ends | the carriage return is part of the gate in the planner's prompt | it is not |
 | A roster that gives the integrator lanes of its own | the planner names them as areas | it doesn't: an integrator takes any area |
 | The failed tests that an ended integrator session hands to the next one | not found if omp's directory is elsewhere (`PI_CODING_AGENT_DIR`) | found |
+| Blanks at the end of the `@fast-gate` line, or a last such line with nothing on it, in the planner's prompt | the blanks are in the prompt; no gate is named | no blanks; the line before counts, as in every other command |
+| Agents without a lanes field, in the planner's warning on how few items can be claimed at the start | not counted | counted: they can claim any item |
+| `docs/goals/cycle-08`, `cycle-011` | octal numbers: 011 is 9, and 08 an error, after which the planner took the number once more | decimal numbers |
+| A directory like `docs/goals/cycle-my-cycle-20` | counts as cycle 20 | is no cycle, as everywhere else |
+| `auto-plan.sh` without its arguments | the usage names the script as it was typed | with its full path, as all moved commands do |
+| `architect` with `AUTO_OMP_AGENTS=many` | `unbound variable` | says what it takes |
+| `architect` from outside the repository with a relative `AUTO_OMP_BIN`, `AUTO_TEAM_HOME` or `PATH` entry | the run or its autopilot started and could not work | refused, or that `PATH` entry is passed over |
+| A `start` or `architect` typed while the autopilot stops a finished team or acts on the architect's work | the autopilot stops it, or plans over it | refused for some seconds; typed again it goes through |
+| A `start` by hand that is still at its checks when the autopilot finds the team finished, or finishes planning | stopped, or planned over | the autopilot waits for it and leaves its team alone |
+| The autopilot's own start is refused because of a command by hand that then comes to nothing itself | the team stays down until the operator starts it | the autopilot starts the team again |
+| Planning fails and somebody has started the team meanwhile | `planning failed ... retrying`, which `status` shows as a problem | the log says that the team is left alone |
+| The autopilot is switched on by a `start` by hand while the architect's work is checked | the autopilot took itself out; that team had none | it stays |
+| A `start` or `architect` by hand that hangs | the autopilot stops or plans over it, or waits without a word | the autopilot waits, says so after 5 minutes (`AUTO_TEAM_PILOT_HELD`, new) and when it is over; `status` shows it |
+| A `start` that was killed before every agent was running (a reboot) | the autopilot waits for ever, and `status` shows nothing | it still waits for a start, and `status` shows the problem and the command |
+| The autopilot leaves alone what somebody has started | mostly without a word | a log line says so |
+| `still-active agents` at the last cycle | said again and again | said once |
+| Something of the old cycle's board that cannot be moved to the archive | passed over without a word | logged; the handover goes on too |
+| A recorded roster that was edited by hand into one that `start` refuses | the planner reads it in its own way | as the other commands: its prompt may have another number of agents or another area |
 
-The ones about `git commit` and `cp` are in `MEANT`. The first six and `auto-plan.sh` told to end have a test. The last three follow from how every moved command reads a roster and finds omp's sessions.
+The ones about `git commit` and `cp` are in `MEANT`. Most of those on `stop`, `start`, `architect` and the autopilot have a test in `tests/test_pilot.py`, as has `auto-plan.sh` told to end. The rows on rosters and on omp's sessions follow from how every moved command reads them. The rows from the blanks after `@fast-gate` on were added while the step was built.
 
 ## Review Focus
 

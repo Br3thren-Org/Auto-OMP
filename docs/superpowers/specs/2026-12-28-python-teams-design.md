@@ -1,6 +1,6 @@
 # Teams in Python, for Linux and Windows
 
-Status: steps 1 to 3 of six are built and merged (#28, #30, #32). The operator chose Python for both systems over a second version in PowerShell and
+Status: steps 1 to 3 of six are built and merged (#28, #30, #32), and step 4 is built. The operator chose Python for both systems over a second version in PowerShell and
 over Go. A trial of what is new on Windows has passed; its results are at the end.
 
 ## Problem
@@ -50,11 +50,14 @@ A package `autoteam/` beside the scripts. Each module has one job, and only `sys
 | `landing.py` | `land`, `land-batch`, reruns, finding the item at fault |
 | `steering.py` | `add`, `wontfix`, `land-commit`: the operator's changes to main |
 | `heavy.py` | the CPU slots and running a command so that nothing of it stays behind |
-| `goals.py` | what agents and their advisors are told: goals, rules |
+| `goals.py` | what agents, their advisors and the architect are told: goals, rules |
 | `texts.py` | small pieces of messages: quoting, lists, durations |
 | `budget.py` | the agent budget and the runs that count against it |
 | `life.py` | `start`, `stop`, `resume`, `cancel`, `retry`, worktrees, advisors, routes, fresh sessions |
-| `pilot.py` | the autopilot: watching, planning the next cycle, the architect's handoff |
+| `architect.py` | the `architect` command and the architect's run |
+| `planner.py` | the planner behind `auto-plan.sh`, with its prompt |
+| `batch.py` | the integrator's batch cap: the git hook, and what the autopilot does about a batch over it |
+| `pilot.py` | the autopilot: watching, the handover to the next cycle, the checks of the architect's work |
 | `doctor.py` | the checks before a start |
 | `view.py` | the live view's windows, grid and buttons |
 | `system/linux.py`, `system/windows.py` | the same functions for each system, below |

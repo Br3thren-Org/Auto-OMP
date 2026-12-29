@@ -5,13 +5,14 @@
 | File | What it does |
 | --- | --- |
 | `auto-team.sh` | A team of omp agents on one repo; also the tool the agents call (`T`) |
-| `autoteam/` | The Python package that runs the agents' commands, landings, steering (`add`, `wontfix`, `land-commit`), and `start`, `stop`, `resume`, `doctor`, `cancel`, `retry`, `route`, `advisors` and `budget`; `auto-team.sh` starts it, and still runs the autopilot, `architect`, and what shows a team (`status`, `view`, `logs` and the like) itself |
-| `autoteam/goals.py` | What the team's agents and their advisors are told: a change to these texts is made here |
+| `autoteam/` | The Python package that runs the agents' commands, landings, steering (`add`, `wontfix`, `land-commit`), `start`, `stop`, `resume`, `doctor`, `cancel`, `retry`, `route`, `advisors` and `budget`, the autopilot, `architect`, the planner and the git hook behind the batch cap; `auto-team.sh` and `auto-plan.sh` start it, and `auto-team.sh` still runs what shows a team (`status`, `view`, `logs` and the like) itself |
+| `autoteam/goals.py` | What the team's agents, their advisors and the architect are told: a change to these texts is made here |
+| `autoteam/planner.py` | The planner, with its prompt: a change to what it is told is made here |
 | `auto-omp.sh` | A single omp agent in goal mode |
 | `auto-claude.sh` | A single Claude Code agent driven by `/goal` |
-| `auto-plan.sh` | A one-shot planner that writes the next cycle's goal and backlog |
+| `auto-plan.sh` | A one-shot planner that writes the next cycle's goal and backlog; it starts `autoteam/planner.py` |
 | `agent-budget.sh` | Shared helper that keeps every run inside a concurrent-agent limit |
-| `team-backlog.py` | Helper: the backlog's rules, for `autoteam/` (what an agent may claim, adding and closing items), and for `auto-team.sh` and `auto-plan.sh` (checking a backlog) |
+| `team-backlog.py` | Helper: the backlog's rules, for `autoteam/` (what an agent may claim, adding and closing items, checking a backlog) |
 | `team-route.py` | Helper: picks the model for an agent's next session from the roster |
 | `team-state.py` | Helper: the team's state from its files, for `status`, `view`, `logs` and `report` |
 | `team-render.py` | Checks a built site's pages as a browser draws them, for a team's `@render` line or by hand |

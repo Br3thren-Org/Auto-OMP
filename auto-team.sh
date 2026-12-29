@@ -24,7 +24,7 @@
 #   auto-team.sh land-commit <repo> <branch-or-commit> [--no-gate]   # the operator's own work, onto main (refused to agents)
 #   auto-team.sh route  <repo> [<agent> <tier | provider/model | auto>]   # show or override the models
 #   auto-team.sh report <repo> [hours]          # time per stage, calls, retries and tokens per model
-#   auto-team.sh stop   <repo>
+#   auto-team.sh stop   <repo>                  # the agents and the autopilot; ends a start that is under way first
 #   auto-team.sh resume <repo>
 #   auto-team.sh budget [N]                     # show or set the total agent budget
 #   auto-team.sh advisors <repo>                # rewrite every agent's advisor config from the roster
@@ -120,7 +120,9 @@
 # Autopilot (on unless AUTO_TEAM_AUTOPLAN=0): a pilot service watches the team. When the integrator
 # has completed its goal and the other agents have too (or the board has stayed empty for 10
 # minutes), it stops the team, has auto-plan.sh write and commit the next cycle's goal and backlog
-# (docs/goals/cycle-N/), and restarts the team on it. AUTO_TEAM_MAX_CYCLES caps the cycles. The old
+# (docs/goals/cycle-N/), and restarts the team on it. AUTO_TEAM_MAX_CYCLES caps the cycles: after the
+# last one the pilot says so once in its log and plans no more, and the agents stay up until you stop
+# the team. The handover stops every agent of the team, also one that the roster no longer names. The old
 # cycle's claims, queue and inboxes go into .git/auto-team/archive/<time>/, and the page check's
 # pictures with them; only the three newest archives keep their pictures.
 # A backlog the team's tools would misread (still, after the planner's one repair: a line they

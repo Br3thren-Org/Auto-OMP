@@ -88,6 +88,13 @@ def arguments(pid):
         return []
 
 
+def working_directory(pid):
+    """Where a process stands, "" if it has gone or is another user's."""
+    with contextlib.suppress(OSError):
+        return os.readlink(f"/proc/{pid}/cwd")
+    return ""
+
+
 def processes():
     """Every process, as {its number: (its parent, its name)}."""
     return {int(n): p for n in os.listdir("/proc") if n.isdigit() and (p := process(n))}
@@ -108,10 +115,14 @@ def sessions_in(directory):
     """The omp sessions that work in a directory: not omp's helpers, which are called omp too."""
     every = processes()
     for pid, (parent, name) in every.items():
-        if name == "omp" and every.get(parent, (0, ""))[1] != "omp":
-            with contextlib.suppress(OSError):  # it has gone, or is another user's
-                if os.readlink(f"/proc/{pid}/cwd") == directory:
-                    yield pid
+        if name == "omp" and every.get(parent, (0, ""))[1] != "omp" and working_directory(pid) == directory:
+            yield pid
+
+
+def tell_to_end(pid):
+    """TERM, if the process is still there."""
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGTERM)
 
 
 def end_later(pid, seconds):

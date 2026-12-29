@@ -38,8 +38,8 @@ class Pilot(test_handoff.Case):
     def go(self, e):
         open(e.tmp + "/go", "w").close()
 
-    def begin(self, e, *args, **env):
-        p = subprocess.Popen([e.scripts + "/auto-team.sh", *args], env={**e.env, **env}, cwd=e.repo, stdin=subprocess.DEVNULL,
+    def begin(self, e, *args, cwd=None, **env):
+        p = subprocess.Popen([e.scripts + "/auto-team.sh", *args], env={**e.env, **env}, cwd=cwd or e.repo, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(p.communicate)
         self.addCleanup(p.kill)
@@ -87,6 +87,134 @@ class Pilot(test_handoff.Case):
                     self.assertEqual(p.wait(60), 0)
                     e.team("stop", e.repo)
                     os.remove(e.tmp + "/go"); os.remove(e.tmp + "/at")
+
+    ENDING = "A start of this team is under way: ending it first."
+
+    def free(self, e):
+        """Whether nothing is left of a start: neither the file that names it nor its lock."""
+        return not os.path.exists(self.home(e, "starting")) and not e.sh("flock", "-n", self.home(e), "true", check=False).returncode
+
+    def test_a_stop_ends_a_start_that_is_under_way(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.a_team(e)
+            e.team("stop", e.repo)
+            start = self.begin(e, "start", e.repo, "y", PATH=self.hold(e, "systemctl", "*enable*omp-app-coder1.service*"))
+            self.held(e)
+            stop = self.begin(e, "stop", e.repo)
+            time.sleep(1)
+            self.go(e)
+            self.assertEqual((start.wait(60), stop.wait(60)), (143, 0))
+            self.assertIn(self.ENDING, stop.stdout.read())
+            time.sleep(1)
+            self.assertEqual(self.up(e), [])
+            self.assertIn("(status 143)", e.read(self.home(e, "start-failed")))  # the pilot has no team to read
+            self.assertTrue(self.free(e))
+            e.team("start", e.repo, "y")
+            self.assertEqual(self.up(e), list(AGENTS))
+            e.team("stop", e.repo)
+
+    def test_a_stop_ends_an_architect_that_is_starting(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.a_team(e)
+            e.team("stop", e.repo)
+            # Its path is one from where it was typed, and by now it stands in the repository.
+            p = self.begin(e, "architect", "app", "Prepare it", cwd=e.home, PATH=self.hold(e, "systemctl", "*enable*omp-app.service*"))
+            self.held(e)
+            stop = self.begin(e, "stop", e.repo)
+            time.sleep(1)
+            self.go(e)
+            self.assertEqual((p.wait(60), stop.wait(60)), (143, 0))
+            self.assertIn(self.ENDING, stop.stdout.read())
+            time.sleep(1)
+            self.assertEqual((self.up(e), self.free(e)), ([], True))
+
+    def test_a_stop_ends_the_first_start_before_it_has_recorded_a_team(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            e.git_repo(["c1-001 (core, S, P0): Only — it does what the only item says"])
+            start, pipe = self.slow(e, "start", AUTO_TEAM_PREFLIGHT="0")
+            r = e.team("stop", e.repo, check=False)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (1, self.ENDING + "\n", f"auto-team: no team recorded for {e.repo}\n"))
+            os.close(pipe)
+            self.assertEqual((start.wait(10), self.up(e), self.free(e)), (143, [], True))
+
+    def test_a_stop_while_a_start_switches_the_autopilot_on(self):
+        with Env(FAKE_OMP_IDLE="1", AUTO_TEAM_AUTOPLAN="1") as e:
+            self.a_team(e)
+            unit = f"{e.home}/.fake-systemd/auto-team-pilot@app.service"
+            self.assertTrue(os.path.exists(unit))
+            e.team("stop", e.repo)
+            start = self.begin(e, "start", e.repo, "y", PATH=self.hold(e, "systemctl", "*enable*auto-team-pilot*"))
+            self.held(e)
+            stop = self.begin(e, "stop", e.repo)
+            time.sleep(1)
+            self.go(e)
+            self.assertEqual((start.wait(60), stop.wait(60)), (143, 0))
+            self.assertEqual((os.path.exists(unit), self.up(e), self.free(e)), (False, [], True))
+
+    def test_a_stop_does_not_wait_for_ever_for_a_start_that_is_suspended(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.a_team(e)
+            start, _ = self.slow(e, "start", AUTO_TEAM_PREFLIGHT="0")
+            os.kill(start.pid, signal.SIGSTOP)
+            said = e.team("stop", e.repo, AUTO_TEAM_STOP_WAIT="1").stdout
+            self.assertIn(f"{self.ENDING}\nprocess {start.pid} is still there after 1 s", said)
+            self.assertIn(f"'kill -9 {start.pid}'", said)
+            self.assertEqual(self.up(e), [])
+            start.kill()
+            start.wait()
+            self.assertTrue(os.path.exists(self.home(e, "starting")))  # nobody was left to take it away
+            self.assertNotIn(self.ENDING, e.team("stop", e.repo).stdout)
+            self.assertTrue(self.free(e))
+
+    def test_a_start_is_refused_while_a_stop_is_at_work(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            self.a_team(e)
+            stop = self.begin(e, "stop", e.repo, PATH=self.hold(e, "systemctl", "*disable*omp-app-coder1.service*"))
+            self.held(e)
+            r = e.team("start", e.repo, "y", check=False)
+            self.assertEqual((r.returncode, r.stderr), (1, "auto-team: another start of this team is under way; try again when it has finished\n"))
+            self.go(e)
+            self.assertEqual((stop.wait(60), self.up(e), self.free(e)), (0, [], True))
+
+    def test_a_stop_ends_no_process_that_only_has_the_number_of_a_start(self):
+        with Env(FAKE_OMP_IDLE="1") as e:
+            os.mkdir(e.home + "/other")
+            e.sh("git", "init", "-q", cwd=e.home + "/other")
+            sleep = sys.executable, "-c", "import time; time.sleep(300)"
+            for argv in (sleep, (*sleep, "/x/autoteam", "start", e.home + "/other", "x"), (*sleep, "/x/autoteam", "stop", e.repo)):
+                with self.subTest(argv[3:]):
+                    if not os.path.isdir(self.home(e)):
+                        self.a_team(e)
+                    else:
+                        e.team("start", e.repo, "x")
+                    p = subprocess.Popen(argv, cwd=e.home)
+                    self.addCleanup(p.wait)
+                    self.addCleanup(p.kill)
+                    with open(self.home(e, "starting"), "w") as f:
+                        f.write(f"{p.pid}\n")
+                    r = e.sh("flock", self.home(e), e.scripts + "/auto-team.sh", "stop", e.repo, AUTO_TEAM_STOP_WAIT="1")
+                    self.assertNotIn(self.ENDING, r.stdout)
+                    self.assertNotIn(str(p.pid), r.stdout)
+                    self.assertIn("has been working on this team for 1 s", r.stdout)
+                    self.assertEqual((p.poll(), self.up(e)), (None, []))
+
+    def test_a_stop_while_the_autopilot_starts_the_next_cycle(self):
+        with Env(**self.ON) as e:
+            self.a_team(e)
+            self.finish(e)
+            pilot = self.pilot(e, PATH=self.hold(e, "systemctl", "*enable*omp-app-coder1.service*"))
+            self.held(e)
+            self.assertTrue(os.path.exists(self.home(e, "starting")))
+            # As systemd ends the unit: all that is in it, and it waits until that has gone. The agents have units of their own.
+            path = self.wrap(e, "systemctl", f'case "$*" in *disable*auto-team-pilot*) pkill -TERM -s {pilot.pid}; while pgrep -s {pilot.pid} -r S,R,D >/dev/null; do sleep 0.05; done ;; esac')
+            said = e.team("stop", e.repo, PATH=path).stdout
+            self.assertNotIn(self.ENDING, said)
+            time.sleep(1)
+            self.assertEqual((self.up(e), self.free(e)), ([], True))
+            self.assertIn("(status 143)", e.read(self.home(e, "start-failed")))
+            e.team("start", e.repo, "x", AUTO_TEAM_PREFLIGHT="0")
+            self.assertEqual(self.up(e), list(AGENTS))
+            e.team("stop", e.repo)
 
     def test_an_architect_ends_when_systemd_refuses_the_autopilot(self):
         with Env(FAKE_OMP_IDLE="1") as e:

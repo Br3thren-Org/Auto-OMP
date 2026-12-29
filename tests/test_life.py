@@ -438,7 +438,8 @@ class Life(TeamCase, unittest.TestCase):
         os.chmod(home, 0o555)
         self.addCleanup(os.chmod, home, 0o755)
         r = e.team("start", e.repo, "@" + goal, check=False)
-        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", f"auto-team: [Errno 13] Permission denied: '{home}/goal.md.new'\n"))
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", f"auto-team: [Errno 13] Permission denied: '{home}/starting'\n"))
+        os.chmod(home, 0o755)
         r = e.team("start", e.repo, f"@{e.tmp}/nothing", check=False)
         self.assertEqual((r.returncode, r.stderr), (1, f"auto-team: cannot read {e.tmp}/nothing\n"))
 
