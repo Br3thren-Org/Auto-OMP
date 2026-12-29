@@ -9,8 +9,6 @@ from .texts import SELF
 
 
 def lanes_text(lanes):
-    if re.fullmatch("-[neE]+", lanes):  # bash's echo took such a lane for an option
-        return ""
     return "any area" if lanes == "*" else lanes.replace("*", "any other area")
 
 
@@ -23,6 +21,7 @@ def team_table(team):
 
 
 def fast_lane(team):
+    """For the integrator: who lands the fast lane, the gatekeeper or, without one, the integrator itself."""
     if team.gatekeeper:
         return f"""\
    Items without [stack] or [tester] are the fast lane: the gatekeeper ({team.gatekeeper}) lands them on main
@@ -36,7 +35,7 @@ def fast_lane(team):
 
 
 def page_check(team, kind):
-    """What the goals of the two who land say about the page check; nothing for a roster without @render."""
+    """For the gatekeeper and the integrator, the two who land: the page check; nothing for a roster without @render."""
     if not team.render:
         return ""
     where = f" (when the change touches {team.render_paths})" if team.render_paths else ""
@@ -47,6 +46,7 @@ def page_check(team, kind):
      fails it is FAILED too, and the findings it printed are the evidence to reject with.
    - PAGE CHECK COULD NOT RUN: no item is at fault, so reject nothing. Run the `T tell` line it gives
      once and leave the items it held back queued: a later `T land` takes them."""
+    # integrator
     return f"""\
 
       Before it moves main, `T land-batch` runs the project's page check on the batch{where}.
@@ -68,6 +68,7 @@ def protected(team, kind):
         return """\
 
    - PROTECTED: the item changes a file that only the operator may change; run the `T reject` line it gives;"""
+    # integrator
     return f"""\
 
 
@@ -99,9 +100,9 @@ landing pushes every commit. Never write its value anywhere: give the file, the 
   job: never use, test or replace a key yourself, and leave the entry open until the owner says it's done."""
 
 
-def leaked_key(team):
-    """A leaked key: git keeps every commit and landing pushes them all, so a commit that deletes the key doesn't
-    help. The commit has to go, and the owner has to replace the key."""
+def leaked_key_worker(team):
+    """For every agent but the integrator, which has LEAKED_KEY_INTEGRATOR. Git keeps every commit and landing pushes
+    them all, so a commit that deletes the key doesn't help. The commit has to go, and the owner has to replace the key."""
     return f"""\
 - A key, password or token in any commit of a branch (the secret scan in the fast gate fails, or you see
   one) is a LEAK, even if a later commit deletes it: landing would push every commit. Never land it,
@@ -231,7 +232,7 @@ Rules:
 - Don't edit the backlog, progress or blockers files, don't tag, don't commit to main, and push nothing but
   your own branch for a CI item (above). Put evidence and anything the integrator must verify live in
   your submit note.{protected(team, 'worker')}
-{leaked_key(team)}
+{leaked_key_worker(team)}
 - One item per session: `T submit`, `T reviewed`, `T reject` and `T audited` end this session about
   20 s later and start a fresh one from this goal, so send any `T tell` before running them. Your
   claims, branches, worktree and inbox carry over.
@@ -240,7 +241,7 @@ Rules:
 
 
 def claim_steps(a):
-    """The claim-and-build steps, numbered from a."""
+    """For builders and reviewers: the claim-and-build steps, numbered from a."""
     return f"""\
 {a}. `T todo` lists the items you can claim now: open, unclaimed, every `needs:` item DONE on main, and
    its area not at the team's cap, in the order of your lanes and highest priority first within a lane.
@@ -258,6 +259,7 @@ def claim_steps(a):
 
 
 def review_step(a):
+    """For builders, reviewers and auditors: reviewing a queued item, as step a."""
     return f"""\
 {a}. `T review` hands you the oldest queued item that isn't yours and isn't being reviewed. Follow its
    instructions: rebase it onto main on a `review/<item>` branch, resolve conflicts, get
@@ -332,6 +334,7 @@ Stop only when `T todo` says the backlog is finished, `T review` finds nothing a
 4. Otherwise run `T wait` and go back to step 1.
 You keep main moving and green: never build backlog items, and change an item's code only for a small
 review fix. Stop only when `T todo` says the backlog is finished and the queue has no [fast] items."""
+    # auditor
     return head + f"""\
 2. `T audit` shows the commits gated onto main since your last audit. Check them in your worktree
    (`git switch --detach main`): run `T heavy make test`; compare each DONE item with its acceptance
@@ -419,6 +422,7 @@ Never tell it to stop, to wait for a human, or to use sudo. Don't repeat a note 
 It has just stopped. If its goal isn't finished, or the last piece of work is untested,
 unsubmitted or off-scope, raise a concern with the exact next step (often: T wait, then T todo).
 """
+    working = focus + "Review its recent turns while it works. Stay quiet when it's on track.\n"
     says = "    enabled: false\n" if model == "off" else f'    model: "{model}"\n' if model else ""
     out = f"""\
 # Written by auto-team.sh from the roster; rewritten on every start.
@@ -439,5 +443,5 @@ instructions: |
     syncBacklog: "off"
     tools: [read, grep, glob]
     instructions: |
-{indented(focus + "Review its recent turns while it works. Stay quiet when it's on track." + chr(10), 6)}"""
+{indented(working, 6)}"""
     return out
