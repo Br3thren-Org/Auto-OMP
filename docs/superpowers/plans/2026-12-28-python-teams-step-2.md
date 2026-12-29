@@ -26,15 +26,16 @@
 
 ## Differences that are meant
 
-Each is in `MEANT` already. All other steps must be the same.
+Each is in `MEANT` already, except the last, which no scenario of `tests/compare.py` shows. All other steps must be the same.
 
 | What | bash | Python |
 | --- | --- | --- |
 | `todo` and `claim` below the top of a checkout | find no backlog: `todo` knows no items, `claim` checks nothing | work as at the top |
 | `T land-batch` with an item that is not in the queue | moves `main`, then stops without a word; the items named after it keep claim and entry | finishes, and logs the item as accepted |
 | `T land 001` | lands `c1-001` | says that `001` is not in the queue |
-| `T land`, `T land-batch` without a recorded team | `unbound variable` | `no team recorded for <repo>` |
+| `T land` without a recorded team | `unbound variable` | `no team recorded for <repo>` |
 | `add`, `land-commit` with a directory that is no repository | two errors, the second one meaningless | the first one |
+| `T land` when tracked files in its checkout are changed while it runs | throws the changes away after a page check; after a failed gate it carries them along, or git refuses to switch | puts them aside as `land-<time>.patch` in both cases, and says so with the command that brings them back |
 
 The first one is a fault found in step 1 and fixed here, because it is one option of one git call.
 
@@ -721,7 +722,7 @@ class Attempt(NamedTuple):                  # how one group fared
 - [ ] **Step 6: Prove the whole step.**
 
 `OLD_TEAM=/tmp/ao-step1/auto-team.sh python3 -B -m unittest discover tests` — Expected: OK, 1 skipped.
-`python3 -B tests/compare.py /tmp/ao-step1` — Expected: `0 differ`, and `meant` are the seven steps of the table above.
+`python3 -B tests/compare.py /tmp/ao-step1` — Expected: `0 differ`, and `meant` are the six steps of the table above.
 `python3 -B tests/bench.py team --trials 3`, here and with `--scripts /tmp/ao-step1` — Expected: no worse than before by more than a tenth (200 s).
 
 - [ ] **Step 7: Commit** `feat(team): landing a batch runs from Python`
@@ -730,7 +731,7 @@ class Attempt(NamedTuple):                  # how one group fared
 
 ## Putting it on the live copy
 
-With the operator's word, after step 1 has worked there, and while the team neither lands nor plans:
+Only after a real cycle has run on step 1; when that is enough is the operator's decision. Then, with the operator's word, and while the team neither lands nor plans:
 
 1. Take the files from `git archive` of the merged commit, not from a working tree, and unpack them beside their places.
 2. `team-backlog.py` first, renamed into place. From here to 4, `add` and `wontfix` of the old program fail and change nothing: the operator doesn't use them in this minute.
@@ -740,8 +741,17 @@ With the operator's word, after step 1 has worked there, and while the team neit
    python3 -c 'import ctypes, os, sys; a, b = map(os.fsencode, sys.argv[1:]); sys.exit(ctypes.CDLL(None).renameat2(-100, a, -100, b, 2) and "not swapped")' autoteam autoteam.new
    ```
 
-   Tried on dev-box: 101 swaps while another process read from the directory 2,535 times, and it was never missing. Commands that are running have all they need in memory.
-4. `auto-team.sh` last, renamed into place. A landing that the old program has begun goes on; its gate then runs through the new `T heavy`, which is tested.
-5. `T todo`, `T claims` and `T queue` in the live repo, and `T heavy true`: they change nothing. Then watch the first landing: `main` moves, the item is DONE and pushed, and its claim is gone.
+   Tried on dev-box: 101 swaps while another process read from the directory 2,535 times, and it was never missing. Commands that are running have all they need in memory. One that starts in the very moment of the swap can load parts of both versions and end in an `ImportError` before it does anything: the agent repeats it.
 
-Going back, with the files of the commit before: `auto-team.sh` first, then `autoteam/` swapped back, then `team-backlog.py`.
+   `autoteam.new` is the old directory now. Keep it until this step has proved itself, for going back, and remove it before the next swap.
+4. `auto-team.sh` last, renamed into place. A landing that the old program has begun goes on; its gate then runs through the new `T heavy`, which is tested.
+5. Restart the autopilot of each running team, never while it plans (that would cut the planning short):
+
+   ```bash
+   systemctl --user restart auto-team-pilot@<repo>
+   ```
+
+   A running one keeps its old code: it does not recognise `autoteam land` as a landing and could end the integrator's session in the middle of one. Starting the team again does not do it: `enable --now` leaves a running autopilot alone.
+6. `T todo`, `T claims` and `T queue` in the live repo, and `T heavy true`: they change nothing. Then watch the first landing: `main` moves, the item is DONE and pushed, and its claim is gone.
+
+Going back also needs a moment without a landing: a new landing that is under way would call the old `T heavy`, which gives its gate the landing lock. With the files of the commit before: `auto-team.sh` first, then `autoteam/` swapped back, then `team-backlog.py`. The autopilot can stay as it is: its new pattern knows both programs.

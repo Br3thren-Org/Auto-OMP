@@ -5,12 +5,12 @@
 | File | What it does |
 | --- | --- |
 | `auto-team.sh` | A team of omp agents on one repo; also the tool the agents call (`T`) |
-| `autoteam/` | The Python package that runs most of the agents' commands (`T todo` to `T wait`); `auto-team.sh` starts it |
+| `autoteam/` | The Python package that runs the agents' commands (all but `T fresh`), landings and steering (`add`, `wontfix`, `land-commit`); `auto-team.sh` starts it |
 | `auto-omp.sh` | A single omp agent in goal mode |
 | `auto-claude.sh` | A single Claude Code agent driven by `/goal` |
 | `auto-plan.sh` | A one-shot planner that writes the next cycle's goal and backlog |
 | `agent-budget.sh` | Shared helper that keeps every run inside a concurrent-agent limit |
-| `team-backlog.py` | Helper: the backlog's rules, for `autoteam/` (what an agent may claim), `auto-team.sh` and `auto-plan.sh` (checking, adding and closing items) |
+| `team-backlog.py` | Helper: the backlog's rules, for `autoteam/` (what an agent may claim, adding and closing items), and for `auto-team.sh` and `auto-plan.sh` (checking a backlog) |
 | `team-route.py` | Helper: picks the model for an agent's next session from the roster |
 | `team-state.py` | Helper: the team's state from its files, for `status`, `view`, `logs` and `report` |
 | `team-render.py` | Checks a built site's pages as a browser draws them, for a team's `@render` line or by hand |
@@ -46,7 +46,11 @@ python3 -B -m unittest discover tests          # about 17 minutes; needs git and
 python3 -B tests/bench.py                      # this checkout
 git worktree add /tmp/base 22a2a01             # the commit to compare with
 python3 -B tests/bench.py --scripts /tmp/base --trials 3 team
+OLD_TEAM=/tmp/base/auto-team.sh python3 -B -m unittest tests.test_landing tests.test_agents
 ```
+
+With `OLD_TEAM`, the tests that run two team commands at once run one of them from that older checkout: both
+have to work on one team while a new version goes live.
 
 Both use a fake omp (`tests/fakes/omp`) and a fake `systemctl` in a temporary HOME, with their own tmux
 sockets: no network, no charges, and nothing outside that directory is touched. The benchmark's numbers

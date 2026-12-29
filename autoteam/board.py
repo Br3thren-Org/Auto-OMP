@@ -1,8 +1,10 @@
 """The team's board: the files under .git/auto-team, which bash and the other scripts read and write too."""
 import contextlib
+import errno
 import os
 import re
 import shutil
+import sys
 import time
 from datetime import datetime
 from typing import NamedTuple
@@ -50,6 +52,20 @@ def drop(path):
     remove = shutil.rmtree if os.path.isdir(path) else os.remove
     with contextlib.suppress(FileNotFoundError):
         remove(path)
+
+
+def clear(directory):
+    """Remove a directory as far as that is possible, as rm -rf does: what cannot go does not keep the rest. Returns
+    a line for each thing that stays for a reason of its own, not for those it lies in."""
+    stay = {}
+
+    def failed(_, path, e):
+        e = e[1] if isinstance(e, tuple) else e  # onerror's
+        inside = e.errno == errno.ENOTEMPTY and any(p.startswith(path + os.sep) for p in stay)
+        if not inside and not isinstance(e, FileNotFoundError):  # something still running may remove its files itself
+            stay[path] = f"auto-team: cannot remove {path}: {e.strerror or e}"
+    shutil.rmtree(directory, **{"onexc" if sys.version_info >= (3, 12) else "onerror": failed})
+    return list(stay.values())
 
 
 class Board:
@@ -117,6 +133,17 @@ class Board:
             drop(path)
             drop(self.path("reviewing", item))
 
+    def accept(self, item, who, verb):
+        """Drop the item's claim, its rejections, its queue entry if it has one, and the lock of its review."""
+        self.release(item)
+        drop(self.path("rejects", item))
+        with lock(self.path(".lock")):
+            entry = self.entry(item)
+            if entry:
+                drop(entry.path)
+            drop(self.path("reviewing", item))
+        self.log(f"{who} {verb} {item}" + (f" from {entry.coder}" if entry and entry.coder else ""))
+
     def claims(self):
         """(item, owner, area) of every claim, in name order."""
         top = self.path("claims")
@@ -129,14 +156,21 @@ class Board:
 
     def claim(self, item, owner, area):
         """Take an item for an agent; False if it is taken."""
-        d = self.path("claims", item)
-        os.makedirs(os.path.dirname(d), exist_ok=True)
+        os.makedirs(self.path("claims"), exist_ok=True)
+        return self._take(self.path("claims", item), owner=owner, area=area)
+
+    def _take(self, d, **notes):
+        """Make a directory that stands for something taken, with a file for each note; False if it is there."""
         try:
             os.mkdir(d)  # of several that try at once, one makes it
         except FileExistsError:
             return False
-        write(os.path.join(d, "owner"), owner + "\n")
-        write(os.path.join(d, "area"), area + "\n")
+        try:
+            for name, text in notes.items():
+                write(os.path.join(d, name), text + "\n")
+        except OSError:  # a full disk: nobody would know whose it is, or give it back
+            drop(d)
+            raise
         return True
 
     def release(self, item):
@@ -155,13 +189,7 @@ class Board:
 
     def take_review(self, item, who):
         """Take the review of an item for an agent; False if it is taken."""
-        d = self.path("reviewing", item)
-        try:
-            os.mkdir(d)
-        except FileExistsError:
-            return False
-        write(os.path.join(d, "owner"), who + "\n")
-        return True
+        return self._take(self.path("reviewing", item), owner=who)
 
     def drop_stale_reviews(self):
         """Give back the reviews that were taken more than two hours ago."""

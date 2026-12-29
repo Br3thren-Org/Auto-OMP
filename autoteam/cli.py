@@ -4,9 +4,26 @@ import os
 import signal
 import sys
 
-from . import agents
-from .gitrepo import Stop
-from .texts import SELF
+
+def take_back_environment():
+    """Starting python3 can change the environment: a version manager's python3 rewrites PATH and adds variables,
+    and Python sets LC_CTYPE when there is no locale. The roster's and the caller's commands are to get the
+    caller's own, which auto-team.sh hands on in an open file."""
+    with open(int(os.environ["AUTO_TEAM_ENV"]), "rb") as f:
+        variables = f.read().split(b"\0")[:-1]
+    os.environ.clear()
+    for v in variables:
+        name, _, value = v.partition(b"=")
+        os.environb[name] = value
+
+
+if "AUTO_TEAM_ENV" in os.environ:  # first of all: the modules below read the environment when they are imported
+    take_back_environment()
+
+from . import agents, landing, steering  # noqa: E402
+from .gitrepo import Stop  # noqa: E402
+from .heavy import heavy  # noqa: E402
+from .texts import SELF  # noqa: E402
 
 COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how many more it may be given, if any)
     "todo": (agents.todo, 0, ""),
@@ -26,6 +43,12 @@ COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how
     "review": (agents.review, 0, ""),
     "reviewed": (agents.reviewed, 2, 'reviewed <item> "<notes>"'),
     "wait": (agents.wait, 0, ""),
+    "heavy": (heavy, 1, "heavy <command...>", sys.maxsize),
+    "land": (landing.land, 0, "", sys.maxsize),
+    "land-batch": (landing.land_batch, 0, "", sys.maxsize),
+    "add": (steering.add, 2, 'add <repo> "<area>, S|M|L, P0|P1|P2[ [stack]| [tester]]: <title> — <criterion>"... (or @file, one item per line)', sys.maxsize),
+    "wontfix": (steering.wontfix, 3, 'wontfix <repo> <item> "<reason>"', 1),
+    "land-commit": (steering.land_commit, 2, "land-commit <repo> <branch-or-commit> [--no-gate]", sys.maxsize),
 }
 
 
@@ -33,11 +56,14 @@ def main():
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8", errors="surrogateescape")
     # As in a shell: a reader that stops early (| head), or Ctrl-C, ends the program without a word.
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:  # a job in a script's background ignores it
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     if hasattr(signal, "SIGPIPE"):
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     name, args = sys.argv[1], [os.fsencode(a).decode("utf-8", "surrogateescape") for a in sys.argv[2:]]
     run, needs, usage, *more = COMMANDS[name]
+    if name in ("land", "land-batch", "land-commit", "add", "wontfix"):  # these take their time: what they say is seen at once, also in a pipe
+        sys.stdout.reconfigure(line_buffering=True)
     try:
         if len(args) < needs:
             raise Stop(f"usage: {SELF} {usage}")

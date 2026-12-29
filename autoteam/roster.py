@@ -4,6 +4,8 @@ import re
 import shlex
 from typing import NamedTuple
 
+from .gitrepo import Stop, here
+
 TEAM_HOME = os.environ.get("AUTO_TEAM_HOME") or os.path.expanduser("~/.omp/auto-team")
 RUNS_DIR = os.environ.get("AUTO_OMP_LOG_DIR") or os.path.expanduser("~/.omp/auto-omp")
 PATHS = ("protect", "render-paths")  # settings whose lines add up; of every other one the last line counts
@@ -70,11 +72,17 @@ class Roster:
         n = self.numbers.get(key, default)
         return n if n >= least else default
 
+    def whole(self, key, default, form="[0-9]+"):
+        """The number a setting is, or the default if it is anything else."""
+        val = self.value(key)
+        return int(val) if re.fullmatch(form, val) else default
+
 
 class Team(NamedTuple):
-    """What the roster says to the calling agent."""
+    """What the team file and the roster say to the calling agent."""
     repo: str
     me: str
+    dir: str  # .git/auto-team
     kind: str
     lanes: str = "*"
     agents: list = []
@@ -86,28 +94,47 @@ class Team(NamedTuple):
     render_paths: str = ""
     fresh: bool = True
     gatekeeper: str = ""  # the first one's name
+    settings: dict = {}  # the team file's own: AUTOPLAN, MAX_CYCLES, CYCLE
+    fast_gate: str = "make test"
+    gate_retries: int = 1
+    gate_timeout: int = 0  # minutes, 0 for no limit
+    land_max: int = 6
+
+
+def team_file(repo):
+    return os.path.join(TEAM_HOME, os.path.basename(repo) + ".team")
+
+
+def own_kind(me):
+    """What an agent is if no roster says it."""
+    return "integrator" if me == "tester" else "builder"
 
 
 def team(here):
-    me, repo = here.me, here.main
-    kind, lanes = "integrator" if me == "tester" else "builder", "*"
-    recorded = read_team(os.path.join(TEAM_HOME, os.path.basename(repo) + ".team"))
+    """The team as recorded, or what is known without a record."""
+    if os.path.isfile(team_file(here.main)):
+        return load_team(here.main)
+    me = here.me
+    return Team(here.main, me, here.team_dir, own_kind(me))
+
+
+def load_team(repo):
+    recorded = read_team(team_file(repo))
     if recorded is None:
-        return Team(repo, me, kind, lanes)
-    repo, path = recorded["REPO"], recorded.get("ROSTER", "")
+        raise Stop(f"no team recorded for {repo}")
+    h = here()
+    me, path = h.me, recorded.get("ROSTER", "")
     if not os.path.isfile(path):  # recorded before rosters existed (CODERS=N): it gets one
-        path = os.path.join(TEAM_HOME, os.path.basename(repo), "roster")
+        path = os.path.join(TEAM_HOME, os.path.basename(recorded["REPO"]), "roster")
         if not os.path.isfile(path):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             gen_roster(int(recorded.get("CODERS") or 3), path)
     r = Roster(path)
-    for a in r.agents:
-        if a.id == me:
-            kind, lanes = a.kind, a.lanes
-    cap = r.value("batch-cap")
-    return Team(repo, me, kind, lanes, r.agents, r, r.number("area-cap", 0), int(cap) if re.fullmatch("[0-9]+", cap) else 60,
+    kind, lanes = next(((a.kind, a.lanes) for a in reversed(r.agents) if a.id == me), (own_kind(me), "*"))
+    return Team(recorded["REPO"], me, h.team_dir, kind, lanes, r.agents, r, r.number("area-cap", 0), r.whole("batch-cap", 60),
                 r.value("protect"), r.value("render"), r.value("render-paths"), r.value("fresh") != "off",
-                next((a.name for a in r.agents if a.kind == "gatekeeper"), ""))
+                next((a.name for a in r.agents if a.kind == "gatekeeper"), ""), recorded, r.value("fast-gate", "make test"),
+                r.whole("gate-retries", 1), r.number("gate-timeout", 0), r.whole("land-max", 6, "[1-9][0-9]*"))
 
 
 def gen_roster(coders, path):

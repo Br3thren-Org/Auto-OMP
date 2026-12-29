@@ -270,7 +270,7 @@ class Team:
         return self.slow
 
     def push_failed(self):
-        """The push origin refused (auto-team.sh push_main records it), as (when the failures began,
+        """The push origin refused (autoteam/gitrepo.py push_main records it), as (when the failures began,
         commits main is ahead or None if unknown, git's reason). The record is over, and removed,
         once origin is gone or has the commit, for instance after a push made by hand."""
         path = os.path.join(self.dir, "push-failed")
@@ -414,7 +414,7 @@ class Team:
             pilot = route.read(self.home, self.name, "pilot.log").splitlines()[-1:]
             if pilot and "failed" in pilot[0] and not arch:  # a handoff's outcome is in its state, below
                 alert = {"agent": "autopilot", "name": "autopilot", "text": omp.clean(pilot[0]), "at": None, "action": f"see {self.home}/{self.name}/pilot.log"}
-        # The page check could not run (auto-team.sh render_check: when that began, the command, why,
+        # The page check could not run (autoteam/gates.py render_check: when that began, the command, why,
         # what was being landed). It is read every time, so the alert ends with the check that runs.
         # Without an @render line nothing waits for the check: a record left from before says nothing.
         wanted, paths = self.roster_lines()
@@ -425,7 +425,7 @@ class Team:
                                  "text": omp.clean(f"could not run{what}: " + (render[2] if len(render) > 2 else "see the landing's log"), 400),
                                  "action": f"fix the @render command (auto-team.sh doctor {self.repo} --gate runs it); until it runs, "
                                            f"nothing that touches {paths['render-paths'] or 'the repository'} lands"}, alert)
-        # A line of the roster that git does not take (auto-team.sh line_refused: since when, the paths,
+        # A line of the roster that git does not take (autoteam/gates.py line_refused: since when, the paths,
         # git's reason). It is over once the roster has another line there.
         for setting, until in (("render-paths", "the page check runs at every landing, whatever it changes"),
                                ("protect", "no T submit, T reviewed or landing goes through")):

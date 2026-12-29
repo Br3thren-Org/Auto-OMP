@@ -173,6 +173,9 @@ HERE="$(dirname "$SELF")"
 # in every locale (-X utf8), as they are to git.
 case "${1:-}" in
   todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  # These run the user's own commands or git hooks, which get this shell's environment and not what starting python3
+  # makes of it (autoteam/cli.py).
+  heavy|land|land-batch|land-commit|add|wontfix) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 AUTO_OMP="$HERE/auto-omp.sh"
 BACKLOG_PY="$HERE/team-backlog.py"
@@ -183,7 +186,6 @@ UI_PY="$HERE/team-ui.py"
 GRID_PY="$HERE/team-grid.py"
 GRID_MAX=32  # tiles on one page of the view's grid
 GOAL_MAX=3500  # characters of a GOAL.md that team-backlog.py lets pass without a warning: every request carries it
-RENDER_AGAIN=10  # minutes after a page check that could not run before the items waiting for it are tried again ahead of others
 RENDER_DIR=""  # where render_check keeps its files instead of the team's directory (doctor sets it)
 RUNS_DIR="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}"
 # shellcheck source=agent-budget.sh
@@ -204,40 +206,6 @@ install_heavy_slice() {
     "${AUTO_TEAM_HEAVY_CPU:-$(( $(nproc) * 70 ))}" >"$tmp"
   if cmp -s "$tmp" "$UNIT_DIR/$HEAVY_SLICE"; then rm -f "$tmp"
   else mv "$tmp" "$UNIT_DIR/$HEAVY_SLICE"; systemctl --user daemon-reload 2>/dev/null || true; fi
-}
-# exec a heavy command: in the capped slice when the user's systemd is reachable, always at nice 10.
-exec_heavy() {  # <command...>
-  if [[ -f $UNIT_DIR/$HEAVY_SLICE ]] && systemctl --user show-environment >/dev/null 2>&1; then
-    # Named after the agent's run, so stopping the agent stops its tests too (auto-omp.sh __kill).
-    exec systemd-run --user --scope --quiet --collect --slice="$HEAVY_SLICE" \
-      --unit="auto-heavy:$(run_name "$(git rev-parse --show-toplevel)"):$$-$RANDOM" -- nice -n 10 "$@"
-  fi
-  exec nice -n 10 "$@"
-}
-# Run a heavy command and end as it ends. This shell keeps the slot (the lock on descriptor fd) for as
-# long as the command runs, and the command does not have it: a process that it leaves behind (a
-# preview server, a browser) would keep the slot for as long as that lives. A TERM or HUP that reaches
-# this shell alone is passed on. An INT comes from a terminal, which sends it to the command as well,
-# unless that has moved to a process group of its own (timeout does): then it is passed on too.
-run_heavy() {  # <command...>
-  local pid="" sig="" got="" rc
-  trap 'sig=TERM; [[ -z $pid ]] || kill -s TERM "$pid" 2>/dev/null || true' TERM
-  trap 'sig=HUP; [[ -z $pid ]] || kill -s HUP "$pid" 2>/dev/null || true' HUP
-  trap 'sig=INT; [[ -z $pid || $(ps -o pgid= -p "$pid") == "$(ps -o pgid= -p "$$")" ]] || kill -s INT "$pid" 2>/dev/null || true' INT
-  # As a job, because bash acts on a signal at once only while it waits for a job. A job without a
-  # terminal of its own ignores INT and QUIT and reads nothing, unless it is told otherwise.
-  ( trap - INT QUIT TERM HUP; exec {fd}>&-; exec_heavy "$@" ) <&0 &
-  pid=$!
-  if [[ $sig == TERM || $sig == HUP ]]; then kill -s "$sig" "$pid" 2>/dev/null || true; fi
-  exec 2>/dev/null  # bash's own notice of a command that a signal ended is not the command's output
-  while :; do
-    sig=""; rc=0; wait "$pid" || rc=$?
-    [[ -n $sig ]] || break
-    got="$sig"  # the wait was cut short: wait again
-  done
-  # Ended by the signal this shell had too: it ends the same way, so that a caller sees an interruption.
-  if [[ -n $got ]] && (( rc == 128 + $(kill -l "$got") )); then trap - "$got"; kill -s "$got" "$$"; fi
-  exit "$rc"
 }
 
 install_pilot_unit() {
@@ -406,13 +374,11 @@ load_team() {
   load_roster "$ROSTER"; roster_settings "$ROSTER"
   FAST_GATE="${RVAL[fast-gate]:-make test}"
   BATCH_CAP="${RVAL[batch-cap]:-}"; [[ $BATCH_CAP =~ ^[0-9]+$ ]] || BATCH_CAP=60
-  GATE_RETRIES="${RVAL[gate-retries]:-}"; [[ $GATE_RETRIES =~ ^[0-9]+$ ]] || GATE_RETRIES=1
   LAND_MAX="${RVAL[land-max]:-}"; [[ $LAND_MAX =~ ^[1-9][0-9]*$ ]] || LAND_MAX=6
   GATE_TIMEOUT="${RNUM[gate-timeout]:-0}"
   RENDER="${RVAL[render]:-}"; RENDER_PATHS="${RVAL[render-paths]:-}"
   PROTECT="${RVAL[protect]:-}"
   CONTEXT_CAP="${RNUM[context-cap]:-150000}"
-  FRESH="${RVAL[fresh]:-on}"
   GATEKEEPER=""
   local k; for k in "${!KINDS[@]}"; do [[ ${KINDS[k]} == gatekeeper && -z $GATEKEEPER ]] && GATEKEEPER="${NAMES[k]}"; done
   return 0
@@ -460,7 +426,7 @@ integrator_running() {  # <omp pid>
     for c in $(pgrep -P "$p"); do
       q+=("$c")
       [[ $(ps -o comm= -p "$c") == omp ]] && continue
-      tr '\0' ' ' <"/proc/$c/cmdline" 2>/dev/null | grep -qE 'auto-team\.sh (heavy|land)|pytest|make |npm |npx |playwright|docker|podman|uv run' \
+      tr '\0' ' ' <"/proc/$c/cmdline" 2>/dev/null | grep -qE '(auto-team\.sh|autoteam) (heavy|land)|pytest|make |npm |npx |playwright|docker|podman|uv run' \
         && { out="$(tr '\0' ' ' <"/proc/$c/cmdline" | cut -c1-80)"; break 2; }
     done
   done
@@ -493,36 +459,18 @@ team_dir() {
   local d; d="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || die "run this inside the repo or one of its worktrees"
   echo "$d/auto-team"
 }
-main_repo() { dirname "$(git rev-parse --path-format=absolute --git-common-dir)"; }
-# Who is calling: "tester" (the integrator) in the main checkout, else the worktree's agent name.
-me() {
-  local top main; top="$(git rev-parse --show-toplevel)"; main="$(main_repo)"
-  if [[ $top == "$main" ]]; then echo tester; else top="$(basename "$top")"; echo "${top#"$(basename "$main")-"}"; fi
-}
-whoami_team() {  # sets MY_KIND for the calling agent
-  local main i id; main="$(main_repo)"; id="$(me)"
-  MY_KIND=builder; [[ $id == tester ]] && MY_KIND=integrator
-  if [[ -f $(team_file "$main") ]]; then
-    load_team "$main"
-    for i in "${!IDS[@]}"; do
-      if [[ ${IDS[i]} == "$id" ]]; then MY_KIND="${KINDS[i]}"; fi
-    done
-  fi
-  return 0
+# Load the team of the repo the caller stands in, if one is recorded.
+load_own_team() {
+  local main; main="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"
+  [[ ! -f $(team_file "$main") ]] || load_team "$main"
 }
 # Whether the roster has agents whose job is the items the integrator leaves alone.
 has_builders() { local k; for k in "${KINDS[@]}"; do [[ $k == builder || $k == reviewer ]] && return 0; done; return 1; }
-locked() { local t; t="$(team_dir)"; mkdir -p "$t"; flock "$t/.lock" "$@"; }
-# An id names a claim directory and the branch team/<id>, so it never starts with '-' or '.':
-# "claim --help" is a mistyped command, not an item.
-valid_item() {
-  [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad item id: $1 (an id looks like c1-012: 'todo' lists them, 'help' lists the commands)"
-}
-# The newest cycle backlog on main (or in the commit given), as a git object name (empty if there is none).
-backlog_ref() {  # [commit]
-  local at="${1:-main}" b
-  b="$(git ls-tree -d --name-only "$at" docs/goals/ 2>/dev/null | grep '/cycle-[0-9]*$' | sort -V | tail -1)" || true
-  [[ -n $b ]] && git cat-file -e "$at:$b/BACKLOG.md" 2>/dev/null && echo "$at:$b/BACKLOG.md"
+# The newest cycle backlog on main, as a git object name (empty if there is none).
+backlog_ref() {
+  local b
+  b="$(git ls-tree -d --name-only main docs/goals/ 2>/dev/null | grep '/cycle-[0-9]*$' | sort -V | tail -1)" || true
+  [[ -n $b ]] && git cat-file -e "main:$b/BACKLOG.md" 2>/dev/null && echo "main:$b/BACKLOG.md"
   return 0
 }
 # The size of the GOAL.md beside a backlog (<commit>:<path>/BACKLOG.md), or -1 if there is none.
@@ -536,42 +484,6 @@ backlog_lint() {
   gsize="$(goal_size "$ref")"; (( $1 || gsize >= 0 )) || gsize=-2  # as doctor_checks passes it
   git show "$ref" | python3 -B "$BACKLOG_PY" lint "${ref#main:}" "$gsize" "$1" "${agents[@]}"
 }
-# An item's backlog line on main (empty if it isn't in the backlog).
-item_line() { local ref; ref="$(backlog_ref)"; [[ -n $ref ]] && git show "$ref" | grep -m1 -E "^- \[.\] ${1//./\\.}( |$)"; return 0; }
-# "live" for items that need the integrator's live stack ([stack] or [tester]), else "fast".
-item_lane() { local l; l="$(item_line "$1")"; [[ $l == *"[stack]"* || $l == *"[tester]"* ]] && echo live || echo fast; }
-# Worktrees that have main checked out (the fast lane moves main, so nobody may).
-main_checkouts() { git worktree list --porcelain | awk '/^worktree /{w=substr($0, 10)} $0 == "branch refs/heads/main" {print w}'; }
-check_no_main_checkout() {
-  local w; w="$(main_checkouts | head -1)"
-  [[ -z $w ]] || die "main is checked out in $w; switch that checkout to another branch first (the integrator: git switch -C team/batch)"
-}
-# Commit a file as the new text of the backlog onto main without any checkout, and remove the file.
-# <commit>:<path> is where the old text was read (backlog_ref "$(git rev-parse main)"): the new
-# commit is built on that commit, and main moves only if it is still there. Otherwise this fails and
-# nothing changes, so a newer main is never overwritten with stale text. Callers hold the landing lock.
-commit_backlog() {  # <commit>:<path> <file> <commit message>
-  local old="${1%%:*}" blob idx tree commit rc=0
-  idx="$(mktemp -u)"
-  blob="$(git hash-object -w "$2")" && GIT_INDEX_FILE="$idx" git read-tree "$old" \
-    && GIT_INDEX_FILE="$idx" git update-index --cacheinfo "100644,$blob,${1#*:}" \
-    && tree="$(GIT_INDEX_FILE="$idx" git write-tree)" \
-    && commit="$(git commit-tree "$tree" -p "$old" -m "$3")" \
-    && git update-ref refs/heads/main "$commit" "$old" || rc=1
-  rm -f "$idx" "$2"
-  return "$rc"
-}
-# Commit "[x] <item> DONE(<label>)" marks for the items onto main. Callers hold the landing lock.
-mark_done() {  # <label> <item>...
-  local label="$1"; shift
-  local ref tmp it
-  ref="$(backlog_ref "$(git rev-parse main)")"; [[ -n $ref && $# -gt 0 ]] || return 0
-  tmp="$(mktemp)"
-  git show "$ref" >"$tmp"
-  for it in "$@"; do sed -i -E "s/^- \[ \] ${it//./\\.}( |$)/- [x] $it DONE($label)\1/" "$tmp"; done
-  if git show "$ref" | cmp -s - "$tmp"; then rm -f "$tmp"; return 0; fi
-  commit_backlog "$ref" "$tmp" "chore: mark $* DONE" || die "could not mark $* DONE: main moved although the landing lock was held"
-}
 # The line of git push's output that says why it failed: the ref's "! [rejected]" line when there is
 # one (what follows it only says that the push failed), else the first fatal or error line, else the
 # last line.
@@ -583,157 +495,36 @@ push_error() {  # stdin: what git push printed
        END { why = ref != "" ? ref : err != "" ? err : last
              gsub(/[[:space:]]+/, " ", why); sub(/^ (! )?/, "", why); sub(/ $/, "", why); print why }'
 }
-# Push main to origin. A push that fails is recorded in push-failed for status and the view (when the
-# failures began, the commit that could not be pushed, git's reason): a remote that rejects every
-# push must not go unnoticed for days. The record ends with a push that works or with origin itself.
-push_main() {
-  local f out rc=0 since="" old=""; f="$(team_dir)/push-failed"
-  git remote get-url origin >/dev/null 2>&1 || { rm -f "$f"; return 0; }
-  out="$(timeout 120 git push -q origin main 2>&1)" || rc=$?
-  [[ -z $out ]] || tail -3 <<<"$out"
-  # git's exit status decides: origin/main need not be a branch this repository tracks.
-  if (( rc == 0 )); then rm -f "$f"; return 0; fi
-  if (( rc == 124 )); then out="no answer from origin within 120 s"; else out="$(push_error <<<"$out")"; fi
-  # The time stays that of the first failure until origin has the commit that failed then (a push
-  # made by hand): a failure after that is a new one.
-  [[ -f $f ]] && { read -r since; read -r old; } <"$f" || true
-  if [[ ! $since =~ ^[0-9]+$ ]] || git merge-base --is-ancestor "$old" origin/main 2>/dev/null; then since="$(date +%s)"; fi
-  printf '%s\n%s\n%s\n' "$since" "$(git rev-parse main)" "${out:-git push ended with status $rc}" >"$f"
-  echo "auto-team: pushing main failed; it is landed locally and the next landing pushes it"
-}
-# Run the fast gate in the current checkout, its output going to <log>. A timing flake under load
-# fails a different test each run: a failed gate is rerun (GATE_RETRIES times, @gate-retries) before
-# it counts as a failure (status 1, after TRIES runs). A real fault fails every run. A function
-# named after <log> is given the gate command to run (land-commit's gate_apart).
-fast_gate() {  # <log> [<runner>]
-  local limit=(); (( GATE_TIMEOUT > 0 )) && limit=(timeout --kill-after=30 "${GATE_TIMEOUT}m")
-  TRIES=0
-  until "${@:2}" "$SELF" heavy "${limit[@]}" bash -c "$FAST_GATE" >>"$1" 2>&1; do
-    (( ++TRIES > GATE_RETRIES )) && return 1
-    echo "the fast gate failed; rerunning it to rule out a flake ($TRIES of $GATE_RETRIES)" | tee -a "$1"
-  done
-  return 0
-}
-# Whether the page check (@render) is to run for the change from <base> to <head>: for every change
-# when the roster names no @render-paths, else for one that touches them (or that git cannot
-# compare). Called at the top of a checkout, where the roster's paths mean what they say.
-render_wanted() {  # <base> <head>
-  [[ -n ${RENDER:-} ]] || return 1
-  [[ -n $RENDER_PATHS ]] || return 0
-  local paths rc=0; read -ra paths <<<"$RENDER_PATHS"
-  git diff --quiet "$1" "$2" -- "${paths[@]}" || rc=$?
-  (( rc <= 1 )) || line_refused render-paths "$RENDER_PATHS"
-  (( rc ))
-}
-# Whether an item's own change is one the page check is for. At the top of a checkout, as above.
-render_needed() { render_wanted "$(git merge-base main "$1" 2>/dev/null)" "$1" 2>/dev/null; }  # <branch>
-# Whether the page check could not run within the last RENDER_AGAIN minutes. The items that need it
-# then wait: T land takes the others first, and T wait does not wake anyone for them alone.
-render_waits() {  # <team dir>
-  local at
-  [[ -n ${RENDER:-} ]] || return 1
-  at="$(stat -c %Y "$1/render-failed" 2>/dev/null)" || return 1  # no record
-  (( $(date +%s) - at < RENDER_AGAIN * 60 ))
-}
-# Record a @protect or @render-paths line that git does not take, for status and the view (since when,
-# the line's paths, git's reason): its error reaches only the agent who ran into it. The record counts
-# for as long as the roster has that very line (team-state.py compares the two).
-line_refused() {  # <setting> <its paths>
-  local paths why f since="" old=""
-  read -ra paths <<<"$2"; f="$(team_dir)/refused-$1"
-  why="$(git diff --quiet HEAD HEAD -- "${paths[@]}" 2>&1)" && return 0  # it takes the line: it was a commit it could not read
-  mkdir -p "${f%/*}"; { read -r since; read -r old; } 2>/dev/null <"$f" || true
-  [[ $since =~ ^[0-9]+$ && $old == "$2" ]] || since="$(date +%s)"
-  printf '%s\n%s\n%s\n' "$since" "$2" "$(push_error <<<"$why")" >"$f"
-}
-# The files under a path of the roster's @protect line that <head> changed since it left <base>
-# (added, changed, removed or moved away, or only its mode), one per line as it is named, whatever
-# is in the name; nothing, and no git call, for a roster without the line. Called at the top of a
-# checkout, where the roster's paths mean what they say.
-# git's status: it fails on a line it does not take (a path outside the repository), and then
-# nothing says the files are as the operator left them, so the caller ends with protect_unread.
-protected_in() {  # <base> <head> [<git diff option>...]
-  [[ -n ${PROTECT:-} ]] || return 0
-  local paths; read -ra paths <<<"$PROTECT"
-  git diff --name-only --no-renames -z "${@:3}" "$1...$2" -- "${paths[@]}" | tr '\0' '\n'
-}
-protect_list() {  # <range> [<git diff option>]: the command that prints every one of them
-  local paths; read -ra paths <<<"$PROTECT"
-  printf 'git diff --name-only --no-renames%s %s --%s' "${2:+ $2}" "$1" "$(printf ' %q' "${paths[@]}")"
-}
-protect_unread() {  # <what does not happen now>: after git's error; needs whoami_team
-  local ask="T tell ${NAMES[0]} this line"; [[ $MY_KIND != integrator ]] || ask="put this line at the top of the blockers file"
-  line_refused protect "$PROTECT"
-  die "git does not take the roster's @protect line ($PROTECT): its error is above. Nothing says which files of it are changed, so $1 until the operator has corrected that line: $ask."
-}
-# Up to five of the names: "a, b and 3 more", and with a command, that it lists them all.
-some_of() {  # <the command that lists them all, or ""> <name>...
-  local all="$1" s; shift
-  printf -v s '%s, ' "${@:1:5}"; s="${s%, }"
-  (( $# <= 5 )) || s+=" and $(( $# - 5 )) more${all:+ ($all, at the top of the checkout, lists them all)}"
-  printf '%s' "$s"
-}
-# Whether HEAD (<head>), which has all of main (<base>), changed such a file. Then PFILES names them
-# for the one at this checkout, and PUNDO is how they are taken out: a file main has is put back as
-# it is there, one the branch added goes.
-protected_found() {  # <base> <head> <what does not happen if git cannot tell>
-  [[ -n ${PROTECT:-} ]] || return 1
-  local out touched added
-  out="$(protected_in "$1" "$2")" || protect_unread "$3"
-  [[ -n $out ]] || return 1
-  mapfile -t touched <<<"$out"; mapfile -t added < <(protected_in "$1" "$2" --diff-filter=A)
-  PFILES="$(some_of "$(protect_list main...HEAD)" "${touched[@]}")"
-  if (( ${#added[@]} == 0 )); then PUNDO="git checkout main -- <file>, then commit"
-  elif (( ${#added[@]} == ${#touched[@]} )); then PUNDO="git rm <file>, then commit"
-  else PUNDO="git checkout main -- <file>; git rm <file> for those main does not have: $(some_of "$(protect_list main...HEAD --diff-filter=A)" "${added[@]}"); then commit"; fi
-}
-# A record of a check that could not run ends with the roster's @render line: nothing waits for the
-# check then. One of a line git refused ends when the roster has another. The three commands that
-# land call this once they hold the landing lock.
-forget_records() {  # <team dir>
-  local s
-  [[ -n ${RENDER:-} || ! -e $1/render-failed ]] || rm -f "$1/render-failed"
-  for s in protect render-paths; do
-    [[ ! -e $1/refused-$s || $(sed -n 2p "$1/refused-$s") == "${RVAL[$s]:-}" ]] || rm -f "$1/refused-$s"
-  done
-}
-# Run a command with the landing lock kept by the shell around it, and not by the command. A process
-# the command leaves behind (a preview server, a browser) then holds no later landing up; but if the
-# landing itself is killed while the command runs, the next one waits until that has ended, because
-# the two would share the checkout. T land and T land-batch run the gate and the page check through
-# this. land-commit has a checkout of its own that goes with it, so its gate_apart keeps no lock.
-holding() { ( trap : TERM HUP; rc=0; "$@" {lk}>&- || rc=$?; exit "$rc" ); }  # <command...>
 # Run the page check in the current checkout the way the fast gate is run: in a heavy slot, under
 # @gate-timeout, through <runner...> if one is given, its output added to <log>. AUTO_TEAM_SHOTS
-# tells it where its pictures go (<team dir>/shots/<time>-<name>); they are kept only for a finding,
-# and RENDER_SHOTS then names the directory. Only the command's own status blames anyone: it is
-# written to a file beside the command, where what runs it (heavy, systemd-run, timeout) cannot
-# stand in for it. Status 0: the command exited 0, no finding. 1: it exited 1, findings. 2: it could
-# not run: any other status of its own, its death by a signal, the time limit, or a wrapper that
-# ended before the command did. RENDER_WHY then says why, and render-failed keeps it for status and
-# the view (when that began, the command, why, <name>) until a check runs again and ends with 0 or 1.
-# It needs RENDER, GATE_TIMEOUT and a checkout of the repository to stand in, no more. doctor calls
-# it too, with RENDER_DIR a temporary directory that takes the team's place: its run is no landing,
-# so its pictures and a record of its own are not for the team.
+# tells it where its pictures go (<team dir>/shots/<time>-<name>); they are kept only for a finding.
+# Only the command's own status blames anyone: it is written to a file beside the command, where
+# what runs it (heavy, systemd-run, timeout) cannot stand in for it. Status 0: the command exited 0,
+# no finding. 1: it exited 1, findings. 2: it could not run: any other status of its own, its death by
+# a signal, the time limit, or a wrapper that ended before the command did. RENDER_WHY then says why,
+# and render-failed keeps it for status and the view (when that began, the command, why, <name>) until
+# a check runs again and ends with 0 or 1.
+# It needs RENDER, GATE_TIMEOUT and a checkout of the repository to stand in, no more. This one is
+# doctor's (a landing's is in autoteam/gates.py), with RENDER_DIR a temporary directory that takes the
+# team's place: its run is no landing, so its pictures and a record of its own are not for the team.
 render_check() {  # <log> <name> [<runner...>]
-  local limit=() t f st from rc=0 own="" last how since="" began
+  local limit=() t f st shots from rc=0 own="" last how since="" began
   t="${RENDER_DIR:-$(team_dir)}"; f="$t/render-failed"; st="$t/render-status.$$"; RENDER_WHY=""; began="$(date +%s)"
-  RENDER_SHOTS="$t/shots/$began-${2:0:120}"; [[ ! -e $RENDER_SHOTS ]] || RENDER_SHOTS+=".$$"
+  shots="$t/shots/$began-${2:0:120}"; [[ ! -e $shots ]] || shots+=".$$"
   (( GATE_TIMEOUT > 0 )) && limit=(timeout --kill-after=30 "${GATE_TIMEOUT}m")
-  mkdir -p "$RENDER_SHOTS"; rm -f "$st"; from="$(( $(stat -c %s "$1" 2>/dev/null || echo 0) + 1 ))"
+  mkdir -p "$shots"; rm -f "$st"; from="$(( $(stat -c %s "$1" 2>/dev/null || echo 0) + 1 ))"
   # The shell around the command says nothing itself (bash's "Killed" for a command that died of a
   # signal would be taken for the command's last line); the command's own output goes on as it was.
   # It outlives the limit's TERM and waits for the command: timeout waits for this shell, so a
   # command that ignores TERM is still there for its KILL 30 s later. And it writes no status for a
   # run the limit ended, however the command took the TERM (one that then exits 0 has not passed).
   # shellcheck disable=SC2016
-  AUTO_TEAM_SHOTS="$RENDER_SHOTS" "${@:3}" "$SELF" heavy "${limit[@]}" \
+  AUTO_TEAM_SHOTS="$shots" "${@:3}" "$SELF" heavy "${limit[@]}" \
     bash -c 't=; trap "t=1" TERM; exec 3>&2 2>/dev/null; bash -c "$1" 2>&3 3>&-; s=$?; [ -n "$t" ] || echo "$s" >"$2"; exit "$s"' _ "$RENDER" "$st" >>"$1" 2>&1 || rc=$?
   { read -r own <"$st"; } 2>/dev/null || true  # no file: the command did not end by itself
   rm -f "$st"
-  if [[ $own != 1 ]]; then rm -rf "${RENDER_SHOTS:?}"; RENDER_SHOTS=""
-  elif rmdir "$RENDER_SHOTS" 2>/dev/null; then RENDER_SHOTS=""; fi  # a finding without a picture
-  rmdir "$t/shots" 2>/dev/null || true
+  [[ $own == 1 ]] || rm -rf "${shots:?}"
+  rmdir "$shots" "$t/shots" 2>/dev/null || true  # a finding without a picture
   if [[ $own == [01] ]]; then rm -f "$f"; return "$own"; fi
   # A run the limit ended has no status of its own: timeout reports 124, or dies of its own KILL
   # (137) with a command that outlived TERM by 30 s. A 137 before the limit was reached is not the
@@ -743,8 +534,8 @@ render_check() {  # <log> <name> [<runner...>]
     RENDER_WHY="it ran longer than $GATE_TIMEOUT minute$( (( GATE_TIMEOUT == 1 )) || echo s)"
   else
     # The last line printed that says something, as one line of plain text (not heavy's own line
-    # about waiting for a slot, nor this shell's notice that what it ran through holding or
-    # gate_apart was killed, which ends with their own text), and how it ended: the command's
+    # about waiting for a slot, nor this shell's notice that what it ran through gate_apart
+    # was killed, which ends with that one's own text), and how it ended: the command's
     # status if it has one, else the wrapper's.
     [[ ! $own =~ ^[0-9]+$ ]] || rc="$own"
     last="$(tail -c "+$from" "$1" | awk '{ gsub(/\033\[[0-9;]*[A-Za-z]/, ""); gsub(/[[:cntrl:][:space:]]+/, " "); sub(/^ /, ""); sub(/ $/, "") }
@@ -778,18 +569,6 @@ leaving_nothing() {  # <command...>
   done < <(git ls-files -z --others --exclude-standard)
   return "$rc"
 }
-# Append a message to an agent's inbox; its T wait returns on it.
-deliver() {  # <from> <agent id> <message>
-  locked sh -c 'printf "## from %s (%s)\n%s\n\n" "$1" "$(date -Is)" "$2" >>"$3"' _ "$1" "$3" "$(team_dir)/inbox-$2.md"
-}
-# The entry goes under the board's lock: T reviewed, which writes it anew, must not bring it back.
-accept_item() {  # <item> <verb>: drop the item's claim, queue entry and review lock
-  local t f coder; t="$(team_dir)"
-  f="$(find "$t/ready" -type f -name "*-$1" 2>/dev/null | sort | head -1)"
-  coder="$([[ -n $f ]] && sed -n 's/^coder: //p' "$f")"
-  rm -rf "${t:?}/claims/$1" "${t:?}/reviewing/$1" "${t:?}/rejects/$1"; [[ -n $f ]] && locked rm -f "$f"
-  echo "[$(date -Is)] $(me) $2 $1${coder:+ from $coder}" >>"$t/log"
-}
 # The calling session's process: the topmost omp above this shell (omp's helpers are called omp too).
 session_pid() {
   local p=$$ top=""
@@ -809,11 +588,6 @@ fresh_session() {  # [delay]
   rm -f "$st.started"; echo "$pid" >"$st.ending"
   setsid bash -c "sleep ${1:-20}; kill -TERM $pid" </dev/null >/dev/null 2>&1 &
   echo "This session ends in ${1:-20} s; a fresh one starts from your role goal (your claims, branches and inbox carry over). Start nothing new now."
-}
-maybe_fresh() {  # automatic fresh session after finishing an item (never for the integrator)
-  whoami_team
-  [[ $MY_KIND != integrator && $FRESH != off && ${AUTO_TEAM_FRESH:-1} != 0 ]] || return 0
-  fresh_session 20 || true
 }
 
 # ---- model routing (team-route.py has the rules) ----
@@ -1330,23 +1104,9 @@ find_agent() {  # <agent>: sets WHO (roster index), AGENT_DIR and RUN, or dies
   die "no agent '$1' in this team (agents: ${NAMES[*]})"
 }
 team_log() { echo "[$(date -Is)] $*" >>"$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team/log"; }
-# Whether an agent is calling: each one runs in a tmux server of its own, which auto-omp.sh names
-# after its run (run_name), and what it starts inherits that. The view's server has another name.
-by_agent() { [[ ${TMUX:-} == */auto-omp-* ]]; }
-# The operator's steering commands (add, wontfix, land-commit) change main from outside the team,
-# so they do what a landing does: nobody has main checked out, and the landing lock is held until
-# the command ends.
-steer() {  # <repo>
-  load_team "$(repo_root "$1")"; cd "$REPO"
-  local t; t="$(team_dir)"; mkdir -p "$t"
-  check_no_main_checkout
-  exec {lk}>"$t/.land.lock"
-  flock -n "$lk" || { echo "waiting for the landing lock (a landing is in progress)..."; flock "$lk"; }
-}
-# land-commit's gate and doctor's page check run apart from the script: in a session of their own, so
-# that all of it can be stopped; without the landing lock, so that a gate which hangs or leaves a
-# process behind can't block later landings; and as a job the script waits for, because bash acts on
-# a signal at once while it waits for a job, but only after a foreground command has ended.
+# doctor's page check runs apart from the script: in a session of its own, so that all of it can be
+# stopped, and as a job the script waits for, because bash acts on a signal at once while it waits for
+# a job, but only after a foreground command has ended.
 gate_apart() {  # <command...>
   local rc=0
   setsid "$@" {lk}>&- &
@@ -1363,15 +1123,6 @@ end_apart() {  # stop what gate_apart still runs, if anything: TERM, then KILL a
     pkill "-$sig" -s "$GATE_PID" || break  # nothing is left of it
     for ((i = 0; i < 100; i++)); do pgrep -s "$GATE_PID" >/dev/null || break 2; sleep 0.1; done
   done
-}
-# However land-commit ends (also on INT, TERM and HUP), a gate still running is stopped first and
-# then the temporary checkout goes away.
-drop_land_checkout() {
-  trap '' INT TERM HUP  # a second signal must not cut this short
-  end_apart
-  cd "$REPO" || return 0
-  git worktree remove --force "$LAND_WT" 2>/dev/null || true
-  rm -rf "$LAND_WT"; git worktree prune || true
 }
 
 view_name() { echo "auto-team-view-$(safe "$(basename "$1")")"; }
@@ -2015,7 +1766,7 @@ case "$cmd" in
         # A plain commit. Over the cap only reverts and backlog/progress edits (docs/goals/) may go on
         # the batch: fixing a failing item there is the debugging the cap exists to stop.
         [[ " ${args[*]} " == *" revert "* || " ${args[*]} " == *" cherry-pick "* ]] && exit 0
-        whoami_team
+        load_own_team
         a="$(batch_age)"; [[ -n $a ]] && (( a > BATCH_CAP )) || exit 0
         [[ -z $(git diff --cached --name-only | grep -v '^docs/goals/') ]] && exit 0
         echo "auto-team: team/batch has been open $(human_min "$a"), past the ${BATCH_CAP}-minute cap, so it takes no fixes:" >&2
@@ -2031,7 +1782,7 @@ case "$cmd" in
     fi
     ok=1; for r in "${heads[@]}"; do git merge-base --is-ancestor "$r" main 2>/dev/null || ok=0; done
     (( ${#heads[@]} > 0 && ok )) && exit 0  # merging main (or something already on it) in
-    whoami_team
+    load_own_team
     a="$(batch_age)"; [[ -n $a ]] && (( a > BATCH_CAP )) || exit 0
     echo "auto-team: team/batch has been open $(human_min "$a"), past the ${BATCH_CAP}-minute cap, so no new items go into it." >&2
     echo "  Abort this merge (git merge --abort). Land what passes (T land-batch <items>), T reject what fails, file an" >&2
@@ -2731,424 +2482,10 @@ EOF
       echo "in use: $(live_runs | awk '{s+=$1} END {print s+0}')"
     fi
     ;;
-  add)
-    [[ $# -ge 2 ]] || die "usage: $0 add <repo> \"<area>, S|M|L, P0|P1|P2[ [stack]| [tester]]: <title> — <criterion>\"... (or @file, one item per line)"
-    new=()
-    for a in "${@:2}"; do
-      if [[ $a == @* ]]; then
-        [[ -f ${a#@} && -r ${a#@} ]] || die "cannot read ${a#@}"
-        while IFS= read -r line || [[ -n $line ]]; do trim "$line"; [[ -z $TRIM ]] || new+=("$TRIM"); done <"${a#@}"
-      else new+=("$a"); fi
-    done
-    (( ${#new[@]} > 0 )) || die "no items to add in ${*:2}"
-    # Every item is checked before waiting for a landing, and before anything changes.
-    python3 -B "$BACKLOG_PY" add c0 "${new[@]}" </dev/null >/dev/null || exit 1
-    steer "$1"
-    ref="$(backlog_ref "$(git rev-parse main)")"
-    [[ -n $ref ]] || die "no docs/goals/cycle-*/BACKLOG.md on main to add to: commit one first (auto-plan.sh writes a cycle's)"
-    path="${ref#*:}"; cycle="${path#docs/goals/cycle-}"; cycle="${cycle%%/*}"
-    tmp="$(mktemp)"; git show "$ref" >"$tmp"
-    [[ -z $(tail -c1 "$tmp") ]] || echo >>"$tmp"  # the last line had no newline
-    # The integrator files items on team/batch before they reach main: number past those too.
-    lines="$({ cat "$tmp"; git show "team/batch:$path" 2>/dev/null || true; } | python3 -B "$BACKLOG_PY" add "c$cycle" "${new[@]}")" \
-      || { rm -f "$tmp"; exit 1; }
-    printf '%s\n' "$lines" >>"$tmp"
-    mapfile -t ids < <(cut -d' ' -f4 <<<"$lines")
-    commit_backlog "$ref" "$tmp" "chore: add ${ids[*]} to the backlog" \
-      || die "main moved while the backlog was being changed, so nothing was added; run it again"
-    team_log "operator added ${ids[*]}"
-    push_main
-    # Not to an agent whose run has ended: nobody reads its inbox, and an unread inbox keeps the
-    # autopilot from handing over to the next cycle.
-    for id in "${IDS[@]}"; do
-      st="$RUNS_DIR/$(run_name "$(agent_dir "$REPO" "$id")")"
-      [[ -e $st.done || -e $st.failed ]] && continue
-      deliver operator "$id" "The operator added ${ids[*]} to the backlog ($path on main). T todo lists what you can claim now."
-    done
-    echo "added to $path on main ($(git rev-parse --short main)): ${ids[*]}"
-    if [[ $("$AUTO_OMP" goal-state "$REPO") == complete ]]; then
-      { echo "auto-team: warning: the integrator has completed this cycle's goal, so the cycle is ending and ${ids[*]} will most likely not be built in it."
-        if [[ ${AUTOPLAN:-1} == 1 ]] && (( ${MAX_CYCLES:-0} == 0 || ${CYCLE:-0} < ${MAX_CYCLES:-0} )); then
-          echo "  The planner reads this backlog when it plans the next cycle and may take open items up, but it chooses freely"
-          echo "  and nothing carries them over: check the next cycle's backlog and add them again if they are missing."
-        else
-          echo "  The autopilot is off or at its last cycle, so no next cycle is planned: they stay open in $path."
-        fi; } >&2
-    fi
-    ;;
-  wontfix)
-    [[ $# -eq 3 ]] || die "usage: $0 wontfix <repo> <item> \"<reason>\""
-    valid_item "$2"
-    steer "$1"; t="$(team_dir)"
-    ref="$(backlog_ref "$(git rev-parse main)")"
-    [[ -n $ref ]] || die "no docs/goals/cycle-*/BACKLOG.md on main"
-    tmp="$(mktemp)"
-    git show "$ref" | python3 -B "$BACKLOG_PY" wontfix "$2" "$3" >"$tmp" || { rm -f "$tmp"; exit 1; }
-    # Work in progress is not thrown away behind its holder's back. The item's claim is held while
-    # main changes: an agent's claim either came first and is respected, or fails now and finds the
-    # item closed when it tries again (T claim checks the backlog once more after taking a claim).
-    mkdir -p "$t/claims"; HELD="$t/claims/$2"
-    mkdir "$HELD" 2>/dev/null \
-      || { rm -f "$tmp"; die "$2 is claimed by $(cat "$HELD/owner" 2>/dev/null || echo someone): it has to be released first (or let it land)"; }
-    trap 'rm -rf "$HELD"' EXIT; echo operator >"$HELD/owner"
-    f="$(find "$t/ready" -type f -name "*-$2" 2>/dev/null | sort | head -1 || true)"  # there may be no queue yet
-    [[ -z $f ]] || { rm -f "$tmp"; die "$2 was handed in by $(sed -n 's/^coder: //p' "$f") and is queued for review: it has to be rejected first (or let it land)"; }
-    commit_backlog "$ref" "$tmp" "chore: mark $2 WONTFIX" \
-      || die "main moved while the backlog was being changed, so $2 is as it was; run it again"
-    team_log "operator marked $2 WONTFIX: $3"
-    push_main
-    echo "$2 is WONTFIX on main ($(git rev-parse --short main)); nobody can claim it now"
-    ;;
-  land-commit)
-    gate=1; revs=()
-    for a in "${@:2}"; do if [[ $a == --no-gate ]]; then gate=0; else revs+=("$a"); fi; done
-    [[ $# -ge 2 && ${#revs[@]} -eq 1 ]] || die "usage: $0 land-commit <repo> <branch-or-commit> [--no-gate]"
-    ! by_agent || die "land-commit is the operator's and is refused to agents: it goes round the team's review. Nothing was landed. Integrator: commit on team/batch, then T land-batch (it takes a batch of notes without an item, too). Everyone else: commit on the item's branch, then T submit. If it can't land that way, T tell the integrator why, or note it in the blockers file."
-    steer "$1"; name="${revs[0]}"; forget_records "$(team_dir)"
-    rev="$(git rev-parse -q --verify "$name^{commit}")" || die "no branch or commit '$name' in $REPO (fetch it into this repo first)"
-    base="$(git rev-parse main)"
-    if git merge-base --is-ancestor "$rev" "$base"; then
-      echo "$name is already on main ($(git rev-parse --short "$base")); nothing to land"; exit 0
-    fi
-    log="$(team_dir)/land-$(date +%s).log"
-    # Beside the repo like the agents' worktrees; the dot keeps it apart from any agent's name.
-    LAND_WT="$(mktemp -d "$REPO-land.XXXXXX")"; GATE_PID=""
-    trap drop_land_checkout EXIT
-    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
-    git worktree add -q --detach "$LAND_WT" "$base"
-    cd "$LAND_WT"
-    if ! git merge -q --no-ff --no-edit -m "merge $name (operator)" "$rev" >"$log" 2>&1; then
-      tail -n 40 "$log"
-      echo "CONFLICT: $name conflicts with main ($(git rev-parse --short "$base")), which is left as it was. Merge main into it, resolve, then land it again."
-      exit 1
-    fi
-    [[ -f $REPO/.env && ! -e .env ]] && cp "$REPO/.env" .env  # what every agent's worktree gets
-    merge="$(git rev-parse HEAD)"  # what lands, whatever the gate or the check does to the checkout
-    if (( gate )); then
-      echo "merged $name onto main ($(git rev-parse --short "$base")); running the fast gate: $FAST_GATE"
-      if ! fast_gate "$log" gate_apart; then
-        tail -n 40 "$log"
-        echo "FAILED: the fast gate failed $TRIES times with $name, so main is left as it was (full log: $log)"
-        exit 1
-      fi
-      if render_wanted "$base" "$merge"; then
-        echo "the fast gate passed; running the page check: $RENDER"
-        rc=0; render_check "$log" "$(safe "$name")" gate_apart || rc=$?
-        if (( rc == 1 )); then
-          tail -n 40 "$log"
-          echo "FAILED: the page check found problems with $name, so main is left as it was (full log: $log${RENDER_SHOTS:+; its pictures: $RENDER_SHOTS})"
-          exit 1
-        elif (( rc )); then
-          tail -n 40 "$log"
-          echo "FAILED: the page check could not run ($RENDER_WHY) with $name, so main is left as it was (full log: $log). Fix the @render command, then land it again; --no-gate lands it without the gate and the check."
-          exit 1
-        fi
-      fi
-    fi
-    [[ $(git rev-parse main) == "$base" ]] || die "main moved during the landing although the lock was held; run it again"
-    git update-ref refs/heads/main "$merge" "$base" || die "could not move main"
-    team_log "operator landed $name ($(git rev-parse --short "$rev")) on main$( (( gate )) || echo " without the gate")"
-    push_main
-    echo "landed $name on main ($(git rev-parse --short main))$( (( gate )) && echo "; gate log: $log" || echo " without the gate")"
-    ;;
 
   # ---- agent-facing commands ----
   fresh)
     fresh_session "${1:-5}" || true
-    ;;
-  land)
-    # Lands reviewed fast-lane items under ONE fast gate: the named items plus (unless --only) every
-    # other reviewed fast item, oldest first, up to LAND_MAX (@land-max). A failing group is halved
-    # until the culprit fails alone; the items that pass land on the way. An item that conflicts is
-    # left out. It stops at the first item that fails alone (that could be main or a flake, and
-    # every later single would fail too), leaving the rest queued. With @render, a group the page
-    # check is for must pass it after the gate: its findings count as the gate failing, and when it
-    # cannot run the items it is for stay queued, nobody is blamed and the rest land without it.
-    # They keep their place in the queue, so for RENDER_AGAIN minutes after that the group is made
-    # of the items that need no check: else the oldest LAND_MAX of those that do would be every
-    # group from then on. They are tried when nothing else is left, or once the minutes are over.
-    # With @protect, an item whose merge changes a file under one of its paths is left out
-    # (PROTECTED) and stays queued for the rejection. What counts is that merge, onto main as it is
-    # now and of the branch as it is now: the diff of the branch does not show an edit that git
-    # carries over to a file main has since moved under such a path, and a check made before the
-    # merge does not see a commit made on review/<item> while an earlier group's gate ran.
-    t="$(team_dir)"; whoami_team
-    [[ $MY_KIND == gatekeeper || $MY_KIND == integrator ]] || die "only the gatekeeper or the integrator lands items"
-    only=0; [[ ${1:-} == --only ]] && { only=1; shift; }
-    (( only == 0 || $# > 0 )) || die "usage: $0 land [--only] [<item>...]"
-    cd "$(git rev-parse --show-toplevel)"
-    [[ -z $(git status --porcelain --untracked-files=no) ]] || die "commit or stash the changes in this checkout first"
-    want=("$@")
-    if (( ! only )); then
-      later=(); waits=0; ! render_waits "$t" || waits=1
-      while IFS= read -r f; do
-        (( ${#want[@]} < LAND_MAX )) || break
-        grep -q '^reviewed-by:' "$f" || continue
-        it="$(sed -n 's/^item: //p' "$f")"
-        [[ " ${want[*]} " == *" $it "* ]] && continue
-        [[ $(item_lane "$it") == fast ]] || continue
-        if (( waits )) && render_needed "$(sed -n 's/^branch: //p' "$f")"; then later+=("$it"); else want+=("$it"); fi
-      done < <(find "$t/ready" -type f 2>/dev/null | sort)
-      if (( ${#want[@]} == 0 )); then want=("${later[@]:0:LAND_MAX}")
-      elif (( ${#later[@]} > 0 )); then echo "leaving ${later[*]} for a later T land: they need the page check, which could not run a few minutes ago"; fi
-    fi
-    (( ${#want[@]} > 0 )) || { echo "no reviewed fast-lane items to land (T queue)"; exit 0; }
-    declare -A BR=()
-    keep=()
-    for item in "${want[@]}"; do
-      valid_item "$item"
-      f="$(find "$t/ready" -type f -name "*-$item" 2>/dev/null | sort | head -1)"
-      [[ -n $f ]] || die "$item is not in the queue (T queue)"
-      grep -q '^reviewed-by:' "$f" || die "$item hasn't been reviewed yet: review it first (T review) or pick reviewed items"
-      [[ $(item_lane "$item") == fast ]] || die "$item is tagged [stack] or [tester]: it goes through the integrator's live batch"
-      BR[$item]="$(sed -n 's/^branch: //p' "$f")"
-      if git rev-parse -q --verify team/batch >/dev/null && ! git merge-base --is-ancestor team/batch main \
-         && git merge-base --is-ancestor "${BR[$item]}" team/batch 2>/dev/null; then
-        echo "skipping $item: it is already merged into the integrator's team/batch, which lands it"
-      else keep+=("$item"); fi
-    done
-    (( ${#keep[@]} > 0 )) || exit 0
-    check_no_main_checkout
-    exec {lk}>"$t/.land.lock"
-    flock -n "$lk" || { echo "waiting for the landing lock (another landing is in progress)..."; flock "$lk"; }
-    forget_records "$t"
-    protected=(); declare -A PROT=()
-    back="$(git symbolic-ref -q --short HEAD || git rev-parse HEAD)"
-    without() { local x="$1" i; shift; for i in "$@"; do [[ $i == "$x" ]] || printf '%s\n' "$i"; done; }
-    # attempt <item>...: 0 landed, 1 the gate or the page check failed (FAILLOG, FAILWHAT, and FAILSHOTS
-    # if the check kept pictures), 2 a merge conflict (CONFLICT), 3 the page check could not run
-    # (RENDER_WHY), 4 an item's merge changes a file the team may not change (PROTECTED, its files in PROT)
-    attempt() {
-      local base item log merge check=0 at="" hit
-      base="$(git rev-parse main)"
-      git switch -q --detach "$base"
-      for item in "$@"; do
-        [[ -z ${PROTECT:-} ]] || at="$(git rev-parse HEAD)"
-        if ! git merge -q --no-ff --no-edit -m "merge $item (fast lane)" "${BR[$item]}" >/dev/null 2>&1; then
-          git merge --abort 2>/dev/null || true; git switch -q --detach "$base"
-          CONFLICT="$item"; return 2
-        fi
-        if [[ -n ${PROTECT:-} ]]; then
-          hit="$(protected_in "$at" HEAD)" || { git switch -q --detach "$base"; protect_unread "nothing lands"; }
-          if [[ -n $hit ]]; then git switch -q --detach "$base"; PROTECTED="$item"; PROT[$item]="$hit"; return 4; fi
-        fi
-      done
-      log="$t/land-$(date +%s).log"
-      # main moves to this commit, whatever the gate or the page check does to the checkout after it.
-      merge="$(git rev-parse HEAD)"
-      echo "merged $* onto main ($(git rev-parse --short "$base")); running the fast gate: $FAST_GATE"
-      if ! fast_gate "$log" holding; then
-        echo "the fast gate failed $TRIES times with $* (log: $log)"
-        git switch -q --detach "$base"; FAILLOG="$log"; FAILWHAT="the fast gate"; FAILSHOTS=""; return 1
-      fi
-      # What the check leaves in the checkout cannot land, and is taken away all the same: it would
-      # be in the way of the next merge and the next T land.
-      if render_wanted "$base" "$merge"; then
-        echo "the fast gate passed; running the page check: $RENDER"
-        leaving_nothing render_check "$log" "$(IFS=+; echo "$*")" holding || check=$?
-        if (( check == 1 )); then
-          echo "the page check found problems with $* (log: $log${RENDER_SHOTS:+; its pictures: $RENDER_SHOTS})"
-          git switch -q --detach "$base"; FAILLOG="$log"; FAILWHAT="the page check"; FAILSHOTS="$RENDER_SHOTS"; return 1
-        elif (( check )); then
-          echo "the page check could not run with $* ($RENDER_WHY; log: $log)"
-          git switch -q --detach "$base"; return 3
-        fi
-      fi
-      [[ $(git rev-parse main) == "$base" ]] || die "main moved during the landing although the lock was held; run T land again"
-      git update-ref refs/heads/main "$merge" "$base" || die "could not move main"
-      mark_done "$(git rev-parse --short "$merge")" "$@"
-      push_main
-      for item in "$@"; do accept_item "$item" landed; git branch -D "team/$item" "review/$item" >/dev/null 2>&1 || true; done
-      echo "landed $* on main ($(git rev-parse --short main)); gate log: $log"
-      return 0
-    }
-    pending=("${keep[@]}"); landed=(); conflicted=(); failed=""; failed_log=""; failed_what=""; failed_shots=""; stop_what=""; held=(); held_why=""
-    stop=0
-    while (( ${#pending[@]} > 0 && ! stop )); do
-      try=("${pending[@]}")
-      while :; do
-        rc=0; attempt "${try[@]}" || rc=$?
-        if (( rc == 0 )); then
-          landed+=("${try[@]}")
-          for item in "${try[@]}"; do mapfile -t pending < <(without "$item" "${pending[@]}"); done
-          break
-        elif (( rc == 2 )); then
-          if (( ${#try[@]} == 1 )); then
-            conflicted+=("$CONFLICT"); mapfile -t pending < <(without "$CONFLICT" "${pending[@]}"); break
-          fi
-          echo "$CONFLICT conflicts with main or an item merged before it: trying the group without it"
-          mapfile -t try < <(without "$CONFLICT" "${try[@]}")
-        elif (( rc == 4 )); then
-          # Only alone is it the item's own doing: what was merged before it can turn a change of
-          # its own into one of such a file (a file one item removes, git may take for moved there).
-          if (( ${#try[@]} == 1 )); then
-            protected+=("$PROTECTED"); mapfile -t pending < <(without "$PROTECTED" "${pending[@]}"); break
-          fi
-          echo "$PROTECTED changes a file the team may not change, on main or with an item merged before it: trying the group without it"
-          mapfile -t try < <(without "$PROTECTED" "${try[@]}")
-        elif (( rc == 3 )); then
-          # The page check could not run, so nobody is at fault. Every item whose own change needs
-          # the check waits for it; the rest need none and are tried again without them.
-          hold=(); n=0
-          for item in "${pending[@]}"; do
-            if render_needed "${BR[$item]}"; then hold+=("$item"); fi
-          done
-          # The group just tried must not come back as it was, whatever git makes of its items.
-          for item in "${try[@]}"; do [[ " ${hold[*]} " != *" $item "* ]] || n=1; done
-          (( n )) || hold=("${pending[@]}")
-          for item in "${hold[@]}"; do mapfile -t pending < <(without "$item" "${pending[@]}"); done
-          held+=("${hold[@]}"); held_why="$RENDER_WHY"
-          (( ${#pending[@]} == 0 )) || echo "holding back ${hold[*]}, which the page check is for: trying ${pending[*]}"
-          break
-        else
-          # After the culprit is found the rest get one more try as a group; if that fails too, stop
-          # (main may be at fault) and leave them queued for the next T land.
-          [[ -n $failed ]] && { stop=1; stop_what="$FAILWHAT"; break; }
-          if (( ${#try[@]} == 1 )); then
-            failed="${try[0]}"; failed_log="$FAILLOG"; failed_what="$FAILWHAT"; failed_shots="$FAILSHOTS"
-            mapfile -t pending < <(without "$failed" "${pending[@]}"); break
-          fi
-          half=$(( (${#try[@]} + 1) / 2 ))
-          try=("${try[@]:0:half}")
-          echo "narrowing down: trying ${try[*]}"
-        fi
-      done
-    done
-    git switch -q --detach main
-    exec {lk}>&-
-    (( ${#landed[@]} > 0 )) && echo "LANDED: ${landed[*]} (main $(git rev-parse --short main))"
-    for item in "${conflicted[@]}"; do
-      echo "CONFLICT: $item conflicts with main: T reject $item \"conflicts with main at $(git rev-parse --short main); rebase onto main and resubmit\""
-    done
-    # The reason is quoted for the shell: it holds file names, and the line is run as it is printed.
-    for item in "${protected[@]}"; do
-      mapfile -t pnames <<<"${PROT[$item]}"
-      reason="it changes $(some_of "" "${pnames[@]}"), which only the operator may change; take them out"
-      echo "PROTECTED: $item changes $(some_of "$(protect_list "main...${BR[$item]}")" "${pnames[@]}"): T reject $item ${reason@Q}"
-    done
-    if [[ -n $failed ]]; then
-      tail -n 40 "$failed_log"
-      also=""; [[ -z ${RENDER:-} ]] || also=", or the page check's findings"
-      echo "FAILED: $failed fails $failed_what alone (full log: $failed_log${failed_shots:+; its pictures: $failed_shots}). If $failed is at fault: T reject $failed \"<the failing test and output$also>\"; if main or a flake is (the failure has nothing to do with $failed): rerun T land, and if it persists T tell ${NAMES[0]} the evidence."
-      if (( ${#pending[@]} == 0 )); then :
-      elif [[ "$failed_what$stop_what" != *"the page check"* ]]; then
-        echo "not landed (still queued): ${pending[*]}. They failed the gate again without $failed, which points at main or a flake: compare the two logs before you reject anything."
-      else
-        again=""; [[ $stop_what != "$failed_what" ]] || again=" again"
-        echo "not landed (still queued): ${pending[*]}. They failed $stop_what$again without $failed: compare the two logs before you reject anything (the same failure in both points at main or a flake, another one at one of them)."
-      fi
-    fi
-    if (( ${#held[@]} > 0 )); then
-      # What is passed on is quoted for the shell too: the reason is whatever the command printed.
-      tell="the page check could not run: $held_why. Held back: ${held[*]}. Nothing is wrong with them."
-      if [[ $MY_KIND == integrator ]]; then next="fix the cause if it is in the repository, else leave it to the operator (the status shows it), and run T land again once it is fixed."
-      else next="leave them queued, a T land takes them once the check runs. Pass this on once: T tell ${NAMES[0]} ${tell@Q}"; fi
-      echo "PAGE CHECK COULD NOT RUN: $held_why. Held back: ${held[*]}. Nothing is wrong with them: $next"
-    fi
-    [[ -z $failed && ${#conflicted[@]} -eq 0 && ${#held[@]} -eq 0 && ${#protected[@]} -eq 0 ]] || exit 1
-    maybe_fresh
-    ;;
-  land-batch)
-    t="$(team_dir)"; whoami_team
-    [[ $MY_KIND == integrator ]] || die "land-batch is for the integrator; the gatekeeper uses T land"
-    cd "$(git rev-parse --show-toplevel)"
-    branch="$(git symbolic-ref -q --short HEAD)" || die "not on a branch: land from team/batch"
-    [[ $branch != main ]] || die "you are on main: git switch -C team/batch, then T land-batch (never check out main)"
-    [[ -z $(git status --porcelain --untracked-files=no) ]] || die "commit your changes first"
-    for item in "$@"; do valid_item "$item"; done
-    exec {lk}>"$t/.land.lock"
-    flock -n "$lk" || { echo "waiting for the fast lane to finish its current landing..."; flock "$lk"; }
-    check_no_main_checkout
-    if ! git merge-base --is-ancestor main HEAD; then
-      n="$(git rev-list --count HEAD..main)"
-      if ! git merge -q --no-edit -m "merge main into $branch" main >/dev/null 2>&1; then
-        git merge --abort 2>/dev/null || true
-        die "main gained $n commit(s) that conflict with $branch: git merge main, resolve, make test, then T land-batch again"
-      fi
-      echo "merged $n new commit(s) from main into $branch (fast-lane landings, already gated)"
-    fi
-    # main moves to this commit, whatever the page check does to the checkout after it.
-    old="$(git rev-parse main)"; head="$(git rev-parse HEAD)"; undo=""; revert="git revert -m 1 <its merge>"
-    forget_records "$t"
-    # Past its time cap the batch takes no commit but a revert (the batch guard), so one way out is
-    # left of those a refusal names: then <how> and <revert> say so.
-    past_cap() {
-      local a=""; [[ $branch != team/batch ]] || a="$(batch_age)"
-      if [[ -z $a ]] || (( a <= BATCH_CAP )); then return 1; fi
-      how="The batch is past its ${BATCH_CAP}-minute cap and takes no commit but a revert: reject"; revert+="; a commit of your own: git revert <commit>"
-    }
-    if protected_found "$old" "$head" "main is not moved"; then
-      past_cap || how="Take them out of the batch ($PUNDO), or reject"
-      die "$branch changes files the team may not change: $PFILES, so main is not moved. $how the item that brought one in (git log --oneline main..$branch -- <file> shows its commit; T reject <item> \"it changes <file>, which only the operator may change; take it out\") and take that item out of the batch ($revert), then T land-batch again."
-    fi
-    if render_wanted "$old" "$head"; then
-      log="$t/land-batch-$(date +%s).log"; name="$(IFS=+; echo "$*")"; rc=0
-      echo "running the page check on $branch: $RENDER"
-      mapfile -d '' -t notes < <(git ls-files -z --others --exclude-standard)
-      render_check "$log" "${name:-batch}" holding || rc=$?
-      # The checkout is the integrator's own, so what the check leaves in it stays. It was on the
-      # batch, at the commit that was checked, with no change to a tracked file, when this began:
-      # another branch, a commit or a change that is there now is the command's, and in the way.
-      # The ways out are safe to run as printed (file names are quoted for the shell), and none of
-      # them loses a file that was not tracked. The integrator's own notes may be among those, and in
-      # a commit the command made of everything it found: a commit on the batch is taken back with
-      # its files left where they are; one on another branch keeps them, and the message says so.
-      mapfile -d '' -t dirty < <(git diff --name-only -z HEAD)
-      (( ${#dirty[@]} <= 8 )) || dirty=(.)
-      clean="git checkout HEAD --$(printf ' %q' "${dirty[@]}")"
-      now="$(git symbolic-ref -q --short HEAD)" || now="no branch"
-      n="$(git rev-list --count "$head..refs/heads/$branch")"
-      out="git reset -q ${head:0:12} && git checkout HEAD -- ."
-      if [[ $now != "$branch" ]]; then
-        undo=" The page check left this checkout on $now"
-        if (( ${#dirty[@]} > 0 )); then undo+=" and changed tracked files in it: undo that first ($clean), then go back"; else undo+=": go back first"; fi
-        undo+=" (git switch $(printf '%q' "$branch"))"
-        (( n == 0 )) || undo+=", then take out the $n commit(s) it made on $branch ($out, at the top of this checkout)"
-        if [[ $now == "no branch" || $now == main ]]; then undo+=", or the next T land-batch is refused."; else undo+=", or T land-batch lands from $now next time."; fi
-        at="$(git rev-parse --short=12 HEAD)"; lost=()
-        for f in "${notes[@]}"; do
-          if git cat-file -e "HEAD:$f" 2>/dev/null && ! git cat-file -e "refs/heads/$branch:$f" 2>/dev/null; then lost+=("$f"); fi
-        done
-        if (( ${#lost[@]} > 0 )); then
-          back="git restore --source=$at --$(printf ' %q' "${lost[@]}")"
-          (( ${#lost[@]} <= 8 )) || back="git diff -z --name-only --no-renames --diff-filter=A ${head:0:12} $at | xargs -0 git restore --source=$at --"
-          undo+=" Files that were not tracked before are in its commit $at now, and going back takes them out of this checkout: $(some_of "" "${lost[@]}"). Get them back after that ($back)."
-        fi
-      elif (( n > 0 )); then
-        undo=" The page check made $n commit(s) on $branch: take that out first ($out, at the top of this checkout: it also undoes its changes to tracked files, and keeps every file that is not tracked), or it lands with the batch."
-      elif (( ${#dirty[@]} > 0 )); then
-        undo=" The page check changed tracked files in this checkout: undo that first ($clean), or T land-batch is refused for it and a commit would put its output on the batch."
-      fi
-      if (( rc == 1 )); then
-        tail -n 15 "$log" >&2
-        how=reject; fix=", or fix it on the batch"; ! past_cap || fix=""
-        die "the page check found problems with $branch, so main is not moved (full log: $log${RENDER_SHOTS:+; its pictures: $RENDER_SHOTS}): $how the item at fault (T reject <item> \"<the finding>\") and take it out of the batch ($revert)$fix, then T land-batch again.$undo"
-      elif (( rc )); then
-        die "the page check could not run ($RENDER_WHY); main is not moved (full log: $log). Fix the @render command or tell the operator, then T land-batch again.$undo"
-      fi
-    fi
-    git update-ref refs/heads/main "$head" "$old"
-    mark_done "$(git rev-parse --short "$head")" "$@"
-    push_main
-    for item in "$@"; do accept_item "$item" accepted; done
-    exec {lk}>&-
-    echo "main is now $(git rev-parse --short main)${*:+ with $* DONE}. Delete the merged branches, then T fresh.$undo"
-    ;;
-  heavy)
-    [[ $# -ge 1 ]] || die "usage: $0 heavy <command...>"
-    t="$(team_dir)"; mkdir -p "$t/slots"
-    # Tests and builds use several cores each (pytest, mypy, vitest, tsc, next build), so a quarter
-    # of the cores as slots already fills the machine; the slice caps them together.
-    slots="${AUTO_TEAM_HEAVY_SLOTS:-$(( $(nproc) / 4 ))}"; (( slots >= 2 )) || slots=2
-    for ((i = 0; i < slots; i++)); do
-      exec {fd}>"$t/slots/$i"
-      if flock -n "$fd"; then run_heavy "$@"; fi  # which exits when the command has
-      exec {fd}>&-
-    done
-    echo "auto-team: all $slots heavy-command slots are busy; waiting for one" >&2
-    exec {fd}>"$t/slots/$((RANDOM % slots))"
-    flock "$fd"
-    run_heavy "$@"
     ;;
   help|*)
     awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"

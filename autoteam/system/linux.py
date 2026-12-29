@@ -2,16 +2,34 @@
 import contextlib
 import fcntl
 import os
+import signal
 import socket
 import subprocess
+import time
 
 
 @contextlib.contextmanager
-def lock(path):
-    """Hold the lock on a file, the one flock(1) takes: it ends with the process, however that ends."""
+def lock(path, waiting=""):
+    """Hold the lock on a file, the one flock(1) takes: it ends with the process, however that ends. waiting is
+    said if somebody else has it."""
     with open(path, "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        yield
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | (fcntl.LOCK_NB if waiting else 0))
+        except BlockingIOError:
+            print(waiting, flush=True)
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield f
+
+
+def try_lock(path):
+    """The open file that holds the lock for as long as it is open, or None if somebody else has the lock."""
+    f = open(path, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except BlockingIOError:
+        f.close()
+        return None
 
 
 def terminal_alive(server):
@@ -22,6 +40,12 @@ def terminal_alive(server):
             return True
         except OSError:
             return False
+
+
+def in_a_run():
+    """Whether an agent is calling: each one runs in a tmux server of its own, which auto-omp.sh names after its run
+    (run_name), and what it starts inherits that. The view's server has another name."""
+    return "/auto-omp-" in os.environ.get("TMUX", "")
 
 
 def process(pid):
@@ -39,3 +63,161 @@ def end_later(pid, seconds):
     it must outlive this program and the agent's shell, and whoever reads their output must not wait for it."""
     subprocess.Popen(["sh", "-c", f"sleep {seconds}; kill -TERM {pid}"], start_new_session=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+HEAVY_SLICE = "auto-team-heavy.slice"  # auto-team.sh writes it at the start of a team
+ENDS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # what tells a program to end
+HELD = "AUTO_TEAM_HELD"  # how run_holding tells T heavy which of its open files is the lock
+
+
+def heeded():
+    """Those that end this program. One that its caller has it ignore (nohup, a job in a script's background) stays
+    ignored, here and in what it starts, as in a shell."""
+    return [sig for sig in ENDS if signal.getsignal(sig) is not signal.SIG_IGN]
+
+
+def ignore_ends():
+    """From here on nothing tells this program to end, nor what it starts. A signal that has come already is dealt
+    with first, by the handler there was."""
+    for sig in ENDS:
+        signal.signal(sig, signal.SIG_IGN)
+
+
+def as_shell(status):
+    """A status as a shell has it: 128 and the signal's number for a program that died of one."""
+    return 128 - status if status < 0 else status
+
+
+def run_through(argv):
+    """Run a command and end as it ends: this program only stands between it and the caller. A TERM or HUP that
+    reaches this program alone is passed on. An INT comes from a terminal, which sends it to the command as well,
+    unless that has moved to a process group of its own (timeout does): then it is passed on too. The command gets
+    the files the caller has open for it (<(...), 3>file, make's job slots), but not the lock of run_holding."""
+    held = os.environ.pop(HELD, None)
+    if held:
+        os.set_inheritable(int(held), False)
+    got, child = [], None
+
+    def pass_on(sig, _):
+        got.append(sig)
+        with contextlib.suppress(OSError):  # it has gone, or is another user's (sudo)
+            if child and (sig != signal.SIGINT or os.getpgid(child.pid) != os.getpgrp()):
+                os.kill(child.pid, sig)
+    for sig in heeded():
+        signal.signal(sig, pass_on)
+    child = subprocess.Popen(argv, close_fds=False)
+    if got and got[-1] != signal.SIGINT:  # it came while the command was being started
+        with contextlib.suppress(OSError):
+            os.kill(child.pid, got[-1])
+    status = as_shell(child.wait())
+    # Ended by the signal this program had too: it ends the same way, so that a caller sees an interruption.
+    if got and status == 128 + got[-1]:
+        signal.signal(got[-1], signal.SIG_DFL)
+        os.kill(os.getpid(), got[-1])
+    return status
+
+
+def run_holding(held, argv, env=None, **options):
+    """Run a command that has the lock on the open file held as well, so that somebody who waits for the lock waits
+    for the command too if this program is killed. It must be T heavy, which keeps that file to itself (HELD): a
+    process that its own command leaves behind has no lock."""
+    env = {**(env or os.environ), HELD: str(held.fileno())}
+    # Not subprocess.run: that kills the command when this program is interrupted, and the lock would be free.
+    return as_shell(subprocess.Popen(argv, pass_fds=(held.fileno(),), env=env, **options).wait())
+
+
+@contextlib.contextmanager
+def held_back():
+    """What tells this program to end meanwhile is only noted, and does it at the end of this."""
+    got, before = [], {sig: signal.getsignal(sig) for sig in heeded()}
+    for sig in before:
+        signal.signal(sig, lambda s, _: got.append(s))
+    try:
+        yield
+    finally:
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
+        if got:
+            signal.raise_signal(got[0])
+
+
+def run_apart(argv, **options):
+    """Run a command in a session of its own. If this program is told to end meanwhile (cleaning_up), all of that
+    session is ended first. It has none of this program's locks: one that hangs, or leaves a process behind, holds
+    up nobody."""
+    child = None
+    try:
+        with held_back():  # a signal between the command's start and the end of the line would leave nobody who knows the command
+            child = subprocess.Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL, **options)
+        return as_shell(child.wait())
+    except BaseException:
+        ignore_ends()
+        if child:
+            end_session(child)
+        raise
+
+
+def end_session(leader):
+    """TERM to all of a session, then KILL to what is left of it after 10 s. By the session, not the process group:
+    timeout, which T heavy runs, moves to a group of its own."""
+    for sig in ("-TERM", "-KILL"):
+        if subprocess.run(["pkill", sig, "-s", str(leader.pid)]).returncode:
+            return  # nothing is left of it
+        for _ in range(100):
+            leader.poll()  # else it stays in the process list
+            if subprocess.run(["pgrep", "-s", str(leader.pid)], stdout=subprocess.DEVNULL).returncode:
+                return
+            time.sleep(0.1)
+
+
+@contextlib.contextmanager
+def cleaning_up(clean):
+    """Run what follows, then clean(), however that ends. On INT, TERM and HUP too: the program then ends with 128 and
+    the signal's number, as a shell does, and none of them cuts clean() short. And when nobody reads what the program
+    says any more (| head), which else ends it on the spot."""
+    told, unread = [], signal.getsignal(signal.SIGPIPE) is signal.SIG_DFL
+
+    def end(sig, _):
+        told.append(sig)
+        if len(told) == 1:  # a second one has nothing to add
+            raise SystemExit(128 + sig)
+    for sig in heeded() + [signal.SIGPIPE] * unread:
+        signal.signal(sig, end)
+    try:
+        try:
+            yield
+        finally:
+            ignore_ends()
+    finally:  # also if the first signal comes just now
+        clean()
+        if unread:
+            signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+            if signal.SIGPIPE in told:  # now it does: what is still to be written has no reader either
+                signal.raise_signal(signal.SIGPIPE)
+
+
+def cpus():
+    return len(os.sched_getaffinity(0))
+
+
+def heavy_command(run, argv):
+    """A test or build command at nice 10, and in the slice that caps them all together when the user's systemd can
+    be reached. Its scope is named after the agent's run, so that stopping the agent stops its tests too
+    (auto-omp.sh __kill)."""
+    argv = ["nice", "-n", "10", *argv]
+    units = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "systemd/user")
+    if os.path.isfile(f"{units}/{HEAVY_SLICE}") and not subprocess.run(
+            ["systemctl", "--user", "show-environment"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        scope = f"auto-heavy:{run}:{os.getpid()}-{time.monotonic_ns() % 32768}"
+        return ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--slice={HEAVY_SLICE}", f"--unit={scope}", "--", *argv]
+    return argv
+
+
+def limited(minutes, argv):
+    """A command that is told to end after so many minutes, and made to 30 s later; 0 for no limit."""
+    return ["timeout", "--kill-after=30", f"{minutes}m", *argv] if minutes else argv
+
+
+def shell(command):
+    """What runs a roster's command line."""
+    return ["bash", "-c", command]

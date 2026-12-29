@@ -185,7 +185,6 @@ SCENARIOS = {
 }
 OUTSIDE = "outside a repository every command now says so in the same single line"
 # Two spaces below: the same command elsewhere is not meant to differ.
-NO_TEAM = "without a recorded team nobody knows the gate: it says so, where bash stopped with an unbound variable"
 TWICE = "bash went on after its first error and printed a second one"
 MEANT = {  # what was typed: why Python answers differently. Such a step is shown, and does not count.
     "cd / && T todo": OUTSIDE,
@@ -198,8 +197,7 @@ MEANT = {  # what was typed: why Python answers differently. Such a step is show
     "T add /tmp 'core, S, P1: T — c'": TWICE,
     "git merge -q --no-ff -m 'Merge c1-003' review/c1-003; T land-batch c1-009 c1-003":
         "bash stopped without a word after main had moved, because c1-009 is not in the queue, and c1-003 kept its claim and its entry",
-    "T land  c1-001": NO_TEAM,
-    "T land-batch  c1-001": NO_TEAM,
+    "T land  c1-001": "without a recorded team nobody knows the gate: it says so, where bash stopped with an unbound variable",
 }
 REPO_NAMES = {"roster-forms": "my app's ü"}  # the others are called app
 
