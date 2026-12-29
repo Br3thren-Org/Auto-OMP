@@ -256,7 +256,25 @@ class Life(TeamCase, unittest.TestCase):
         r = e.team("start", e.repo, "Second goal")
         self.assertIn(f"coder1 did not start: auto-omp: already running — attach with: {e.scripts}/auto-omp.sh attach {e.repo}-coder1 (or stop it first)\n", r.stdout)
         self.assertEqual([self.goal_of(e, a) for a in ("", "-coder1", "-coder2")], ["second", "first", "second"])
-        self.assertIn("Team of 3 running", r.stdout)
+        self.assertIn(f"Team of 2 running on {e.repo}. ", r.stdout)
+        self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
+        e.team("stop", e.repo)
+
+    def test_a_start_without_its_integrator_is_no_start(self):
+        e = self.team(TEAM, [item(1, "core")], running=True)
+        home, reason = f"{e.home}/.omp/auto-team/app", "auto-team: lead did not start: auto-omp: AUTO_OMP_MODEL must be <provider>/<model> (see 'omp models')"
+        started = e.read(home, "started")
+        r = e.team("start", e.repo, "Second goal", check=False, AUTO_OMP_MODEL="x")
+        self.assertEqual((r.returncode, r.stderr), (1, reason + "\n"))
+        self.assertIn("Stopping the running team first: tester, coder1, coder2 (", r.stdout)
+        self.assertNotIn("Team of", r.stdout)
+        self.assertNotIn("coder1 did not start", r.stdout)
+        self.assertEqual((self.up(e), self.goal_of(e, "-coder1"), e.read(home, "started")), ([], "first", started))
+        command, *why = e.read(home, "start-failed").splitlines()
+        self.assertEqual((command, why[0]), (f"{e.scripts}/auto-team.sh start {e.repo} @{home}/goal.md", reason))
+        self.assertIn("problem: autopilot: the team did not start: " + reason, e.team("status", e.repo).stdout)
+        self.assertIn("Team of 3 running", e.team("start", e.repo, f"@{home}/goal.md").stdout)
+        self.assertEqual((self.up(e), os.path.exists(f"{home}/start-failed")), (["", "-coder1", "-coder2"], False))
         e.team("stop", e.repo)
 
     def test_a_solo_run_that_has_ended_makes_room_for_the_integrator(self):

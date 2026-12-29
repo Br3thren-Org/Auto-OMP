@@ -1,6 +1,7 @@
 """The pilot's handovers: from a planner to the team, and from an architect to the team."""
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -46,8 +47,8 @@ class Env(harness.Env):
 
 
 class Case(unittest.TestCase):
-    def pilot(self, e):
-        p = subprocess.Popen([e.scripts + "/auto-team.sh", "__pilot", "app"], env=e.env, cwd=e.repo, start_new_session=True,
+    def pilot(self, e, **env):
+        p = subprocess.Popen([e.scripts + "/auto-team.sh", "__pilot", "app"], env={**e.env, **env}, cwd=e.repo, start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         e.pilots.append(p)
         return p
@@ -206,6 +207,33 @@ class PlannedCycle(Case):
                 self.assertEqual((e.read(home, "goal.md"), e.read(home, "start-failed"), os.path.exists(home + "/plan-failed")), ("By hand\n", failed, False))
                 self.assertIn("CYCLE=0\n", e.read(e.home, ".omp/auto-team/app.team"))
                 self.assertEqual(e.tmux("auto-omp-app", "has-session", check=False).returncode != 0, fails)
+                e.team("stop", e.repo)
+
+    def test_a_team_started_by_hand_while_the_pilot_looks_at_the_finished_one_is_left_alone(self):
+        agents = "", "-coder1", "-coder2", "-keeper"
+        for fails in (False, True):
+            with self.subTest(fails=fails), Env(AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_PLAN=PLAN) as e:
+                self.finished_team(e, GOOD)
+                for a in agents:
+                    e.until(lambda: e.omp("goal-state", e.repo + a).stdout == "complete\n", 60, "the team to finish")
+                start = [e.scripts + "/auto-team.sh", "start", e.repo, "By hand"]
+                if fails:  # a start that ends early: a worktree's place is taken
+                    start.append("@" + e.write("roster", ROSTER + "new | builder | * | Coder\n"))
+                    open(e.repo + "-new", "w").close()
+                # The start by hand is made while the pilot asks for the last agent's goal, so what the pilot knows is all
+                # of the old team. Its next sleep then says that it is through with this pass.
+                os.mkdir(e.tmp + "/bin")
+                by_hand, passed = e.tmp + "/by-hand", e.tmp + "/passed"
+                for name, text in (("python3", f'case "$*" in *" goal-state {e.repo}-keeper") [ -e {by_hand} ] || {{\n'
+                                               f'  said=$(python3 "$@"); AUTO_TEAM_PREFLIGHT=0 {shlex.join(start)} >/dev/null 2>&1; echo $? >{by_hand}; echo "$said"; exit\n}} ;; esac\n'),
+                                   ("sleep", f"[ ! -e {by_hand} ] || : >{passed}\n")):
+                    os.chmod(e.write("bin/" + name, f'#!/bin/sh\nPATH={shlex.quote(e.env["PATH"])}\n{text}exec {name} "$@"\n'), 0o755)
+                self.pilot(e, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+                e.until(lambda: os.path.exists(passed), 120, "the pilot's next pass")
+                self.assertEqual(e.read(by_hand) != "0\n", fails)
+                self.assertNotIn("planning cycle", self.log(e))
+                self.assertEqual([a for a in agents if not e.tmux("auto-omp-app" + a, "has-session", check=False).returncode], [] if fails else list(agents))
+                self.assertEqual(e.read(e.home, ".omp/auto-team/app/goal.md"), "By hand\n")
                 e.team("stop", e.repo)
 
     def test_resume_does_not_start_a_team_whose_start_did_not_complete(self):

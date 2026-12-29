@@ -6,6 +6,7 @@
 # the agent budget (agent-budget.sh).
 #
 #   auto-team.sh start  <repo> <goal-text | @goal-file> [coders | @roster-file]   # default 3 coders
+#                                               # on a running team: stops all of it and starts it again
 #   auto-team.sh doctor <repo> [@roster-file] [--gate | --handoff]   # check the repo and this machine before a start
 #   auto-team.sh architect <repo> <brief | @brief-file> [coders | @roster-file] [--hold]
 #                                               # one agent prepares the repo, then the team starts
@@ -812,6 +813,8 @@ case "$cmd" in
     idle=0
     while sleep "${AUTO_TEAM_PILOT_POLL:-120}"; do
       [[ -f $TEAM_HOME/$name.team ]] || exit 1
+      # Before anything is read of the team: a start by hand that gets through later makes it another one.
+      was="$(cat "$TEAM_HOME/$name/started" 2>/dev/null || true)"
       # shellcheck disable=SC1090
       REPO="$(source "$TEAM_HOME/$name.team"; echo "$REPO")"
       load_team "$REPO"
@@ -913,8 +916,10 @@ For each failing test, \`git diff --stat main...team/batch -- <test file> <the c
         note "team finished; reached AUTO_TEAM_MAX_CYCLES=$MAX_CYCLES, not planning more"
         exit 0
       fi
+      # A start by hand since the top of this pass (see below, after the planning): the finished team was the one
+      # before, and what runs now is not to be stopped.
+      [[ ! -e $TEAM_HOME/$name/start-failed && $(cat "$TEAM_HOME/$name/started" 2>/dev/null) == "$was" ]] || continue
       note "team finished its goal; stopping it and planning cycle $((CYCLE + 1))"
-      was="$(cat "$TEAM_HOME/$name/started" 2>/dev/null || true)"
       for ((i = 0; i < ${#IDS[@]}; i++)); do "$AUTO_OMP" stop "$(agent_dir "$REPO" "${IDS[i]}")" >>"$log" 2>&1 || true; done
       # Archive the old cycle's coordination state and put every checkout back on main.
       t="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)/auto-team"

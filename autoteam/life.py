@@ -179,14 +179,14 @@ def start_locked(top, home, project, spec):
     new, new_goal, failed = f"{home}/roster.new", f"{home}/goal.md.new", f"{home}/start-failed"
     drop(new)  # a start that was killed may have left them
     drop(new_goal)
-    begun, status = False, 1  # begun: start-failed is written, and not every agent is started
+    begun, status, why = False, 1, ""  # begun: start-failed is written, and not every agent is started
 
     def ended():
         drop(new)
         drop(new_goal)
         if begun:
             # All of it anew: an autopilot whose start was refused because of this one has put its own command there.
-            write(failed, f"{command}this start ended with an error (status {status}) before every agent was running; what it printed is where it was run\n")
+            write(failed, f"{command}{why}this start ended with an error (status {status}) before every agent was running; what it printed is where it was run\n")
     with cleaning_up(ended):
         try:
             # Relative paths are the caller's: they are read before the checks go to the repository.
@@ -243,7 +243,7 @@ def start_locked(top, home, project, spec):
                 # those that are still up.
                 if agents:
                     stop_agents(top, agents)
-            launch(team_of(top), home)
+            up = launch(team_of(top), home)
             write(f"{home}/started", f"{int(time.time())}\n")
             with held_back():  # what ends the program in here would leave a team without its autopilot, and no reason
                 drop(failed)  # every agent is started: the pilot may read this team from now on
@@ -251,9 +251,12 @@ def start_locked(top, home, project, spec):
                 refused = settings["AUTOPLAN"] == "1" and start_pilot(name, q(SELF))
             if refused:
                 sys.exit(refused)
-            print(f"Team of {size} running on {top}. '{SELF} status {top}' to check on it, '{SELF} view {top}' to watch it.")
+            print(f"Team of {up} running on {top}. '{SELF} status {top}' to check on it, '{SELF} view {top}' to watch it.")
             if settings["AUTOPLAN"] == "1":
                 print("Autopilot on: when the team finishes, it plans the next cycle and restarts the team.")
+        except (Stop, OSError) as e:
+            why = f"auto-team: {e}\n"
+            raise
         except SystemExit as e:
             status = e.code if isinstance(e.code, int) else 1
             raise
@@ -305,7 +308,7 @@ def preflight(repo, roster):
 
 
 def launch(team, home):
-    """Everything an agent finds when it starts, and then the agents."""
+    """Everything an agent finds when it starts, and then the agents. Returns how many have started."""
     habits = habits_or_without(team, home)
     cap_heavy_commands()
     install_batch_guard()
@@ -329,13 +332,14 @@ def launch(team, home):
             with held_back():  # half a file would stay: the next start leaves one that is there as it is
                 create(f"{d}/.env", *contents(env_file))
     write_advisors(team, home)
-    project = read(f"{home}/goal.md")
+    project, up = read(f"{home}/goal.md"), 0
     for a in team.agents:
         write(f"{home}/{a.id}.md", goal(team, a, project))
         # Stagger the launches so a big team doesn't hit the provider all in the same second.
         if len(team.agents) > 6 and a.id != "tester":
             time.sleep(2)
-        start_agent(team, a, home, habits)
+        up += start_agent(team, a, home, habits)
+    return up
 
 
 def habits_or_without(team, home):
@@ -351,6 +355,8 @@ def habits_or_without(team, home):
 
 
 def start_agent(team, agent, home, habits):
+    """Returns whether it has started. Without the integrator, which is the first, there is no team: nothing would land, and
+    the autopilot would read the last cycle's finished goal as this team's. One of the others is only missing."""
     env = {**os.environ, "AUTO_OMP_REMIND": habits.card, "AUTO_OMP_REMIND_EVERY": habits.every, "AUTO_OMP_LOOKUPS": habits.lookups,
            "AUTO_OMP_ROUTER": " ".join(map(q, (SELF, "__route", team.repo, agent.id))) + " ", "AUTO_OMP_AGENTS": "1", "AUTO_OMP_CONFIG": f"{home}/omp.yml"}
     with held_back():  # an agent that has started is said to have, and one that has not, why
@@ -358,10 +364,14 @@ def start_agent(team, agent, home, habits):
         said = r.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
         # say_anyway: a reader that has gone must not leave the team half started.
         if r.returncode:
-            say_anyway(f"{agent.name} did not start: {said}")
+            refused = f"{agent.name} did not start: {said}"
+            if agent.id == "tester":
+                raise Stop(refused)
+            say_anyway(refused)
         for line in said.split("\n"):
             if line.startswith("Started"):
                 say_anyway(line)
+    return not r.returncode
 
 
 def stop(repo):

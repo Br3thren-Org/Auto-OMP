@@ -334,7 +334,7 @@ case "$cmd" in
     [[ $# -ge 1 ]] || die "usage: $0 stop <project-dir>"
     # A run goes on when its directory is deleted: then the one on record for that path is meant.
     name="$(run_name "$1")"
-    [[ ! -d $1 && "$(cat "$STATE_DIR/$name.dir" 2>/dev/null)" == "${1%/}" ]] || name="$(session_name "$1")"
+    [[ -n $1 && ! -d $1 && "$(cat "$STATE_DIR/$name.dir" 2>/dev/null)" == "${1%/}" ]] || name="$(session_name "$1")"
     systemctl --user disable --now "$(unit "$name")" && echo "stopped (won't restart at boot; '$0 resume' to continue)"
     ;;
   status)

@@ -244,6 +244,7 @@ MEANT = {  # what was typed: why Python answers differently. Such a step is show
     "T route /tmp": TWICE,
     "T start \"$PWD\" @nothing": "one line says that the goal's file cannot be read; bash showed cp's own error before it",
     "T start \"$PWD\" again 2": RESTARTS,
+    "T; echo $?; T nonsense | head -3; T help | tail -2": "the help says in one line more what start does with a running team",
     "git merge -q --no-ff -m 'Merge c1-003' review/c1-003; T land-batch c1-009 c1-003":
         "bash stopped without a word after main had moved, because c1-009 is not in the queue, and c1-003 kept its claim and its entry",
     "T land  c1-001": "without a recorded team nobody knows the gate: it says so, where bash stopped with an unbound variable",
