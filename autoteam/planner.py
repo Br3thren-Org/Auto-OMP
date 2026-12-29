@@ -4,7 +4,6 @@ import contextlib
 import locale
 import os
 import re
-import subprocess
 import sys
 
 from .board import read

@@ -16,6 +16,14 @@ class Stop(Exception):
     """Ends the command with this text as its error."""
 
 
+class Failed(SystemExit):
+    """Ends the command with status 1: the program that this names has failed, and has said why itself."""
+
+    def __init__(self, command):
+        super().__init__(command)
+        self.code = 1
+
+
 def git(*args, cwd=None, check=False, errors=subprocess.DEVNULL, **options):
     """Run git. With check, its failure ends the command, with git's own error. Else errors says where that goes:
     nowhere, to the caller's stderr (None), or with the output (STDOUT).
@@ -28,7 +36,7 @@ def git(*args, cwd=None, check=False, errors=subprocess.DEVNULL, **options):
     with held_back():
         r = subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE, stderr=errors, **options)
     if check and r.returncode:
-        sys.exit(1)
+        raise Failed(" ".join(["git", *args]))
     r.stdout = r.stdout.decode("utf-8", "surrogateescape")  # not by subprocess, which would change line ends
     return r
 

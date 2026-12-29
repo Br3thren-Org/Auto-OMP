@@ -20,6 +20,7 @@ from .texts import SELF, q
 
 OMP = os.path.join(os.path.dirname(SELF), "auto-omp.sh")
 UNDER_WAY = "another start of this team is under way; try again when it has finished"
+LEFT = ("architect", "handoff-since", "handoff-repairs", "handoff-seal", "handoff-cycle")  # what an architect's part leaves in the team's directory
 
 
 def run_state():
@@ -212,10 +213,12 @@ def no_start(top, home):
                 drop(f"{home}/starting")  # one that was killed may have left it
             if ours or late:
                 if not ours:
-                    print(f"process {told} is still there after {most} s and may go on launching agents when it wakes up: end it with 'kill -9 {told}', "
-                          f"then run '{SELF} stop {top}' again. Stopping the agents all the same." if told and is_start(told, name) else
-                          f"Another command (start, architect or stop) has been working on this team for {most} s. If it is a start, it may go on launching agents: "
-                          f"'{SELF} status {top}' shows those that are up. Stopping the agents all the same.")
+                    if told and is_start(told, name):
+                        print(f"process {told} is still there after {most} s and may go on launching agents when it wakes up: end it with 'kill -9 {told}', "
+                              f"then run '{SELF} stop {top}' again. Stopping the agents all the same.")
+                    else:
+                        print(f"Another command (start, architect or stop) has been working on this team for {most} s. If it is a start, it may go on launching "
+                              f"agents: '{SELF} status {top}' shows those that are up. Stopping the agents all the same.")
                 yield
                 return
         if began is None:
@@ -231,8 +234,11 @@ def no_start(top, home):
 
 def kept_settings(recorded):
     """A team recorded for the repository keeps its autopilot settings and its count of cycles."""
+    most = os.environ.get("AUTO_TEAM_MAX_CYCLES")
+    if most and not re.fullmatch("[0-9]+", most):
+        raise Stop(f"AUTO_TEAM_MAX_CYCLES takes a whole number of cycles, not '{most}'")
     return {"AUTOPLAN": os.environ.get("AUTO_TEAM_AUTOPLAN") or recorded.get("AUTOPLAN") or "1",
-            "MAX_CYCLES": os.environ.get("AUTO_TEAM_MAX_CYCLES") or recorded.get("MAX_CYCLES") or "0", "CYCLE": recorded.get("CYCLE") or "0"}
+            "MAX_CYCLES": most or recorded.get("MAX_CYCLES") or "0", "CYCLE": recorded.get("CYCLE") or "0"}
 
 
 def run_settings(team, habits, who, **more):
@@ -312,7 +318,7 @@ def start_locked(top, home, project, spec):
                 save_team(top, f"{home}/roster", settings)
                 # This start ends an architect's part, and a wait for a plan to be fixed: what they recorded goes (the pilot
                 # writes plan-failed through plan-failed.new, which would bring it back).
-                for f in ("architect", "handoff-since", "handoff-repairs", "handoff-seal", "handoff-cycle", "plan-failed", "plan-failed.new"):
+                for f in (*LEFT, "plan-failed", "plan-failed.new"):
                     drop(f"{home}/{f}")
                 # Only now: if this start ends before all of them have stopped, the pilot waits, and the next start finds
                 # those that are still up.

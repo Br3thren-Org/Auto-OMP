@@ -11,7 +11,7 @@ from .architect import start_architect
 from .batch import enforce_cap
 from .board import clear, drop, names, now, read, write
 from .doctor import lint_main
-from .gitrepo import Stop, git, here, install_batch_guard
+from .gitrepo import Failed, Stop, git, here, install_batch_guard
 from .goals import repair_goal
 from .life import UNDER_WAY, runner, running
 from .planner import FORMAT, PLAN
@@ -21,13 +21,31 @@ from .texts import SELF, duration
 
 RETRY = 1200  # seconds after a planning that failed
 HELD_UP = "holds the autopilot up"
+FAILED = "the autopilot failed: "
 
 
 def pilot(name):
     p = Pilot(name)
     while not p.over:
-        time.sleep(float(os.environ.get("AUTO_TEAM_PILOT_POLL") or 120))
-        p.look()
+        failing, p.failing = p.failing, False
+        try:
+            time.sleep(float(os.environ.get("AUTO_TEAM_PILOT_POLL") or 120))
+            p.look()
+        except (Exception, SystemExit) as e:
+            # Else only the service's own log has it: systemd starts the autopilot again every few minutes, and 'status' shows nothing.
+            with contextlib.suppress(OSError):  # a full disk: the first error is the one to end with
+                p.fail(reason(e))
+            raise
+        if failing and not p.failing and FAILED in p.last_line():
+            p.note("the autopilot works again")
+
+
+def reason(error):
+    if isinstance(error, (Stop, OSError)):
+        return str(error)
+    if isinstance(error, Failed):
+        return f"{error} (git's own error is in the log of the autopilot's service)"
+    return f"{type(error).__name__}: {error}"
 
 
 class Pilot:
@@ -38,8 +56,10 @@ class Pilot:
         self.capped = None  # of which start of the team it has said that MAX_CYCLES is reached
         # Whether it has said that a start by hand holds it up (or the pilot before this one has, and nothing since), and since
         # when one does.
-        self.said = HELD_UP in read(f"{self.home}/pilot.log").rstrip("\n").rpartition("\n")[2]
+        last = self.last_line()
+        self.said = HELD_UP in last
         self.held_since = time.monotonic() if self.said else None
+        self.failing = FAILED in last  # whether the pass before failed, also one of the pilot's before this one
 
     # ---- what every pass begins with ----
     def look(self):
@@ -87,11 +107,12 @@ class Pilot:
         """A start that is under way has written its command and holds the lock. One that was killed (the machine went down) has
         left nobody to say why it ended, and 'status' would go on taking it for one that is under way."""
         failed = f"{self.home}/start-failed"
-        if read(failed).count("\n") == 1:
+        if "\n" not in read(failed).rstrip("\n"):
             with self.if_alone() as ours:
-                command = read(failed)
-                if ours and command.count("\n") == 1:
-                    self.replace(failed, command + "this start was killed before every agent was running\n")
+                command = read(failed).rstrip("\n")
+                if ours and "\n" not in command:
+                    # When the power is cut, not even the command may be left.
+                    self.replace(failed, f"{command or f'{SELF} start {self.team.repo} @{self.home}/goal.md'}\nthis start was killed before every agent was running\n")
 
     def recorded(self):
         return read_team(team_file(self.name)) or {}
@@ -104,6 +125,16 @@ class Pilot:
 
     def note(self, text):
         self.log(f"[{now()}] {text}")
+
+    def last_line(self):
+        return read(f"{self.home}/pilot.log").rstrip("\n").rpartition("\n")[2]
+
+    def fail(self, why):
+        """Say why the autopilot can't do its work, unless the log ends on that already. 'status' shows it as a problem ("failed")
+        for as long as it is the last line."""
+        self.failing, line = True, FAILED + " ".join(why.split())
+        if not self.last_line().endswith(f"] {line}"):
+            self.note(line)
 
     def replace(self, path, text):
         write(f"{path}.new", text)
@@ -253,7 +284,12 @@ class Pilot:
             self.idle = 0 if board_busy(self.team.dir) else self.idle + 1
             if self.idle < 5:
                 return None
-        most = int(self.team.settings.get("MAX_CYCLES") or 0)
+        most = self.team.settings.get("MAX_CYCLES") or "0"
+        if not re.fullmatch("[0-9]+", most):  # recorded by an older version, which took anything. It stays, as at the last cycle
+            self.fail(f"the team has finished, and its recorded AUTO_TEAM_MAX_CYCLES is no whole number: '{most}'. No cycle is planned until "
+                      "you start the team with a number")
+            return None
+        most = int(most)
         if not most or self.cycle() < most:
             return busy
         # At the last cycle it stays: systemd would start it again, to say all of this again, every few minutes.

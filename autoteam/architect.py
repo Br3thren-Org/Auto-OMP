@@ -10,13 +10,12 @@ from .board import drop, read, write
 from .budget import fits, live_runs
 from .gitrepo import Stop, git, newest_cycle
 from .goals import architect_goal
-from .life import OMP, choose_roster, contents, create, habits_or_without, kept_settings, only_one, run_settings, runner
+from .life import LEFT, OMP, choose_roster, contents, create, habits_or_without, kept_settings, only_one, run_settings, runner
 from .roster import TEAM_HOME, Roster, agent_dir, check_roster, read_team, repo_root, run_name, save_team, team_file, team_of
-from .system import cleaning_up, restart_pilot
+from .system import cleaning_up, restart_pilot, stop_pilot
 from .texts import SELF, q
 
 USAGE = f"architect <repo> <brief | @brief-file> [coders | @roster-file] [--hold]   |   {SELF} architect <repo> --resume"
-LEFT = ("architect", "handoff-since", "handoff-repairs", "handoff-seal", "handoff-cycle")  # what its part leaves in the team's directory
 
 
 def architect(repo, brief, *options):
@@ -56,11 +55,16 @@ def send_back(top, home):
 
 def begin(top, home, brief, spec, hold):
     # As in start: the roster and the brief replace the recorded ones only once nothing can refuse.
-    new, new_brief = f"{home}/roster.new", f"{home}/brief.md.new"
+    new, new_brief, name = f"{home}/roster.new", f"{home}/brief.md.new", os.path.basename(top)
+    unwatched = False  # an agent may be up, and no autopilot yet that checks its work
 
     def tidy():
         drop(new)
         drop(new_brief)
+        if unwatched:  # it would work on with nobody to hand its work over, and keep 'architect' from being run again
+            stop_pilot(name)
+            runner("stop", top, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            drop(f"{home}/architect")
     tidy()  # one that was killed may have left them
     with cleaning_up(tidy):
         if brief.startswith("@"):
@@ -68,6 +72,7 @@ def begin(top, home, brief, spec, hold):
         else:
             write(new_brief, brief + "\n")
         recorded = read_team(team_file(top)) or {}
+        settings = kept_settings(recorded)
         if spec.startswith("@"):
             copy(spec[1:], new)
         elif spec and not re.fullmatch("[1-9][0-9]?", spec):
@@ -99,7 +104,7 @@ def begin(top, home, brief, spec, hold):
             raise Stop(f"not enough agent budget for the architect, a solo run that counts as {own} agents (see '{SELF} budget', or set AUTO_OMP_AGENTS lower)")
         os.replace(new, f"{home}/roster")
         os.replace(new_brief, f"{home}/brief.md")
-        save_team(top, f"{home}/roster", {**kept_settings(recorded), "PHASE": "architect", "HOLD": str(int(hold))})
+        save_team(top, f"{home}/roster", {**settings, "PHASE": "architect", "HOLD": str(int(hold))})
         for f in (*LEFT, "repair.md", "plan-failed", "plan-failed.new", "start-failed"):
             drop(f"{home}/{f}")
         # The project's own check stays the operator's: doctor --handoff fails a change to its file since this commit.
@@ -111,16 +116,21 @@ def begin(top, home, brief, spec, hold):
         cycle, team = int(newest_cycle("main") or 0) + 1, team_of(top)
         write(f"{home}/handoff-cycle", f"{cycle}\n")
         write(f"{home}/architect.md", architect_goal(team, read(f"{home}/brief.md"), cycle))
+        unwatched = True
         started, said = start_architect(team, home, f"{home}/architect.md")
         if said:
             print(said, file=sys.stderr)
         if not started:
+            unwatched = False
             raise Stop(f"the architect did not start (the reason is above); nothing is running. Fix that and run '{SELF} architect' again")
         write(f"{home}/architect", "working\n")
         write(f"{home}/started", f"{int(time.time())}\n")
-        status = restart_pilot(os.path.basename(top), q(SELF))
+        status = restart_pilot(name, q(SELF))
         if status:
+            print(f"auto-team: the autopilot did not start (the reason is above), and nobody else checks the architect's work: stopped it. "
+                  f"Fix that and run '{SELF} architect' again", file=sys.stderr)
             return status
+        unwatched = False
         print(f"Architect running on {top} ('{SELF} attach {top}' to watch it, '{SELF} status {top}' to check on it).")
         when = f"When its work passes the checks ('{SELF} doctor {top} --handoff'), the team"
         print(f"{when} waits for you: '{SELF} start {top} @{top}/docs/goals/cycle-{cycle}/GOAL.md'." if hold else f"{when} of {size} starts by itself.")

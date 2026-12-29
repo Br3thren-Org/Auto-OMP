@@ -86,7 +86,7 @@ starts them. The autopilot's later starts don't have your shell, so for a team s
 | `auto-team.sh start` and `architect` | Does | Default |
 | --- | --- | --- |
 | `AUTO_TEAM_AUTOPLAN` | 0 turns the [autopilot](autopilot.md) off for this team | 1 |
-| `AUTO_TEAM_MAX_CYCLES` | the most cycles the autopilot plans; 0: no limit | 0 |
+| `AUTO_TEAM_MAX_CYCLES` | the most cycles the autopilot plans, a whole number; 0: no limit | 0 |
 | `AUTO_TEAM_PREFLIGHT` | 0 starts without the [checks](doctor.md) | 1 |
 
 The autopilot's two settings are kept across restarts of the team until you give another value.

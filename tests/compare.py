@@ -294,7 +294,7 @@ MEANT = {  # what was typed: why Python answers differently. Such a step is show
     "T architect \"$PWD\" @nothing": "one line says that the brief cannot be read; bash showed cp's own error before it",
     "T architect \"$PWD\" x @nothing": "one line says that the roster cannot be read; bash showed cp's own error before it",
     "rm ~/.omp/auto-team/app.team; echo b >b; git add b; git commit -qm 'nobody knows the cap'": "without a recorded team the cap is 60 minutes, as everywhere: bash stopped with an unbound variable",
-    "pilot; rm $home.team; pilot": "an autopilot without a team says so before it ends",
+    "pilot; rm $home.team; pilot": "an autopilot without a team says so before it ends, in its log too, as with whatever ends it",
     "T land  c1-001": "without a recorded team nobody knows the gate: it says so, where bash stopped with an unbound variable",
 }
 REPO_NAMES = {"roster-forms": "my app's ü", "goals-of-a-small-team": "my app's #ü"}  # the others are called app

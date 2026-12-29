@@ -7,6 +7,7 @@ unless you say otherwise.
   autopilot has planned for this repo, also before a restart; with a cap set, `status` shows how many (`the
   autopilot has planned 3 of at most 5`). At the cap the autopilot says so once in its log and plans nothing new. It
   keeps running, and the agents stay up, idle, until you `stop` the team or start it with a higher number.
+  `start` and `architect` refuse anything but a whole number.
 - **To plan nothing:** `AUTO_TEAM_AUTOPLAN=0` in front of `start`.
 - **To aim it:** write `docs/goals/ROADMAP.md` on `main`. Every cycle is then planned as the next step along
   it, and the planner keeps to its standards and limits. Without one, or when every phase of it is met, the
@@ -95,6 +96,12 @@ status 3; with fewer than 10 open items it is no plan (status 1), whatever else 
   Only a `start` that gets through ends the wait. `resume` does not: such a team has no run of its
   cycle to continue, so `resume` starts nothing and prints the same `start` command. After a start
   of your own that ended early, the reason is where you ran it.
+
+  When the pilot itself can't go on (the repository has gone, a file can't be written, git fails), it writes one
+  line with the reason to its log, `the autopilot failed: ...`, and ends. `status` shows that line as a problem.
+  systemd starts the pilot again after a minute, and it tries again; it repeats the line only if something else has
+  been logged since. Once a pass gets through it logs `the autopilot works again`. git's own error is in the
+  service's log: `journalctl --user -u auto-team-pilot@<repo>`.
 - **auto-claude (opt in):** start with `AUTO_CLAUDE_AUTOPLAN=1`. When a goal is met and nothing is
   queued, it plans with `AUTO_PLAN_CLAUDE_MODEL`. It then queues a short goal pointing at the new plan,
   which keeps it under the `/goal` length limit. Cap it with `AUTO_CLAUDE_MAX_CYCLES=N`. It reads
