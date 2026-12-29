@@ -1,6 +1,6 @@
 # Teams in Python, for Linux and Windows
 
-Status: steps 1 to 3 of six are built, and steps 1 and 2 merged (#28, #30). The operator chose Python for both systems over a second version in PowerShell and
+Status: steps 1 to 3 of six are built and merged (#28, #30, #32). The operator chose Python for both systems over a second version in PowerShell and
 over Go. A trial of what is new on Windows has passed; its results are at the end.
 
 ## Problem

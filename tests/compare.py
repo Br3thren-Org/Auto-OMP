@@ -51,6 +51,18 @@ def on_main(change):
 GATE = "@fast-gate sleep 1.1; echo gate in $(ls | tr '\\n' ' '); [ ! -e bad.txt ]\n@gate-retries 0\n"
 RENDER = GATE + "@render bash ~/render.sh\n@render-paths site/\n"
 SAYS = "printf '%s\\n' '{0}' >~/render.sh"  # what the page check does from now on
+# For the planner, the architect and the autopilot. P is the planner; the fake omp -p runs what plans() gives it. done_with writes a
+# session whose goal is complete, or whatever it is given. pilot runs the autopilot until its log has a text, or it ends by itself.
+AUTO = r"""P() { "${TEAM%/*}/auto-plan.sh" "$@"; }; home=~/.omp/auto-team/app
+items() { for i in $(seq "$2" "$3"); do printf -- '%s- [ ] c%s-%03d (core, S, P0): Item %s — it does what item %s says\n' "$4" "$1" "$i" "$i" "$i"; done; }
+plans() { printf 'mkdir -p docs/goals/cycle-%s; cd docs/goals/cycle-%s; echo The goal. >GOAL.md; cp ~/plan BACKLOG.md; %s' "$1" "$1" "$2"; }
+commits='cd ../../..; git add docs; git commit -qm plan; git update-ref refs/heads/main HEAD'
+done_with() { d=~/.omp/agent/sessions/-$1; mkdir -p "$d"; printf '{"type":"mode_change","mode":"goal","data":{"goal":{"id":"g","objective":"x","status":"%s"}}}\n' "${2:-complete}" >"$d/s.jsonl"; }
+finished() { sed -i 's/^AUTOPLAN=.*/AUTOPLAN=1/' $home.team; echo 0 >$home/started; done_with app; for a in coder1 coder2 scout eyes keeper; do done_with app-$a; done; }
+pilot() { export AUTO_TEAM_PILOT_POLL=0.3 AUTO_TEAM_PILOT_SETTLE=${SETTLE:--1}; setsid "$TEAM" __pilot app & p=$!
+  for i in $(seq 600); do grep -qs -- "${1:-no such text}" $home/pilot.log && break; kill -0 $p 2>/dev/null || break; sleep 0.1; done
+  sleep "${2:-0}"; if kill -0 $p 2>/dev/null; then echo still up; kill -KILL -- -$p; else wait $p; echo "ended with $?"; fi; wait 2>/dev/null; }
+"""
 HAND_IN = [("coder1", "T claim c1-001"), ("coder1", new("c1-001")), ("coder1", "T submit c1-001 'first note'")]
 # name: (what the roster has besides TEAM, the steps). A step is who acts and what they type; T is the
 # team tool. A roster given as a string that starts with "=" replaces TEAM.
@@ -226,6 +238,38 @@ SCENARIOS = {
         ("lead", on_main("printf '#!/bin/sh\\necho checking $1; [ -e done ]\\n' >check.sh; chmod +x check.sh; echo Ship it >docs/goals/cycle-1/GOAL.md") + "; git switch -q main; echo \"$(git rev-parse main) check.sh\" >~/.omp/auto-team/app/handoff-seal; echo 1 >~/.omp/auto-team/app/handoff-cycle; T doctor \"$PWD\" --handoff"),
         ("lead", "echo x >done; T doctor \"$PWD\" --handoff | grep tree; git add done; git commit -qm done; T doctor \"$PWD\" --handoff"), ("lead", "echo '# softer' >>check.sh; git commit -qam softer; echo 2 >~/.omp/auto-team/app/handoff-cycle; T doctor \"$PWD\" --handoff --gate | grep -E 'cycle|handoff'")]),
     "batch-guard": ("@batch-cap 0\n", [*ready("c1-001"), ("lead", "git merge -q --no-ff -m 'Merge c1-001' review/c1-001; echo b >b; git add b; git commit -qm 'not now'; git merge -q --no-ff -m x main")]),
+    "batch-guard-by-kind": ("@batch-cap 0\n", [*ready("c1-001"), *ready("c1-005"), ("lead", "git merge -q --no-ff -m 'Merge c1-001' review/c1-001; git merge -q --no-ff -m 'Merge c1-005' review/c1-005"), ("lead", "git merge -q --no-ff -m x nowhere"),
+        ("lead", "echo x >>docs/goals/cycle-1/BACKLOG.md; git commit -qam 'the backlog'; echo b >b; git add b; git commit -qm 'a fix'; git commit -qm 'a revert of it'; git reset -q; rm b; git revert --no-edit -m 1 $(git log --merges --format=%H -1) | wc -l"),
+        ("coder1", "echo z >z; git add z; git commit -qm 'elsewhere'"), ("lead", "echo clash >c1-005.txt; mkdir -p docs/goals; git add -A; git commit -qm 'now' ; git merge --no-ff -m 'Merge c1-005' review/c1-005 >/dev/null; git status --short; git commit -qm resolved"),
+        ("lead", "rm ~/.omp/auto-team/app.team; echo b >b; git add b; git commit -qm 'nobody knows the cap'")]),
+    "planner": ("@model strong fake/strong\n@fallback strong fake/fast\n@route planner strong\n", [("lead", "P; P \"$PWD\"; P /tmp omp; P \"$PWD\" other"),
+        ("lead", "items 2 1 12 >~/plan; FAKE_OMP_PLAN='printf \"%s\\n\" \"$FAKE_OMP_PROMPT\"; '\"$(plans 2)\" P \"$PWD\" omp ~/.omp/auto-team/app/goal.md; git log --format=%s -3; git status --short"),
+        ("lead", "items 3 1 9 >~/plan; FAKE_OMP_PLAN=$(plans 3 \"$commits\") P \"$PWD\" omp /nowhere"), ("lead", "FAKE_OMP_PLAN='pwd; exit 3' P \"$PWD\" omp; AUTO_PLAN_OMP_MODEL=fake/mine FAKE_OMP_PLAN=true P \"$PWD\" omp; AUTO_PLAN_OMP_FALLBACK=fake/other FAKE_OMP_PLAN=false P \"$PWD\" omp"),
+        ("lead", "{ items 4 1 10; items 4 11 11 '  '; } >~/plan; mkdir -p docs/goals/roles; echo x >docs/goals/roles/shop.md; echo x >docs/goals/roles/README.md; echo Far away. >docs/goals/ROADMAP.md; git add docs; git commit -qm more; git update-ref refs/heads/main HEAD; FAKE_OMP_PLAN='printf \"%s\\n\" \"$FAKE_OMP_PROMPT\" | head -90; '\"$(plans 4)\" P \"$PWD\" omp; git log --format=%s -3"),
+        ("lead", "items 5 1 10 >~/plan; printf '\\377\\n' >>~/plan; FAKE_OMP_PLAN=$(plans 5) P \"$PWD\" omp 2>&1 | grep -v '^  \\|^Traceback\\|^Unicode'"),
+        ("lead", "items 6 1 9 >~/plan; FAKE_OMP_PLAN=$(plans 6 'test ! -e ~/again || rm GOAL.md; touch ~/again; echo \" - [ ] c6-010 odd\" >>BACKLOG.md') P \"$PWD\" omp"),
+        ("lead", "printf '#!/bin/bash\\necho \"$CLAUDE_CONFIG_DIR ${@:1:5}\"; bash -c \"$FAKE_OMP_PLAN\"\\n' >../claude; chmod +x ../claude; items 7 1 10 >~/plan; PATH=~:$PATH FAKE_OMP_PLAN=$(plans 7) P \"$PWD\" claude")]),
+    "planner-of-a-big-team": ("a1 | builder | x,*\na2 | builder | x,y\na3 | builder\na4 | builder\n@fast-gate make  'a  b' # and\n", [("lead", "items 2 1 10 >~/plan; FAKE_OMP_PLAN='printf \"%s\\n\" \"$FAKE_OMP_PROMPT\"; '\"$(plans 2)\" P \"$PWD\" omp")]),
+    "architect": ("@handoff-check ./check.sh now\n@render bash ~/render.sh\n@remind general\n@lookups strict\n", [("lead", "T architect; T architect \"$PWD\"; T architect /tmp x; T architect \"$PWD\" --hold; T architect \"$PWD\" x 2 3; T architect \"$PWD\" --resume; T architect \"$PWD\" --resume x; T architect \"$PWD\" x x"),
+        ("lead", "T architect \"$PWD\" @nothing"), ("lead", "T architect \"$PWD\" x @nothing"), ("lead", "AUTO_AGENT_BUDGET=5 T architect \"$PWD\" x; AUTO_AGENT_BUDGET=6 AUTO_OMP_AGENTS=7 T architect \"$PWD\" x; T resume \"$PWD\" >/dev/null; T architect \"$PWD\" x; T stop \"$PWD\"; T architect \"$PWD\" x @<(echo '@remind nothing-here'; cat ../../roster)"),
+        ("lead", on_main("printf '#!/bin/sh\\n' >check.sh; chmod +x check.sh") + "; printf 'Build it.\\n\\nAll of it.\\n\\n' >../brief; T architect \"$PWD\" @../brief; T architect \"$PWD\" x; T architect \"$PWD\" --resume; T resume \"$PWD\""),
+        ("lead", "T stop \"$PWD\"; AUTO_TEAM_MAX_CYCLES=3 T architect \"$PWD\" 'Do it' 1 --hold; T stop \"$PWD\"; for n in 0 1 2; do echo \"@handoff-repairs $n\" >>~/.omp/auto-team/app/roster; echo 'failed: x' >~/.omp/auto-team/app/architect; T architect \"$PWD\" --resume; cat ~/.omp/auto-team/app/handoff-repairs; done"),
+        ("lead", "AUTO_OMP_BIN=no-such-omp T architect \"$PWD\" again; cat ~/.omp/auto-team/app/architect")]),
+    "architect-of-other-teams": ("=boss | integrator\nkeep | gatekeeper | docs,api\none | reviewer | *,docs\n@gate-timeout 7\n@handoff-check make check\n", [("lead", "T architect \"$PWD\" x; T stop \"$PWD\"; T architect \"$PWD\" x @<(printf 'a | integrator\\nb | builder\\nc | builder | | Writes\\nd | builder | | Writes\\n')")]),
+    "pilot-hands-over": ("", [("coder1", "T claim c1-001; T tell coder2 hello"), ("lead", "finished; for n in 1 2 3 4; do mkdir -p .git/auto-team/archive/2025010$n-000000/shots/x; done; mkdir -p .git/auto-team/shots/y; echo dirty >>../app-coder1/docs/goals/cycle-1/BACKLOG.md; items 2 1 10 >~/plan; FAKE_OMP_PLAN=$(plans 2 \"$commits\") pilot 'Team of'  2; cat $home/pilot.log")]),
+    "pilot-waits-for-a-plan": ("", [("lead", "finished; { items 2 1 10; items 2 11 11 '  '; } >~/plan; FAKE_OMP_PLAN=$(plans 2 \"$commits\") pilot 'would still misread' 1; T status \"$PWD\" | grep problem; cat $home/pilot.log"),
+        ("lead", "SETTLE=9 pilot '' 0 & sleep 3; items 2 1 10 >docs/goals/cycle-2/BACKLOG.md; git commit -qam fix; git update-ref refs/heads/main HEAD; wait; cat $home/pilot.log")]),
+    "pilot-takes-a-loose-plan": ("", [("lead", "finished; { items 2 1 10; echo '- [ ] c2-011 (core, S, P0) [live]: Odd — it does what it says'; } >~/plan; FAKE_OMP_PLAN=$(plans 2 \"$commits\") pilot 'Team of' 2; cat $home/pilot.log")]),
+    "pilot-without-a-plan": ("", [("lead", "finished; FAKE_OMP_PLAN=false pilot 'planning failed'; cat $home/pilot.log"), ("lead", "finished; items 2 1 10 >~/plan; rm -r ../app-scout; echo x >../app-scout; FAKE_OMP_PLAN=$(plans 2 \"$commits\") pilot 'did not start' 2; tail -4 $home/pilot.log; T resume \"$PWD\"")]),
+    "pilot-waits-for-the-board": ("", [("lead", "finished; done_with app active; pilot '' 3 & sleep 3; done_with app; done_with app-coder2 active; wait; cat $home/pilot.log"),
+        ("lead", "finished; done_with app-coder2 active; items 2 1 10 >~/plan; mkdir -p .git/auto-team/ready/x; FAKE_OMP_PLAN=$(plans 2 \"$commits\") pilot 'Team of' 2 & sleep 4; cat $home/pilot.log; rmdir .git/auto-team/ready/x; wait; cat $home/pilot.log")]),
+    "pilot-ends": ("", [("lead", "pilot; rm $home.team; pilot")]),
+    "pilot-checks-the-architects-work": ("@handoff-repairs 1\n", [("lead", on_main("git rm -rq docs; echo x >x") + "; git switch -q main; T architect \"$PWD\" 'Do it'; pilot '' 1 & sleep 3; done_with app; wait $!; cat $home/pilot.log"),
+        ("lead", "sleep 1; done_with app; pilot 'no repair is left' 1; tail -12 $home/pilot.log; T status \"$PWD\" | grep problem; T resume \"$PWD\""), ("lead", "T architect \"$PWD\" --resume; mkdir -p docs/goals/cycle-1; cd docs/goals/cycle-1; echo The goal. >GOAL.md; items 1 1 10 >BACKLOG.md; cd ../../..; git add -A; git commit -qm first; pilot 'started the team' 2; tail -22 $home/pilot.log")]),
+    "pilot-holds-for-the-operator": ("", [("lead", on_main("echo The goal. >docs/goals/cycle-1/GOAL.md; mv docs/goals/cycle-1 docs/goals/cycle-2; sed -i 's/c1-/c2-/g' docs/goals/cycle-2/BACKLOG.md") + "; git switch -q main; git worktree list; T architect \"$PWD\" 'Do it' --hold; echo 2 >$home/handoff-cycle; sleep 1; done_with app; pilot 'as --hold asked' 2; cat $home/pilot.log; T resume \"$PWD\"")]),
+    "pilot-watches-the-batch": ("@batch-cap 30\n", [*ready("c1-001"), ("lead", "git merge -q --no-ff -m 'Merge c1-001' review/c1-001; finished; done_with app active; T resume \"$PWD\" >/dev/null; sed -i 's/^AUTOPLAN=.*/AUTOPLAN=1/' $home.team; touch ~/.omp/auto-omp/omp-app.started; pilot reminded 1; cat $home/pilot.log"),
+        ("lead", "until pgrep -x omp >/dev/null; do sleep 0.1; done; printf '%s\\n' '{\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"content\":[{\"type\":\"text\",\"text\":\"FAILED a::b\\nok\\n  ✘ look\\nFAILED a::b\\n=== 2 failed ===\"}]}}' >>~/.omp/agent/sessions/-app/s.jsonl; touch -d '1 hour ago' ~/.omp/auto-omp/omp-app.started; pilot 'on this batch' 1; cat $home/pilot.log; T inbox"),
+        ("lead", "sleep 3; touch -d '1 hour ago' ~/.omp/auto-omp/omp-app.started; pilot '2 on this batch' 1; T inbox"), ("lead", "touch .git/auto-team/.cap-wait; git switch -q --detach main; git branch -D team/batch; pilot '' 2; ls -A .git/auto-team")]),
 }
 OUTSIDE = "outside a repository every command now says so in the same single line"
 # Two spaces below: the same command elsewhere is not meant to differ.
@@ -247,6 +291,10 @@ MEANT = {  # what was typed: why Python answers differently. Such a step is show
     "T; echo $?; T nonsense | head -3; T help | tail -2": "the help says in one line more what start does with a running team",
     "git merge -q --no-ff -m 'Merge c1-003' review/c1-003; T land-batch c1-009 c1-003":
         "bash stopped without a word after main had moved, because c1-009 is not in the queue, and c1-003 kept its claim and its entry",
+    "T architect \"$PWD\" @nothing": "one line says that the brief cannot be read; bash showed cp's own error before it",
+    "T architect \"$PWD\" x @nothing": "one line says that the roster cannot be read; bash showed cp's own error before it",
+    "rm ~/.omp/auto-team/app.team; echo b >b; git add b; git commit -qm 'nobody knows the cap'": "without a recorded team the cap is 60 minutes, as everywhere: bash stopped with an unbound variable",
+    "pilot; rm $home.team; pilot": "an autopilot without a team says so before it ends",
     "T land  c1-001": "without a recorded team nobody knows the gate: it says so, where bash stopped with an unbound variable",
 }
 REPO_NAMES = {"roster-forms": "my app's ü", "goals-of-a-small-team": "my app's #ü"}  # the others are called app
@@ -262,6 +310,7 @@ def clean(text, e, who_scripts):
     text = re.sub(r"\b1\d{18}-", "<n>-", text)
     text = re.sub(SPOKEN, r"\1<time>", text)
     text = re.sub(r"\bopen (\d+h)?\d+m\b", "open <age>", text)
+    text = re.sub(r"\barchive/20(?!25)\d{6}-\d{6}", "archive/<time>", text)
     text = re.sub(r"-land\.\w{6,8}\b", "-land.<x>", text)
     text = re.sub(r"^(\S*/auto-team\.sh|\S+: line \d+): line \d+:", "<bash>:", text, flags=re.M)
     text = re.sub(r"/tmp/tmp\.\w{10}\b|/tmp/tmp\w{8}\b", "<temporary>", text)
@@ -319,7 +368,7 @@ def play(scripts, name):
         out = [["the team's start", clean("".join(r.stdout + r.stderr for r in said) + files(e), e, e.scripts)]]
         for who, line in steps:
             cwd = e.repo if who == "lead" else f"{e.repo}-{who}"
-            r = e.sh("bash", "-c", 'T() { "$TEAM" "$@"; }\n' + line, cwd=cwd, check=False, TEAM=os.path.join(e.scripts, "auto-team.sh"))
+            r = e.sh("bash", "-c", 'T() { "$TEAM" "$@"; }\n' + AUTO + line, cwd=cwd, check=False, TEAM=os.path.join(e.scripts, "auto-team.sh"))
             said = f"status {r.returncode}\n--- stdout\n{r.stdout}--- stderr\n{r.stderr}--- files\n{files(e)}"
             out.append([f"{who}: {line}", clean(said, e, e.scripts)])
     return out

@@ -28,6 +28,8 @@ class Env:
         keep = {k: v for k, v in os.environ.items() if not k.startswith(("AUTO_", "PI_", "TMUX", "XDG_", "GIT_", "OMP_"))}
         self.env = {**keep, "HOME": self.home, "TMUX_TMPDIR": os.path.join(self.tmp, "t"), "TERM": "xterm-256color",
                     "PATH": f"{TESTS}/fakes:{os.environ['PATH']}", "FAKE_OMP_CALLS": self.calls_file,
+                    # A test that loses the fakes from its PATH gets the real systemctl: here that finds no user manager.
+                    "XDG_RUNTIME_DIR": os.path.join(self.tmp, "none"), "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent",
                     "AUTO_AGENT_BUDGET": "50", "AUTO_TEAM_AUTOPLAN": "0", "LC_ALL": "C.UTF-8",
                     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
                     "GIT_COMMITTER_EMAIL": "t@example.invalid", **extra}
