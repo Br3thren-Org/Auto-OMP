@@ -15,6 +15,7 @@ sys.path.insert(0, ROOT)
 if os.name == "nt":
     from autoteam import system
     from autoteam.system import windows
+    from tests.windows.harness import launcher
 
 
 def python(code, *args, **options):
@@ -117,6 +118,28 @@ class System(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, "no locks here"):
                     how(f"{self.dir}/lock")
 
+    def test_an_error_of_windows_own_is_said(self):
+        # Only "nobody reads the output any more" ends a command without a word, and Windows has the same number for much else.
+        fails = {"the lock": "windows.msvcrt.locking = fail(OSError(22, 'no locks here'))\n    system.try_lock(PATH)",
+                 "the job": "windows.kernel.CreateJobObjectW = lambda *_: ctypes.set_last_error(1450)\n    system.run_apart(['x'])",
+                 "the start": "subprocess.Popen = fail(ctypes.WinError(740))\n    system.run_apart(['x'])"}  # it asks for an administrator's rights
+        for what, code in fails.items():
+            with self.subTest(what):
+                p = python("import ctypes, subprocess\nPATH = sys.argv[1]\nfrom autoteam import cli\nfrom autoteam.system import windows\ndef fail(e):\n    def raises(*_, **__):\n        raise e\n    return raises\n"
+                           f"def budget():\n    {code}\ncli.COMMANDS['budget'] = budget, 0, ''\nsys.argv = ['x', 'budget']\ncli.main()", f"{self.dir}/lock")
+                said = p.communicate(timeout=10)[0]
+                self.assertEqual(p.returncode, 1, said)
+                self.assertRegex(said, {"the lock": r"\Aauto-team: .*no locks here: '.*/lock'\n\Z", "the job": r"\Aauto-team: .*1450.*CreateJobObject",
+                                        "the start": r"\Aauto-team: .*740"}[what])
+
+    def test_a_reader_that_has_gone_ends_a_command_without_a_word(self):
+        code = "from autoteam import cli\ncli.COMMANDS['budget'] = lambda: sys.stdin.read() + print('x' * 100_000), 0, ''\nsys.argv = ['x', 'budget']\ncli.main()"
+        p = subprocess.Popen([sys.executable, "-B", "-c", f"import sys\nsys.path.insert(0, {ROOT!r})\n{code}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.stdout.close()
+        p.stdin.close()
+        with p.stderr:
+            self.assertEqual((p.stderr.read(), p.wait(10)), (b"", 141))
+
     def test_what_is_forbidden_is_said_after_a_second_and_what_is_missing_at_once(self):
         with open(f"{self.dir}/kept", "w"):
             os.chmod(f"{self.dir}/kept", 0o444)
@@ -142,7 +165,12 @@ class System(unittest.TestCase):
             with mock.patch.object(windows.kernel, "AssignProcessToJobObject", lambda *_: 0), self.assertRaises(OSError):
                 system.run_apart([sys.executable, "-c", "import time; time.sleep(600)", self.dir])
             self.until(lambda: not self.left(), "the command to end")
-        for fails in not_there, not_ours:
+
+        def not_let_go():
+            with mock.patch.object(windows.ntdll, "NtResumeProcess", lambda *_: -0x3FFFFFDE), self.assertRaises(PermissionError):  # ACCESS_DENIED
+                system.run_apart([sys.executable, "-c", "import time; time.sleep(600)", self.dir])
+            self.until(lambda: not self.left(), "the command to end")
+        for fails in not_there, not_ours, not_let_go:
             with self.subTest(fails.__name__):
                 fails()
                 before = handles()
@@ -212,6 +240,54 @@ with system.cleaning_up(lambda: print('cleaned', flush=True)):
         self.assertEqual(self.heavy("make", cwd=f"{self.dir}/here"), (0, "the right one\n"))
         self.assertEqual(self.heavy("./make.bat", cwd=f"{self.dir}/here"), (0, "the wrong one\n"))
 
+    def test_a_name_that_git_and_windows_have_is_git_s(self):
+        """As in a shell: Windows' timeout only waits, its find looks into files and its sort knows no -r."""
+        self.write("a/x", "1\n2\n")
+        first = os.path.join(os.environ["SystemRoot"], "System32") + os.pathsep + os.environ["PATH"]
+        with mock.patch.dict(os.environ, PATH=first):
+            self.assertEqual(self.heavy("timeout", "5", "sh", "-c", "exit 7"), (7, ""))
+            self.assertEqual(self.heavy("timeout", "1", "sleep", "20"), (124, ""))
+            self.assertEqual(self.heavy("find", "a", "-type", "f", cwd=self.dir), (0, "a/x\n"))
+            self.assertEqual(self.heavy("sort", "-r", "a/x", cwd=self.dir), (0, "2\n1\n"))
+            self.assertEqual(self.heavy("where", "/Q", "cmd"), (0, ""))  # only Windows has it
+
+    def fake(self, name, code):
+        """A program <name>.exe that runs some Python, as the launcher starts it."""
+        self.write(f"fakes/{name}.py", code)
+        shutil.copy(launcher(), f"{self.dir}/fakes/{name}.exe")
+        env = mock.patch.dict(os.environ, FAKE_PYTHON=sys.executable)
+        env.start()
+        self.addCleanup(env.stop)
+        return f"{self.dir}/fakes/{name}.exe".replace("/", "\\")
+
+    def test_bash_is_found_when_git_on_path_only_calls_git(self):
+        """As Scoop has it: the git on PATH lies in a folder of its own."""
+        git = self.fake("git", f"import subprocess, sys\nsys.exit(subprocess.run([{shutil.which('git')!r}, *sys.argv[1:]]).returncode)")
+        with mock.patch.object(shutil, "which", lambda _: git):
+            found = windows.bash.__wrapped__()
+        self.assertTrue(os.path.samefile(found, windows.bash()))
+
+    def test_ctrl_c_ends_a_time_limit_without_a_word(self):
+        # In a console of its own, which gets the Ctrl-C with all that runs in it.
+        code = """import signal, subprocess
+from autoteam.system import windows
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+windows.kernel.SetConsoleCtrlHandler(None, False)
+inner = "import signal, time; signal.signal(signal.SIGINT, signal.SIG_DFL); print('up', flush=True); time.sleep(60)"
+with open(sys.argv[2], 'wb') as f:
+    p = subprocess.Popen([sys.executable, '-S', windows.LIMIT, sys.argv[1], sys.executable, '-c', inner], stdout=f, stderr=f)
+    while not os.path.getsize(sys.argv[2]):
+        time.sleep(0.05)
+    time.sleep(0.5)
+    os.kill(0, signal.CTRL_C_EVENT)
+    print(system.as_shell(p.wait()))
+"""
+        for how in "30", "gently":
+            with self.subTest(how):
+                p = python(code, how, f"{self.dir}/{how}", creationflags=subprocess.CREATE_NO_WINDOW)
+                self.addCleanup(p.kill)
+                self.assertEqual((p.communicate(timeout=20)[0], self.read(f"{self.dir}/{how}")), ("130\n", "up\n"))
+
     def test_bash_is_git_s(self):
         shutil.copy(os.path.join(os.environ["SystemRoot"], "System32", "where.exe"), f"{self.dir}/bash.exe")  # as WSL's is on PATH
         self.assertEqual(self.heavy("bash", "-c", 'echo "$0"', 'a "b"'), (0, 'a "b"\n'))
@@ -237,6 +313,15 @@ with system.cleaning_up(lambda: print('cleaned', flush=True)):
         self.assertEqual(system.run_through(system.shell(leave)), 3)
         left = self.pid_in("left")
         self.until(lambda: self.gone(left), "the sleep to end")
+
+    def test_a_command_is_over_when_all_that_it_started_has_let_go(self):
+        """The checkout it stood in is removed right after it."""
+        stays = "import subprocess, sys\nfor _ in range(3):\n    p = subprocess.Popen([sys.executable, '-S', '-c', 'print(1, flush=True); import time; time.sleep(600)', sys.argv[1]], " \
+                "stdout=-1, cwd=sys.argv[1])\n    p.stdout.readline()"
+        for n in range(50):
+            os.mkdir(f"{self.dir}/{n}")
+            self.assertEqual(system.run_apart([sys.executable, "-S", "-c", stays, f"{self.dir}/{n}"]), 0)
+            os.rmdir(f"{self.dir}/{n}")
 
     def test_a_command_ends_with_the_program_that_runs_it(self):
         gate = f"cat /proc/$$/winpid >{self.dir}/gate; exec sleep 60"
@@ -314,7 +399,7 @@ time.sleep(30)
 
     def test_who_cannot_have_the_event_is_not_told_by_that(self):
         p = python("sys.stdin.readline()\nsystem.begin()\nprint('up', flush=True)\ntime.sleep(60)", stdin=subprocess.PIPE)
-        other = ctypes.windll.kernel32.CreateMutexW(None, False, windows.ending(p.pid))  # somebody else has the name for something of his own
+        other = ctypes.windll.kernel32.CreateMutexW(None, False, windows.ending(p.pid, windows.created(p.pid)))  # somebody else has the name for something of his own
         self.addCleanup(ctypes.windll.kernel32.CloseHandle, other)
         p.stdin.write("\n")
         p.stdin.flush()
@@ -324,11 +409,29 @@ time.sleep(30)
         system.tell_to_end(p.pid)
         self.assertEqual((p.communicate(timeout=10)[0], p.returncode), ("", 143))
 
-    def test_an_event_is_one_process_s_and_not_its_number_s(self):
-        self.pretend({}, {10: 300})
-        before = windows.ending(10)
-        self.pretend({}, {10: 400})
-        self.assertNotEqual(windows.ending(10), before)
+    def test_the_event_of_an_earlier_process_is_not_that_of_the_next_with_its_number(self):
+        p = python("print('up', flush=True)\ntime.sleep(60)")
+        self.assertEqual(p.stdout.readline(), "up\n")
+        event = windows.kernel.CreateEventW(None, True, False, windows.ending(p.pid, windows.created(p.pid) - 1))
+        self.addCleanup(windows.kernel.CloseHandle, event)
+        system.tell_to_end(p.pid)
+        self.assertEqual((p.communicate(timeout=10)[0], p.returncode), ("", 143))
+
+    def test_who_gets_the_number_just_then_is_not_ended(self):
+        meant, next_one = (python("time.sleep(60)") for _ in range(2))
+        for p in meant, next_one:
+            self.addCleanup(p.communicate)
+            self.addCleanup(p.kill)
+        real, asked = windows.kernel.OpenProcess, []
+
+        def look(rights, inherit, pid):
+            asked.append(pid)
+            return real(rights, inherit, meant.pid if len(asked) == 1 else next_one.pid)
+        with mock.patch.object(windows.kernel, "OpenProcess", look):
+            system.tell_to_end(meant.pid)
+        self.assertEqual(meant.wait(10), 143)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            next_one.wait(0.5)
 
     def test_a_command_goes_on_without_streams(self):
         code = f"import sys\nsys.path.insert(0, {ROOT!r})\nfrom autoteam import cli\nsys.argv = ['x', 'help']\ncli.main()".replace("\\", "/")
@@ -357,6 +460,23 @@ time.sleep(30)
         self.assertLess(time.monotonic() - began, 5)
         p.communicate(timeout=15)
         self.assertEqual(p.returncode, 143)
+
+    def test_a_time_is_written_as_for_sleep(self):
+        for delay, least in ("1.2", 1.1), ("0.02m", 1.1), ("1s", 0.9), ("soon", 0):  # what sleep refuses is no wait, as on Linux
+            with self.subTest(delay):
+                p = python("time.sleep(60)")
+                began = time.monotonic()
+                python(f"system.end_later({p.pid}, {delay!r})").communicate(timeout=10)
+                p.communicate(timeout=10)
+                self.assertEqual(p.returncode, 143)
+                self.assertGreater(time.monotonic() - began, least)
+        for delay, seconds in ("5m", 300), ("1h", 3600), ("0.5d", 43200):
+            p = python("time.sleep(60)")
+            self.addCleanup(p.communicate)
+            self.addCleanup(p.kill)
+            with mock.patch.object(subprocess, "Popen") as start:
+                system.end_later(p.pid, delay)
+            self.assertIn(f"sleep({seconds}.0)", start.call_args[0][0][3])
 
     # ---- processes ----
     def test_what_is_known_of_a_process(self):
@@ -404,6 +524,24 @@ time.sleep(30)
         self.assertEqual(list(windows.below(10)), [])
         self.assertEqual(list(windows.ancestors(99)), [])
 
+    def test_an_omp_is_found_through_scripts_in_git_s_bash(self):
+        """An agent's command may be a script that calls a script. Git's bash starts them so that Windows knows no parent of the second."""
+        for how, first in ("", "./one.sh"), ("exec ", "./one.sh; true"):
+            with self.subTest(how):
+                self.write("one.sh", f"#!/bin/sh\n{how}./two.sh\n")
+                self.write("two.sh", f"#!/bin/bash\n{how}'{windows.PYTHON}' -B ask.py\n")
+                self.write("ask.py", f"import os, sys\nsys.path.insert(0, {ROOT!r})\nfrom autoteam import batch, life\nomp = life.session_pid()\n"
+                                     "print(omp, 'ask.py' in str([argv for _, argv in batch.below(omp or 0)]), file=open('said', 'w'))\n")
+                omp = self.fake("omp", f"import subprocess\nsubprocess.run([{windows.bash()!r}, '-c', ' {first}'], check=True)")
+                p = subprocess.Popen([omp], cwd=self.dir)
+                self.assertEqual(p.wait(30), 0)
+                self.assertEqual(self.read(f"{self.dir}/said"), f"{p.pid} True\n")
+
+    def test_processes_that_cannot_be_listed_are_an_error_and_not_none(self):
+        with mock.patch.object(windows.kernel, "CreateToolhelp32Snapshot", lambda *_: (ctypes.set_last_error(5), ctypes.c_void_p(-1).value)[1]):
+            with self.assertRaises(PermissionError):
+                system.processes()
+
     def test_a_drive_s_top_directory(self):
         p = python("print('up', flush=True)\ntime.sleep(60)", cwd="C:\\")
         self.addCleanup(p.communicate)
@@ -427,6 +565,16 @@ time.sleep(30)
         self.assertFalse(system.terminal_alive(server + "2", "omp-x"))
         system.end_terminal(server)
         self.assertFalse(system.terminal_alive(server, "omp-x"))
+
+    def test_a_terminal_that_hangs_holds_nobody_up(self):
+        # What it has started has its output too, and goes on.
+        mux = self.fake("psmux", f"import os, time\nopen({self.dir + '/hangs'!r}, 'w').write(str(os.getpid()))\ntime.sleep(25)")
+        with mock.patch.object(windows, "psmux", lambda: mux), mock.patch.object(windows, "ANSWER", 2):
+            began = time.monotonic()
+            self.assertTrue(system.terminal_alive("auto-x", "x"))
+            took = time.monotonic() - began
+        os.kill(self.pid_in("hangs"), 9)
+        self.assertLess(took, 8)
 
     # ---- names that people have ----
     def test_a_name_with_a_blank_an_umlaut_and_what_a_shell_reads(self):

@@ -39,14 +39,17 @@ for name, result, *takes in (
         ("ReadProcessMemory", w.BOOL, w.HANDLE, w.LPCVOID, w.LPVOID, ctypes.c_size_t, w.LPVOID),
         ("CreateJobObjectW", w.HANDLE, w.LPVOID, w.LPCWSTR), ("SetInformationJobObject", w.BOOL, w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD),
         ("AssignProcessToJobObject", w.BOOL, w.HANDLE, w.HANDLE), ("TerminateJobObject", w.BOOL, w.HANDLE, w.UINT), ("LocalFree", w.HLOCAL, w.HLOCAL),
+        ("QueryInformationJobObject", w.BOOL, w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, w.LPVOID),
+        ("IsProcessInJob", w.BOOL, w.HANDLE, w.HANDLE, ctypes.POINTER(w.BOOL)),
         ("GetProcessTimes", w.BOOL, w.HANDLE, *[ctypes.POINTER(w.FILETIME)] * 4)):
     getattr(kernel, name).restype, getattr(kernel, name).argtypes = result, takes
 
 
-def must(done):
-    """What a call of Windows' answered, or its error if it did not do it."""
+def must(done, call, error=None):
+    """What a call of Windows' answered, or its error, with the call's name, if it did not do it."""
     if not done:
-        raise ctypes.WinError(ctypes.get_last_error())
+        error = error or ctypes.get_last_error()
+        raise OSError(0, ctypes.FormatError(error).strip(), call, error)
     return done
 
 
@@ -69,12 +72,14 @@ FAR = 1 << 40  # where in a file its lock is: a byte that is locked can't be rea
 
 def take(f):
     """Take the lock on an open file: False if somebody else has it."""
-    f.seek(FAR)
     try:
+        f.seek(FAR)
         msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
         return True
     except PermissionError:  # any other error is not somebody's lock, and would be waited for for ever
         return False
+    except OSError as e:
+        raise OSError(e.errno, e.strerror, f.name) from None  # Python leaves out which file it was
     finally:
         f.seek(0, os.SEEK_END)
 
@@ -130,14 +135,14 @@ def label(server):
 
 def tmux(server, *args, **options):
     """Have a psmux server do something, or say something: subprocess.run's answer, as text."""
-    return subprocess.run([psmux(), "-L", label(server), *args], stdout=subprocess.PIPE, encoding="utf-8", errors="surrogateescape",
-                          env={**os.environ, "PSMUX_NO_WARM": "1"}, **options)
+    return subprocess.run([psmux(), "-L", label(server), *args], encoding="utf-8", errors="surrogateescape",
+                          env={**os.environ, "PSMUX_NO_WARM": "1"}, **{"stdout": subprocess.PIPE, **options})
 
 
 def terminal_alive(server, session):
     """Whether a psmux server of that name has that session. One that hangs counts as running: it has not said no."""
-    try:
-        return not tmux(server, "has-session", "-t", session.lower(), stderr=subprocess.DEVNULL, timeout=ANSWER).returncode
+    try:  # without a pipe: what a server that hangs has started may hold it open, and that has no time limit
+        return not tmux(server, "has-session", "-t", session.lower(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=ANSWER).returncode
     except subprocess.TimeoutExpired:
         return True
     except FileNotFoundError:
@@ -165,6 +170,7 @@ def processes():
     """Every process, as {its number: (its parent, its name without .exe)}. One that has ended may be among them for some 20 ms."""
     kernel.Process32FirstW.argtypes = kernel.Process32NextW.argtypes = [w.HANDLE, ctypes.POINTER(Entry)]
     shot, e, found = kernel.CreateToolhelp32Snapshot(2, 0), Entry(), {}
+    must(shot != ctypes.c_void_p(-1).value, "CreateToolhelp32Snapshot")
     e.size = ctypes.sizeof(e)
     more = kernel.Process32FirstW(shot, ctypes.byref(e))
     while more:
@@ -227,66 +233,88 @@ def working_directory(pid):
         return path if path.endswith(":/") else path.rstrip("/")  # C: alone is another place than C:/
 
 
+def began(h):
+    """When an opened process began, 0 if it can't be asked."""
+    times = [w.FILETIME() for _ in range(4)]
+    return times[0].dwHighDateTime << 32 | times[0].dwLowDateTime if kernel.GetProcessTimes(h, *map(ctypes.byref, times)) else 0
+
+
 def created(pid):
     """When a process began, 0 if it has gone or can't be asked. Windows gives a number to another process as soon as its own has
     ended, so only the two together say which one is meant."""
-    times = [w.FILETIME() for _ in range(4)]
     with opened(pid, 0x1000) as h:  # QUERY_LIMITED_INFORMATION
-        if not h or not kernel.GetProcessTimes(h, *map(ctypes.byref, times)):
-            return 0
-    return times[0].dwHighDateTime << 32 | times[0].dwLowDateTime
+        return began(h) if h else 0
 
 
-def started(parent, pid):
-    """Whether one process has started another that names it as its parent. A process keeps the number of a parent that has long
-    gone, and whoever has that number now is the parent only if it is the older of the two. Else a way up could lead to another
-    agent's omp, or go round for ever. False as well if one of them is another user's."""
-    return 0 < created(parent) <= created(pid)
+def git_parents():
+    """The parents that Git's own programs have among themselves, as {a process: its parent}. A program of Git's that its bash starts
+    from a script gets a new process, and the one that Windows calls its parent has ended: only Git's ps knows the real one. Nobody does
+    for the first of them, which a program that is not Git's has started, once it has become another (exec) more than once."""
+    said = subprocess.run([git_s("ps"), "-e"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode("utf-8", "replace")
+    rows = re.findall(r"^\W*[A-Z]?\s+(\d+)\s+(\d+)\s+\d+\s+(\d+)\s", said, re.M)  # its number, its parent's and its group's among Git's, and its Windows number
+    known = {own: int(pid) for own, _, pid in rows}
+    return {int(pid): known.get(parent) for _, parent, pid in rows}
+
+
+def family():
+    """Every process as processes() has it, but with None for a parent that is none. A process keeps the number of a parent that has
+    long gone, and whoever has that number now is the parent only if it is the older of the two. Else a way up could lead to
+    another agent's omp, or go round for ever. None as well if one of them is another user's, or if the clock was set back between
+    the two: the child then counts as the older one."""
+    every = processes()
+    since = {pid: created(pid) for pid in every}
+    lost = {pid for pid, (parent, _) in every.items() if not 0 < since.get(parent, 0) <= since[pid]}
+    here = os.path.normcase(git_s(""))
+    of_git = git_parents() if any(os.path.normcase("".join(arguments(pid)[:1])).startswith(here) for pid in lost if since[pid]) else {}
+    for pid, (parent, _) in every.items():  # one of Git's that has become a program of Windows' (exec) still runs, and waits for it: ps has only that one
+        if parent in lost and pid not in lost and pid in of_git:
+            of_git.setdefault(parent, of_git[pid])
+    return {pid: (of_git.get(pid) if pid in lost else parent, name) for pid, (parent, name) in every.items()}
 
 
 def ancestors(pid):
     """What started a process, and what started that: (its number, its name) of each, from the nearest on."""
-    every = processes()
-    while pid in every and every[pid][0] in every and started(every[pid][0], pid):
+    every, seen = family(), {pid}
+    while pid in every and every[pid][0] in every and every[pid][0] not in seen:
         pid = every[pid][0]
+        seen.add(pid)
         yield pid, every[pid][1]
 
 
 def below(pid):
     """What a process has started, and what that has: (its name, its command line) of each."""
-    every, todo = processes(), [pid]
+    every, todo = family(), [pid]
     for parent in todo:
         for child, (of, name) in every.items():
-            if of == parent and child not in todo and started(parent, child):
+            if of == parent and child not in todo:
                 todo.append(child)
                 yield name, arguments(child)
 
 
 def sessions_in(directory):
     """The omp sessions that work in a directory: not omp's helpers, which are called omp too."""
-    every = processes()
+    every = family()
     for pid, (parent, name) in every.items():
-        if name == "omp" and not (every.get(parent, (0, ""))[1] == "omp" and started(parent, pid)):
+        if name == "omp" and every.get(parent, (0, ""))[1] != "omp":
             with contextlib.suppress(OSError):  # it has gone, or is another user's
                 if os.path.samefile(working_directory(pid), directory):  # a path can be written in many ways: C:/A, c:/a, a short name, a link
                     yield pid
 
 
 # ---- being told to end ----
-def ending(pid):
+def ending(pid, began):
     """The name of the event that tells a process to end: of this very one, not of the next that has its number."""
-    return f"Global\\auto-team-end-{pid}-{created(pid)}"
+    return f"Global\\auto-team-end-{pid}-{began}"
 
 
 def tell_to_end(pid):
     """A program of ours is told by an event (begin), which it heeds as Linux programs do a TERM; any other is ended."""
-    event = kernel.OpenEventW(2, False, ending(pid))  # EVENT_MODIFY_STATE
-    if event:
-        kernel.SetEvent(event)
-        kernel.CloseHandle(event)
-        return
-    with opened(pid, 1) as h:  # PROCESS_TERMINATE
-        if h:
+    with opened(pid, 0x1001) as h:  # QUERY_LIMITED_INFORMATION and PROCESS_TERMINATE; while it is open no other process gets the number
+        event = h and kernel.OpenEventW(2, False, ending(pid, began(h)))  # EVENT_MODIFY_STATE
+        if event:
+            kernel.SetEvent(event)
+            kernel.CloseHandle(event)
+        elif h:
             kernel.TerminateProcess(h, 143)
 
 
@@ -299,7 +327,7 @@ def begin():
     # Git for Windows turns line ends into CRLF in a checkout and warns of each file that has others: not an error, and no news.
     n = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
     os.environ.update({"GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": "core.safecrlf", f"GIT_CONFIG_VALUE_{n}": "false"})
-    event = kernel.CreateEventW(None, True, False, ending(os.getpid()))
+    event = kernel.CreateEventW(None, True, False, ending(os.getpid(), created(os.getpid())))
 
     def wait():
         if kernel.WaitForSingleObject(event, 0xFFFFFFFF):  # there is none: somebody else has its name
@@ -314,13 +342,22 @@ def begin():
     threading.Thread(target=wait, daemon=True).start()
 
 
+def as_sleep(time):
+    """A time as Linux' sleep reads it, in seconds: 5, 0.5, 5m, 1h. What sleep refuses is no wait."""
+    number, unit = re.fullmatch("(.*?)([smhd]?)", str(time), re.S).groups()
+    with contextlib.suppress(ValueError):
+        seconds = float(number) * {"m": 60, "h": 3600, "d": 86400}.get(unit, 1)
+        return seconds if seconds >= 0 else 0
+    return 0
+
+
 def end_later(pid, seconds):
-    """End a process after that time. What waits for it must outlive this program and the agent's shell, and whoever reads
+    """End a process after that time (as_sleep). What waits for it must outlive this program and the agent's shell, and whoever reads
     their output must not wait for it. It is given the process itself and not its number, which another could have by then."""
     with opened(pid, 1) as h:  # PROCESS_TERMINATE
         if h:
             os.set_handle_inheritable(h, True)
-            subprocess.Popen([sys.executable, "-S", "-c", f"import _winapi, time; time.sleep({float(seconds)}); _winapi.TerminateProcess({h}, 143)"],
+            subprocess.Popen([sys.executable, "-S", "-c", f"import _winapi, time; time.sleep({as_sleep(seconds)}); _winapi.TerminateProcess({h}, 143)"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              startupinfo=subprocess.STARTUPINFO(lpAttributeList={"handle_list": [h]}),
                              creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
@@ -380,7 +417,8 @@ def cleaning_up(clean):
 
 def unread(error):
     """Whether it says that nobody reads the program's output any more. Windows has no signal for it."""
-    return isinstance(error, OSError) and error.filename is None and (isinstance(error, BrokenPipeError) or error.errno == errno.EINVAL)
+    # Every error of Windows' that Python has no number for is an EINVAL too, but has Windows' own number with it.
+    return isinstance(error, OSError) and error.filename is None and error.winerror is None and error.errno in (errno.EPIPE, errno.EINVAL)
 
 
 def outlive_readers():
@@ -400,6 +438,10 @@ class Limits(ctypes.Structure):
                 ("priority", w.DWORD * 2), ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
 
 
+class Members(ctypes.Structure):
+    _fields_ = [("all", w.DWORD), ("listed", w.DWORD), ("pids", ctypes.c_size_t * 4096)]
+
+
 CUT = 0xC000013A  # the status of a program that Ctrl-C ended
 
 
@@ -410,33 +452,37 @@ def as_shell(status):
 
 def program(argv):
     """What Windows can start itself (an .exe, npm.cmd) it does; the rest (a script, a word of bash's) goes through bash. So does
-    what Windows would take for something else than a shell does: make for a make.bat where this program stands, bash for WSL's, and
-    an argument with a | or a % for one of cmd's own words, if npm.cmd has a script for bash beside it."""
+    what Windows would take for something else than a shell does: make for a make.bat where this program stands, bash for WSL's,
+    timeout, find and sort for its own programs of that name, and an argument with a | or a % for one of cmd's own words, if npm.cmd
+    has a script for bash beside it."""
     found = shutil.which(argv[0]) or ""
     stem, ending = os.path.splitext(found)
-    ending = ending.lower()
-    if (ending not in (".exe", ".com", ".cmd", ".bat") or not (os.path.isabs(found) or os.path.dirname(argv[0])) or argv[0] in ("bash", "sh")
+    ending, bare = ending.lower(), not os.path.dirname(argv[0])
+    windows = os.path.normcase(found).startswith(os.path.normcase(os.environ["SystemRoot"]) + "\\")
+    if (ending not in (".exe", ".com", ".cmd", ".bat") or bare and not os.path.isabs(found) or argv[0] in ("bash", "sh")
+            or bare and windows and os.path.isfile(git_s(os.path.basename(stem)))
             or ending in (".cmd", ".bat") and os.path.isfile(stem) and re.search(r"[|&<>^%\n]", " ".join(argv[1:]))):
         return shell(" ".join(map(shlex.quote, argv)))
     return [found, *argv[1:]]
 
 
 class Apart:
-    """A command with everything it starts, in a job: what is left of it ends with this object, or with this program."""
+    """A command with everything it starts, in a job: what is left of it ends with this object, or with this program. Only if this
+    program is killed (not told to end) between the command's start and its place in the job, a process stays that never runs."""
 
     def __init__(self, argv, **options):
         self.argv, self.options, self.child = argv, options, None
 
     def __enter__(self):
-        self.job, limits = must(kernel.CreateJobObjectW(None, None)), Limits()
-        limits.flags = 0x2000  # KILL_ON_JOB_CLOSE
+        self.job = must(kernel.CreateJobObjectW(None, None), "CreateJobObject")
         flags = self.options.pop("creationflags", 0) | 4  # CREATE_SUSPENDED: until it belongs to the job, or what it starts first would not
         try:
-            must(kernel.SetInformationJobObject(self.job, 9, ctypes.byref(limits), ctypes.sizeof(limits)))
+            must(self.limit(0x2000), "SetInformationJobObject")  # KILL_ON_JOB_CLOSE
             with held_back():  # told to end before the last of these lines, this program would leave a held process that nobody knows
                 self.child = subprocess.Popen(self.argv, creationflags=flags, **self.options)
-                must(kernel.AssignProcessToJobObject(self.job, int(self.child._handle)))
-                ntdll.NtResumeProcess(w.HANDLE(int(self.child._handle)))
+                must(kernel.AssignProcessToJobObject(self.job, int(self.child._handle)), "AssignProcessToJobObject")
+                refused = ntdll.NtResumeProcess(w.HANDLE(int(self.child._handle)))
+                must(not refused, "NtResumeProcess", ntdll.RtlNtStatusToDosError(refused))
         except BaseException:
             self.__exit__()
             raise
@@ -451,13 +497,35 @@ class Apart:
             if until and time.monotonic() >= until:
                 return None
 
+    def limit(self, flags):
+        limits = Limits(flags=flags, active=1)
+        return kernel.SetInformationJobObject(self.job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+
+    def left(self):
+        """Handles of the processes that are in the job. Not their count: the job lets go of a process before that lets go of its files."""
+        members, found = Members(), []
+        kernel.QueryInformationJobObject(self.job, 3, ctypes.byref(members), ctypes.sizeof(members), None)
+        for pid in members.pids[:members.listed]:
+            h, ours = kernel.OpenProcess(0x101000, False, pid), w.BOOL()  # SYNCHRONIZE and QUERY_LIMITED_INFORMATION
+            if h and kernel.IsProcessInJob(h, self.job, ctypes.byref(ours)) and ours:  # not one that has got the number since
+                found.append(h)
+            elif h:
+                kernel.CloseHandle(h)
+        return found
+
     def __exit__(self, *_):
+        """What is left of it is ended and waited for, 10 s at most: until then it holds its files and the directory it stands in."""
         with held_back():
+            self.limit(0x2008)  # ACTIVE_PROCESS as well: from here on nothing in it starts another
+            left, until = self.left(), time.monotonic() + 10
             kernel.TerminateJobObject(self.job, 1)
-            kernel.CloseHandle(self.job)
             if self.child:
                 kernel.TerminateProcess(int(self.child._handle), 1)  # if it did not get into the job
                 self.child.wait()
+            for h in left:
+                kernel.WaitForSingleObject(h, max(0, int((until - time.monotonic()) * 1000)))
+                kernel.CloseHandle(h)
+            kernel.CloseHandle(self.job)
 
 
 def run_through(argv):
@@ -533,12 +601,22 @@ def cpus():
 @functools.cache
 def bash():
     """Git's own, by its full path: a bare bash can be WSL's."""
+    def above(top):
+        while top != (top := os.path.dirname(top)):  # git may be in cmd, bin or mingw64\bin, and in a hook in mingw64\libexec\git-core
+            if os.path.isfile(rf"{top}\bin\bash.exe"):
+                return rf"{top}\bin\bash.exe"
     git = shutil.which("git")
-    top = git or r"C:\Program Files\Git\cmd"
-    while top != (top := os.path.dirname(top)):  # git may be in cmd, bin or mingw64\bin, and in a hook in mingw64\libexec\git-core
-        if os.path.isfile(rf"{top}\bin\bash.exe"):
-            return rf"{top}\bin\bash.exe"
-    raise FileNotFoundError(f"Git's bash is not beside {git}: install Git for Windows (winget install Git.Git)")
+    found = above(git or r"C:\Program Files\Git\cmd\git.exe")
+    if git and not found:  # it only calls the real one, as Scoop's does
+        found = above(os.path.normpath(os.fsdecode(subprocess.run([git, "--exec-path"], stdout=subprocess.PIPE).stdout.strip())))
+    if not found:
+        raise FileNotFoundError(f"Git's bash is not beside {git}: install Git for Windows (winget install Git.Git)")
+    return found
+
+
+def git_s(name):
+    """Where Git has a program that Linux has, if it has it; "" for the directory they are in."""
+    return os.path.join(os.path.dirname(os.path.dirname(bash())), r"usr\bin", name and name + ".exe")
 
 
 def shell(command):
