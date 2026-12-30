@@ -535,7 +535,9 @@ class View(unittest.TestCase):
                 at = lambda: tm("display", "-p", "-t", "view:", "#{window_name} #{window_zoomed_flag} #{pane_title}")
                 c = Client(e, 150, 40, T, "view", e.repo, "--grid")
                 e.until(lambda: at().startswith("grid 0") and tm("show", "-gv", "status") == "2", 15, "the grid")
-                tty = [l for l in tm("list-clients", "-F", "#{client_tty}").splitlines() if l.startswith("/dev")][0]
+                ttys = lambda: [l for l in tm("list-clients", "-F", "#{client_tty}").splitlines() if l.startswith("/dev")]
+                e.until(ttys, 15, "the view's client to attach")
+                tty = ttys()[0]
 
                 def click(label, row=0):
                     text = re.sub(r"#\[[^\]]*\]", "", tm("display", "-p", "-c", tty, "-t", "view:", tm("show", "-gv", f"status-format[{row}]")))

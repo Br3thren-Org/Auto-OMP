@@ -37,7 +37,7 @@ def try_lock(path):
 
 
 @contextlib.contextmanager
-def try_lock_directory(path):
+def lock_directory(path):
     """Hold the lock on a directory itself, which needs no file for it: yields whether it is ours, False if somebody else
     has it. What this program starts does not have it."""
     fd = os.open(path, os.O_RDONLY)
@@ -52,14 +52,16 @@ def try_lock_directory(path):
         os.close(fd)
 
 
-def terminal_alive(server):
-    """Whether a tmux server of that name (tmux -L) answers."""
+def terminal_alive(server, session):
+    """Whether a tmux server of that name (tmux -L) has that session: an answer is not enough, as a server can outlive its last
+    session, for days. Asked as auto-omp.sh and agent-budget.sh ask, for whom a longer name that begins so will do too: what
+    is running for them, and refused as such, must be running here."""
     with socket.socket(socket.AF_UNIX) as s:
         try:
             s.connect(os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", server))
-            return True
         except OSError:
             return False
+    return not subprocess.run(["tmux", "-L", server, "has-session", "-t", session], stderr=subprocess.DEVNULL).returncode
 
 
 def in_a_run():
@@ -76,6 +78,52 @@ def process(pid):
     except (FileNotFoundError, ProcessLookupError):
         return None
     return int(rest.split()[1]), head.partition("(")[2]
+
+
+def arguments(pid):
+    """A process's command line, [] once it has gone."""
+    try:
+        with open(f"/proc/{pid}/cmdline", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            return f.read().split("\0")[:-1]
+    except (FileNotFoundError, ProcessLookupError):
+        return []
+
+
+def working_directory(pid):
+    """Where a process stands, "" if it has gone or is another user's."""
+    with contextlib.suppress(OSError):
+        return os.readlink(f"/proc/{pid}/cwd")
+    return ""
+
+
+def processes():
+    """Every process, as {its number: (its parent, its name)}."""
+    return {int(n): p for n in os.listdir("/proc") if n.isdigit() and (p := process(n))}
+
+
+def below(pid):
+    """What a process has started, and what that has: (its name, its command line) of each."""
+    every = processes()
+    todo = [pid]
+    for parent in todo:
+        for child, (of, name) in every.items():
+            if of == parent:
+                todo.append(child)
+                yield name, arguments(child)
+
+
+def sessions_in(directory):
+    """The omp sessions that work in a directory: not omp's helpers, which are called omp too."""
+    every = processes()
+    for pid, (parent, name) in every.items():
+        if name == "omp" and every.get(parent, (0, ""))[1] != "omp" and working_directory(pid) == directory:
+            yield pid
+
+
+def tell_to_end(pid):
+    """TERM, if the process is still there."""
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGTERM)
 
 
 def end_later(pid, seconds):
@@ -289,6 +337,15 @@ def pilot_unit(name):
 def start_pilot(name, program):
     """Have a team's autopilot run from now on, also after a restart of the machine. One that is running already stays
     as it is. program: how a shell calls auto-team.sh. Returns systemd's status."""
+    return write_pilot_unit(program) or systemctl("enable", "-q", "--now", pilot_unit(name))
+
+
+def restart_pilot(name, program):
+    """The same, but one that is running starts anew: an older one may not know what this program records for it."""
+    return write_pilot_unit(program) or systemctl("enable", "-q", pilot_unit(name)) or systemctl("restart", pilot_unit(name))
+
+
+def write_pilot_unit(program):
     return write_unit(pilot_unit(""), f"""\
 [Unit]
 Description=Auto-Team autopilot (%i)
@@ -302,7 +359,7 @@ ExecStart={program} __pilot %i
 
 [Install]
 WantedBy=default.target
-""") or systemctl("enable", "-q", "--now", pilot_unit(name))
+""")
 
 
 def stop_pilot(name):

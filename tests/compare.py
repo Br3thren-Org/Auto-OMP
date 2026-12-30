@@ -260,7 +260,7 @@ SCENARIOS = {
     "pilot-waits-for-a-plan": ("", [("lead", "finished; { items 2 1 10; items 2 11 11 '  '; } >~/plan; FAKE_OMP_PLAN=$(plans 2 \"$commits\") pilot 'would still misread' 1; T status \"$PWD\" | grep problem; cat $home/pilot.log"),
         ("lead", "SETTLE=9 pilot '' 0 & sleep 3; items 2 1 10 >docs/goals/cycle-2/BACKLOG.md; git commit -qam fix; git update-ref refs/heads/main HEAD; wait; cat $home/pilot.log")]),
     "pilot-takes-a-loose-plan": ("", [("lead", "finished; { items 2 1 10; echo '- [ ] c2-011 (core, S, P0) [live]: Odd — it does what it says'; } >~/plan; FAKE_OMP_PLAN=$(plans 2 \"$commits\") pilot 'Team of' 2; cat $home/pilot.log")]),
-    "pilot-without-a-plan": ("", [("lead", "finished; FAKE_OMP_PLAN=false pilot 'planning failed'; cat $home/pilot.log"), ("lead", "finished; items 2 1 10 >~/plan; rm -r ../app-scout; echo x >../app-scout; FAKE_OMP_PLAN=$(plans 2 \"$commits\") pilot 'did not start' 2; tail -4 $home/pilot.log; T resume \"$PWD\"")]),
+    "pilot-without-a-plan": ("", [("lead", "finished; FAKE_OMP_PLAN=false pilot 'planning failed'; cat $home/pilot.log"), ("lead", "sleep 1; finished; items 2 1 10 >~/plan; rm -r ../app-scout; echo x >../app-scout; FAKE_OMP_PLAN=$(plans 2 \"$commits\") pilot 'did not start' 2; tail -4 $home/pilot.log; T resume \"$PWD\"")]),
     "pilot-waits-for-the-board": ("", [("lead", "finished; done_with app active; pilot '' 3 & sleep 3; done_with app; done_with app-coder2 active; wait; cat $home/pilot.log"),
         ("lead", "finished; done_with app-coder2 active; items 2 1 10 >~/plan; mkdir -p .git/auto-team/ready/x; FAKE_OMP_PLAN=$(plans 2 \"$commits\") pilot 'Team of' 2 & sleep 4; cat $home/pilot.log; rmdir .git/auto-team/ready/x; wait; cat $home/pilot.log")]),
     "pilot-ends": ("", [("lead", "pilot; rm $home.team; pilot")]),
@@ -288,13 +288,13 @@ MEANT = {  # what was typed: why Python answers differently. Such a step is show
     "T route /tmp": TWICE,
     "T start \"$PWD\" @nothing": "one line says that the goal's file cannot be read; bash showed cp's own error before it",
     "T start \"$PWD\" again 2": RESTARTS,
-    "T; echo $?; T nonsense | head -3; T help | tail -2": "the help says in one line more what start does with a running team",
+    "T; echo $?; T nonsense | head -3; T help | tail -2": "the help says what start does with a running team, that stop ends a start, and that the autopilot stays at the last cycle",
     "git merge -q --no-ff -m 'Merge c1-003' review/c1-003; T land-batch c1-009 c1-003":
         "bash stopped without a word after main had moved, because c1-009 is not in the queue, and c1-003 kept its claim and its entry",
     "T architect \"$PWD\" @nothing": "one line says that the brief cannot be read; bash showed cp's own error before it",
     "T architect \"$PWD\" x @nothing": "one line says that the roster cannot be read; bash showed cp's own error before it",
     "rm ~/.omp/auto-team/app.team; echo b >b; git add b; git commit -qm 'nobody knows the cap'": "without a recorded team the cap is 60 minutes, as everywhere: bash stopped with an unbound variable",
-    "pilot; rm $home.team; pilot": "an autopilot without a team says so before it ends",
+    "pilot; rm $home.team; pilot": "an autopilot without a team says so before it ends, in its log too, as with whatever ends it",
     "T land  c1-001": "without a recorded team nobody knows the gate: it says so, where bash stopped with an unbound variable",
 }
 REPO_NAMES = {"roster-forms": "my app's ü", "goals-of-a-small-team": "my app's #ü"}  # the others are called app

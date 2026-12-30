@@ -14,11 +14,13 @@ from .budget import fits
 from .gitrepo import Stop, git, here, install_batch_guard
 from .goals import goal, watchdog
 from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of
-from .system import (as_shell, cap_heavy_commands, cleaning_up, end_later, end_terminal, held_back, process, say_anyway, start_pilot, stop_pilot,
-                     terminal_alive, try_lock, try_lock_directory)
+from .system import (arguments, as_shell, cap_heavy_commands, cleaning_up, end_later, end_terminal, held_back, lock_directory, process, say_anyway,
+                     start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
 from .texts import SELF, q
 
 OMP = os.path.join(os.path.dirname(SELF), "auto-omp.sh")
+UNDER_WAY = "another start of this team is under way; try again when it has finished"
+LEFT = ("architect", "handoff-since", "handoff-repairs", "handoff-seal", "handoff-cycle")  # what an architect's part leaves in the team's directory
 
 
 def run_state():
@@ -108,6 +110,11 @@ def runner(verb, directory, *args, **options):
         return subprocess.run([OMP, verb, directory, *args], **options)
 
 
+def is_up(run):
+    """Whether a run's terminal is up."""
+    return terminal_alive("auto-" + run, run)
+
+
 def running(repo):
     """The agents of a repository's team whose terminal is up, as {run: its directory}: for the caller, who stands in the
     repository. Not by the roster: a start that was cut short, or one by an older version, may have left agents that no
@@ -122,7 +129,7 @@ def running(repo):
         directory = read(f"{run}.dir").rstrip("\n")
         asks = (read_team(f"{run}.env") or {}).get("ROUTER", "")
         ours = " __route " in asks if os.path.realpath(directory) in trees else f" __route {q(repo)} " in asks and not os.path.exists(directory)
-        if ours and terminal_alive("auto-" + os.path.basename(run)):
+        if ours and is_up(os.path.basename(run)):
             found[os.path.basename(run)] = directory
     return found
 
@@ -135,7 +142,7 @@ def check_names(top, roster, agents):
         directory = agent_dir(top, a.id)
         run = run_name(directory)
         there = read(f"{RUNS_DIR}/{run}.dir").rstrip("\n")
-        if not there or os.path.realpath(there) == os.path.realpath(directory) or not terminal_alive("auto-" + run):
+        if not there or os.path.realpath(there) == os.path.realpath(directory) or not is_up(run):
             continue
         if os.path.exists(there) if a.id == "tester" else run not in agents:
             raise Stop(f"{run} is running in {there}, and this team's {a.name} would have the same name: "
@@ -160,15 +167,91 @@ def stop_agents(top, agents):
             raise Stop(f"could not stop {name}")
 
 
+@contextlib.contextmanager
+def only_one(home):
+    """One start of a team at a time, an architect's too: two (the operator's and the autopilot's) would stop each other's
+    agents. The lock is on the team's directory itself, and the file "starting" says whose it is, for no_start."""
+    with lock_directory(home) as ours:
+        if not ours:
+            raise Stop(UNDER_WAY)
+        try:
+            write(f"{home}/starting", f"{os.getpid()}\n")
+            yield
+        finally:
+            drop(f"{home}/starting")
+
+
+def is_start(pid, name):
+    """Whether a process is a start or an architect of the team of that name. One that was killed leaves the file with its
+    number, which may be another process's by now."""
+    args, at = arguments(pid), working_directory(pid)
+    if not at:  # it has gone, or is another user's
+        return False
+    for program, command, repo in zip(args, args[1:], args[2:]):
+        if os.path.basename(program) == "autoteam" and command in ("start", "architect"):
+            # A relative path is one from where the command was typed. After its checks a start stands in the repository, and from
+            # there the path mostly leads nowhere.
+            for place in (os.path.join(at, repo), *([] if os.path.isabs(repo) else [at])):
+                with contextlib.suppress(Stop):
+                    return os.path.basename(repo_root(place)) == name
+    return False
+
+
+@contextlib.contextmanager
+def no_start(top, home):
+    """For stop: end a start that is under way, and let none begin meanwhile, as it would go on launching agents behind stop's
+    back. It is not waited for longer than half a minute (AUTO_TEAM_STOP_WAIT): one that is suspended, or hangs in a git hook,
+    must not keep the agents from being stopped."""
+    if not os.path.isdir(home):  # a start makes it first of all
+        yield
+        return
+    most, began, told, name = int(os.environ.get("AUTO_TEAM_STOP_WAIT") or 30), None, None, os.path.basename(home)
+    while True:
+        late = began is not None and time.monotonic() - began >= most
+        with lock_directory(home) as ours:
+            if ours:
+                drop(f"{home}/starting")  # one that was killed may have left it
+            if ours or late:
+                if not ours:
+                    if told and is_start(told, name):
+                        print(f"process {told} is still there after {most} s and may go on launching agents when it wakes up: end it with 'kill -9 {told}', "
+                              f"then run '{SELF} stop {top}' again. Stopping the agents all the same.")
+                    else:
+                        print(f"Another command (start, architect or stop) has been working on this team for {most} s. If it is a start, it may go on launching "
+                              f"agents: '{SELF} status {top}' shows those that are up. Stopping the agents all the same.")
+                yield
+                return
+        if began is None:
+            stop_pilot(name)  # if the start is the autopilot's own, it goes with it
+            began = time.monotonic()
+        pid = int(read(f"{home}/starting") or 0)
+        if pid != told and is_start(pid, name):
+            tell_to_end(pid)  # it finishes with the agent it is at, and records that it was cut short
+            print("A start of this team is under way: ending it first.")
+            told = pid
+        time.sleep(0.2)
+
+
+def kept_settings(recorded):
+    """A team recorded for the repository keeps its autopilot settings and its count of cycles."""
+    most = os.environ.get("AUTO_TEAM_MAX_CYCLES")
+    if most and not re.fullmatch("[0-9]+", most):
+        raise Stop(f"AUTO_TEAM_MAX_CYCLES takes a whole number of cycles, not '{most}'")
+    return {"AUTOPLAN": os.environ.get("AUTO_TEAM_AUTOPLAN") or recorded.get("AUTOPLAN") or "1",
+            "MAX_CYCLES": most or recorded.get("MAX_CYCLES") or "0", "CYCLE": recorded.get("CYCLE") or "0"}
+
+
+def run_settings(team, habits, who, **more):
+    """The environment auto-omp.sh is to start a run with: its habits, and whom it asks for the model of each session."""
+    return {**os.environ, "AUTO_OMP_REMIND": habits.card, "AUTO_OMP_REMIND_EVERY": habits.every, "AUTO_OMP_LOOKUPS": habits.lookups,
+            "AUTO_OMP_ROUTER": " ".join(map(q, (SELF, "__route", team.repo, who))) + " ", **more}
+
+
 def start(repo, project, spec=""):
     top = repo_root(repo)
     home = f"{TEAM_HOME}/{os.path.basename(top)}"
     os.makedirs(home, exist_ok=True)
-    # One start at a time: two (the operator's and the autopilot's) would stop each other's agents. The lock is on the
-    # team's directory itself.
-    with try_lock_directory(home) as ours:
-        if not ours:
-            raise Stop("another start of this team is under way; try again when it has finished")
+    with only_one(home):
         start_locked(top, home, project, spec)
 
 
@@ -185,7 +268,6 @@ def start_locked(top, home, project, spec):
         drop(new)
         drop(new_goal)
         if begun:
-            # All of it anew: an autopilot whose start was refused because of this one has put its own command there.
             write(failed, f"{command}{why}this start ended with an error (status {status}) before every agent was running; what it printed is where it was run\n")
     with cleaning_up(ended):
         try:
@@ -199,9 +281,8 @@ def start_locked(top, home, project, spec):
                 create(new_goal, *given)
             else:
                 write(new_goal, project + "\n")
-            recorded = read_team(team_file(top)) or {}  # it keeps its autopilot settings and its count of cycles
-            settings = {"AUTOPLAN": os.environ.get("AUTO_TEAM_AUTOPLAN") or recorded.get("AUTOPLAN") or "1",
-                        "MAX_CYCLES": os.environ.get("AUTO_TEAM_MAX_CYCLES") or recorded.get("MAX_CYCLES") or "0", "CYCLE": recorded.get("CYCLE") or "0"}
+            recorded = read_team(team_file(top)) or {}
+            settings = kept_settings(recorded)
             choose_roster(spec, recorded, new)
             check_roster(new)
             if (os.environ.get("AUTO_TEAM_PREFLIGHT") or "1") != "0":
@@ -219,7 +300,7 @@ def start_locked(top, home, project, spec):
                 if agents.keys() == {solo}:
                     agents = {}  # an architect's, or all that is left of a team: as a solo run
                 # A solo run on the same checkout would fight the integrator: stop it (its work stays in the tree).
-                if solo not in agents and terminal_alive("auto-" + solo):
+                if solo not in agents and is_up(solo):
                     print(f"Stopping the solo run '{solo}' (the integrator takes over its checkout and any uncommitted work).")
                     stopped = runner("stop", top, stdout=subprocess.DEVNULL).returncode
                     if stopped:
@@ -237,7 +318,7 @@ def start_locked(top, home, project, spec):
                 save_team(top, f"{home}/roster", settings)
                 # This start ends an architect's part, and a wait for a plan to be fixed: what they recorded goes (the pilot
                 # writes plan-failed through plan-failed.new, which would bring it back).
-                for f in ("architect", "handoff-since", "handoff-repairs", "handoff-seal", "handoff-cycle", "plan-failed", "plan-failed.new"):
+                for f in (*LEFT, "plan-failed", "plan-failed.new"):
                     drop(f"{home}/{f}")
                 # Only now: if this start ends before all of them have stopped, the pilot waits, and the next start finds
                 # those that are still up.
@@ -357,8 +438,7 @@ def habits_or_without(team, home):
 def start_agent(team, agent, home, habits):
     """Returns whether it has started. Without the integrator, which is the first, there is no team: nothing would land, and
     the autopilot would read the last cycle's finished goal as this team's. One of the others is only missing."""
-    env = {**os.environ, "AUTO_OMP_REMIND": habits.card, "AUTO_OMP_REMIND_EVERY": habits.every, "AUTO_OMP_LOOKUPS": habits.lookups,
-           "AUTO_OMP_ROUTER": " ".join(map(q, (SELF, "__route", team.repo, agent.id))) + " ", "AUTO_OMP_AGENTS": "1", "AUTO_OMP_CONFIG": f"{home}/omp.yml"}
+    env = run_settings(team, habits, agent.id, AUTO_OMP_AGENTS="1", AUTO_OMP_CONFIG=f"{home}/omp.yml")
     with held_back():  # an agent that has started is said to have, and one that has not, why
         r = runner("start", agent_dir(team.repo, agent.id), f"@{home}/{agent.id}.md", env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         said = r.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
@@ -375,15 +455,17 @@ def start_agent(team, agent, home, habits):
 
 
 def stop(repo):
-    team = team_of(repo, moved=True)  # the pilot and the agents in the worktrees still run
-    name = os.path.basename(team.repo)
-    stop_pilot(name)
-    dirs = checkouts(team)
-    for d in dirs:
-        runner("stop", d)
-    for d in running(team.repo).values():
-        if d not in dirs:
+    top = repo_root(repo)
+    name = os.path.basename(top)
+    with no_start(top, f"{TEAM_HOME}/{name}"):
+        team = team_of(repo, moved=True)  # the pilot and the agents in the worktrees still run
+        stop_pilot(name)  # only now: until it ends, a start may switch it on
+        dirs = checkouts(team)
+        for d in dirs:
             runner("stop", d)
+        for d in running(team.repo).values():
+            if d not in dirs:
+                runner("stop", d)
     end_terminal("auto-team-view-" + safe(name))
 
 
@@ -456,7 +538,7 @@ def cancel(repo, who):
     a = find_agent(team, who)
     d = agent_dir(team.repo, a.id)
     run = f"{RUNS_DIR}/{run_name(d)}"
-    if not terminal_alive("auto-" + run_name(d)):
+    if not is_up(run_name(d)):
         raise Stop(f"{a.name} isn't running")
     if os.path.exists(f"{run}.done") or os.path.exists(f"{run}.failed"):
         raise Stop(f"{a.name} has already ended")
@@ -474,7 +556,7 @@ def retry(repo, who):
     a = find_agent(team, who)
     d = agent_dir(team.repo, a.id)
     run = f"{RUNS_DIR}/{run_name(d)}"
-    if terminal_alive("auto-" + run_name(d)) and not (os.path.exists(f"{run}.failed") or os.path.exists(f"{run}.blocked")):
+    if is_up(run_name(d)) and not (os.path.exists(f"{run}.failed") or os.path.exists(f"{run}.blocked")):
         raise Stop(f"{a.name} is running; cancel it first")
     if os.path.exists(f"{run}.done"):
         raise Stop(f"{a.name} has finished its goal")

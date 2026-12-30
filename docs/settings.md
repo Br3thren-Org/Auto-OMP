@@ -86,7 +86,7 @@ starts them. The autopilot's later starts don't have your shell, so for a team s
 | `auto-team.sh start` and `architect` | Does | Default |
 | --- | --- | --- |
 | `AUTO_TEAM_AUTOPLAN` | 0 turns the [autopilot](autopilot.md) off for this team | 1 |
-| `AUTO_TEAM_MAX_CYCLES` | the most cycles the autopilot plans; 0: no limit | 0 |
+| `AUTO_TEAM_MAX_CYCLES` | the most cycles the autopilot plans, a whole number; 0: no limit | 0 |
 | `AUTO_TEAM_PREFLIGHT` | 0 starts without the [checks](doctor.md) | 1 |
 
 The autopilot's two settings are kept across restarts of the team until you give another value.
@@ -118,6 +118,7 @@ as well, and would otherwise look in another place, or count and limit different
 | `AUTO_TEAM_HEAVY_CPU` | the most CPU all heavy commands get together, in percent of one core; shell too | 70% of the machine |
 | `AUTO_TEAM_WAIT` | the longest `T wait` waits, in seconds | 300 |
 | `AUTO_TEAM_FRESH` | 0 is `@fresh off` for every team | 1 |
+| `AUTO_TEAM_PILOT_HELD` | how long a `start` or `architect` of yours may hold the [autopilot](autopilot.md#the-handover) up before it says so, in seconds | 300 |
 | `AUTO_PLAN_OMP_MODEL`, `AUTO_PLAN_OMP_FALLBACK` | the [planner's](models.md#planner) model with omp, and a second one if it fails | the roster's, else omp's |
 | `AUTO_PLAN_CLAUDE_MODEL` | the planner's model with Claude | `sonnet` |
 | `AUTO_AGENT_BUDGET` | the [agent budget](models.md#agent-budget), over the number `budget N` wrote; shell too | 4 |

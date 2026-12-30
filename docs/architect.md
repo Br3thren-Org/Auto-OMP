@@ -21,6 +21,10 @@ their worktrees come with the team. The command refuses while a team or a solo r
 repo, and when the agent budget can't hold the architect (a solo run: `AUTO_OMP_AGENTS`, default 4)
 or the team that follows.
 
+If you end the command while it is still starting the architect (Ctrl-C, or its terminal closes), or systemd
+refuses the pilot, the architect is stopped again: nobody would check its work. `status` then says
+`not started`, and you run `architect` again.
+
 From there the team's pilot service owns the handoff (it runs for this with `AUTO_TEAM_AUTOPLAN=0`
 too). Every 2 minutes it looks whether the architect has completed its goal. Once it has, the pilot
 runs `doctor <repo> --handoff` (see [doctor](doctor.md)), and one of five things follows:
@@ -133,7 +137,7 @@ phase: architect (repair 1 of 2, 1h12m)
 | `repair 1 of 2` | A check failed and the architect is at work on it; `pilot.log` has what failed | Nothing |
 | `held` | The checks passed and `--hold` keeps the team back | Read the backlog, then run the `start` in the `problem:` line |
 | `failed` | The handoff gave up; the `problem:` line has the reason | Fix it, then `architect <repo> --resume` |
-| `not started` | `architect` did not get as far as starting the agent | Run `architect` again |
+| `not started` | `architect` did not get as far as starting the agent, or was ended before the pilot watched it | Run `architect` again |
 
 When the team has started there is no `phase:` line any more. An architect whose calls keep failing
 shows as any agent's does (`problem: lead: auth: Invalid API key — fix the key, then retry`, with

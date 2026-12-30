@@ -1,5 +1,6 @@
 """What has to hold before a team starts: one line per check, "ok", "warn" or "FAIL", with what was checked and, when it
 isn't ok, how to fix it."""
+import contextlib
 import os
 import re
 import shutil
@@ -159,6 +160,33 @@ def goal_size(ref):
     return int(git("cat-file", "-s", ref.removesuffix("BACKLOG.md") + "GOAL.md").stdout or -1)
 
 
+def backlog_tool(verb, file, name, size, strict, roster):
+    """Have team-backlog.py look at an open backlog: (whether it passes, its lines). In a process of its own: if that stops
+    on the file, it is a finding and not the end of this program."""
+    r = subprocess.run(["python3", "-B", f"{SCRIPTS}/team-backlog.py", verb, name, str(size), str(int(strict)),
+                        *(f"{a.name}:{a.kind}:{a.lanes}" for a in roster.agents)], stdin=file, stdout=subprocess.PIPE)
+    return not r.returncode, r.stdout.decode("utf-8", "surrogateescape").split("\n")[:-1]
+
+
+@contextlib.contextmanager
+def committed(ref):
+    """A file from git, open. Not through a pipe: a program that ends before it has read it all would end this one."""
+    with tempfile.TemporaryFile() as f:
+        f.write(git("show", ref, errors=None).stdout.encode("utf-8", "surrogateescape"))
+        f.seek(0)
+        yield f
+
+
+def lint_main(roster):
+    """What a plain doctor fails in main's newest backlog, no more and no less: (whether it passes, the lines)."""
+    ref = backlog_ref()
+    if not ref:
+        return False, ["FAIL backlog: no docs/goals/cycle-N/BACKLOG.md on main; commit the cycle's BACKLOG.md there"]
+    size = goal_size(ref)
+    with committed(ref) as f:
+        return backlog_tool("lint", f, ref.removeprefix("main:"), size if size >= 0 else -2, False, roster)
+
+
 def check_backlog(ref, roster, strict, report):
     """Returns how many open items need the live stack."""
     if not ref:
@@ -171,15 +199,10 @@ def check_backlog(ref, roster, strict, report):
     size, name = goal_size(ref), ref.removeprefix("main:")
     if size < 0 and not strict:
         size = -2
-    # A process of its own: if it stops on the file, that is a FAIL and not the end of the checks. It does not get the text
-    # through a pipe: one that ends before it has read it all would end this program.
-    with tempfile.TemporaryFile() as f:
-        f.write(git("show", ref, errors=None).stdout.encode("utf-8", "surrogateescape"))
-        f.seek(0)
-        r = subprocess.run(["python3", "-B", f"{SCRIPTS}/team-backlog.py", "doctor", name, str(size), str(int(strict)),
-                            *(f"{a.name}:{a.kind}:{a.lanes}" for a in roster.agents)], stdin=f, stdout=subprocess.PIPE)
+    with committed(ref) as f:
+        lines = backlog_tool("doctor", f, name, size, strict, roster)[1]
     stack, seen = 0, set()
-    for line in r.stdout.decode("utf-8", "surrogateescape").split("\n")[:-1]:
+    for line in lines:
         level, _, text = line.partition(" ")
         if level == "stack":
             stack = int(text)

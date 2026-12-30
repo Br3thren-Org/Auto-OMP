@@ -4,6 +4,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -438,7 +439,8 @@ class Life(TeamCase, unittest.TestCase):
         os.chmod(home, 0o555)
         self.addCleanup(os.chmod, home, 0o755)
         r = e.team("start", e.repo, "@" + goal, check=False)
-        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", f"auto-team: [Errno 13] Permission denied: '{home}/goal.md.new'\n"))
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", f"auto-team: [Errno 13] Permission denied: '{home}/starting'\n"))
+        os.chmod(home, 0o755)
         r = e.team("start", e.repo, f"@{e.tmp}/nothing", check=False)
         self.assertEqual((r.returncode, r.stderr), (1, f"auto-team: cannot read {e.tmp}/nothing\n"))
 
@@ -547,6 +549,52 @@ class Life(TeamCase, unittest.TestCase):
         self.assertEqual(p.wait(60), -signal.SIGTERM)  # 143 in a shell
         self.assertEqual(p.stdout.read(), b"Resumed 'omp-app'\n")
         self.assertEqual(self.up(e), [""])
+        e.team("stop", e.repo)
+
+    def test_a_terminal_server_that_outlived_its_session_is_no_agent(self):
+        with Env(FAKE_OMP_IDLE="1", AUTO_AGENT_BUDGET="3") as e:
+            e.git_repo([item(1, "core")])
+            start = "start", e.repo, "x", "@" + e.write("roster", LEAD + TEAM)
+            e.team(*start)
+            self.assertIn("in use: 3\n", e.team("budget").stdout)
+            e.team("stop", e.repo)
+            for a in ("-coder1", "-coder2"):
+                e.tmux(f"auto-omp-app{a}", "start-server", ";", "set-option", "-s", "exit-empty", "off")
+                self.assertNotEqual(e.tmux(f"auto-omp-app{a}", "has-session", check=False).returncode, 0)
+                self.assertEqual(e.tmux(f"auto-omp-app{a}", "show-options", "-sv", "exit-empty").stdout, "off\n")  # the server is there
+            self.assertIn("in use: 0\n", e.team("budget").stdout)
+            self.assertNotIn("Stopping the running team", e.team(*start).stdout)
+            self.assertEqual(self.up(e), ["", "-coder1", "-coder2"])
+            e.team("stop", e.repo)
+
+    def test_a_session_of_the_agents_own_on_its_server(self):
+        """It counts as the solo runners count it (agent-budget.sh): if its name begins with the run's, which is all tmux looks at."""
+        with Env(FAKE_OMP_IDLE="1", AUTO_AGENT_BUDGET="3") as e:
+            e.git_repo([item(1, "core")])
+            start = "start", e.repo, "x", "@" + e.write("roster", LEAD + TEAM)
+            e.team(*start)
+            e.team("stop", e.repo)
+            for own, used in (("omp-app-coder1-tests", 1), ("0", 0)):  # an agent's own "tmux new -d", still there when its run has gone
+                e.tmux("auto-omp-app-coder1", "kill-server", check=False)
+                time.sleep(0.5)
+                e.tmux("auto-omp-app-coder1", "new-session", "-d", "-s", own, "sleep 300")
+                with self.subTest(own):
+                    self.assertIn(f"in use: {used}\n", e.team("budget").stdout)
+            self.assertNotIn("Stopping the running team", e.team(*start).stdout)
+            self.assertEqual(e.tmux("auto-omp-app-coder1", "has-session", "-t", "=omp-app-coder1", check=False).returncode, 0)
+            e.team("stop", e.repo)
+
+    def test_a_start_when_only_an_agents_own_session_is_left(self):
+        # The unit is still active: to auto-omp.sh, which would refuse the agent, it is running.
+        e = self.team(TEAM, [item(1, "core")], running=True)
+        agents = "", "-coder1", "-coder2"
+        for a in ("", "-coder1"):
+            e.tmux(f"auto-omp-app{a}", "new-session", "-d", "-s", f"omp-app{a}-tests", "sleep 300")
+            e.tmux(f"auto-omp-app{a}", "kill-session", "-t", f"=omp-app{a}")
+        said = e.team("start", e.repo, "Second goal").stdout
+        self.assertNotIn("did not start", said)
+        self.assertEqual([a for a in agents if not e.tmux(f"auto-omp-app{a}", "has-session", "-t", f"=omp-app{a}", check=False).returncode], list(agents))
+        self.assertEqual({self.goal_of(e, a) for a in agents}, {"second"})
         e.team("stop", e.repo)
 
     def test_a_budget_that_is_no_number_says_what_it_takes(self):
