@@ -2,6 +2,7 @@
 isn't ok, how to fix it."""
 import contextlib
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -12,11 +13,10 @@ from .board import clear, drop, read, write
 from .gates import leaving_nothing, render_check, split
 from .gitrepo import Stop, backlog_ref, git, here, push_error
 from .roster import SPACE, TEAM_HOME, Roster, Team, check_roster, load_team, repo_root, team_file
-from .system import INSTALL_PYTHON, PAGE_CHECK, PYTHON, PYTHON3, agents_path, cleaning_up, gently, held_back, limited, output_of, run_apart, shell, timed_out, within
-from .texts import ROOT, SELF, q
+from .system import INSTALL_PYTHON, PAGE_CHECK, PYTHON, PYTHON3, ROOT, agents_path, cleaning_up, gently, held_back, limited, output_of, run_apart, shell, timed_out, within
+from .texts import SELF, q
 
 USAGE = "doctor <repo> [@roster-file] [--gate | --handoff]"
-SCRIPTS = ROOT
 
 
 class Report:
@@ -165,7 +165,7 @@ def goal_size(ref):
 def backlog_tool(verb, file, name, size, strict, roster):
     """Have team-backlog.py look at an open backlog: (whether it passes, its lines). In a process of its own: if that stops
     on the file, it is a finding and not the end of this program."""
-    r = subprocess.run([PYTHON, "-B", f"{SCRIPTS}/team-backlog.py", verb, name, str(size), str(int(strict)),
+    r = subprocess.run([PYTHON, "-B", posixpath.join(ROOT, "team-backlog.py"), verb, name, str(size), str(int(strict)),
                         *(f"{a.name}:{a.kind}:{a.lanes}" for a in roster.agents)], stdin=file, stdout=subprocess.PIPE)
     return not r.returncode, r.stdout.decode("utf-8", "surrogateescape").split("\n")[:-1]
 
@@ -332,7 +332,7 @@ def found(sets, word, runner=()):
 def ask_browser(sets, runner=()):
     """Ask team-render.py which browser it draws with, as the @render command would run: its status, and the browser's
     path and version, or why there is none. sets: the settings before the command."""
-    status, said = printed_apart([*runner, *shell(sets + 'python3 -B "$0" browser'), f"{SCRIPTS}/team-render.py"])
+    status, said = printed_apart([*runner, *shell(sets + 'python3 -B "$0" browser'), posixpath.join(ROOT, "team-render.py")])
     if status > 128:
         said = f"team-render.py was ended by signal {status - 128} before it could say (out of memory, most likely)"
     return status, said

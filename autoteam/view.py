@@ -2,6 +2,7 @@
 and buttons do (__ui), and the updater that keeps it current (__names). It speaks to tmux in tmux's own language."""
 import importlib
 import os
+import posixpath
 import re
 import shutil
 import tempfile
@@ -13,12 +14,12 @@ from .gitrepo import Stop
 from .life import find_agent
 from .roster import TEAM_HOME, agent_dir, recorded, run_name, safe
 from .status import followed, known, state
-from .system import arguments, become, cleaning_up, end_terminal, lock, outlive_readers, processes, tell_to_end, tmux
-from .texts import CALL, PROGRAM, ROOT, SELF, q
+from .system import PROGRAM, ROOT, arguments, become, cleaning_up, end_terminal, lock, outlive_readers, processes, tell_to_end, tmux
+from .texts import CALL, SELF, q
 
 grid = importlib.import_module("team-grid")
 MOST = 32  # tiles on one page of the grid; the usage of view in cli.py says it too
-UI = f"{ROOT}/team-ui.py"
+UI = posixpath.join(ROOT, "team-ui.py")
 BASE = "#[bg=colour236 fg=colour250]"
 CLICKS = {"overview": "overview", "help": "help", "grid": "grid", "more": "size", "less": "size", "prev": "page", "next": "page", "close": "detach"}  # a button's action
 

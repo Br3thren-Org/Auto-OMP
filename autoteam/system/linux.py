@@ -10,9 +10,9 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PROGRAM = [f"{ROOT}/auto-team.sh"]  # how this program is started
+PROGRAM = [os.path.join(ROOT, "auto-team.sh")]  # how this program is started
 TYPED = PROGRAM[0]  # what agents and the operator are told to run
-RUNNER = [f"{ROOT}/auto-omp.sh"]  # what starts and stops one agent
+RUNNER = [os.path.join(ROOT, "auto-omp.sh")]  # what starts and stops one agent
 
 PYTHON = PYTHON3 = "python3"  # what runs the team's scripts, and as the agents' commands name it
 PAGE_CHECK = True  # whether team-render.py works here
@@ -134,7 +134,8 @@ def processes():
 
 def ancestors(pid):
     """What started a process, and what started that: (its number, its name) of each, from the nearest on."""
-    while (p := process(pid)) and p[0] > 1:
+    p = process(pid)
+    while p and p[0] > 1:
         pid = p[0]
         if p := process(pid):
             yield pid, p[1]
@@ -321,13 +322,13 @@ def cleaning_up(clean):
     """Run what follows, then clean(), however that ends. On INT, TERM and HUP too: the program then ends with 128 and
     the signal's number, as a shell does, and none of them cuts clean() short. And when nobody reads what the program
     says any more (| head), which else ends it on the spot."""
-    told, unread = [], signal.getsignal(signal.SIGPIPE) is signal.SIG_DFL
+    told, pipe_ends = [], signal.getsignal(signal.SIGPIPE) is signal.SIG_DFL
 
     def end(sig, _):
         told.append(sig)
         if len(told) == 1:  # a second one has nothing to add
             raise SystemExit(128 + sig)
-    for sig in heeded() + [signal.SIGPIPE] * unread:
+    for sig in heeded() + [signal.SIGPIPE] * pipe_ends:
         signal.signal(sig, end)
     try:
         try:
@@ -336,7 +337,7 @@ def cleaning_up(clean):
             ignore_ends()
     finally:  # also if the first signal comes just now
         clean()
-        if unread:
+        if pipe_ends:
             signal.signal(signal.SIGPIPE, signal.SIG_DFL)
             if signal.SIGPIPE in told:  # now it does: what is still to be written has no reader either
                 signal.raise_signal(signal.SIGPIPE)

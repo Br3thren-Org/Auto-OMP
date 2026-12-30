@@ -3,8 +3,9 @@ import contextlib
 import locale
 import re
 
-from .system import PROGRAM, ROOT, TYPED as SELF  # noqa: F401  SELF: what they are told to run
+from .system import PROGRAM, TYPED
 
+SELF = TYPED  # what they are told to run
 ODD = r"[\x00-\x1f\x7f\udc80-\udcff]"  # what bash only writes as $'...'
 
 
