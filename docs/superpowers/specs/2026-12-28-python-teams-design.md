@@ -1,6 +1,6 @@
 # Teams in Python, for Linux and Windows
 
-Status: steps 1 to 5 of six are built, and 1 to 4 are merged (#28, #30, #32, #34). The operator chose Python for both systems over a second version in PowerShell and
+Status: steps 1 to 5 of six are merged and live on dev-box (#28, #30, #32, #34, #36). Step 6 comes in three parts, and the first is planned. The operator chose Python for both systems over a second version in PowerShell and
 over Go. A trial of what is new on Windows has passed; its results are at the end.
 
 ## Problem
@@ -28,8 +28,9 @@ It is done when:
   lines, stay and are used directly instead of through a process each time. One exception on Windows: the live view
   needs `curses`, which Python for Windows lacks. The package `windows-curses` provides it, and only `view` asks for it.
 - **`auto-team.sh` stays the command** on Linux, and the path agents call. It becomes a few lines that start the
-  Python program. Windows gets `auto-team.ps1` for people, and agents call Python directly, because starting
-  PowerShell takes 0.4 s each time.
+  Python program. Windows gets `auto-team.ps1` for people, and agents call Python directly
+  (`python <Auto-OMP>/autoteam`), because starting PowerShell takes 0.4 s each time. omp has a bash of its own on
+  Windows, so an agent's commands look the same on both systems.
 - **The files stay as they are:** `.git/auto-team`, `~/.omp/auto-team`, `~/.omp/auto-omp`, their names and formats. So
   bash and Python can work on one team at the same time while the move goes on, and the helpers need no change.
 - **The solo runners stay:** `auto-omp.sh` and `auto-omp.ps1` start and stop each agent, as today.
