@@ -37,6 +37,7 @@
 | `status nowhere` and the like | two errors, the second because the first left a name empty | the first one |
 | A team whose record is broken, in `list` | bash's own errors, one per agent, before the line that says it | one error before that line |
 | The view's `detach` without a client | may pick the updater, which has no terminal, and detach nobody | the terminal used last |
+| The view's updater told to end | its tmux client stays without it, and the view's server can then not end either: both are left for good | its client ends with it (after `kill -9` not, as in bash) |
 | `Ctrl-C` in `logs --follow` and `rate --watch` | ends with status 0 or 130 | 130, as with every other command |
 
 ## Review Focus
@@ -72,6 +73,7 @@
 | The whole comparison | 564 steps, 0 differ but those meant |
 | The whole suite | 585 tests, OK (1 skipped as before), after five existing tests were adapted: task 3 names them |
 | `tests/test_status.py` | 7 tests, all pass; the seventh came after the run of the suite above. Five fail with bash, each on one of the differences. The other two hold for both: a broken record, and a view that the version before opened |
+| The updater's end | it was changed last: `tests.test_status` and the view's 10 tests passed after it, the view's scenarios are at 0, and no tmux process is left |
 | Python 3.10 and 3.14 | 103 tests of the view, `status`, the team and the planner, OK on both |
 
 **What it costs,** a team of 20 agents, both versions with their Python compiled, median of 5 to 9:
@@ -645,7 +647,7 @@ from .gitrepo import Stop
 from .life import find_agent
 from .roster import TEAM_HOME, agent_dir, recorded, run_name, safe, team_of
 from .status import followed, state
-from .system import arguments, become, end_terminal, lock, processes, tell_to_end, tmux
+from .system import arguments, become, cleaning_up, end_terminal, lock, processes, tell_to_end, tmux
 from .texts import SELF, q
 
 grid = importlib.import_module("team-grid")
@@ -814,7 +816,10 @@ def names(repo, v):
     """The updater: keep the snapshot, the tiles' titles and the windows' names current while the view is there."""
     settings, roster = recorded(repo)
     team = followed(settings["REPO"], settings, roster)
-    state.watch(team, v, f"{TEAM_HOME}/{os.path.basename(team.repo)}/state.json")
+    # Told to end, it takes its own tmux client with it (watch): one that is left without its program hangs, and the view's server
+    # then cannot end either.
+    with cleaning_up(lambda: None):
+        state.watch(team, v, f"{TEAM_HOME}/{os.path.basename(team.repo)}/state.json")
 
 
 def ui(repo, v, act="", arg="", client=""):
@@ -1004,7 +1009,22 @@ AUTO_TEAM_ENV=$env exec python3 -X utf8 "$(dirname "$(realpath "$0")")/autoteam"
 
 Every command now gets the caller's environment in the open file, also those that agents call. It costs about a millisecond and one rule less.
 
-- [ ] **Step 5: `team-state.py` has no command line any more:** `main` and the import of `argparse` go, and its description says what the module offers. `tests/test_team.py:626` looks for the updater as `__names <repo> `.
+- [ ] **Step 5: `team-state.py` has no command line any more:** `main` and the import of `argparse` go, and its description says what the module offers. `tests/test_team.py:626` looks for the updater as `__names <repo> `, and the test it is in tells the updater to end instead of killing it, and then looks that its tmux client is gone too:
+
+```diff
+--- a/tests/test_team.py
++++ b/tests/test_team.py
+@@ -625,6 +625,7 @@ class View(unittest.TestCase):
+             # The updater does that. Opening a view that has lost its updater starts one.
+-            updater = lambda: subprocess.run(["pgrep", "-f", f"team-state.py watch --repo {e.repo} "], capture_output=True, text=True).stdout.split()
++            updater = lambda: subprocess.run(["pgrep", "-f", f"__names {e.repo} "], capture_output=True, text=True).stdout.split()
+             for p in updater():
+-                os.kill(int(p), signal.SIGKILL)
++                os.kill(int(p), signal.SIGTERM)
+             e.until(lambda: not updater(), 5, "the updater's end")
++            self.assertNotIn("control-mode", e.tmux(VIEW, "list-clients", "-F", "#{client_flags}").stdout)  # nor is its client left
+             e.tmux(VIEW, "kill-window", "-t", "view:=overview")
+```
 - [ ] **Step 6: Run.** `tests.test_team tests.test_ui tests.test_status tests.test_agents tests.test_claims tests.test_runner`, with `OLD_TEAM`, and the whole comparison. Expected: OK, and 0 differ.
 - [ ] **Step 7: Look at it.** On dev-box, with a made-up team of the tests' environment and a real terminal (`ssh -t`): overview, grid, `+` and `-`, a click on a tile, an agent's window, its logs, `?`, detach. Nothing may flicker or shift that did not before.
 - [ ] **Step 8: Commit** `feat(team): the view runs from Python, and auto-team.sh only starts it`
