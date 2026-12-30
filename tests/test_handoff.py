@@ -254,7 +254,11 @@ class PlannedCycle(Case):
             # With the command alone, a start is under way: nothing to resume either, and no problem to show.
             with open(failed, "w") as f:
                 f.write(command + "\n")
-            self.assertNotIn("problem: ", self.status(e))
+            with subprocess.Popen(["flock", "-F", os.path.dirname(failed), "sleep", "300"]) as under_way:  # as the start has it
+                try:
+                    e.until(lambda: "problem: " not in self.status(e), 10, "status to see that a start is under way")
+                finally:
+                    under_way.kill()
             self.assertIn("Nothing to resume", e.team("resume", e.repo).stdout)
             self.assertNotEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)
 

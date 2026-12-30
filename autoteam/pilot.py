@@ -15,7 +15,7 @@ from .gitrepo import Failed, Stop, git, here, install_batch_guard
 from .goals import repair_goal
 from .life import UNDER_WAY, runner, running
 from .planner import FORMAT, PLAN
-from .roster import TEAM_HOME, agent_dir, load_team, read_team, team_file
+from .roster import TEAM_HOME, agent_dir, load_team, read_team, settings_of, team_file
 from .system import lock_directory, output_of, stop_pilot
 from .texts import SELF, duration
 
@@ -72,7 +72,7 @@ class Pilot:
                 pass
         # Before anything is read of the team: a start by hand that gets through later makes it another one.
         self.started = self.state("started")
-        repo = self.recorded()["REPO"]
+        repo = settings_of(self.name)["REPO"]
         os.chdir(repo)
         here.cache_clear()
         self.team = load_team(repo)

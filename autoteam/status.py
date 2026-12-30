@@ -1,4 +1,5 @@
 """What the operator asks about teams: status, list, logs, report, rate, and attach."""
+import contextlib
 import importlib
 import io
 import json
@@ -47,13 +48,29 @@ def goal_state(directory):
     return state.omp.goal_state(directory) if os.path.isdir(directory) else "none"
 
 
+class Cleaned:
+    """Standard output for what agents may have written. What would act on the terminal (escape sequences begin with such a
+    character, a carriage return hides what is before it) becomes a space, as in omp_session.py's clean(); all else stays as it is."""
+
+    def __init__(self, out):
+        self.out, self.flush = out, out.flush
+
+    def write(self, text):
+        return self.out.write(re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", " ", text))
+
+
 def status(repo, how=""):
     top, s, roster = known(repo)
-    home = f"{TEAM_HOME}/{os.path.basename(top)}"
     snap = followed(top, s, roster).snapshot()
     if how == "--json":
         print(json.dumps(snap, indent=1))
         return
+    with contextlib.redirect_stdout(Cleaned(sys.stdout)):
+        describe(top, s, roster, snap)
+
+
+def describe(top, s, roster, snap):
+    home = f"{TEAM_HOME}/{os.path.basename(top)}"
     # The budget as it is written: one that is no number is no reason to show nothing.
     print(f"agents in use: {sum(n for n, _ in live_runs())} of {setting()[0]}   team size: {len(roster.agents)}")
     most, architect = s.get("MAX_CYCLES", ""), s.get("PHASE") == "architect"
@@ -70,7 +87,8 @@ def status(repo, how=""):
         print(f"  {a['name']:<12} {a['kind']:<10} {UP.get(a['state'], 'running'):<8} {goal_state(agent_dir(top, member.id)):<7} "
               f"{state.omp.clean(a['model']) or '-':<28} {state.label(a)}")
     print(f"  (details: {SELF} logs {top} <agent>; runner logs: {RUNS_DIR}/)")
-    print("".join(f"  pilot: {line}" for line in last_lines(f"{home}/pilot.log", 3)), end="")
+    if planned(s) or architect:  # else nobody writes that log any more
+        print("".join(f"  pilot: {line}" for line in last_lines(f"{home}/pilot.log", 3)), end="")
     if git("-C", top, "rev-parse", "--git-dir").returncode:
         raise Stop(f"the team is recorded for {top}, and there is no repository there any more: its claims and queue can't be shown")
     os.chdir(top)

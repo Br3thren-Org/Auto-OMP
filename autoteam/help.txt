@@ -23,7 +23,7 @@ the agent budget (agent-budget.sh).
   auto-team.sh land-commit <repo> <branch-or-commit> [--no-gate]   # the operator's own work, onto main (refused to agents)
   auto-team.sh route  <repo> [<agent> <tier | provider/model | auto>]   # show or override the models
   auto-team.sh report <repo> [hours]          # time per stage, calls, retries and tokens per model
-  auto-team.sh stop   <repo>                  # the agents and the autopilot; ends a start that is under way first
+  auto-team.sh stop   <repo>                  # the agents and the autopilot; ends a start or resume that is under way first
   auto-team.sh resume <repo>
   auto-team.sh budget [N]                     # show or set the total agent budget
   auto-team.sh advisors <repo>                # rewrite every agent's advisor config from the roster

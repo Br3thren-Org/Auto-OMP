@@ -31,6 +31,7 @@ backlog = route.backlog
 rate = importlib.import_module("team-rate")
 COLOUR = {"advise": "colour163", "build": "colour25", "review": "colour91", "gate": "colour130", "wait": "colour240",
           "off": "colour88", "blocked": "colour160", "failed": "colour160", "retrying": "colour136", "done": "colour22"}
+TROUBLE = re.compile("the autopilot failed: |holds the autopilot up")  # what autoteam/pilot.py logs when it cannot do its work
 FIX = {"auth": "fix the key, then retry", "billing": "top up or switch provider, then retry",
        "config": "fix the model in the roster or omp's config, then retry"}
 
@@ -59,7 +60,7 @@ def safe(name):  # autoteam/roster.py's safe()
 
 
 def alive(server):
-    """Is a tmux server listening? One connect, no process. A run's server ends with its session."""
+    """Is a tmux server listening? One connect, no process."""
     path = os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", server)
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(1)
@@ -68,6 +69,25 @@ def alive(server):
             return True
         except OSError:
             return False
+
+
+ASK_AGAIN = 30  # seconds for which a server that had its session is taken to have it still
+
+
+def has_session(server, session):
+    """Whether a tmux server has that session: one can outlive its last session, for days, and the view's mirrors start one
+    for a moment when they look for an agent that is down."""
+    return alive(server) and not tmux(server, "has-session", "-t", session).returncode
+
+
+def lock_held(path):
+    """Does somebody hold the flock on a file or directory? Read from /proc/locks, so looking can't get in the way."""
+    try:
+        ino = os.stat(path).st_ino
+        with open("/proc/locks") as f:
+            return any(re.search(rf"FLOCK .*:{ino} ", l) for l in f if "->" not in l)
+    except OSError:
+        return False
 
 
 class Session:
@@ -213,10 +233,11 @@ class Team:
             d = repo if ag["id"] == "tester" else f"{repo}-{ag['id']}"
             self.agents.append({**ag, "dir": d, "run": "omp-" + safe(os.path.basename(d)), "session": Session(d)})
         self.slow_at, self.slow, self.slow_sig = 0, (None, None, None, None), None
+        self.seen_up = {}  # run: when it was last found to have its session
 
     def roster_lines(self):
         """Whether the roster has a page check (@render), and the paths it is for (@render-paths) and
-        those only the operator changes (@protect): every such line, as auto-team.sh reads them. The
+        those only the operator changes (@protect): every such line, as autoteam/roster.py reads them. The
         operator changes the roster while a view runs, so it is read again when the file has changed."""
         try:
             st = os.stat(self.roster_path)
@@ -283,13 +304,29 @@ class Team:
         return int(since) if since.isdigit() else None, int(ahead) if ahead.isdigit() else None, why
 
     def landing(self):
-        """Does someone hold the landing lock? Read from /proc/locks, so looking can't get in the way."""
-        try:
-            ino = os.stat(os.path.join(self.dir, ".land.lock")).st_ino
-            with open("/proc/locks") as f:
-                return any(re.search(rf"FLOCK .*:{ino} ", l) for l in f if "->" not in l)
-        except OSError:
+        """Does someone hold the landing lock?"""
+        return lock_held(os.path.join(self.dir, ".land.lock"))
+
+    def start_failed(self):
+        """What a start that ended early left: its command, then why. One that was killed could not say why: the command
+        stands there alone, as while a start is under way, but nobody has the lock."""
+        record = self.home, self.name, "start-failed"
+        lines = route.read(*record).splitlines()
+        if len(lines) == 1 and not lock_held(os.path.join(self.home, self.name)) and route.read(*record).splitlines() == lines:  # it hasn't got through meanwhile
+            lines.append("it was killed before every agent was running")
+        return lines
+
+    def up(self, run):
+        """Is an agent's terminal up? The view asks for every agent every 3 seconds, and only a new answer costs a process."""
+        if not alive("auto-" + run):
+            self.seen_up.pop(run, None)
             return False
+        if time.time() - self.seen_up.get(run, 0) > ASK_AGAIN:
+            if not has_session("auto-" + run, run):
+                self.seen_up.pop(run, None)
+                return False
+            self.seen_up[run] = time.time()
+        return True
 
     def board(self):
         claims, queued = backlog.board(self.dir)
@@ -305,7 +342,7 @@ class Team:
     def agent(self, i, ag, building, reviewing, batch, landing):
         run, s = os.path.join(self.runs, ag["run"]), ag["session"]
         s.update()
-        up = alive("auto-" + ag["run"])
+        up = self.up(ag["run"])
         used, tier, why, wanted = (route.read(run + ".route").split("\t") + [""] * 4)[:4]
         launched = mtime(run + ".launched") or 0
         errs = [e for e in s.errors if e[0] >= launched]
@@ -406,7 +443,9 @@ class Team:
             alert = {"agent": a["id"], "name": a["name"], "text": a["problem"] + (f" (and {same} more agents)" if same else ""), "at": a["since"], "action": action}
         else:
             pilot = route.read(self.home, self.name, "pilot.log").splitlines()[-1:]
-            if pilot and "failed" in pilot[0] and not arch:  # a handoff's outcome is in its state, below
+            # In an architect's part a handoff's outcome is in its state, below: there only the autopilot's own failure counts.
+            # With the autopilot off nobody will write a better line after an old one.
+            if pilot and (TROUBLE.search(pilot[0]) if arch else self.autopilot and ("failed" in pilot[0] or TROUBLE.search(pilot[0]))):
                 alert = {"agent": "autopilot", "name": "autopilot", "text": omp.clean(pilot[0]), "at": None, "action": f"see {self.home}/{self.name}/pilot.log"}
         # The page check could not run (autoteam/gates.py render_check: when that began, the command, why,
         # what was being landed). It is read every time, so the alert ends with the check that runs.
@@ -439,7 +478,7 @@ class Team:
         # gets through. autoteam/life.py writes the command when a start begins and why when it ends early,
         # so the command alone is a start under way, which is no problem. The reason shown is from the
         # last line that names an error on.
-        failed = route.read(self.home, self.name, "start-failed").splitlines()
+        failed = self.start_failed()
         if len(failed) > 1:
             said = failed[1:]
             at = max((i for i, l in enumerate(said) if re.match(r"\s*(auto-\w+|fatal|error):", l)), default=len(said) - 1)
@@ -453,7 +492,7 @@ class Team:
             alert = {"agent": "architect", "name": "architect", "at": None, "text": omp.clean("the handoff gave up: " + arch[8:]),
                      "action": f"fix it ({self.home}/{self.name}/pilot.log has what the checks printed), then: auto-team.sh architect {self.repo} --resume"
                                f" (auto-team.sh doctor {self.repo} --handoff runs the checks)"}
-        # A roster line about the agents' tool habits that the team's start had to leave out (auto-team.sh
+        # A roster line about the agents' tool habits that the team's start had to leave out (autoteam/life.py
         # habits_or_without). The team works without it, so it comes after whatever else is wrong.
         off = route.read(self.home, self.name, "habits-off").strip()
         if off and stage not in ("stopped", "finished"):

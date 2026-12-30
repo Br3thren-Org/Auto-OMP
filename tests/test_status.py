@@ -1,4 +1,4 @@
-"""What status, list and rate say of a team when something is odd."""
+"""What status, list and rate say of a team when something is odd, and a resume that is told to end."""
 import json
 import os
 import shutil
@@ -32,6 +32,15 @@ class Status(unittest.TestCase):
 
     def shown(self, e):
         return {l.split()[0]: l.split()[2] for l in e.team("status", e.repo).stdout.splitlines() if l.startswith("  ") and len(l.split()) > 4}
+
+    def test_a_terminal_server_without_a_session_is_no_running_agent(self):
+        e = self.env()
+        self.a_team(e)
+        self.assertEqual(self.shown(e)["coder1"], "running")
+        e.team("stop", e.repo)
+        e.tmux("auto-omp-app-coder1", "-f", "/dev/null", "new-session", "-d", "-s", "x", "sleep 300", ";", "set", "-g", "exit-empty", "off")
+        e.tmux("auto-omp-app-coder1", "kill-session", "-t", "x")
+        self.assertEqual(self.shown(e)["coder1"], "stopped")
 
     def test_rate_counts_the_agents_of_a_project_outside_the_home_directory(self):
         e = self.env("work/app")
@@ -69,6 +78,7 @@ class Status(unittest.TestCase):
         os.makedirs(d, exist_ok=True)
         with open(d + "/s.jsonl", "w") as f:
             f.write(json.dumps({"type": "mode_change", "mode": "goal", "data": {"goal": {"id": "g", "objective": "x", "status": "complete"}}}) + "\n")
+        e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", os.path.join(e.home, ".omp/auto-team/app.team"))  # only then its log is shown
         with open(os.path.join(e.home, ".omp/auto-team/app/pilot.log"), "w", newline="") as f:
             f.write("one\ntwo\n10%\r50%\r100%\nfour\n")
         goal = lambda: [l.split()[3] for l in e.team("status", e.repo).stdout.splitlines() if l.startswith("  coder1 ")]
@@ -77,12 +87,13 @@ class Status(unittest.TestCase):
         self.assertEqual(goal(), ["none"])
         out = e.sh("bash", "-c", '"$0" status "$1" | od -An -c | tr -d " \\n"', e.scripts + "/auto-team.sh", e.repo, AUTO_AGENT_BUDGET="many").stdout
         self.assertIn("0ofmanyteamsize:4", out)
-        self.assertIn("pilot:two\\npilot:10%\\r50%\\r100%\\npilot:four\\n", out)
+        self.assertIn("pilot:two\\npilot:10%50%100%\\npilot:four\\n", out)
 
     def test_a_team_whose_repository_has_moved(self):
         e = self.env()
         self.a_team(e)
         home, new = f"{e.home}/.omp/auto-team/app", f"{e.home}/new/app"
+        e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", os.path.join(e.home, ".omp/auto-team/app.team"))  # only then its log is shown
         with open(home + "/pilot.log", "w") as f:
             f.write("the last of it\n")
         os.mkdir(f"{e.home}/new")
@@ -162,6 +173,76 @@ class Status(unittest.TestCase):
         shown = lambda **env: [l.split()[2] for l in e.team("status", e.repo, **env).stdout.splitlines() if l.startswith("--- unread: ")]
         self.assertEqual(shown(), ["inbox-B", "inbox-a"])
         self.assertEqual(shown(LC_ALL=english), ["inbox-a", "inbox-B"])
+
+    def test_what_agents_have_written_reaches_the_terminal_as_text(self):
+        e = self.env()
+        self.a_team(e)
+        e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", os.path.join(e.home, ".omp/auto-team/app.team"))
+        board = f"{e.repo}/.git/auto-team"
+        text = "\x1b]0;x\x07\x1b[2Jred\r50%\tünï\u00a0— \U0001f469\u200d\U0001f4bb \x9b31m" + "long " * 90 + "\x7f\n\n  next\n"
+        shown = " ]0;x  [2Jred 50%\tünï\u00a0— \U0001f469\u200d\U0001f4bb  31m" + "long " * 90 + " \n\n  next\n"
+        for path, before in ((f"{board}/inbox-coder1.md", "## from coder2 (now)\n"), (f"{board}/log", "[now] "), (f"{e.home}/.omp/auto-team/app/pilot.log", ""),
+                             (f"{board}/ready/1-c1-001", "item: c1-001\ncoder: coder1\nbranch: team/c1-001\ncommit: 0\n\nmade\nreviewed-by: ")):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", newline="") as f:
+                f.write(before + text)
+        r = subprocess.run([e.scripts + "/auto-team.sh", "status", e.repo], env=e.env, stdin=subprocess.DEVNULL, capture_output=True)  # as bytes: text would turn \r into a line end
+        out = r.stdout.decode()
+        self.assertEqual((r.returncode, r.stderr), (0, b""))
+        for part in ("--- unread: inbox-coder1 ---\n## from coder2 (now)\n" + shown, "--- recent ---\n[now] " + shown, "[reviewed by " + shown.partition("\n")[0] + "]\n",
+                     "".join(f"  pilot: {line}" for line in shown.splitlines(True))):
+            self.assertIn(part, out)
+        self.assertNotRegex(out, r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+    def test_a_start_that_was_killed_is_a_problem_also_without_an_autopilot(self):
+        e = self.env()
+        self.a_team(e)
+        home = os.path.join(e.home, ".omp/auto-team/app")
+        with open(home + "/start-failed", "w") as f:
+            f.write("auto-team.sh start app x\n")
+        problem = lambda: [l for l in e.team("status", e.repo).stdout.splitlines() if "problem:" in l]
+        self.assertRegex("".join(problem()), "the team did not start: it was killed .* fix that, then: auto-team.sh start app x")
+        with subprocess.Popen(["flock", "-F", home, "sleep", "300"]) as under_way:  # as a start has it
+            try:
+                e.until(lambda: not problem(), 10, "status to see that a start is under way")
+            finally:
+                under_way.kill()
+
+    def test_the_autopilots_own_failure_shows_in_an_architects_part_and_not_once_it_is_off(self):
+        e = self.env()
+        self.a_team(e)
+        home = os.path.join(e.home, ".omp/auto-team/app")
+        with open(home + "/pilot.log", "w") as f:
+            f.write("[2026-01-01T00:00:00+00:00] the autopilot failed: no room\n")
+        self.assertNotIn("no room", e.team("status", e.repo).stdout)
+        with open(home + "/architect", "w") as f:
+            f.write("working\n")
+        e.sh("sed", "-i", "s/^PHASE=.*/PHASE=architect/", home + ".team")
+        self.assertRegex(e.team("status", e.repo).stdout, "problem: autopilot: .*the autopilot failed: no room")
+
+    def test_stop_ends_a_resume_that_is_under_way(self):
+        e = self.env()
+        self.a_team(e)
+        e.team("stop", e.repo)
+        # The second agent's resume waits in systemctl until stop has been typed.
+        os.makedirs(e.tmp + "/bin")
+        with open(e.tmp + "/bin/systemctl", "w") as f:
+            f.write(f'#!/bin/bash\ncase "$*" in *enable*app-coder1*) : >{e.tmp}/at; until [[ -e {e.tmp}/go ]]; do sleep 0.05; done ;; esac\n'
+                    f'exec {os.path.dirname(os.path.abspath(__file__))}/fakes/systemctl "$@"\n')
+        os.chmod(e.tmp + "/bin/systemctl", 0o755)
+        env = {**e.env, "PATH": f"{e.tmp}/bin:{e.env['PATH']}"}
+        p = subprocess.Popen([e.scripts + "/auto-team.sh", "resume", e.repo], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(p.kill)
+        e.until(lambda: os.path.exists(e.tmp + "/at"), 30, "the second agent's resume")
+        stop = subprocess.Popen([e.scripts + "/auto-team.sh", "stop", e.repo], env=e.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(stop.communicate)
+        self.addCleanup(stop.kill)
+        self.assertIn("is under way: ending it first", stop.stdout.readline())  # it has told the resume to end
+        open(e.tmp + "/go", "w").close()
+        self.assertEqual(stop.wait(60), 0)
+        self.assertEqual(p.wait(30), 143)
+        time.sleep(1)
+        self.assertEqual([a for a in ("", "-coder1", "-coder2", "-keeper") if not e.tmux("auto-omp-app" + a, "has-session", check=False).returncode], [])
 
     @unittest.skipUnless(os.environ.get("OLD_TEAM"), "needs OLD_TEAM, the auto-team.sh of an older checkout")
     def test_a_view_that_the_version_before_opened_goes_on_with_one_updater(self):

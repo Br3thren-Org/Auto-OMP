@@ -39,6 +39,12 @@
 | The view's `detach` without a client | may pick the updater, which has no terminal, and detach nobody | the terminal used last |
 | The view's updater told to end | its tmux client stays without it, and the view's server can then not end either: both are left for good | its client ends with it (after `kill -9` not, as in bash) |
 | `Ctrl-C` in `logs --follow` and `rate --watch` | ends with status 0 or 130 | 130, as with every other command |
+| `status`, for what agents have written (inboxes, the queue, both logs) | as it is, terminal escapes and a `\r` too | each control character but tab and line end is a space, as in the rest of `status`; nothing is cut or joined |
+| `status` for a team whose repository has moved, after the autopilot's lines | `cd`'s own error | our error, which names the place and says that the claims and the queue can't be shown. Status 1 in both |
+| A `resume` told to end | ends by the signal, after the agent it is at | the same agent, then status 143, as `start`; a shell shows 143 for both |
+| `resume` in the moments in which the autopilot or a `stop` holds the team | goes on | refused, as `start` is |
+| The autopilot of a team whose record has no `REPO` | `KeyError: 'REPO'` in its log (since step 4) | its log names the file and what is missing |
+| The help, for `stop` | ends a start that is under way first | ends a start or resume |
 
 ## Review Focus
 

@@ -729,6 +729,17 @@ class Pilot(test_handoff.Case):
             self.assertNotIn("problem: ", self.status(e))
             e.team("stop", e.repo)
 
+    def test_a_record_without_its_repository_is_named(self):
+        with Env(**self.ON) as e:
+            self.a_team(e)
+            record = self.home(e) + ".team"
+            e.sh("sed", "-i", "/^REPO=/d", record)
+            self.assertEqual(self.pilot(e).wait(30), 1)
+            self.assertRegex(self.log(e), rf"^\[[^]]+\] the autopilot failed: {record} has no REPO, which says where the team's repository is\n$")
+            with open(record, "a") as f:
+                f.write(f"REPO={e.repo}\n")
+            e.team("stop", e.repo)
+
     def test_failures_that_no_file_can_hold(self):
         with Env() as e:
             d = f"{e.home}/.omp/agent/sessions/-app"
@@ -749,7 +760,7 @@ class Pilot(test_handoff.Case):
                 with self.subTest(left):
                     with open(self.home(e, "start-failed"), "w") as f:
                         f.write(left)
-                    self.assertNotIn("problem: ", self.status(e))
+                    self.assertEqual("problem: autopilot: the team did not start: " in self.status(e), bool(left))
                     p = self.pilot(e)
                     e.until(lambda: "problem: autopilot: the team did not start: " in self.status(e), 30, "the problem")
                     self.assertIn("then: " + command, self.status(e))

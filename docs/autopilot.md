@@ -49,7 +49,7 @@ status 3; with fewer than 10 open items it is no plan (status 1), whatever else 
 
   If planning fails, it tries again 20 minutes later. Log: `~/.omp/auto-team/<repo>/pilot.log`.
   `stop` turns the pilot off and `resume` turns it back on. Disable it with `AUTO_TEAM_AUTOPLAN=0`, or
-  cap it with `AUTO_TEAM_MAX_CYCLES=N`.
+  cap it with `AUTO_TEAM_MAX_CYCLES=N`. With the autopilot off, `status` shows nothing of this log any more.
 
   After status 3 the pilot holds the team back only for what a plain `doctor` fails: a line the
   team's tools would not see, an id used twice, needs that cannot hold. Then `status` and the view
@@ -73,13 +73,17 @@ status 3; with fewer than 10 open items it is no plan (status 1), whatever else 
     problem: autopilot: the team did not start: fatal: '/home/you/code/my-app-coder1' already exists (all that this start printed is in /home/you/.omp/auto-team/my-app/pilot.log) — fix that, then: ./auto-team.sh start /home/you/code/my-app @/home/you/code/my-app/docs/goals/cycle-2/GOAL.md
   ```
 
+  A `start` that was killed (`kill -9`, the machine went down) could not say why it ended. `status` and the view then
+  say so themselves, whether the autopilot is on or off: `the team did not start: it was killed before every agent was
+  running`, with the command to run.
+
   If you start the team while the pilot plans, your start counts: once it has ended, the pilot leaves that
   team alone and says so in its log. The team keeps the goal you gave it, and the planned
   `docs/goals/cycle-N/GOAL.md` isn't used. The planned `docs/goals/cycle-N/BACKLOG.md` is on main all the
   same, and the team takes its items from it, because `T todo` reads the newest backlog there. If your start
   changed nothing (it was refused, say), the pilot starts the team on its own plan.
 
-  A `start` or `architect` that you type in the seconds in which the pilot stops the finished team is refused
+  A `start`, `resume` or `architect` that you type in the seconds in which the pilot stops the finished team is refused
   with `another start of this team is under way; try again when it has finished`. Type it again a moment
   later. The same goes for the moments in which it acts on an architect's finished work.
 
@@ -89,7 +93,7 @@ status 3; with fewer than 10 open items it is no plan (status 1), whatever else 
   problem. End the command and run it again, or `stop` the team. When the command has ended, the pilot says that
   too and goes on.
 
-  `stop` ends a `start` or `architect` that is under way, yours or the pilot's, and then stops all agents. If
+  `stop` ends a `start`, `resume` or `architect` that is under way, yours or the pilot's, and then stops all agents. If
   the command is still there after 30 seconds, `stop` names its process and how to end it, and stops the
   agents all the same.
 
@@ -98,7 +102,7 @@ status 3; with fewer than 10 open items it is no plan (status 1), whatever else 
   of your own that ended early, the reason is where you ran it.
 
   When the pilot itself can't go on (the repository has gone, a file can't be written, git fails), it writes one
-  line with the reason to its log, `the autopilot failed: ...`, and ends. `status` shows that line as a problem.
+  line with the reason to its log, `the autopilot failed: ...`, and ends. `status` shows that line as a problem, also while an architect is at work.
   systemd starts the pilot again after a minute, and it tries again; it repeats the line only if something else has
   been logged since. Once a pass gets through it logs `the autopilot works again`. git's own error is in the
   service's log: `journalctl --user -u auto-team-pilot@<repo>`.
