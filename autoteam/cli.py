@@ -102,9 +102,9 @@ def usage():
 
 
 def main():
+    begin()
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8", errors="surrogateescape")
-    begin()
     # As in a shell: a reader that stops early (| head), or Ctrl-C, ends the program without a word.
     if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:  # a job in a script's background ignores it
         signal.signal(signal.SIGINT, signal.SIG_DFL)
