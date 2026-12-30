@@ -17,7 +17,7 @@ from .system import arguments, become, cleaning_up, end_terminal, lock, outlive_
 from .texts import SELF, q
 
 grid = importlib.import_module("team-grid")
-MOST = 32  # tiles on one page of the grid
+MOST = 32  # tiles on one page of the grid; the usage of view in cli.py says it too
 UI = os.path.join(os.path.dirname(SELF), "team-ui.py")
 BASE = "#[bg=colour236 fg=colour250]"
 CLICKS = {"overview": "overview", "help": "help", "grid": "grid", "more": "size", "less": "size", "prev": "page", "next": "page", "close": "detach"}  # a button's action

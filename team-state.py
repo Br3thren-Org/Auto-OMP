@@ -67,6 +67,8 @@ def alive(server):
         try:
             s.connect(path)
             return True
+        except (TimeoutError, BlockingIOError):  # it hangs, and so many have asked it that it takes no more
+            return True
         except OSError:
             return False
 
@@ -76,8 +78,8 @@ ASK_AGAIN = 30  # seconds for which a server that had its session is taken to ha
 
 def has_session(server, session):
     """Whether a tmux server has that session: one can outlive its last session, for days, and the view's mirrors start one
-    for a moment when they look for an agent that is down."""
-    return alive(server) and not tmux(server, "has-session", "-t", session).returncode
+    for a moment when they look for an agent that is down. One that hangs has not said no, and its agent may still be at work."""
+    return alive(server) and tmux(server, "has-session", "-t", session).returncode in (0, NO_ANSWER)
 
 
 def lock_held(path):
@@ -476,8 +478,8 @@ class Team:
                      "action": f"fix {os.path.dirname(plan[0])}/BACKLOG.md on main; the team starts when it passes (auto-team.sh doctor shows every problem)"}
         # A start of the team that ended before every agent was running: the pilot waits for one that
         # gets through. autoteam/life.py writes the command when a start begins and why when it ends early,
-        # so the command alone is a start under way, which is no problem. The reason shown is from the
-        # last line that names an error on.
+        # so the command alone is a start under way, which is no problem, or one that was killed
+        # (start_failed tells them apart). The reason shown is from the last line that names an error on.
         failed = self.start_failed()
         if len(failed) > 1:
             said = failed[1:]
@@ -525,11 +527,18 @@ def label(a):
     return omp.clean(" · ".join(p for p in parts if p), 70).replace("#", "♯")
 
 
+ANSWER = 3  # seconds an agent's tmux server has to answer, as in autoteam/system/linux.py: one that hangs must not hold up status or the view for good
+NO_ANSWER = 124  # then this is the status, as timeout has it
+
+
 def tmux(server, *args):
+    argv = ["tmux", "-L", server, *args]
     try:
-        return subprocess.run(["tmux", "-L", server, *args], capture_output=True, text=True, errors="replace")
+        return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=ANSWER)
     except OSError as ex:
-        return subprocess.CompletedProcess(["tmux", "-L", server, *args], 127, "", str(ex))
+        return subprocess.CompletedProcess(argv, 127, "", str(ex))
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, NO_ANSWER, "", f"no answer in {ANSWER} s")
 
 
 def quote(s):

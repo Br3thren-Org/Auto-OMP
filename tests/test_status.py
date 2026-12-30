@@ -1,7 +1,10 @@
 """What status, list and rate say of a team when something is odd, and a resume that is told to end."""
+import importlib
 import json
 import os
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import time
@@ -11,7 +14,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import ROOT, ROSTER, Env  # noqa: E402
 sys.path.insert(0, ROOT)
-from autoteam.system import pilot_state  # noqa: E402
+from autoteam.system import pilot_state, terminal_alive  # noqa: E402
 
 VIEW = "auto-team-view-app"
 ITEM = "c1-001 (core, S, P0): Only — works"
@@ -42,6 +45,48 @@ class Status(unittest.TestCase):
         e.tmux("auto-omp-app-coder1", "kill-session", "-t", "x")
         self.assertEqual(self.shown(e)["coder1"], "stopped")
 
+    def test_an_agent_whose_terminal_server_hangs_holds_up_neither_status_nor_the_view(self):
+        e = self.env()
+        self.a_team(e)
+        used = e.team("status", e.repo).stdout.partition("\n")[0]
+        pid = int(e.tmux("auto-omp-app-coder1", "display", "-p", "#{pid}").stdout)
+        self.addCleanup(os.kill, pid, signal.SIGCONT)  # else it can't be ended either
+        os.kill(pid, signal.SIGSTOP)
+
+        def states(said):
+            return {a["id"]: a["state"] == "off" for a in json.loads(said)["agents"]}
+        want = dict.fromkeys(("tester", "coder1", "coder2", "keeper"), False)  # it has not said that the session is gone
+        self.assertEqual(states(e.sh("timeout", "60", e.scripts + "/auto-team.sh", "status", e.repo, "--json").stdout), want)
+        r = e.sh("timeout", "60", e.scripts + "/auto-team.sh", "status", e.repo)
+        self.assertRegex(r.stdout, r"(?m)^  coder1 +builder +running ")
+        self.assertEqual(r.stdout.partition("\n")[0], used)
+        self.assertRegex(e.sh("timeout", "60", e.scripts + "/auto-team.sh", "list").stdout, r"^app +4/4 +running ")
+        e.team("view", e.repo, check=False)  # it cannot attach here, but the view is there
+        snapshot = lambda: e.read(e.home, ".omp/auto-team/app/state.json")
+        e.until(snapshot, 30, "the updater's first snapshot")
+        first = snapshot()
+        self.assertEqual(states(first), want)
+        e.until(lambda: json.loads(snapshot())["written"] > json.loads(first)["written"], 30, "the next one")
+
+    def test_a_terminal_server_that_never_answers_still_counts(self):
+        state = importlib.import_module("team-state")
+        e = Env()
+        self.addCleanup(e.__exit__)
+        at = f"{e.tmp}/t/tmux-{os.getuid()}"
+        os.mkdir(at, 0o700)
+        server = socket.socket(socket.AF_UNIX)
+        self.addCleanup(server.close)  # else ending the servers would wait for it
+        server.bind(at + "/auto-x")
+        server.listen(0)
+        with mock.patch.dict(os.environ, TMUX_TMPDIR=e.tmp + "/t"):
+            for ask in (terminal_alive, state.has_session) * 2:  # those before fill its queue: at the end one can't even connect
+                with self.subTest(ask.__name__):
+                    began = time.monotonic()
+                    self.assertTrue(ask("auto-x", "x"))
+                    self.assertLess(time.monotonic() - began, 10)
+            server.close()
+            self.assertEqual((terminal_alive("auto-x", "x"), state.has_session("auto-x", "x")), (False, False))
+
     def test_rate_counts_the_agents_of_a_project_outside_the_home_directory(self):
         e = self.env("work/app")
         self.a_team(e)
@@ -61,6 +106,18 @@ class Status(unittest.TestCase):
         out = e.team("list").stdout
         self.assertIn("aaa: can't be read (", out)
         self.assertRegex(out, r"(?m)^app +4/4 +running ")
+
+    def test_a_command_that_got_no_environment_does_nothing(self):
+        e = self.env()
+        self.a_team(e)
+        os.makedirs(e.tmp + "/bin")
+        os.chmod(e.write("bin/env", "#!/bin/sh\nexit 1\n"), 0o755)  # as when no process is left to run it in
+        main = e.sh("git", "rev-parse", "main").stdout
+        e.sh("git", "commit", "-q", "--allow-empty", "-m", "an agent's")
+        # Refused to an agent, whom only TMUX gives away.
+        r = e.team("land-commit", e.repo, "team/batch", "--no-gate", check=False, PATH=f"{e.tmp}/bin:{e.env['PATH']}", TMUX="/tmp/tmux-0/auto-omp-app,1,0")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "auto-team: the environment could not be read ('env' did not run); nothing was done\n"))
+        self.assertEqual(e.sh("git", "rev-parse", "main").stdout, main)
 
     def test_teams_are_listed_in_the_order_of_their_files(self):
         e = self.env()

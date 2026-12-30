@@ -66,7 +66,8 @@ class Life(TeamCase, unittest.TestCase):
         before = recorded()
         for why, argv, env in (("not enough agent budget for a team of 10", (*start, "9"), {"AUTO_AGENT_BUDGET": "5"}),
                                ("a landing is in progress; try again when it's finished\n", ("flock", f"{e.repo}/.git/auto-team/.land.lock", *start), {}),
-                               ("another start of this team is under way; try again when it has finished\n", ("flock", home, *start), {})):
+                               ("another start of this team is under way; try again when it has finished\n", ("flock", home, *start), {}),
+                               ("another start of this team is under way; try again when it has finished\n", ("flock", home, f"{e.scripts}/auto-team.sh", "resume", e.repo), {})):
             with self.subTest(why):
                 r = e.sh(*argv, check=False, **env)
                 self.assertEqual(r.returncode, 1, r.stdout)

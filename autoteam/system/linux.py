@@ -52,16 +52,26 @@ def lock_directory(path):
         os.close(fd)
 
 
+ANSWER = 3  # seconds a tmux server has to answer (team-state.py has the same)
+
+
 def terminal_alive(server, session):
     """Whether a tmux server of that name (tmux -L) has that session: an answer is not enough, as a server can outlive its last
     session, for days. Asked as auto-omp.sh and agent-budget.sh ask, for whom a longer name that begins so will do too: what
-    is running for them, and refused as such, must be running here."""
+    is running for them, and refused as such, must be running here. A server that hangs holds nobody up for good, and counts as
+    running: it has not said no, and its agent may still be at work."""
     with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(ANSWER)
         try:
             s.connect(os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", server))
+        except (TimeoutError, BlockingIOError):  # it hangs, and so many have asked it that it takes no more
+            return True
         except OSError:
             return False
-    return not subprocess.run(["tmux", "-L", server, "has-session", "-t", session], stderr=subprocess.DEVNULL).returncode
+    try:  # tmux hands its stdout to the server: one that hangs would keep ours open, and whoever reads it (| less) would never see its end
+        return not subprocess.run(["tmux", "-L", server, "has-session", "-t", session], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=ANSWER).returncode
+    except subprocess.TimeoutExpired:
+        return True
 
 
 def in_a_run():

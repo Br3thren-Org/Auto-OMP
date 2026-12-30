@@ -12,6 +12,8 @@ def take_back_environment():
     caller's own, which auto-team.sh hands on in an open file."""
     with open(int(os.environ["AUTO_TEAM_ENV"]), "rb") as f:
         variables = f.read().split(b"\0")[:-1]
+    if not variables:  # going on without PATH, HOME and TMUX would be another home, and an agent taken for the operator
+        sys.exit("auto-team: the environment could not be read ('env' did not run); nothing was done")
     os.environ.clear()
     for v in variables:
         name, _, value = v.partition(b"=")
