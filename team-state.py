@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""The state of a team, from its files (used by auto-team.sh status, view, logs and report).
+"""The state of a team, from its files (for auto-team.sh status, view, logs and report).
 
-  team-state.py show   <ctx...>                        the snapshot as JSON
-  team-state.py watch  <ctx...> --view <server> --out <state.json>   keep it current while the view exists
-  team-state.py lines  <ctx...>                        "index\\x1fname\\x1fkind\\x1fstate\\x1fmodel\\x1flabel" per agent
-  team-state.py logs   <ctx...> --agent <id> [--follow]
-  team-state.py report <ctx...> [--hours N]            time per stage, calls, retries and tokens per model
-  <ctx> is --repo R --roster F --runs D --home D [--batch-cap M] [--autopilot 0|1]
+  Team(...).snapshot()     where the team, its agents and its items stand, as a dictionary
+  logs(team, agent, follow), report(team, hours)
+  team-state.py watch --repo R --roster F --runs D --home D [--batch-cap M] [--autopilot 0|1] --view <server> --out <state.json>
+                           write the snapshot to a file, and keep the view current, while the view exists
 
 What it trusts: the claims, queue and review locks in .git/auto-team, the runner's files (.route,
 .blocked, .failed, .done) and omp's session records. It never reads a tmux pane. Everything it prints
@@ -27,7 +25,6 @@ import subprocess
 import sys
 import time
 
-sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import omp_session as omp  # noqa: E402
 import importlib  # noqa: E402
@@ -208,15 +205,15 @@ class Session:
 
 
 class Team:
-    def __init__(self, a):
-        self.repo, self.runs, self.name = a.repo, a.runs, os.path.basename(a.repo)
-        self.home, self.cap, self.autopilot = a.home, a.batch_cap, a.autopilot
-        self.roster = route.load(a.roster)[0]
-        self.roster_path, self.roster_sig, self.render, self.paths = a.roster, None, False, {}
-        self.dir = os.path.join(git(a.repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip(), "auto-team")
+    def __init__(self, repo, roster, runs, home, batch_cap=60, autopilot=True):
+        self.repo, self.runs, self.name = repo, runs, os.path.basename(repo)
+        self.home, self.cap, self.autopilot = home, batch_cap, autopilot
+        self.roster = route.load(roster)[0]
+        self.roster_path, self.roster_sig, self.render, self.paths = roster, None, False, {}
+        self.dir = os.path.join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip(), "auto-team")
         self.agents = []
         for ag in self.roster["agents"]:
-            d = a.repo if ag["id"] == "tester" else f"{a.repo}-{ag['id']}"
+            d = repo if ag["id"] == "tester" else f"{repo}-{ag['id']}"
             self.agents.append({**ag, "dir": d, "run": "omp-" + safe(os.path.basename(d)), "session": Session(d)})
         self.slow_at, self.slow, self.slow_sig = 0, (None, None, None, None), None
 
@@ -1030,32 +1027,15 @@ def report(team, hours):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["show", "watch", "lines", "logs", "report"])
+    p.add_argument("cmd", choices=["watch"])
     for a in ("--repo", "--roster", "--runs", "--home"):
         p.add_argument(a, required=True)
     p.add_argument("--batch-cap", type=int, default=60)
     p.add_argument("--autopilot", type=int, default=1)
     p.add_argument("--view")
     p.add_argument("--out")
-    p.add_argument("--agent")
-    p.add_argument("--follow", action="store_true")
-    p.add_argument("--hours", type=float, default=24)
     a = p.parse_args()
-    team = Team(a)
-    if a.cmd == "show":
-        print(json.dumps(team.snapshot(), indent=1))
-    elif a.cmd == "lines":
-        snap = team.snapshot()
-        if snap["alert"]:  # the team's problem line first, as agent "!"
-            print("!\x1f" + omp.clean("{name}: {text} — {action}".format(**snap["alert"]), 1000))
-        for x in snap["agents"]:
-            print("\x1f".join([str(x["index"]), x["name"], x["kind"], x["state"], omp.clean(x["model"]) or "-", label(x)]))
-    elif a.cmd == "watch":
-        watch(team, a.view, a.out)
-    elif a.cmd == "logs":
-        logs(team, a.agent, a.follow)
-    else:
-        report(team, a.hours)
+    watch(Team(a.repo, a.roster, a.runs, a.home, a.batch_cap, a.autopilot), a.view, a.out)
 
 
 if __name__ == "__main__":

@@ -176,24 +176,18 @@ HERE="$(dirname "$SELF")"
 # in every locale (-X utf8), as they are to git.
 case "${1:-}" in
   todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait|route|__route|advisors|budget|fresh|__batch-guard) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
-  # These run the user's own commands or git hooks, or auto-omp.sh (start, architect, stop, resume, cancel, retry, __pilot), which finds omp on
+  # These run the user's own commands or git hooks, or auto-omp.sh (start, architect, stop, resume, cancel, retry, attach, __pilot), which finds omp on
   # the caller's PATH: they get this shell's environment and not what starting python3 makes of it (autoteam/cli.py).
-  heavy|land|land-batch|land-commit|add|wontfix|start|architect|stop|resume|cancel|retry|doctor|__pilot) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
+  heavy|land|land-batch|land-commit|add|wontfix|start|architect|stop|resume|cancel|retry|doctor|status|list|logs|report|rate|attach|__pilot) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
-AUTO_OMP="$HERE/auto-omp.sh"
-RATE_PY="$HERE/team-rate.py"
 STATE_PY="$HERE/team-state.py"
 UI_PY="$HERE/team-ui.py"
 GRID_PY="$HERE/team-grid.py"
 GRID_MAX=32  # tiles on one page of the view's grid
 RUNS_DIR="${AUTO_OMP_LOG_DIR:-$HOME/.omp/auto-omp}"
-# shellcheck source=agent-budget.sh
-source "$HERE/agent-budget.sh"
 TEAM_HOME="${AUTO_TEAM_HOME:-$HOME/.omp/auto-team}"
 
 die() { echo "auto-team: $*" >&2; exit 1; }
-
-pilot_unit() { echo "auto-team-pilot@$1.service"; }
 
 # Byte for byte what auto-omp.sh's session_name does with tr and sed, without starting them: the
 # view asks for a name per tile. The C locale makes a pattern match bytes, as tr does.
@@ -253,7 +247,7 @@ load_roster() {
 load_team() {
   local tf; tf="$(team_file "$1")"
   [[ -f $tf ]] || die "no team recorded for $1"
-  ROSTER=""; CODERS=""; AUTOPLAN=""; MAX_CYCLES=""; CYCLE=""; PHASE=""
+  ROSTER=""; CODERS=""; AUTOPLAN=""
   # shellcheck disable=SC1090
   source "$tf"
   if [[ -z $ROSTER || ! -f $ROSTER ]]; then
@@ -264,29 +258,12 @@ load_team() {
   BATCH_CAP="${RVAL[batch-cap]:-}"; [[ $BATCH_CAP =~ ^[0-9]+$ ]] || BATCH_CAP=60
 }
 
-human_min() { (( $1 >= 60 )) && echo "$(( $1 / 60 ))h$(( $1 % 60 ))m" || echo "$1m"; }
-
-# Shared coordination state lives in the repo's common git dir, visible from every worktree.
-team_dir() {
-  local d; d="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || die "run this inside the repo or one of its worktrees"
-  echo "$d/auto-team"
-}
-
-# omp keeps each project's sessions in ~/.omp/agent/sessions/-<path under $HOME with / as ->.
-session_dir() { local p="${1#"$HOME"/}"; echo "${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/sessions/-${p//\//-}"; }
-rate_args() {  # <repo>: needs load_team
-  local i; printf '%s\n' "${NAMES[0]}=$(session_dir "$1")"
-  for ((i = 1; i < ${#IDS[@]}; i++)); do printf '%s\n' "${NAMES[i]}=$(session_dir "$(agent_dir "$1" "${IDS[i]}")")"; done
-}
-
 # Run team-state.py on the team (needs load_team).
 state_py() {  # <command> [args...]
   python3 -B "$STATE_PY" "$1" --repo "$REPO" --roster "$ROSTER" --runs "$RUNS_DIR" --home "$TEAM_HOME" \
     --batch-cap "$BATCH_CAP" --autopilot "${AUTOPLAN:-1}" "${@:2}"
 }
-# The cycle the team is working on: the newest docs/goals/cycle-N on main, the N in its item ids.
-# CYCLE is something else: how many cycles the autopilot has planned, which is what MAX_CYCLES caps.
-cycle_no() { git -C "$REPO" ls-tree -d --name-only main docs/goals/ 2>/dev/null | sed -n 's|.*/cycle-\([0-9]\{1,\}\)$|\1|p' | sort -n | tail -1 || true; }
+
 find_agent() {  # <agent>: sets WHO (roster index), or dies
   local i
   for i in "${!IDS[@]}"; do
@@ -300,54 +277,6 @@ view_name() { echo "auto-team-view-$(safe "$(basename "$1")")"; }
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
-  status)
-    [[ $# -ge 1 ]] || die "usage: $0 status <repo> [--json]"
-    load_team "$(repo_root "$1")"
-    if [[ ${2:-} == --json ]]; then state_py show; exit; fi
-    echo "agents in use: $(live_runs | awk '{s+=$1} END {print s+0}') of $AGENT_BUDGET   team size: ${#IDS[@]}"
-    n="$(cycle_no)"
-    echo "autopilot: $( if [[ ${AUTOPLAN:-1} == 1 ]]; then systemctl --user is-active "$(pilot_unit "$(basename "$REPO")")" || true; else echo off; fi)   cycle: ${n:-none}$( (( ${MAX_CYCLES:-0} > 0 )) && echo "   (the autopilot has planned ${CYCLE:-0} of at most $MAX_CYCLES)")"
-    if [[ ${PHASE:-team} == architect ]]; then
-      # One agent is preparing the repo (it shows below as the integrator, whose checkout it works in);
-      # the others start with the team. The state is the pilot's: working, checking, repair N of M, held, failed.
-      was="$(cat "$TEAM_HOME/$(basename "$REPO")/architect" 2>/dev/null || echo "not started")"
-      since="$(cat "$TEAM_HOME/$(basename "$REPO")/started" 2>/dev/null || date +%s)"
-      echo "phase: architect (${was%%:*}, $(human_min $(( ($(date +%s) - since) / 60 ))))"
-    fi
-    while IFS=$'\x1f' read -r i name kind st model label; do
-      # The team's problem line (the one the view shows) comes first, as agent "!".
-      if [[ $i == '!' ]]; then echo "  problem: $name"; continue; fi
-      case "$st" in off) up=stopped ;; done) up=finished ;; blocked|failed) up="${st^^}" ;; *) up=running ;; esac
-      printf '  %-12s %-10s %-8s %-7s %-28s %s\n' "$name" "$kind" "$up" \
-        "$("$AUTO_OMP" goal-state "$(agent_dir "$REPO" "${IDS[i]}")")" "$model" "$label"
-    done < <(state_py lines)
-    echo "  (details: $0 logs $REPO <agent>; runner logs: $RUNS_DIR/)"
-    tail -n 3 "$TEAM_HOME/$(basename "$REPO")/pilot.log" 2>/dev/null | sed 's/^/  pilot: /' || true
-    cd "$REPO"
-    echo "--- claims ---"; "$SELF" claims
-    echo "--- waiting for the integrator ---"; "$SELF" queue
-    for f in "$(team_dir)"/inbox-*.md; do [[ -e $f ]] && echo "--- unread: $(basename "$f" .md) ---" && head -c 2000 "$f"; done
-    echo "--- recent ---"; tail -n 8 "$(team_dir)/log" 2>/dev/null || true
-    ;;
-  list)  # every team recorded on this host, one per line
-    found=0
-    for f in "$TEAM_HOME"/*.team; do
-      [[ -e $f ]] || continue
-      found=1; name="$(basename "$f" .team)"
-      (
-        load_team "$name"; up=0
-        for id in "${IDS[@]}"; do
-          r="$(run_name "$(agent_dir "$REPO" "$id")")"
-          if tmux -L "auto-$r" has-session -t "$r" 2>/dev/null; then up=$((up + 1)); fi
-        done
-        if [[ ${AUTOPLAN:-1} == 1 ]]; then pilot="$(systemctl --user is-active "$(pilot_unit "$name")" 2>/dev/null || true)"; else pilot=off; fi
-        n="$(cycle_no)"
-        if [[ ${PHASE:-team} == architect ]]; then state=architect; elif (( up )); then state=running; else state=stopped; fi
-        printf '%-20s %-6s %-8s cycle:%-5s autopilot:%-9s %s\n' "$name" "$up/${#IDS[@]}" "$state" "${n:--}" "${pilot:-unknown}" "$REPO"
-      ) || echo "$name: can't be read ($f)"
-    done
-    [[ $found == 1 ]] || echo "no teams recorded"
-    ;;
   view)
     [[ $# -ge 1 ]] || die "usage: $0 view <repo> [--grid [tiles per page, 1-$GRID_MAX]]"
     if [[ ${2:-} == --grid && -n ${3:-} ]]; then
@@ -587,43 +516,6 @@ EOF
       layout) fit ;;
       *) die "unknown view action '$act'" ;;
     esac
-    ;;
-  logs)
-    [[ $# -ge 2 ]] || die "usage: $0 logs <repo> <agent> [--follow]"
-    load_team "$(repo_root "$1")"
-    state_py logs --agent "$2" ${3:+--follow}
-    ;;
-  report)
-    [[ $# -ge 1 ]] || die "usage: $0 report <repo> [hours]"
-    load_team "$(repo_root "$1")"
-    [[ ${2:-24} =~ ^[0-9]+$ ]] || die "hours must be a number"
-    state_py report --hours "${2:-24}"
-    ;;
-  attach)
-    [[ $# -ge 1 ]] || die "usage: $0 attach <repo> [agent]"
-    load_team "$(repo_root "$1")"; who="${2:-tester}"
-    for i in "${!IDS[@]}"; do
-      if [[ $who == "${IDS[i]}" || $who == "${NAMES[i]}" ]]; then exec "$AUTO_OMP" attach "$(agent_dir "$REPO" "${IDS[i]}")"; fi
-    done
-    die "no agent '$who' in this team (agents: ${NAMES[*]})"
-    ;;
-  rate)
-    [[ $# -ge 1 ]] || die "usage: $0 rate <repo> [seconds] [--watch | --short | --short-advisors]"
-    repo="$(repo_root "$1")"; shift; load_team "$repo"
-    win=""; mode=""
-    for a in "$@"; do
-      case "$a" in
-        --watch|--short|--short-advisors) mode="$a" ;;
-        *) [[ $a =~ ^[0-9]+$ ]] || die "seconds must be a number"; win="$a" ;;
-      esac
-    done
-    # The one-line monitors average over 5 minutes: over 1 a few big uncached calls swing them wildly.
-    [[ -n $win ]] || { [[ $mode == --short* ]] && win=300 || win=60; }
-    mapfile -t ra < <(rate_args "$repo")
-    if [[ $mode == --short ]]; then exec python3 "$RATE_PY" --short --window "$win" "${ra[@]}"; fi
-    if [[ $mode == --short-advisors ]]; then exec python3 "$RATE_PY" --short --part advisors --window "$win" "${ra[@]}"; fi
-    if [[ $mode == --watch ]]; then exec python3 "$RATE_PY" --watch --window "$win" "${ra[@]}"; fi
-    exec python3 "$RATE_PY" --window "$win" "${ra[@]}"
     ;;
   help|*)
     awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"

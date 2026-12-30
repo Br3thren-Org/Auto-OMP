@@ -437,8 +437,8 @@ def lines(w, adv, agents, window, short=False, part="all"):
     return out
 
 
-def main():
-    args = sys.argv[1:]
+def main(args):
+    args = list(args)
     window, short, part, watch = 60, False, "all", False
     while args and args[0].startswith("--"):
         a = args.pop(0)
@@ -492,6 +492,6 @@ def main():
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        sys.exit(main(sys.argv[1:]))
     except (KeyboardInterrupt, BrokenPipeError):
         pass

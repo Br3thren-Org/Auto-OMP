@@ -1,5 +1,6 @@
 """The team commands: what is called what, what it takes, and how it ends."""
 import contextlib
+import importlib
 import os
 import signal
 import sys
@@ -69,6 +70,24 @@ COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how
     "__pilot": (pilot, 1, "__pilot <name>"),  # systemd runs it
     "__plan": (planner, 0, "", sys.maxsize),  # auto-plan.sh
 }
+# Their modules read omp's sessions, with much that no agent's command needs: they are imported for these alone.
+WATCHING = {  # name: (where it is, how many arguments it needs, its usage, how many more it may be given)
+    "status": ("status.status", 1, "status <repo> [--json]", 1),
+    "list": ("status.list_teams", 0, "", 0),
+    "logs": ("status.logs", 2, "logs <repo> <agent> [--follow]", 1),
+    "report": ("status.report", 1, "report <repo> [hours]", 1),
+    "attach": ("status.attach", 1, "attach <repo> [agent]", 1),
+    "rate": ("status.rate", 1, "rate <repo> [seconds] [--watch | --short | --short-advisors]", sys.maxsize),
+}
+
+
+def command(name):
+    """A command as COMMANDS has it."""
+    if name not in WATCHING:
+        return COMMANDS[name]
+    where, *rest = WATCHING[name]
+    module, _, function = where.partition(".")
+    return getattr(importlib.import_module(f"autoteam.{module}"), function), *rest
 
 
 def main():
@@ -80,7 +99,7 @@ def main():
     if hasattr(signal, "SIGPIPE"):
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     name, args = sys.argv[1], [os.fsencode(a).decode("utf-8", "surrogateescape") for a in sys.argv[2:]]
-    run, needs, usage, *more = COMMANDS[name]
+    run, needs, usage, *more = command(name)
     if name in ("land", "land-batch", "land-commit", "add", "wontfix", "doctor", "start", "architect", "stop", "resume", "__pilot"):  # these take their time: what they say is seen at once, also in a pipe
         sys.stdout.reconfigure(line_buffering=True)
     try:

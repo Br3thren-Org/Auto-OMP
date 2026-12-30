@@ -366,6 +366,25 @@ def stop_pilot(name):
     systemctl("disable", "-q", "--now", pilot_unit(name), quiet=True)
 
 
+def pilot_state(name, quiet=False):
+    """What systemd says of a team's autopilot, in a word: active, inactive, failed ... "" without an answer."""
+    sys.stdout.flush()  # what was said before systemctl's error comes before it
+    said = subprocess.run(["systemctl", "--user", "is-active", pilot_unit(name)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL if quiet else None)
+    return said.stdout.decode().strip()
+
+
+def tmux(server, *args, **options):
+    """Have a tmux server do something, or say something: subprocess.run's answer, as text."""
+    return subprocess.run(["tmux", "-L", server, *args], stdout=subprocess.PIPE, encoding="utf-8", errors="surrogateescape", **options)
+
+
+def become(argv):
+    """End as another program, which takes this one's place: for one that has the terminal, perhaps for days."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execvp(argv[0], argv)
+
+
 def end_terminal(server):
     """End a tmux server and all that runs in it."""
     subprocess.run(["tmux", "-L", server, "kill-server"], stderr=subprocess.DEVNULL)

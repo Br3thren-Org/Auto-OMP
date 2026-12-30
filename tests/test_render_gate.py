@@ -474,10 +474,10 @@ class RenderGate(Case):
     def test_a_running_view_follows_the_roster(self):
         # One state object, as the view's watcher keeps for as long as it runs, asked three times
         # while the operator changes the team's roster under it.
-        drive = ("import argparse, importlib, json, sys\n"
+        drive = ("import importlib, json, sys\n"
                  "sys.path.insert(0, sys.argv[1]); state = importlib.import_module('team-state')\n"
                  "repo, roster, runs, home = sys.argv[2:6]\n"
-                 "team = state.Team(argparse.Namespace(repo=repo, roster=roster, runs=runs, home=home, batch_cap=60, autopilot=0))\n"
+                 "team = state.Team(repo, roster, runs, home, autopilot=False)\n"
                  "alerts = [team.snapshot()['alert']]\n"
                  "for text in sys.argv[6:]:\n"
                  "    open(roster, 'w').write(text)\n"

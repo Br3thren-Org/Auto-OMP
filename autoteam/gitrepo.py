@@ -85,9 +85,9 @@ def main_now():
     return short("main")
 
 
-def newest_cycle(at):
+def newest_cycle(at, repo="."):
     """The number of the newest docs/goals/cycle-N, as it is written there; "" without one."""
-    return max(re.findall(r"^docs/goals/cycle-([0-9]+)$", git("ls-tree", "-d", "--name-only", "--full-tree", at, "docs/goals/").stdout, re.M), key=int, default="")
+    return max(re.findall(r"^docs/goals/cycle-([0-9]+)$", git("-C", repo, "ls-tree", "-d", "--name-only", "--full-tree", at, "docs/goals/").stdout, re.M), key=int, default="")
 
 
 def newest_backlog(at):
