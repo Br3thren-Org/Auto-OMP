@@ -30,7 +30,7 @@ On this page: [the commands](#the-commands),
 ./auto-team.sh route  ~/code/my-app            # which model each agent's next session gets, and why
 ./auto-team.sh report ~/code/my-app 24         # the last 24 h: time per stage, calls, retries, tokens
 ./auto-team.sh attach ~/code/my-app backend_a  # one agent (default: the integrator)
-./auto-team.sh stop   ~/code/my-app            # stops the agents and the autopilot, and a start that is under way
+./auto-team.sh stop   ~/code/my-app            # stops the agents and the autopilot, and a start or resume that is under way
 ./auto-team.sh resume ~/code/my-app
 ```
 
@@ -44,11 +44,12 @@ early, some agents may be stopped and others still on the old goal; run it again
 If the integrator can't be started, `start` ends there with the reason, and no agent runs. Any other agent
 that can't be started is named with the reason, and the team starts without it.
 
-`stop` ends a `start` or `architect` that is under way first: that one finishes with the agent it is at and
-ends, and then every agent is stopped. If it is still there after 30 seconds (suspended with Ctrl-Z, say),
-`stop` prints its process number and how to end it, and stops the agents all the same; such a start may go on
-launching agents when it wakes up. While `stop` is at work, a new `start` is refused. After `stop` has ended a
-`start` early, `resume` starts nothing: it prints the `start` command that starts the team.
+`stop` ends a `start`, `resume` or `architect` that is under way first: that one finishes with the agent it is
+at and ends, and then every agent is stopped. If it is still there after 30 seconds (suspended with Ctrl-Z,
+say), `stop` prints its process number and how to end it, and stops the agents all the same; such a start may go
+on launching agents when it wakes up. While `stop` is at work, a new `start` or `resume` is refused, and so is
+one of the two while the other is under way. After `stop` has ended a `start` early, `resume` starts nothing: it
+prints the `start` command that starts the team.
 
 Teams are told apart by the repository's directory name. If a team of another repository with the same name
 is running, `start` refuses and says where: stop that team first, or rename one of the directories.

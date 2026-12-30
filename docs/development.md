@@ -4,22 +4,25 @@
 
 | File | What it does |
 | --- | --- |
-| `auto-team.sh` | A team of omp agents on one repo; also the tool the agents call (`T`) |
-| `autoteam/` | The Python package that runs the agents' commands, landings, steering (`add`, `wontfix`, `land-commit`), `start`, `stop`, `resume`, `doctor`, `cancel`, `retry`, `route`, `advisors` and `budget`, the autopilot, `architect`, the planner and the git hook behind the batch cap; `auto-team.sh` and `auto-plan.sh` start it, and `auto-team.sh` still runs what shows a team (`status`, `view`, `logs` and the like) itself |
+| `auto-team.sh` | A team of omp agents on one repo; also the tool the agents call (`T`). A few lines that start `autoteam/`, nothing else |
+| `autoteam/` | The Python package behind every team command, the autopilot, the planner and the git hook of the batch cap; `auto-team.sh` and `auto-plan.sh` start it. `cli.py` lists the commands and where each one is; only `system/` knows which system it runs on |
+| `autoteam/help.txt` | What `auto-team.sh help` prints: a change to the help is made here |
+| `autoteam/status.py` | What is printed once: `status`, `list`, `logs`, `report`, `rate`, and `attach` |
+| `autoteam/view.py` | The live view: its windows, grid, keys and buttons, and the process that keeps it current |
 | `autoteam/goals.py` | What the team's agents, their advisors and the architect are told: a change to these texts is made here |
 | `autoteam/planner.py` | The planner, with its prompt: a change to what it is told is made here |
 | `auto-omp.sh` | A single omp agent in goal mode |
 | `auto-claude.sh` | A single Claude Code agent driven by `/goal` |
 | `auto-plan.sh` | A one-shot planner that writes the next cycle's goal and backlog; it starts `autoteam/planner.py` |
 | `agent-budget.sh` | Shared helper that keeps every run inside a concurrent-agent limit |
-| `team-backlog.py` | Helper: the backlog's rules, for `autoteam/` (what an agent may claim, adding and closing items, checking a backlog) |
-| `team-route.py` | Helper: picks the model for an agent's next session from the roster |
-| `team-state.py` | Helper: the team's state from its files, for `status`, `view`, `logs` and `report` |
+| `team-backlog.py` | Module and helper: the backlog's rules (what an agent may claim, adding and closing items, checking a backlog); `doctor` and the planner run it as a program too |
+| `team-route.py` | Module: picks the model for an agent's next session from the roster |
+| `team-state.py` | Module: the team's state from its files, for `status`, `view`, `logs` and `report` |
 | `team-render.py` | Checks a built site's pages as a browser draws them, for a team's `@render` line or by hand |
-| `team-ui.py` | Helper: the overview screen `view` opens |
-| `team-grid.py` | Helper: even layouts for the view's grid, 1 to 32 tiles |
+| `team-ui.py` | The overview screen, a program of its own in the view's first window |
+| `team-grid.py` | Module: even layouts for the view's grid, 1 to 32 tiles |
 | `team-sys.py` | Helper: the host's CPU, memory, GPUs, disk, network and busiest processes, for the overview's system panel |
-| `team-rate.py` | Helper: tokens per second from omp's session files, for `rate` and the view's monitors |
+| `team-rate.py` | Module: tokens per second from omp's session files, for `rate` and the view's monitors |
 | `remind.ts`, `remind-card.md` | The reminder card: the omp extension that repeats it, and the general card |
 | `strict-lookups.yml` | The omp config overlay behind strict lookups |
 | `omp_session.py` | Helper: reads omp's session files (goal state, failing calls) |
@@ -78,8 +81,14 @@ them on every pull request that touches the files of the Windows version (`.gith
 
 ## Editing the scripts while runs are live
 
-The runners, the pilot and the planner execute these scripts continuously, and bash reads a script as
-it runs. Never edit one in place while it may be running: write a copy, check it with `bash -n`, and
-`mv` it over the original. A running team pilot keeps its old code until
-`systemctl --user restart auto-team-pilot@<repo>`; don't restart it while it is planning, because that
-kills the planner. `architect` and `architect --resume` restart it themselves.
+The runners execute their scripts continuously, and bash reads a script as it runs. Never edit a `.sh` file in
+place while it may be running: write a copy, check it with `bash -n`, and `mv` it over the original.
+
+The agents start the team commands all the time, and each start reads `autoteam/` and the `team-*.py` files it
+needs. They belong together: put a new version of all of them in place in one quick step, not file by file.
+
+A running team pilot keeps its old code until `systemctl --user restart auto-team-pilot@<repo>`; don't restart it
+while it is planning, because that kills the planner. `architect` and `architect --resume` restart it themselves.
+An open view keeps its old updater, while its keys and buttons run the new code. Closing the view and opening it again
+doesn't change that: "Close view" only detaches, and the view and its updater go on. End it, then open it again:
+`tmux -L auto-team-view-<name> kill-server`, then `auto-team.sh view <repo>`. That ends only the view, not the agents.

@@ -1,7 +1,5 @@
 """The planner: one agent, run once, that writes the next cycle's goal and backlog. auto-plan.sh is its command: it says what
 the planner is given, and auto-claude.sh calls it too."""
-import contextlib
-import locale
 import os
 import re
 import sys
@@ -11,7 +9,7 @@ from .doctor import backlog_tool, go
 from .gitrepo import Stop, git
 from .roster import TEAM_HOME, Roster, repo_root, route
 from .system import cleaning_up, run_apart, within
-from .texts import SELF
+from .texts import SELF, in_order
 
 PLAN = os.path.join(os.path.dirname(SELF), "auto-plan.sh")
 FORMAT = 3  # the status for a plan that is still not in the team's format after its one repair
@@ -136,11 +134,8 @@ def prompt(n, rel, roster, prev_text):
     briefs = re.findall(r"^docs/goals/roles/(.*)\.md$", git("ls-tree", "--name-only", "main", "docs/goals/roles/").stdout, re.M)
     names = [a.lanes for a in roster.agents] + [b for b in briefs if b != "README"]
     areas = {area for name in names for area in name.split(",")} - {"", "*"}
-    # In the order sort gives them in the caller's language, or byte by byte if the system doesn't have that one.
-    with contextlib.suppress(locale.Error):
-        locale.setlocale(locale.LC_COLLATE, "")
     area_rule = f"""
-     Use these area names, which are the team's lanes (agents take items in their own lanes first, in the order the roster lists them): {",".join(sorted(areas, key=locale.strxfrm))}. Add a new area only for work none of them fits.""" if areas else ""
+     Use these area names, which are the team's lanes (agents take items in their own lanes first, in the order the roster lists them): {",".join(in_order(areas))}. Add a new area only for work none of them fits.""" if areas else ""
     # What the fast lane already proves, so the planner doesn't send that work to the live lane.
     gate = roster.value("fast-gate")
     gate_rule = f" Every item without [stack] lands after this gate passes, so whatever it covers needs no [stack]: {gate}" if gate else ""

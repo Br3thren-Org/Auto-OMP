@@ -208,22 +208,36 @@ def team(here):
     return Team(here.main, me, here.team_dir, own_kind(me))
 
 
-def load_team(repo):
-    recorded = read_team(team_file(repo))
-    if recorded is None:
+def settings_of(repo):
+    """The settings in a team's file, which says at least where the team's repository is."""
+    settings = read_team(team_file(repo))
+    if settings is None:
         raise Stop(f"no team recorded for {repo}")
-    h = here()
-    me, path = h.me, recorded.get("ROSTER", "")
+    if not settings.get("REPO"):
+        raise Stop(f"{team_file(repo)} has no REPO, which says where the team's repository is")
+    return settings
+
+
+def recorded(repo):
+    """A team as its file has it, wherever the caller stands: (its settings, its Roster)."""
+    settings = settings_of(repo)
+    path = settings.get("ROSTER", "")
     if not os.path.isfile(path):  # recorded before rosters existed (CODERS=N): it gets one
-        path = os.path.join(TEAM_HOME, os.path.basename(recorded["REPO"]), "roster")
+        path = os.path.join(TEAM_HOME, os.path.basename(settings["REPO"]), "roster")
         if not os.path.isfile(path):
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            gen_roster(int(recorded.get("CODERS") or 3), path)
-    r = Roster(path)
+            gen_roster(int(settings.get("CODERS") or 3), path)
+    return settings, Roster(path)
+
+
+def load_team(repo):
+    settings, r = recorded(repo)
+    h = here()
+    me = h.me
     kind, lanes = next(((a.kind, a.lanes) for a in reversed(r.agents) if a.id == me), (own_kind(me), "*"))
-    return Team(recorded["REPO"], me, h.team_dir, kind, lanes, r.agents, r, r.number("area-cap", 0), r.whole("batch-cap", 60),
+    return Team(settings["REPO"], me, h.team_dir, kind, lanes, r.agents, r, r.number("area-cap", 0), r.whole("batch-cap", 60),
                 r.value("protect"), r.value("render"), r.value("render-paths"), r.value("fresh") != "off",
-                next((a.name for a in r.agents if a.kind == "gatekeeper"), ""), recorded, r.value("fast-gate", "make test"),
+                next((a.name for a in r.agents if a.kind == "gatekeeper"), ""), settings, r.value("fast-gate", "make test"),
                 r.whole("gate-retries", 1), r.number("gate-timeout", 0), r.whole("land-max", 6, "[1-9][0-9]*"))
 
 
@@ -239,10 +253,9 @@ def team_of(repo, moved=False):
     the team's repository. Another repository of the same name has this team file too, and the team is where it says.
     moved: also if no repository is there any more; the program then goes to repo."""
     top = repo_root(repo)
-    recorded = read_team(team_file(top))
-    if recorded:
-        gone = moved and git("-C", recorded["REPO"], "rev-parse", "--git-dir").returncode
-        os.chdir(top if gone else recorded["REPO"])
+    place = settings_of(top)["REPO"]
+    gone = moved and git("-C", place, "rev-parse", "--git-dir").returncode
+    os.chdir(top if gone else place)
     return load_team(top)
 
 

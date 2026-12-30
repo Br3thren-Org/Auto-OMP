@@ -15,7 +15,7 @@ from .gitrepo import Failed, Stop, git, here, install_batch_guard
 from .goals import repair_goal
 from .life import UNDER_WAY, runner, running
 from .planner import FORMAT, PLAN
-from .roster import TEAM_HOME, agent_dir, load_team, read_team, team_file
+from .roster import TEAM_HOME, agent_dir, load_team, read_team, settings_of, team_file
 from .system import lock_directory, output_of, stop_pilot
 from .texts import SELF, duration
 
@@ -72,7 +72,7 @@ class Pilot:
                 pass
         # Before anything is read of the team: a start by hand that gets through later makes it another one.
         self.started = self.state("started")
-        repo = self.recorded()["REPO"]
+        repo = settings_of(self.name)["REPO"]
         os.chdir(repo)
         here.cache_clear()
         self.team = load_team(repo)
@@ -105,13 +105,13 @@ class Pilot:
 
     def cut_off(self):
         """A start that is under way has written its command and holds the lock. One that was killed (the machine went down) has
-        left nobody to say why it ended, and 'status' would go on taking it for one that is under way."""
+        left nobody to say why it ended. 'status' sees that by itself from the command, but when the power is cut not even that
+        may be left."""
         failed = f"{self.home}/start-failed"
         if "\n" not in read(failed).rstrip("\n"):
             with self.if_alone() as ours:
                 command = read(failed).rstrip("\n")
                 if ours and "\n" not in command:
-                    # When the power is cut, not even the command may be left.
                     self.replace(failed, f"{command or f'{SELF} start {self.team.repo} @{self.home}/goal.md'}\nthis start was killed before every agent was running\n")
 
     def recorded(self):
@@ -150,7 +150,7 @@ class Pilot:
     # ---- what is done by hand meanwhile ----
     @contextlib.contextmanager
     def if_alone(self):
-        """For what must not happen beside a start or an architect by hand: yields False if one is under way, and the pass is to
+        """For what must not happen beside a start, resume or architect by hand: yields False if one is under way, and the pass is to
         end then; else none begins meanwhile. What the pilot has read before may be another team's now: ask by_hand() first.
         Not for long, as such a command is refused as long as the pilot has this lock, and never around the pilot's own start."""
         with lock_directory(self.home) as ours:
@@ -176,11 +176,11 @@ class Pilot:
             seconds = time.monotonic() - self.held_since
             if not self.said and seconds >= float(os.environ.get("AUTO_TEAM_PILOT_HELD") or 300):
                 self.said = True
-                self.note(f"a start or architect by hand, under way for {duration(int(seconds / 60))}, {HELD_UP}: if it hangs, end it and run it again "
+                self.note(f"a start, resume or architect by hand, under way for {duration(int(seconds / 60))}, {HELD_UP}: if it hangs, end it and run it again "
                           "(nothing is planned or started until it has got through or failed)")
             return
         if self.said:
-            self.note("the start or architect by hand that held the autopilot up has ended")
+            self.note("the start, resume or architect by hand that held the autopilot up has ended")
         self.said, self.held_since = False, None
 
     def by_hand(self):

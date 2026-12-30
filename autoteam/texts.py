@@ -1,4 +1,6 @@
 """Small pieces of what agents and the operator are told."""
+import contextlib
+import locale
 import os
 import re
 
@@ -7,7 +9,7 @@ ODD = r"[\x00-\x1f\x7f\udc80-\udcff]"  # what bash only writes as $'...'
 
 
 def q(s):
-    """A word as bash's printf %q writes it: commands in messages are for a shell, and team files are read by one."""
+    """A word as bash's printf %q writes it: commands in messages are for a shell, and a team file's values are written like this."""
     if not s:
         return "''"
     if re.search(ODD, s):
@@ -30,3 +32,11 @@ def some_of(names, all_command=""):
 
 def duration(minutes):
     return f"{minutes // 60}h{minutes % 60}m" if minutes >= 60 else f"{minutes}m"
+
+
+def in_order(names):
+    """Names in the order a shell's * and sort give them in the caller's language, or byte by byte if the system doesn't
+    have that one."""
+    with contextlib.suppress(locale.Error):
+        locale.setlocale(locale.LC_COLLATE, "")
+    return sorted(names, key=locale.strxfrm)

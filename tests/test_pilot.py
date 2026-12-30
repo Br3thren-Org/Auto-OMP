@@ -209,13 +209,15 @@ class Pilot(test_handoff.Case):
             self.assertNotIn(self.ENDING, e.team("stop", e.repo).stdout)
             self.assertTrue(self.free(e))
 
-    def test_a_start_is_refused_while_a_stop_is_at_work(self):
+    def test_a_start_and_a_resume_are_refused_while_a_stop_is_at_work(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.a_team(e)
             stop = self.begin(e, "stop", e.repo, PATH=self.hold(e, "systemctl", "*disable*omp-app-coder1.service*"))
             self.held(e)
-            r = e.team("start", e.repo, "y", check=False)
-            self.assertEqual((r.returncode, r.stderr), (1, "auto-team: another start of this team is under way; try again when it has finished\n"))
+            for argv in ("start", e.repo, "y"), ("resume", e.repo):
+                with self.subTest(argv[0]):
+                    r = e.team(*argv, check=False)
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "auto-team: another start of this team is under way; try again when it has finished\n"))
             self.go(e)
             self.assertEqual((stop.wait(60), self.up(e), self.free(e)), (0, [], True))
 
@@ -729,6 +731,17 @@ class Pilot(test_handoff.Case):
             self.assertNotIn("problem: ", self.status(e))
             e.team("stop", e.repo)
 
+    def test_a_record_without_its_repository_is_named(self):
+        with Env(**self.ON) as e:
+            self.a_team(e)
+            record = self.home(e) + ".team"
+            e.sh("sed", "-i", "/^REPO=/d", record)
+            self.assertEqual(self.pilot(e).wait(30), 1)
+            self.assertRegex(self.log(e), rf"^\[[^]]+\] the autopilot failed: {record} has no REPO, which says where the team's repository is\n$")
+            with open(record, "a") as f:
+                f.write(f"REPO={e.repo}\n")
+            e.team("stop", e.repo)
+
     def test_failures_that_no_file_can_hold(self):
         with Env() as e:
             d = f"{e.home}/.omp/agent/sessions/-app"
@@ -749,7 +762,7 @@ class Pilot(test_handoff.Case):
                 with self.subTest(left):
                     with open(self.home(e, "start-failed"), "w") as f:
                         f.write(left)
-                    self.assertNotIn("problem: ", self.status(e))
+                    self.assertEqual("problem: autopilot: the team did not start: " in self.status(e), bool(left))
                     p = self.pilot(e)
                     e.until(lambda: "problem: autopilot: the team did not start: " in self.status(e), 30, "the problem")
                     self.assertIn("then: " + command, self.status(e))

@@ -1047,6 +1047,7 @@ class RejectedPush(Case):
                 os.remove(f"{e.runs}/omp-app-{who}.failed")
             with open(e.home + "/.omp/auto-team/app/pilot.log", "w") as f:
                 f.write("[2026-01-01T03:00:00+00:00] planning failed (see above); retrying in about 20 minutes\n")
+            e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", e.home + "/.omp/auto-team/app.team")  # with it off nobody plans any more
             a = self.alert(e)
             self.assertRegex(a["text"], r"^main is 3 commits ahead of origin: .*; also autopilot: .*planning failed")
             self.assertRegex(a["action"], r"^fix the remote.*; autopilot: see .*pilot\.log$")

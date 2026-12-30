@@ -11,8 +11,8 @@ also runs on Windows, where it carries on when you log in again.
 | One Claude Code agent on a goal | `auto-claude.sh` | [One Claude Code agent](docs/solo-claude.md) |
 | A team of omp agents on one repo, from 2 agents to a 24-agent roster | `auto-team.sh` | [Teams](docs/teams.md) |
 
-They are bash scripts, and one PowerShell script for Windows, plus Python (standard library only) for the
-commands a team's agents use and for small helpers.
+The runners for one agent are bash scripts, and one PowerShell script for Windows. The team commands are a Python
+program (standard library only), which `auto-team.sh` starts.
 There is no install step: clone the repo and run them from its directory.
 
 **Before you point it at a project:** every tool call is approved, shell commands included. Read the

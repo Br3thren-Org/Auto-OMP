@@ -52,16 +52,26 @@ def lock_directory(path):
         os.close(fd)
 
 
+ANSWER = 3  # seconds a tmux server has to answer (team-state.py has the same)
+
+
 def terminal_alive(server, session):
     """Whether a tmux server of that name (tmux -L) has that session: an answer is not enough, as a server can outlive its last
     session, for days. Asked as auto-omp.sh and agent-budget.sh ask, for whom a longer name that begins so will do too: what
-    is running for them, and refused as such, must be running here."""
+    is running for them, and refused as such, must be running here. A server that hangs holds nobody up for good, and counts as
+    running: it has not said no, and its agent may still be at work."""
     with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(ANSWER)
         try:
             s.connect(os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", server))
+        except (TimeoutError, BlockingIOError):  # it hangs, and so many have asked it that it takes no more
+            return True
         except OSError:
             return False
-    return not subprocess.run(["tmux", "-L", server, "has-session", "-t", session], stderr=subprocess.DEVNULL).returncode
+    try:  # tmux hands its stdout to the server: one that hangs would keep ours open, and whoever reads it (| less) would never see its end
+        return not subprocess.run(["tmux", "-L", server, "has-session", "-t", session], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=ANSWER).returncode
+    except subprocess.TimeoutExpired:
+        return True
 
 
 def in_a_run():
@@ -272,6 +282,11 @@ def say_anyway(text):
     signal.signal(signal.SIGPIPE, before)
 
 
+def outlive_readers():
+    """From here on a pipe that nobody reads any more is an error to deal with, not the end of this program."""
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+
 @contextlib.contextmanager
 def cleaning_up(clean):
     """Run what follows, then clean(), however that ends. On INT, TERM and HUP too: the program then ends with 128 and
@@ -364,6 +379,28 @@ WantedBy=default.target
 
 def stop_pilot(name):
     systemctl("disable", "-q", "--now", pilot_unit(name), quiet=True)
+
+
+def pilot_state(name, quiet=False):
+    """What systemd says of a team's autopilot, in a word: active, inactive, failed ... "" without an answer."""
+    sys.stdout.flush()  # what was said before systemctl's error comes before it
+    try:
+        said = subprocess.run(["systemctl", "--user", "is-active", pilot_unit(name)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL if quiet else None)
+    except FileNotFoundError:  # a system without it still has teams to show
+        return ""
+    return said.stdout.decode().strip()
+
+
+def tmux(server, *args, **options):
+    """Have a tmux server do something, or say something: subprocess.run's answer, as text."""
+    return subprocess.run(["tmux", "-L", server, *args], stdout=subprocess.PIPE, encoding="utf-8", errors="surrogateescape", **options)
+
+
+def become(argv):
+    """End as another program, which takes this one's place: for one that has the terminal, perhaps for days."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execvp(argv[0], argv)
 
 
 def end_terminal(server):

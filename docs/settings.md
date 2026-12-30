@@ -118,7 +118,7 @@ as well, and would otherwise look in another place, or count and limit different
 | `AUTO_TEAM_HEAVY_CPU` | the most CPU all heavy commands get together, in percent of one core; shell too | 70% of the machine |
 | `AUTO_TEAM_WAIT` | the longest `T wait` waits, in seconds | 300 |
 | `AUTO_TEAM_FRESH` | 0 is `@fresh off` for every team | 1 |
-| `AUTO_TEAM_PILOT_HELD` | how long a `start` or `architect` of yours may hold the [autopilot](autopilot.md#the-handover) up before it says so, in seconds | 300 |
+| `AUTO_TEAM_PILOT_HELD` | how long a `start`, `resume` or `architect` of yours may hold the [autopilot](autopilot.md#the-handover) up before it says so, in seconds | 300 |
 | `AUTO_PLAN_OMP_MODEL`, `AUTO_PLAN_OMP_FALLBACK` | the [planner's](models.md#planner) model with omp, and a second one if it fails | the roster's, else omp's |
 | `AUTO_PLAN_CLAUDE_MODEL` | the planner's model with Claude | `sonnet` |
 | `AUTO_AGENT_BUDGET` | the [agent budget](models.md#agent-budget), over the number `budget N` wrote; shell too | 4 |

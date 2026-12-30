@@ -1,9 +1,8 @@
-#!/usr/bin/env python3
-"""Which model an agent's next session runs on, from the roster (used by auto-team.sh, auto-plan.sh).
+"""Which model an agent's next session runs on, from the roster (for autoteam/ and team-state.py, which import this).
 
-  team-route.py check   <roster>                             exit 1 with the problem if it's invalid
-  team-route.py resolve <roster> <overrides> <team-dir> <agent id>
-      prints "<model>\\t<tier>\\t<reason>\\t<fallback model>"; an empty model means omp's own default
+  load(roster)                                     its agents and routing lines, and what is wrong with the lines
+  resolve(loaded, overrides, team_dir, agent_id)   (model, tier, reason, fallback model); an empty model means omp's
+                                                   own default
 
 Roster lines:
   @model <fast|balanced|strong> <provider/model>       what each tier means
@@ -20,7 +19,6 @@ only their own line applies to them, and an architect without one uses the plann
 import importlib.util
 import os
 import re
-import sys
 
 TIERS = ("fast", "balanced", "strong")
 KINDS = ("integrator", "builder", "reviewer", "auditor", "gatekeeper")
@@ -132,19 +130,3 @@ def resolve(r, overrides, team_dir, agent_id):
         if who in rules:
             return out(rules[who], f"@route {who}")
     return "", "default", "no @route line applies", ""
-
-
-def main():
-    a = sys.argv[1:]
-    if len(a) == 2 and a[0] == "check":
-        errors = load(a[1])[1]
-        if errors:
-            sys.exit("roster: " + "\n  ".join(errors))
-    elif len(a) == 5 and a[0] == "resolve":
-        print("\t".join(resolve(load(a[1])[0], a[2], a[3], a[4])))
-    else:
-        sys.exit(__doc__)
-
-
-if __name__ == "__main__":
-    main()

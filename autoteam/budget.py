@@ -16,15 +16,21 @@ CLAUDE_DIR = os.environ.get("AUTO_CLAUDE_STATE_DIR") or os.path.join(
     os.environ.get("AUTO_CLAUDE_PROFILE") or os.path.expanduser("~/.claude-auto"), "auto-claude")
 
 
-def limit():
-    """The budget and where it is set."""
+def setting():
+    """The budget as it is written, and where it is set."""
     value, source = os.environ.get("AUTO_AGENT_BUDGET"), "from AUTO_AGENT_BUDGET"
     if not value:
         try:
             with open(FILE, encoding="utf-8", errors="surrogateescape") as f:
                 value, source = f.read().strip(), f"from {FILE}"
         except OSError:  # only then: to the solo runners an empty file is no default either, they refuse every run
-            return 4, "default"
+            return "4", "default"
+    return value, source
+
+
+def limit():
+    """The budget and where it is set."""
+    value, source = setting()
     if not re.fullmatch("[0-9]+", value):
         raise Stop(f"the agent budget is '{value}' ({source}), but it takes a whole number of agents")
     return int(value), source

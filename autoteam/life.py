@@ -169,8 +169,8 @@ def stop_agents(top, agents):
 
 @contextlib.contextmanager
 def only_one(home):
-    """One start of a team at a time, an architect's too: two (the operator's and the autopilot's) would stop each other's
-    agents. The lock is on the team's directory itself, and the file "starting" says whose it is, for no_start."""
+    """One start of a team at a time, an architect's and a resume too: two (the operator's and the autopilot's) would stop
+    each other's agents. The lock is on the team's directory itself, and the file "starting" says whose it is, for no_start."""
     with lock_directory(home) as ours:
         if not ours:
             raise Stop(UNDER_WAY)
@@ -182,13 +182,13 @@ def only_one(home):
 
 
 def is_start(pid, name):
-    """Whether a process is a start or an architect of the team of that name. One that was killed leaves the file with its
-    number, which may be another process's by now."""
+    """Whether a process is a start, a resume or an architect of the team of that name. One that was killed leaves the file
+    with its number, which may be another process's by now."""
     args, at = arguments(pid), working_directory(pid)
     if not at:  # it has gone, or is another user's
         return False
     for program, command, repo in zip(args, args[1:], args[2:]):
-        if os.path.basename(program) == "autoteam" and command in ("start", "architect"):
+        if os.path.basename(program) == "autoteam" and command in ("start", "resume", "architect"):
             # A relative path is one from where the command was typed. After its checks a start stands in the repository, and from
             # there the path mostly leads nowhere.
             for place in (os.path.join(at, repo), *([] if os.path.isabs(repo) else [at])):
@@ -217,7 +217,7 @@ def no_start(top, home):
                         print(f"process {told} is still there after {most} s and may go on launching agents when it wakes up: end it with 'kill -9 {told}', "
                               f"then run '{SELF} stop {top}' again. Stopping the agents all the same.")
                     else:
-                        print(f"Another command (start, architect or stop) has been working on this team for {most} s. If it is a start, it may go on launching "
+                        print(f"Another command (start, resume, architect or stop) has been working on this team for {most} s. If it is a start, it may go on launching "
                               f"agents: '{SELF} status {top}' shows those that are up. Stopping the agents all the same.")
                 yield
                 return
@@ -477,6 +477,11 @@ def resume(repo):
     if why:
         print(f"Nothing to resume: {why}")
         return
+    with only_one(home), cleaning_up(lambda: None):  # told to end, it still finishes with the agent it is at (runner)
+        resume_locked(team, name, home, architect)
+
+
+def resume_locked(team, name, home, architect):
     autopilot = (team.settings.get("AUTOPLAN") or "1") == "1"
     if not architect:
         cap_heavy_commands()

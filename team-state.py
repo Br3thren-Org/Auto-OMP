@@ -1,18 +1,13 @@
-#!/usr/bin/env python3
-"""The state of a team, from its files (used by auto-team.sh status, view, logs and report).
+"""The state of a team, from its files (for status, view, logs and report: autoteam/status.py and view.py, which import this).
 
-  team-state.py show   <ctx...>                        the snapshot as JSON
-  team-state.py watch  <ctx...> --view <server> --out <state.json>   keep it current while the view exists
-  team-state.py lines  <ctx...>                        "index\\x1fname\\x1fkind\\x1fstate\\x1fmodel\\x1flabel" per agent
-  team-state.py logs   <ctx...> --agent <id> [--follow]
-  team-state.py report <ctx...> [--hours N]            time per stage, calls, retries and tokens per model
-  <ctx> is --repo R --roster F --runs D --home D [--batch-cap M] [--autopilot 0|1]
+  Team(...).snapshot()     where the team, its agents and its items stand, as a dictionary
+  logs(team, agent, follow), report(team, hours)
+  watch(team, view, out)   write the snapshot to a file, and keep the view (its tmux server) current, while the view exists
 
 What it trusts: the claims, queue and review locks in .git/auto-team, the runner's files (.route,
 .blocked, .failed, .done) and omp's session records. It never reads a tmux pane. Everything it prints
 from a session is cleaned to printable text, and # is replaced where tmux would expand it.
 """
-import argparse
 import collections
 import datetime
 import glob
@@ -27,7 +22,6 @@ import subprocess
 import sys
 import time
 
-sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import omp_session as omp  # noqa: E402
 import importlib  # noqa: E402
@@ -37,6 +31,7 @@ backlog = route.backlog
 rate = importlib.import_module("team-rate")
 COLOUR = {"advise": "colour163", "build": "colour25", "review": "colour91", "gate": "colour130", "wait": "colour240",
           "off": "colour88", "blocked": "colour160", "failed": "colour160", "retrying": "colour136", "done": "colour22"}
+TROUBLE = re.compile("the autopilot failed: |holds the autopilot up")  # what autoteam/pilot.py logs when it cannot do its work
 FIX = {"auth": "fix the key, then retry", "billing": "top up or switch provider, then retry",
        "config": "fix the model in the roster or omp's config, then retry"}
 
@@ -60,20 +55,41 @@ def git(repo, *args):
     return r.stdout if r.returncode == 0 else ""
 
 
-def safe(name):  # auto-team.sh's safe()
+def safe(name):  # autoteam/roster.py's safe()
     return re.sub(rb"[^A-Za-z0-9_-]", b"_", os.fsencode(name)).decode().rstrip("_")  # bytes, like tr
 
 
 def alive(server):
-    """Is a tmux server listening? One connect, no process. A run's server ends with its session."""
+    """Is a tmux server listening? One connect, no process."""
     path = os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", server)
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(1)
         try:
             s.connect(path)
             return True
+        except (TimeoutError, BlockingIOError):  # it hangs, and so many have asked it that it takes no more
+            return True
         except OSError:
             return False
+
+
+ASK_AGAIN = 30  # seconds for which a server that had its session is taken to have it still
+
+
+def has_session(server, session):
+    """Whether a tmux server has that session: one can outlive its last session, for days, and the view's mirrors start one
+    for a moment when they look for an agent that is down. One that hangs has not said no, and its agent may still be at work."""
+    return alive(server) and tmux(server, "has-session", "-t", session).returncode in (0, NO_ANSWER)
+
+
+def lock_held(path):
+    """Does somebody hold the flock on a file or directory? Read from /proc/locks, so looking can't get in the way."""
+    try:
+        ino = os.stat(path).st_ino
+        with open("/proc/locks") as f:
+            return any(re.search(rf"FLOCK .*:{ino} ", l) for l in f if "->" not in l)
+    except OSError:
+        return False
 
 
 class Session:
@@ -208,21 +224,22 @@ class Session:
 
 
 class Team:
-    def __init__(self, a):
-        self.repo, self.runs, self.name = a.repo, a.runs, os.path.basename(a.repo)
-        self.home, self.cap, self.autopilot = a.home, a.batch_cap, a.autopilot
-        self.roster = route.load(a.roster)[0]
-        self.roster_path, self.roster_sig, self.render, self.paths = a.roster, None, False, {}
-        self.dir = os.path.join(git(a.repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip(), "auto-team")
+    def __init__(self, repo, roster, runs, home, batch_cap=60, autopilot=True):
+        self.repo, self.runs, self.name = repo, runs, os.path.basename(repo)
+        self.home, self.cap, self.autopilot = home, batch_cap, autopilot
+        self.roster = route.load(roster)[0]
+        self.roster_path, self.roster_sig, self.render, self.paths = roster, None, False, {}
+        self.dir = os.path.join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip(), "auto-team")
         self.agents = []
         for ag in self.roster["agents"]:
-            d = a.repo if ag["id"] == "tester" else f"{a.repo}-{ag['id']}"
+            d = repo if ag["id"] == "tester" else f"{repo}-{ag['id']}"
             self.agents.append({**ag, "dir": d, "run": "omp-" + safe(os.path.basename(d)), "session": Session(d)})
         self.slow_at, self.slow, self.slow_sig = 0, (None, None, None, None), None
+        self.seen_up = {}  # run: when it was last found to have its session
 
     def roster_lines(self):
         """Whether the roster has a page check (@render), and the paths it is for (@render-paths) and
-        those only the operator changes (@protect): every such line, as auto-team.sh reads them. The
+        those only the operator changes (@protect): every such line, as autoteam/roster.py reads them. The
         operator changes the roster while a view runs, so it is read again when the file has changed."""
         try:
             st = os.stat(self.roster_path)
@@ -289,13 +306,29 @@ class Team:
         return int(since) if since.isdigit() else None, int(ahead) if ahead.isdigit() else None, why
 
     def landing(self):
-        """Does someone hold the landing lock? Read from /proc/locks, so looking can't get in the way."""
-        try:
-            ino = os.stat(os.path.join(self.dir, ".land.lock")).st_ino
-            with open("/proc/locks") as f:
-                return any(re.search(rf"FLOCK .*:{ino} ", l) for l in f if "->" not in l)
-        except OSError:
+        """Does someone hold the landing lock?"""
+        return lock_held(os.path.join(self.dir, ".land.lock"))
+
+    def start_failed(self):
+        """What a start that ended early left: its command, then why. One that was killed could not say why: the command
+        stands there alone, as while a start is under way, but nobody has the lock."""
+        record = self.home, self.name, "start-failed"
+        lines = route.read(*record).splitlines()
+        if len(lines) == 1 and not lock_held(os.path.join(self.home, self.name)) and route.read(*record).splitlines() == lines:  # it hasn't got through meanwhile
+            lines.append("it was killed before every agent was running")
+        return lines
+
+    def up(self, run):
+        """Is an agent's terminal up? The view asks for every agent every 3 seconds, and only a new answer costs a process."""
+        if not alive("auto-" + run):
+            self.seen_up.pop(run, None)
             return False
+        if time.time() - self.seen_up.get(run, 0) > ASK_AGAIN:
+            if not has_session("auto-" + run, run):
+                self.seen_up.pop(run, None)
+                return False
+            self.seen_up[run] = time.time()
+        return True
 
     def board(self):
         claims, queued = backlog.board(self.dir)
@@ -311,7 +344,7 @@ class Team:
     def agent(self, i, ag, building, reviewing, batch, landing):
         run, s = os.path.join(self.runs, ag["run"]), ag["session"]
         s.update()
-        up = alive("auto-" + ag["run"])
+        up = self.up(ag["run"])
         used, tier, why, wanted = (route.read(run + ".route").split("\t") + [""] * 4)[:4]
         launched = mtime(run + ".launched") or 0
         errs = [e for e in s.errors if e[0] >= launched]
@@ -412,7 +445,9 @@ class Team:
             alert = {"agent": a["id"], "name": a["name"], "text": a["problem"] + (f" (and {same} more agents)" if same else ""), "at": a["since"], "action": action}
         else:
             pilot = route.read(self.home, self.name, "pilot.log").splitlines()[-1:]
-            if pilot and "failed" in pilot[0] and not arch:  # a handoff's outcome is in its state, below
+            # In an architect's part a handoff's outcome is in its state, below: there only the autopilot's own failure counts.
+            # With the autopilot off nobody will write a better line after an old one.
+            if pilot and (TROUBLE.search(pilot[0]) if arch else self.autopilot and ("failed" in pilot[0] or TROUBLE.search(pilot[0]))):
                 alert = {"agent": "autopilot", "name": "autopilot", "text": omp.clean(pilot[0]), "at": None, "action": f"see {self.home}/{self.name}/pilot.log"}
         # The page check could not run (autoteam/gates.py render_check: when that began, the command, why,
         # what was being landed). It is read every time, so the alert ends with the check that runs.
@@ -443,9 +478,9 @@ class Team:
                      "action": f"fix {os.path.dirname(plan[0])}/BACKLOG.md on main; the team starts when it passes (auto-team.sh doctor shows every problem)"}
         # A start of the team that ended before every agent was running: the pilot waits for one that
         # gets through. autoteam/life.py writes the command when a start begins and why when it ends early,
-        # so the command alone is a start under way, which is no problem. The reason shown is from the
-        # last line that names an error on.
-        failed = route.read(self.home, self.name, "start-failed").splitlines()
+        # so the command alone is a start under way, which is no problem, or one that was killed
+        # (start_failed tells them apart). The reason shown is from the last line that names an error on.
+        failed = self.start_failed()
         if len(failed) > 1:
             said = failed[1:]
             at = max((i for i, l in enumerate(said) if re.match(r"\s*(auto-\w+|fatal|error):", l)), default=len(said) - 1)
@@ -459,7 +494,7 @@ class Team:
             alert = {"agent": "architect", "name": "architect", "at": None, "text": omp.clean("the handoff gave up: " + arch[8:]),
                      "action": f"fix it ({self.home}/{self.name}/pilot.log has what the checks printed), then: auto-team.sh architect {self.repo} --resume"
                                f" (auto-team.sh doctor {self.repo} --handoff runs the checks)"}
-        # A roster line about the agents' tool habits that the team's start had to leave out (auto-team.sh
+        # A roster line about the agents' tool habits that the team's start had to leave out (autoteam/life.py
         # habits_or_without). The team works without it, so it comes after whatever else is wrong.
         off = route.read(self.home, self.name, "habits-off").strip()
         if off and stage not in ("stopped", "finished"):
@@ -492,11 +527,18 @@ def label(a):
     return omp.clean(" · ".join(p for p in parts if p), 70).replace("#", "♯")
 
 
+ANSWER = 3  # seconds an agent's tmux server has to answer, as in autoteam/system/linux.py: one that hangs must not hold up status or the view for good
+NO_ANSWER = 124  # then this is the status, as timeout has it
+
+
 def tmux(server, *args):
+    argv = ["tmux", "-L", server, *args]
     try:
-        return subprocess.run(["tmux", "-L", server, *args], capture_output=True, text=True, errors="replace")
+        return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=ANSWER)
     except OSError as ex:
-        return subprocess.CompletedProcess(["tmux", "-L", server, *args], 127, "", str(ex))
+        return subprocess.CompletedProcess(argv, 127, "", str(ex))
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, NO_ANSWER, "", f"no answer in {ANSWER} s")
 
 
 def quote(s):
@@ -720,7 +762,7 @@ def keep_overview(control, lines):
 def look(control, team, lines, looked):
     """An agent's screen has one size, and its grid tile and its own window in the view each ask for
     theirs. Give it to the one in front: the mirror in an agent's own window attaches with no say in
-    the size (auto-team.sh, mirror), and has the say, the tile losing it, while that window is current.
+    the size (autoteam/view.py, mirror), and has the say, the tile losing it, while that window is current.
     `looked` is the agent this was last done for (False: not known, so every agent is put right).
     Returns the agent whose window is in front now (or None), and whether its mirror took the
     setting: a window that has just been opened has no mirror attached yet for a moment."""
@@ -1026,40 +1068,3 @@ def report(team, hours):
     for name, c in sorted(by.items(), key=lambda x: -x[1]["calls"]):
         print(f"{omp.clean(name, 44):44} {c['calls']:7} {c['errors']:7} {c['retries']:7} {c['s'] / 3600:10.1f} {c['input'] / 1e6:8.1f} {c['cacheRead'] / 1e6:9.1f} {c['output'] / 1e6:9.2f}")
     print("\nsessions: " + (", ".join(f"{n} {k}" for k, n in events.most_common()) or "no runner events recorded yet"))
-
-
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["show", "watch", "lines", "logs", "report"])
-    for a in ("--repo", "--roster", "--runs", "--home"):
-        p.add_argument(a, required=True)
-    p.add_argument("--batch-cap", type=int, default=60)
-    p.add_argument("--autopilot", type=int, default=1)
-    p.add_argument("--view")
-    p.add_argument("--out")
-    p.add_argument("--agent")
-    p.add_argument("--follow", action="store_true")
-    p.add_argument("--hours", type=float, default=24)
-    a = p.parse_args()
-    team = Team(a)
-    if a.cmd == "show":
-        print(json.dumps(team.snapshot(), indent=1))
-    elif a.cmd == "lines":
-        snap = team.snapshot()
-        if snap["alert"]:  # the team's problem line first, as agent "!"
-            print("!\x1f" + omp.clean("{name}: {text} — {action}".format(**snap["alert"]), 1000))
-        for x in snap["agents"]:
-            print("\x1f".join([str(x["index"]), x["name"], x["kind"], x["state"], omp.clean(x["model"]) or "-", label(x)]))
-    elif a.cmd == "watch":
-        watch(team, a.view, a.out)
-    elif a.cmd == "logs":
-        logs(team, a.agent, a.follow)
-    else:
-        report(team, a.hours)
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except (KeyboardInterrupt, BrokenPipeError):
-        pass

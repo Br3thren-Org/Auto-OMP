@@ -1,0 +1,168 @@
+Run a team of omp agents on one repo, 24/7. One integrator works in the main checkout (owns the
+container stack, merges batches, runs every gate, pushes). Every other agent works in its own git
+worktree (<repo>-<name>) on team/<item> branches and runs only container-free checks.
+Each agent is an auto-omp.sh run with subagents disabled, so a team of N agents uses N slots of
+the agent budget (agent-budget.sh).
+
+  auto-team.sh start  <repo> <goal-text | @goal-file> [coders | @roster-file]   # default 3 coders
+                                              # on a running team: stops all of it and starts it again
+  auto-team.sh doctor <repo> [@roster-file] [--gate | --handoff]   # check the repo and this machine before a start
+  auto-team.sh architect <repo> <brief | @brief-file> [coders | @roster-file] [--hold]
+                                              # one agent prepares the repo, then the team starts
+  auto-team.sh architect <repo> --resume      # after the handoff gave up: check again, send it back once more
+  auto-team.sh list                           # every team on this machine: agents up, cycle, autopilot
+  auto-team.sh status <repo> [--json]         # agents, models, problems, claims, review queue
+  auto-team.sh view   <repo> [--grid [N]]     # overview: state, model, problems; opens agents and logs
+  auto-team.sh attach <repo> [agent]          # one agent (default: the integrator); detach: Ctrl-b d
+  auto-team.sh logs   <repo> <agent> [--follow]   # its runner log and what its session is doing
+  auto-team.sh cancel <repo> <agent>          # stop one agent; its claim and branch are kept
+  auto-team.sh retry  <repo> <agent>          # start a stopped, blocked or failed agent again
+  auto-team.sh add    <repo> "<area>, S|M|L, P0|P1|P2[ [stack]| [tester]]: <title> — <criterion>"...
+                                              # new backlog items (or @file, one per line); prints their ids
+  auto-team.sh wontfix <repo> <item> "<reason>"   # close an open item nobody holds without doing it
+  auto-team.sh land-commit <repo> <branch-or-commit> [--no-gate]   # the operator's own work, onto main (refused to agents)
+  auto-team.sh route  <repo> [<agent> <tier | provider/model | auto>]   # show or override the models
+  auto-team.sh report <repo> [hours]          # time per stage, calls, retries and tokens per model
+  auto-team.sh stop   <repo>                  # the agents and the autopilot; ends a start or resume that is under way first
+  auto-team.sh resume <repo>
+  auto-team.sh budget [N]                     # show or set the total agent budget
+  auto-team.sh advisors <repo>                # rewrite every agent's advisor config from the roster
+  auto-team.sh rate   <repo> [seconds] [--watch]  # tokens/s across all agents (default: last 60 s)
+
+Roster file: one agent per line, "name | kind | lanes | role description". '#' starts a comment.
+  kind:  integrator (exactly one) | builder | reviewer (reviews first) | auditor (audits main)
+         | gatekeeper (lands reviewed fast-lane items on main; see "Fast lane" below)
+  lanes: comma-separated backlog areas in the order the agent takes them, or * for any. In a list,
+         * stands for every area not named in it. An agent can claim an item only while no earlier
+         lane has one it could claim; areas outside its lanes come last.
+  "@area-cap N" limits how many items of one area are built at once (default: no limit).
+  "@advisor <kind|*> <model>" pairs each agent of that kind with an omp advisor on <model> that
+  reviews its work every few turns and steers it ("off" disables advisors for that kind).
+  "@advisor-every N" sets how many turns apart those reviews are (default 3).
+  "@fast-gate <command>" is the fast lane's gate (default "make test").
+  "@gate-timeout N" ends a fast gate that runs longer than N minutes (default 0: no limit).
+  "@render <command>" is the project's page check. It runs at every landing (T land, T land-batch,
+  land-commit) after the fast gate, in the same checkout, with a CPU slot and "@gate-timeout"
+  minutes of its own, and with AUTO_TEAM_SHOTS naming a directory for its pictures (kept in
+  .git/auto-team/shots/ only for a finding). Exit 0: the landing goes on. Exit 1: it found
+  something and printed it, which counts as a failed gate. Any other status, or the time limit: it
+  could not run, so nothing that needs the check lands, no item is blamed, and status shows why
+  until a landing's check or 'doctor <repo> --gate' runs it again (or the line is taken out of the
+  roster). T land takes the items that need no check first for 10 minutes after each such run.
+  team-render.py is a checker for built static sites that can be the command.
+  "@render-paths <pathspec>..." runs it only for landings that change one of these paths.
+  "@protect <pathspec>..." names what only you change (approved pictures, deploy scripts): T submit
+  and T reviewed refuse a branch that adds, changes or removes a file there, T land leaves out an
+  item whose merge onto main does (PROTECTED) and T land-batch refuses such a batch, each naming
+  the files, and every agent's goal says so. land-commit is yours and lands them. The paths are
+  git's pathspecs from the top of the repository, with spaces between them: a directory, a file
+  or a pattern (docs/*.png). A space ends a path, so a name that has one is written as a pattern:
+  docs/my?dir/*
+  Several "@render-paths" lines, and several "@protect" lines, add up; of every other setting the
+  last line counts. A path git refuses stops every T submit, T reviewed and landing (@protect), or
+  has the page check run at every landing (@render-paths); status shows it until it is corrected.
+  "@model", "@route", "@fallback" and "@escalate-after" choose models per role or item: see team-route.py.
+  "@context-cap N" makes omp compact an agent's context above N tokens (default 150000; 0: omp's own).
+  "@fresh off" keeps one long session per agent instead of a fresh session per item.
+  "@remind general" (or "@remind <file>", from the top of the repo) ends every agent's goal with a short
+  card and repeats it every "@remind-every N" tool results (default 15) while the agent works; the
+  general card is about using omp's own tools. "@lookups strict" refuses cat, grep, find and the like
+  in bash in favour of omp's read, grep and glob. Both are off by default.
+  "@needs <program>..." names the programs the agents need on PATH (doctor checks them).
+  "@handoff-check <command>" is the project's own check of a repo prepared for a team: it must
+  exit 0 on main (doctor --handoff runs it). "@handoff-repairs N" is how many times the agent
+  that prepared the repo is sent back to fix what doctor --handoff fails (default 2).
+
+Doctor: prints one line per check, each starting with ok, warn or FAIL and saying how to fix what
+isn't ok; its exit status is 1 if any line is FAIL. It checks that the newest backlog on main has
+open items, that the roster's lanes and the backlog's areas match, that main can be pushed to
+origin (and, on GitHub through gh, that the token may push workflow files), that Docker answers
+when an open item is tagged [stack], and that every "@needs" program is installed. With "@render"
+it checks that the command's program is there (on the agents' PATH, or a file on main) and, if the
+command is team-render.py, that a browser starts; and with "@render-paths" and "@protect" that git
+takes each path (FAIL) and that it names a file on main (warn). --gate also runs the fast gate on
+main, in a temporary worktree, for at most "@gate-timeout" minutes (15 if the roster sets none), and
+then the "@render" command there, for as long again; its pictures are not kept. A page check that
+runs ends the problem line of one that could not. What concerns "@render" is always done as the
+agents would do it: with their PATH, and without the AUTO_TEAM_CHROME of your shell; what only your
+shell has is said in a warn line. Without a roster file doctor uses the recorded team's
+roster. start runs the same checks (without the gate and the page check) before anything else and
+refuses to start on a FAIL; AUTO_TEAM_PREFLIGHT=0 skips them.
+--handoff checks a repo that was prepared for a team to start on by itself. It is --gate, and:
+the main checkout must be on main with nothing uncommitted or untracked; the backlog must have a
+GOAL.md beside it and every open item in the planner's format; the gate runs with the PATH the
+agents get too, not yours; and the roster's "@handoff-check" command must pass on main with it, in
+the same worktree and time limit. A change to that command's own file since the repo
+was handed over for preparing is a FAIL too. All that the three print is kept in
+~/.omp/auto-team/<name>/handoff-gate.log, handoff-render.log and handoff-check.log.
+
+Fast lane: items not tagged [stack] or [tester] need no live stack, so once reviewed they land on
+main straight away (T land: merge, fast gate, move main, mark DONE, push, accept), done by the
+gatekeeper if the roster has one, else by the integrator. Only [stack]/[tester] items wait for the
+integrator's slow live batches, which land with T land-batch. Nobody checks out main: the fast
+lane moves it.
+
+Steering: add, wontfix and land-commit change main for you while the team runs (or is stopped), the
+way a landing does: they wait for a landing in progress, commit without a checkout and push. add
+tells every agent still running, so waiting agents pick the new items up, and warns when the
+cycle is already ending. land-commit merges your branch or commit onto main in a temporary
+checkout and runs the fast gate, then the page check ("@render"), there first (--no-gate skips
+both); a conflict, a failing gate or check, or an interruption leaves main as it was. It goes round
+the team's review and @protect, so it is refused in an agent's session: agents land with T submit
+and T land-batch.
+
+Fresh sessions: submit, reviewed, reject, audited and land end the agent's omp session ~20 s later,
+and its runner starts a new one from the role goal, so every item starts with a small context.
+T claim prints the item and, if the repo has docs/goals/roles/<area>.md, the brief for its area.
+A plain number instead of a roster means: an integrator called "tester" plus that many builders.
+
+Autopilot (on unless AUTO_TEAM_AUTOPLAN=0): a pilot service watches the team. When the integrator
+has completed its goal and the other agents have too (or the board has stayed empty for 10
+minutes), it stops the team, has auto-plan.sh write and commit the next cycle's goal and backlog
+(docs/goals/cycle-N/), and restarts the team on it. AUTO_TEAM_MAX_CYCLES caps the cycles: after the
+last one the pilot says so once in its log and plans no more, and the agents stay up until you stop
+the team. The handover stops every agent of the team, also one that the roster no longer names. The old
+cycle's claims, queue and inboxes go into .git/auto-team/archive/<time>/, and the page check's
+pictures with them; only the three newest archives keep their pictures.
+A backlog the team's tools would misread (still, after the planner's one repair: a line they
+would not see, an id used twice, needs that cannot hold) does not start the team: 'status' shows
+the first problem, 'doctor <repo>' the lines to fix, and the team starts once the backlog on main
+passes. Lines that are only out of the planner's format do not hold the team back.
+While a start of the team is under way, and after one that ended before every agent was running
+(the pilot's or yours), the pilot plans and starts nothing: 'status' shows why and the 'start'
+command to run once that is fixed. 'resume' does not start such a team: it prints that command.
+
+Architect: for a repo with no backlog yet. 'architect' starts one agent in the main checkout on
+your brief, followed by what its work is checked for: the next free cycle's GOAL.md and BACKLOG.md
+on main, in the planner's format and the roster's lanes, with enough items to start on, the fast
+gate and the page check passing and a clean tree. No other agent runs meanwhile. It refuses while
+a team or a solo run is live on the repo, and when the roster's team would not fit the agent
+budget. When the architect's goal is complete the pilot (it runs for this with the autopilot off
+too) runs 'doctor <repo> --handoff', which for this also fails a newest backlog on main that is
+not the cycle the architect was told to write. If nothing fails it stops the architect and starts
+the team on the new cycle; with --hold it waits for your 'start'. On a FAIL it starts the architect
+again on the output, "@handoff-repairs" times at most. After that nothing starts, 'status' shows the
+check that failed, and 'architect <repo> --resume' has the checks run again and, if they still
+fail, the architect sent back once more. 'status' and the view show all of this as it happens,
+and the pilot's log (~/.omp/auto-team/<name>/pilot.log) keeps what the checks printed. The roster
+and the brief are copied when you run the command, and the file of "@handoff-check" is taken as it
+is on main then. The architect runs on the model of "@route architect", else of "@route planner"
+(with that tier's "@fallback"), else on omp's default. 'stop' and 'resume' stop and continue the
+architect's run and the pilot, 'attach <repo>' shows the architect at work, and 'start' ends the
+architect's part by hand.
+
+Commands the agents use (run inside the repo or a worktree):
+  todo                          list the items you can claim now, in the order of your lanes, urgent ones first
+  claim <item> | release <item> | claims | mine
+                                (only the integrator claims [tester] items; while a builder or
+                                reviewer is running, it claims only [tester] and [stack] ones)
+  submit <item> "<note>"        hand the current branch to the integrator
+  queue | next | accept <item> | reject <item> "<reason>"     integrator: review queue
+  review | reviewed <item> "<notes>"     pre-review a queued item on review/<item>
+  inbox | tell <agent> "<message>"       read your messages / message another agent
+  wait                          block until there is something to do (at most AUTO_TEAM_WAIT s)
+  heavy <command...>            run a heavy command (make test) in a shared CPU slot
+  audit | audited               auditors: commits on main since the last audit / mark them audited
+  land [--only] [<item>...]     gatekeeper/integrator: land reviewed fast-lane items on main
+  land-batch [<item>...]        integrator: move main to the gated team/batch, mark the items DONE
+  fresh                         end this session; the runner starts a fresh one from the role goal

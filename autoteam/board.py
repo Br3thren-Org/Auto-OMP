@@ -1,4 +1,4 @@
-"""The team's board: the files under .git/auto-team, which bash and the other scripts read and write too."""
+"""The team's board: the files under .git/auto-team, which team-state.py, team-route.py and team-backlog.py read too."""
 import contextlib
 import errno
 import os

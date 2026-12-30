@@ -66,7 +66,8 @@ class Life(TeamCase, unittest.TestCase):
         before = recorded()
         for why, argv, env in (("not enough agent budget for a team of 10", (*start, "9"), {"AUTO_AGENT_BUDGET": "5"}),
                                ("a landing is in progress; try again when it's finished\n", ("flock", f"{e.repo}/.git/auto-team/.land.lock", *start), {}),
-                               ("another start of this team is under way; try again when it has finished\n", ("flock", home, *start), {})):
+                               ("another start of this team is under way; try again when it has finished\n", ("flock", home, *start), {}),
+                               ("another start of this team is under way; try again when it has finished\n", ("flock", home, f"{e.scripts}/auto-team.sh", "resume", e.repo), {})):
             with self.subTest(why):
                 r = e.sh(*argv, check=False, **env)
                 self.assertEqual(r.returncode, 1, r.stdout)
@@ -462,7 +463,7 @@ class Life(TeamCase, unittest.TestCase):
                     os.remove(copies[2])
 
     def test_what_tells_a_start_or_a_resume_to_end_waits_until_the_autopilot_runs(self):
-        for command, ends in (("start", 143), ("resume", -signal.SIGTERM)):  # 143 for both in a shell
+        for command in "start", "resume":
             with self.subTest(command):
                 e = self.team(TEAM, [item(1, "core")])
                 e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
@@ -472,7 +473,7 @@ class Life(TeamCase, unittest.TestCase):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     p.wait(1)
                 go()
-                self.assertEqual(p.wait(60), ends)
+                self.assertEqual(p.wait(60), 143)
                 self.assertTrue(os.path.exists(f"{e.home}/.fake-systemd/auto-team-pilot@app.service"))
                 self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
                 e.team("stop", e.repo)
@@ -546,7 +547,7 @@ class Life(TeamCase, unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):  # it only notes the signal
             p.wait(1)
         go()
-        self.assertEqual(p.wait(60), -signal.SIGTERM)  # 143 in a shell
+        self.assertEqual(p.wait(60), 143)
         self.assertEqual(p.stdout.read(), b"Resumed 'omp-app'\n")
         self.assertEqual(self.up(e), [""])
         e.team("stop", e.repo)
