@@ -63,10 +63,48 @@ pilot() { export AUTO_TEAM_PILOT_POLL=0.3 AUTO_TEAM_PILOT_SETTLE=${SETTLE:--1}; 
   for i in $(seq 600); do grep -qs -- "${1:-no such text}" $home/pilot.log && break; kill -0 $p 2>/dev/null || break; sleep 0.1; done
   sleep "${2:-0}"; if kill -0 $p 2>/dev/null; then echo still up; kill -KILL -- -$p; else wait $p; echo "ended with $?"; fi; wait 2>/dev/null; }
 """
+# For what the operator looks at. said <agent dir> <seconds ago> <text> writes a session with one answer; V asks the view's tmux; look
+# shows all there is to know of the view: its options, keys, hooks, windows and tiles.
+AUTO += r"""
+said() { d=~/.omp/agent/sessions/-$1; mkdir -p "$d"; at=$(( ($(date +%s) - $2) * 1000 )); printf '{"type":"message","timestamp":"2026-01-01T00:00:00Z","message":{"role":"assistant","provider":"fake","model":"fast","stopReason":"%s","errorMessage":"%s","timestamp":%s,"completedAt":%s,"duration":2000,"usage":{"input":1200,"output":600,"cacheRead":2400,"cost":{"total":0.5}},"content":[{"type":"text","text":"%s"},{"type":"toolCall","name":"bash","arguments":{"i":"%s","command":"make it"}}]}}\n' "${4:-toolUse}" "${5:-}" $at $at "$3" "$3" >>"$d/s.jsonl"; }
+ago() { sed -E 's/"(written|since|team_started|at|age_min)": [0-9.]+/"\1": <n>/; s/^[0-9]{2}:[0-9]{2}:[0-9]{2} /<at> /'; }
+V() { tmux -L auto-team-view-app "$@"; }
+look() { V show -g; V show -s | grep -v '^command-alias\|^terminal'; V show -gw | grep -v '^mode-keys'; V list-keys; V show-hooks -g | grep '"\|run'; V list-windows -F '#{window_name} #{window_panes} #{window_active} #{window_width}x#{window_height} #{window_zoomed_flag} #{@tiles} #{@first}'
+  V list-panes -s -F '#{window_name} #{pane_index} #{pane_title} #{pane_width}x#{pane_height} #{pane_start_command}'; }
+at() { sleep "${1:-0.3}"; V display -p -t view: '#{window_name} #{window_zoomed_flag} #{pane_index} #{@grid_size} #{@grid_page} #{@grid_at} #{@grid_anchor} #{status}'; }
+ui() { "$TEAM" __ui "$PWD" auto-team-view-app "$@"; echo "= $?"; }
+"""
 HAND_IN = [("coder1", "T claim c1-001"), ("coder1", new("c1-001")), ("coder1", "T submit c1-001 'first note'")]
 # name: (what the roster has besides TEAM, the steps). A step is who acts and what they type; T is the
 # team tool. A roster given as a string that starts with "=" replaces TEAM.
 SCENARIOS = {
+    "status": ("@batch-cap 0\n", [("lead", "T status; T status nowhere; cd /tmp && T status /tmp"), ("lead", "T status \"$PWD\""), ("lead", "T status \"$PWD\" --json | ago"),
+        *ready("c1-001"), ("coder2", "T claim c1-005; T tell lead $'hello\nü'; printf 'x%.0s' $(seq 3000) >../app/.git/auto-team/inbox-scout.md"),
+        ("coder2", "cd .. && T status app; T status \"$PWD/app-coder2\""),
+        ("lead", "T resume \"$PWD\" >/dev/null; sleep 1; said app 5 'waiting for work'; said app-coder1 5 'writing #[fg=red] code'; said app-coder2 5 x error '429 busy'; T status \"$PWD\"; T status \"$PWD\" --json | ago"),
+        ("lead", "echo 'config: no such model' >~/.omp/auto-omp/omp-app-coder1.failed; echo 'auth: 401' >~/.omp/auto-omp/omp-app-coder2.blocked; touch ~/.omp/auto-omp/omp-app-scout.done; done_with app-scout; T status \"$PWD\" x; T stop \"$PWD\""),
+        ("lead", "git merge -q --no-ff -m 'Merge c1-001' review/c1-001; echo 0 >.git/auto-team/log2; T status \"$PWD\"")]),
+    "status-of-the-autopilot": ("", [("lead", "sed -i 's/^AUTOPLAN=.*/AUTOPLAN=1/; s/^MAX_CYCLES=.*/MAX_CYCLES=5/; s/^CYCLE=.*/CYCLE=2/' $home.team; printf 'one\\ntwo\\nthree\\nplanning failed (status 1)\\n' >$home/pilot.log; T status \"$PWD\""),
+        ("lead", "printf '%s\\n' \"$TEAM start\" 'x' 'auto-team: no room' >$home/start-failed; T status \"$PWD\"; T list; rm $home/start-failed; printf 'docs/goals/cycle-2/GOAL.md\\nFAIL backlog: line 3: bad\\n' >$home/plan-failed; T status \"$PWD\" | grep problem"),
+        ("lead", "sed -i 's/^PHASE=.*/PHASE=architect/' $home.team; date +%s >$home/started; rm -f $home/plan-failed; for at in working 'repair 1 of 2' held 'failed: the gate'; do echo \"$at\" >$home/architect; T status \"$PWD\" | grep 'phase\\|problem'; done; T list; rm $home/architect $home/started; T status \"$PWD\" | grep phase")]),
+    "list-of-teams": ("", [("lead", "T list"), ("lead", "T resume \"$PWD\" >/dev/null; T list; T stop \"$PWD\" >/dev/null"),
+        ("lead", "for n in Beta alpha _x b-c; do git init -q -b main \"$HOME/$n\"; sed \"s|^REPO=.*|REPO=$(printf %q \"$HOME/$n\")|\" $home.team >~/.omp/auto-team/\"$n\".team; done; rm -rf ~/alpha; T list; LC_ALL=en_GB.UTF-8 T list | cut -c1-20"),
+        ("lead", "sed 's/^ROSTER=.*/ROSTER=\\/nowhere/; s|^REPO=.*|REPO='$HOME'/old|' $home.team >~/.omp/auto-team/old.team; echo CODERS=2 >>~/.omp/auto-team/old.team; T list; cat ~/.omp/auto-team/old/roster"),
+        ("lead", "rm ~/.omp/auto-team/*.team; T list; rm -rf ~/.omp/auto-team; T list")]),
+    "logs": ("", [("lead", "T logs; T logs \"$PWD\"; T logs \"$PWD\" nobody"), ("lead", "T logs \"$PWD\" coder2 | grep -v 'T..:..:..'"),
+        ("lead", "for i in 1 2 3; do said app-coder1 9 \"step $i\"; done; said app-coder1 8 'a\\nb\\nc\\nd\\ne' error '500 down'; T logs \"$PWD\" coder1 | ago | grep -v 'T..:..:..'; T logs \"$PWD\" lead | wc -l"),
+        ("lead", "(timeout 3 \"$TEAM\" logs \"$PWD\" coder1 --follow | ago | tail -3) & sleep 1.5; said app-coder1 1 'more'; wait")]),
+    "report": ("", [("lead", "T report; T report \"$PWD\" x; T report \"$PWD\""),
+        ("lead", "t() { date -Is -d \"$1 minutes ago\"; }; { echo \"[$(t 90)] coder1 claimed c1-001\"; echo \"[$(t 60)] coder1 submitted c1-001 (x)\"; echo \"[$(t 50)] scout reviewing c1-001\"; echo \"[$(t 45)] scout reviewed c1-001\"; echo \"[$(t 40)] keeper rejected c1-002\"; echo \"[$(t 30)] keeper landed c1-001 from coder1\"; } >.git/auto-team/log; said app-coder1 60 x; said app-coder1 60 x error 500; T report \"$PWD\"; T report \"$PWD\" 0; T report \"$PWD\" 100 y")]),
+    "rate": ("", [("lead", "T rate; T rate \"$PWD\" x; T rate \"$PWD\" 60 --nothing"), ("lead", "said app 9 x; said app-coder1 9 x; T rate \"$PWD\"; T rate \"$PWD\" 30; T rate \"$PWD\" --short; T rate \"$PWD\" 60 --short; T rate \"$PWD\" --short-advisors; timeout 2 \"$TEAM\" rate \"$PWD\" --watch | head -3")]),
+    "attach": ("", [("lead", "T attach; T attach \"$PWD\" nobody; T attach \"$PWD\"; T attach \"$PWD\" coder1"), ("lead", "T resume \"$PWD\" >/dev/null; T attach \"$PWD\" lead; T attach \"$PWD\" coder1; T attach \"$PWD\" tester; T stop \"$PWD\" >/dev/null")]),
+    "view-built": ("", [("lead", "T view; T view \"$PWD\" --grid 0; T view \"$PWD\" --grid 33; T view \"$PWD\" --grid x"), ("lead", "T view \"$PWD\"; sleep 1; look"), ("lead", "pgrep -fc '__names .*app auto-team-view-app$'; T view \"$PWD\" --grid; at; look | tail -20"),
+        ("lead", "pkill -f \"__names $PWD auto-team-view-app$\"; sleep 0.5; T view \"$PWD\" --grid 2; sleep 0.5; pgrep -f \"__names $PWD auto-team-view-app$\" | wc -l; at; look | tail -14"),
+        ("lead", "sed -i '/^eyes/d' $home/roster; T view \"$PWD\"; sleep 0.5; V show -gv @agents; V list-windows -F '#{window_name}'; T stop \"$PWD\"; sleep 0.5; V list-windows; pgrep -f \"__names $PWD\" | wc -l")]),
+    "view-used": ("", [("lead", "T view \"$PWD\" 2>/dev/null; ui; ui nonsense; ui open nobody; ui grid; at; ui size 4; at; ui page next; at; ui page next; at; ui page prev; at"),
+        ("lead", "ui click p1; at; ui click p1; at; ui click grid; at; ui click p5; at; ui click grid; at; ui click more; at; ui click less; ui click less; at; ui click next; at; ui click prev; at; ui click p99; ui click p; ui click x; ui click ''; at"),
+        ("lead", "ui size 0; at; ui size 99; at; ui size -; ui size 12345; at; ui overview; at; ui help; at; ui open coder1; at; ui open tester; at; ui open lead; at; ui logs coder2; at; ui layout; at; look | tail -26; ui detach; ui click close; ui detach '' nobody"),
+        ("lead", "for i in 1 2 3; do ui page next >/dev/null & done; wait; at 1; V resize-window -t view:=grid -x 300 -y 90; ui layout; look | tail -14; V kill-window -t view:=overview; ui overview; at; V kill-server; ui overview 2>&1 | tail -2")]),
     "claims": ("", [
         ("coder1", "T todo"), ("coder2", "T todo"), ("lead", "T todo"), ("scout", "T todo"), ("coder1", "T claims; T mine"),
         ("coder1", "T claim; T claim --help; T claim ../x; T claim .x; T claim ''; T release; T release -x"),
@@ -275,7 +313,8 @@ OUTSIDE = "outside a repository every command now says so in the same single lin
 # Two spaces below: the same command elsewhere is not meant to differ.
 TWICE = "bash went on after its first error and printed a second one"
 RESTARTS = "a start on a running team stops all of its agents first: bash restarted the integrator only"
-MEANT = {  # what was typed: why Python answers differently. Such a step is shown, and does not count.
+MEANT = {
+    "T status; T status nowhere; cd /tmp && T status /tmp": "the second error only followed from the first",  # what was typed: why Python answers differently. Such a step is shown, and does not count.
     "cd / && T todo": OUTSIDE,
     "T accept 001": "an id is the whole id: bash took c1-001 for it",
     "T mine": "it follows from T accept 001: c1-001 is still queued",
@@ -331,7 +370,8 @@ def started(e):
         path = os.path.join(e.home, f)
         if os.path.isfile(path):
             with open(path, encoding="utf-8", errors="backslashreplace") as text:
-                out.append(f"~/{f}{' (runs)' * os.access(path, os.X_OK)}\n{text.read()}")
+                said = "(the view's)" if f.endswith("/state.json") else text.read()  # it is written anew every few seconds
+                out.append(f"~/{f}{' (runs)' * os.access(path, os.X_OK)}\n{said}")
     return "\n".join(out)
 
 
