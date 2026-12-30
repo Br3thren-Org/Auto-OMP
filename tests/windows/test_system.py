@@ -461,6 +461,46 @@ time.sleep(30)
         p.communicate(timeout=15)
         self.assertEqual(p.returncode, 143)
 
+    def test_what_a_process_started_ends_with_it(self):
+        """omp's builds and servers. A program of ours is told, and cleans up. omp's daemon stays: it serves other sessions too."""
+        omp = self.fake("omp", "import time; time.sleep(600)")
+        self.write("tree.py", f"""import subprocess, sys, time
+sys.path.insert(0, {ROOT!r})
+from autoteam import system
+what, *more = sys.argv[1:-1]
+if what == "ours":
+    system.begin()
+    with system.cleaning_up(lambda: open(sys.argv[-1] + "/cleaned", "w").close()):
+        system.run_apart([sys.executable, "-B", __file__, "command", sys.argv[-1]])
+if what == "session":
+    subprocess.Popen([{omp!r}, "__omp_worker_daemon"])
+    for of in (["shell", "build"], ["ours"]):
+        subprocess.Popen([sys.executable, "-B", __file__, *of, sys.argv[-1]])
+if more:
+    subprocess.Popen([sys.executable, "-B", __file__, *more, sys.argv[-1]])
+time.sleep(600)
+""")
+
+        def up():
+            called = {pid: system.arguments(pid) for pid, (_, name) in system.processes().items() if name in ("python", "omp")}
+            return {argv[1 if argv[0] == omp else 3]: pid for pid, argv in called.items() if argv[:1] == [omp] or argv[-1:] == [self.dir]}
+
+        def end_all():
+            left = {*up().values()}
+            for pid in left | {child for child, (parent, _) in system.processes().items() if parent in left}:
+                system.tell_to_end(pid)
+        self.addCleanup(end_all)
+        for what in "other", "session":
+            p = subprocess.Popen([sys.executable, "-B", f"{self.dir}/tree.py", what, self.dir], stderr=subprocess.DEVNULL)
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+        self.until(lambda: len(up()) == 7, "all of them to be up")
+        time.sleep(0.5)  # until ours listens
+        python(f"system.end_later({p.pid}, 0)").communicate(timeout=10)
+        self.assertEqual(p.wait(10), 143)
+        self.until(lambda: up().keys() == {"other", "__omp_worker_daemon"}, "the rest to end")
+        self.assertTrue(os.path.exists(f"{self.dir}/cleaned"))
+
     def test_a_time_is_written_as_for_sleep(self):
         for delay, least in ("1.2", 1.1), ("0.02m", 1.1), ("1s", 0.9), ("soon", 0):  # what sleep refuses is no wait, as on Linux
             with self.subTest(delay):
@@ -565,6 +605,35 @@ time.sleep(30)
         began = time.monotonic()
         self.assertEqual(p.stdout.readline(), "None\n")
         self.assertGreater(time.monotonic() - began, 2)
+
+    def test_omp_s_daemon_is_no_session(self):
+        """The first session starts it, and it outlives that by minutes. It serves the others too, and runs commands for them."""
+        self.write("ask.py", f"import os, sys\nsys.path.insert(0, {ROOT!r})\nfrom autoteam import life, system\n"
+                             "print(life.session_pid(), [name for pid, name in system.ancestors(os.getpid())].count('omp'), file=open('said', 'w'))\n")
+        omp = self.fake("omp", """import os, subprocess, sys, time
+kind = sys.argv[1]
+if kind != "session":
+    open(kind, "w").write(str(os.getppid()))
+if kind == "session":
+    subprocess.Popen([sys.executable, "-c", "import subprocess, sys; subprocess.Popen(sys.argv[1:])", OMP, "__omp_worker_daemon"])
+elif kind == "__omp_worker_daemon":
+    subprocess.Popen([OMP, "__omp_worker_shell_process"])
+else:
+    subprocess.run([sys.executable, "-B", "ask.py"])
+while not os.path.exists("end"):
+    time.sleep(0.1)
+""".replace("OMP", repr(f"{self.dir}/fakes/omp.exe".replace("/", "\\"))))
+        session = subprocess.Popen([omp, "session"], cwd=self.dir)
+        self.addCleanup(session.wait)
+        self.addCleanup(self.until, lambda: not any(system.arguments(pid)[:1] == [omp] for pid in system.processes()), "omp and its helpers to end")
+        self.addCleanup(self.write, "end", "")
+        self.until(lambda: self.read(f"{self.dir}/said"), "the daemon's command to answer")
+        self.assertEqual(self.read(f"{self.dir}/said"), "None 0\n")
+        self.assertEqual(list(system.sessions_in(self.dir)), [session.pid])
+        session.kill()
+        session.wait()
+        self.assertEqual(list(system.sessions_in(self.dir)), [])
+        self.assertTrue(self.pid_in("__omp_worker_daemon") in system.processes())
 
     def test_processes_that_cannot_be_listed_are_an_error_and_not_none(self):
         with mock.patch.object(windows.kernel, "CreateToolhelp32Snapshot", lambda *_: (ctypes.set_last_error(5), ctypes.c_void_p(-1).value)[1]):

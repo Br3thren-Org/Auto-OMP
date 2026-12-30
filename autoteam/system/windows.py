@@ -41,7 +41,7 @@ for name, result, *takes in (
         ("AssignProcessToJobObject", w.BOOL, w.HANDLE, w.HANDLE), ("TerminateJobObject", w.BOOL, w.HANDLE, w.UINT), ("LocalFree", w.HLOCAL, w.HLOCAL),
         ("QueryInformationJobObject", w.BOOL, w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, w.LPVOID),
         ("IsProcessInJob", w.BOOL, w.HANDLE, w.HANDLE, ctypes.POINTER(w.BOOL)),
-        ("GetProcessTimes", w.BOOL, w.HANDLE, *[ctypes.POINTER(w.FILETIME)] * 4)):
+        ("GetProcessId", w.DWORD, w.HANDLE), ("GetProcessTimes", w.BOOL, w.HANDLE, *[ctypes.POINTER(w.FILETIME)] * 4)):
     getattr(kernel, name).restype, getattr(kernel, name).argtypes = result, takes
 
 
@@ -263,11 +263,20 @@ def git_parents(lost):
     return {int(pid): known.get(parent) for _, parent, pid in rows}
 
 
+DAEMON = "__omp_worker_daemon"
+
+
+def omp_helper(pid):
+    """The word that tells one of omp's helpers from a session, "" if there is none: both are called omp."""
+    return next((word for word in arguments(pid)[1:2] if word.startswith("__omp_worker_")), "")
+
+
 def family():
     """Every process as processes() has it, but with None for a parent that is none. A process keeps the number of a parent that has
     long gone, and whoever has that number now is the parent only if it is the older of the two. Else a way up could lead to
     another agent's omp, or go round for ever. None as well if one of them is another user's, or if the clock was set back between
-    the two: the child then counts as the older one."""
+    the two: the child then counts as the older one. And None for omp's daemon: the first session that needs it starts it, but it
+    serves all of the user's, and outlives them by minutes."""
     every = processes()
     since = {pid: created(pid) for pid in every}
     lost = {pid for pid, (parent, _) in every.items() if not 0 < since.get(parent, 0) <= since[pid]}
@@ -275,16 +284,19 @@ def family():
     for pid, (parent, _) in every.items():  # one of Git's that has become a program of Windows' (exec) still runs, and waits for it: ps has only that one
         if parent in lost and pid not in lost and pid in of_git:
             of_git.setdefault(parent, of_git[pid])
+    lost |= {pid for pid, (_, name) in every.items() if name == "omp" and omp_helper(pid) == DAEMON}
     return {pid: (of_git.get(pid) if pid in lost else parent, name) for pid, (parent, name) in every.items()}
 
 
 def ancestors(pid):
-    """What started a process, and what started that: (its number, its name) of each, from the nearest on."""
+    """What started a process, and what started that: (its number, its name) of each, from the nearest on. Without omp's helpers:
+    above what the daemon runs there is no session, and it would be taken for one."""
     every, seen = family(), {pid}
     while pid in every and every[pid][0] in every and every[pid][0] not in seen:
         pid = every[pid][0]
         seen.add(pid)
-        yield pid, every[pid][1]
+        if every[pid][1] != "omp" or not omp_helper(pid):
+            yield pid, every[pid][1]
 
 
 def below(pid):
@@ -301,7 +313,7 @@ def sessions_in(directory):
     """The omp sessions that work in a directory: not omp's helpers, which are called omp too."""
     every = family()
     for pid, (parent, name) in every.items():
-        if name == "omp" and every.get(parent, (0, ""))[1] != "omp":
+        if name == "omp" and every.get(parent, (0, ""))[1] != "omp" and not omp_helper(pid):
             with contextlib.suppress(OSError):  # it has gone, or is another user's
                 if os.path.samefile(working_directory(pid), directory):  # a path can be written in many ways: C:/A, c:/a, a short name, a link
                     yield pid
@@ -315,13 +327,22 @@ def ending(pid, began):
 
 def tell_to_end(pid):
     """A program of ours is told by an event (begin), which it heeds as Linux programs do a TERM; any other is ended."""
+    told_to_end(pid, 1 << 63)
+
+
+def told_to_end(pid, before):
+    """tell_to_end for a process that began before that time, not for another one that has its number since. Whether it could be
+    told: then it takes its commands along."""
     with opened(pid, 0x1001) as h:  # QUERY_LIMITED_INFORMATION and PROCESS_TERMINATE; while it is open no other process gets the number
-        event = h and kernel.OpenEventW(2, False, ending(pid, began(h)))  # EVENT_MODIFY_STATE
+        if not h or began(h) > before:
+            return False
+        event = kernel.OpenEventW(2, False, ending(pid, began(h)))  # EVENT_MODIFY_STATE
         if event:
             kernel.SetEvent(event)
             kernel.CloseHandle(event)
-        elif h:
+        else:
             kernel.TerminateProcess(h, 143)
+        return bool(event)
 
 
 def begin():
@@ -357,13 +378,30 @@ def as_sleep(time):
     return 0
 
 
+def end_with_all(h):
+    """End a process, by its handle, and then what it has started. An omp that is told to end does that itself on Linux; here it can't be
+    told, and its builds, servers and shells would go on beside the agent's next session. Not its daemon (family)."""
+    pid, since = kernel.GetProcessId(h), began(h)
+    kernel.TerminateProcess(h, 143)
+    kernel.WaitForSingleObject(h, 10_000)
+    now = time.time_ns() // 100 + 116_444_736_000_000_000  # as Windows counts (began)
+    every, us = family(), os.getpid()  # what an agent's own T has started is below omp too: this program
+    # family() knows no parent that has ended. But while the handle is open nobody else gets its number: who names it is its child, unless he is older.
+    todo = [child for child, (parent, _) in processes().items() if parent == pid and created(child) >= since and child != us and omp_helper(child) != DAEMON]
+    for one in todo:
+        if not told_to_end(one, now):
+            todo += [child for child, (parent, _) in every.items() if parent == one and child != us and child not in todo]
+
+
 def end_later(pid, seconds):
-    """End a process after that time (as_sleep). What waits for it must outlive this program and the agent's shell, and whoever reads
-    their output must not wait for it. It is given the process itself and not its number, which another could have by then."""
-    with opened(pid, 1) as h:  # PROCESS_TERMINATE
+    """End a process and what it has started after that time (as_sleep). What waits for it must outlive this program and the agent's
+    shell, and whoever reads their output must not wait for it. It is given the process itself and not its number, which another could
+    have by then."""
+    with opened(pid, 0x101001) as h:  # SYNCHRONIZE, QUERY_LIMITED_INFORMATION and PROCESS_TERMINATE
         if h:
             os.set_handle_inheritable(h, True)
-            subprocess.Popen([sys.executable, "-S", "-c", f"import _winapi, time; time.sleep({as_sleep(seconds)}); _winapi.TerminateProcess({h}, 143)"],
+            subprocess.Popen([sys.executable, "-S", "-c", f"import sys, time; sys.path.insert(0, {ROOT!r}); from autoteam.system import end_with_all; "
+                              f"time.sleep({as_sleep(seconds)}); end_with_all({h})"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              startupinfo=subprocess.STARTUPINFO(lpAttributeList={"handle_list": [h]}),
                              creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)

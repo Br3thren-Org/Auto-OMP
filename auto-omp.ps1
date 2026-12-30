@@ -168,16 +168,19 @@ function Add-Event($name, $event, $fields) {
 
 $NoModel = "isn't available (see 'omp models')"
 
-# What to do about the reason a run ended for. <resume> is how to say that it can be resumed.
-function Get-Cure($reason, $resume) {
-  if ($reason.EndsWith($NoModel)) { return 'Set AUTO_OMP_MODEL to one that it lists, then start the run again (resume keeps the old model)' }
+# What to do about the reason a run ended for. <resume> is how to say that it can be resumed. One with a router asks for the
+# model again then.
+function Get-Cure($name, $reason, $resume) {
+  if ($reason.EndsWith($NoModel) -and -not (Select-String -LiteralPath (Join-Path $StateDir "$name.env") -Pattern "^ROUTER='" -Quiet -ErrorAction Ignore)) {
+    return 'Set AUTO_OMP_MODEL to one that it lists, then start the run again (resume keeps the old model)'
+  }
   "Fix it, then$resume"
 }
 
 function Set-RunFailed($name, $reason) {
   Write-Text (Join-Path $StateDir "$name.failed") "$reason`n"
   Add-Event $name 'failed' @{ reason = $reason }
-  $text = "FAILED: $reason. $(Get-Cure $reason ' resume this run')."
+  $text = "FAILED: $reason. $(Get-Cure $name $reason ' resume this run')."
   Add-Log $name $text
   Write-Host $text
 }
@@ -383,6 +386,61 @@ function Test-ModelAvailable($binary, $model, $extra) {
   $model -in $selectors -or ($model -replace ':[a-z]+$', '') -in $selectors
 }
 
+# Git's bash, by its full path: a bare bash can be WSL's. Looked for above the git on PATH, or, if that only calls the real one
+# as Scoop's does, above that.
+function Get-Bash {
+  $git = Find-Program 'git'
+  foreach ($top in { $git }, { (Invoke-Captured $git @('--exec-path') 20)?.Trim() }) {
+    $top = & $top
+    while ($top -and ($top = Split-Path $top)) { if (Test-Path -LiteralPath "$top\bin\bash.exe") { return "$top\bin\bash.exe" } }
+  }
+}
+
+# The model for the session about to start, as auto-omp.sh chooses it: the model, the tier, why, and Failed if the model isn't
+# available and nothing may replace it. <run>.route records them, with what was asked for before any fallback. A continued
+# session keeps its model unless one was set by hand.
+function Select-Model($name, $set, $how, $extra) {
+  $s = Join-Path $StateDir $name
+  $model = $set.FIXED_MODEL; $fallback = ''
+  $tier, $reason = $model ? ('override', 'AUTO_OMP_MODEL') : ('default', "omp's default")
+  if ($set.ROUTER) {
+    $bash = Get-Bash
+    # With a blank before it: only such an argument gets quotes, and Git's bash takes the quotes in any other for its own.
+    $said = $bash ? (Invoke-Captured $bash @('-c', " $($set.ROUTER)") 60) : $null
+    if ($null -ne $said) { $model, $tier, $reason, $fallback = ($said -split '\r?\n')[0] -split "`t", 4 }
+    else {
+      $reason = "the router failed, so omp's default"
+      Add-Log $name "the model router failed; using omp's default model ($($bash ? $Trouble : "Git's bash not found"))"
+    }
+  }
+  $wanted = $model
+  if ((Test-Path -LiteralPath "$s.rerouted") -and (Read-Text "$s.rerouted").TrimEnd("`r", "`n") -ceq "$wanted") { [IO.File]::Delete("$s.rerouted") }  # the reroute arrived
+  if ($how -eq 'continue' -and $tier -ne 'override' -and (Test-Path -LiteralPath "$s.route")) {
+    $old, $oldTier, $oldReason, $null = (Read-Text "$s.route").TrimEnd("`r", "`n") -split "`t"
+    if (-not $old -or (Test-ModelAvailable $set.OMP_BIN $old $extra)) { return @{ Model = $old; Tier = $oldTier; Reason = $oldReason } }
+    Add-Log $name "the session's model $old isn't available any more; choosing again"
+  }
+  if ($model -and -not (Test-ModelAvailable $set.OMP_BIN $model $extra)) {
+    if (-not $fallback) { return @{ Failed = "config: model $model $NoModel" } }
+    if (-not (Test-ModelAvailable $set.OMP_BIN $fallback $extra)) {
+      return @{ Failed = "config: model $model isn't available, nor is its fallback $fallback (see 'omp models')" }
+    }
+    Add-Log $name "model $model isn't available; using the configured fallback $fallback"
+    $reason += "; fallback: $model isn't available"; $model = $fallback
+  }
+  Write-Text "$s.route" "$model`t$tier`t$reason`t$wanted`n"
+  @{ Model = $model; Tier = $tier; Reason = $reason }
+}
+
+# The folder of the Python that the team's commands need as `python`, if PATH has none, or only the one that opens the Store.
+function Get-PythonFolder {
+  $python = Get-Python
+  if ($python -and $python -ne (Find-Program 'python')) {
+    $real = (Invoke-Captured $python @('-c', 'import sys; print(sys.executable)') 20)?.Trim()  # $python can be py.exe
+    if ($real) { Split-Path $real }
+  }
+}
+
 # Types one line into the run's session.
 function Send-Line($name, $text) {
   Invoke-Mux $name send-keys -t (Get-SessionName $name) -l $text *> $null
@@ -444,14 +502,17 @@ function Start-Watcher($name) {
 function Invoke-Loop($name) {
   $s = Join-Path $StateDir $name
   $set = Read-Settings "$s.env"
+  $set.ROUTER = $set.ROUTER -replace "^'|'$" -replace "'\\''", "'"
+  if ($set.ROUTER) {
+    $folder = Get-PythonFolder
+    if ($folder) { $env:PATH = "$folder;$env:PATH" }
+  }
   # First on PATH: sudo, gsudo and runas that refuse and say why. A guard, not a sandbox: the real ones still work with
   # their extension (runas.exe, sudo.exe) or full path.
   if ($set.ALLOW_SUDO -ne '1') { $env:PATH = (Join-Path $PSScriptRoot 'guard' 'windows') + ';' + $env:PATH }
   $project = (Read-Text "$s.dir").TrimEnd("`r", "`n")
   Set-Location -LiteralPath $project
   $delay = [int]$set.RESTART_DELAY; $max = [int]$set.MAX_RESTARTS; $quick = 0
-  $model = $set.FIXED_MODEL
-  $tier, $reason = $model ? ('override', 'AUTO_OMP_MODEL') : ('default', "omp's default")
   [string[]]$extra = $set.OMP_CONFIG ? ('--config', $set.OMP_CONFIG) : @()
   # Before your overlay, which has the last word.
   [string[]]$habits = ($set.LOOKUPS -eq 'strict') ? ('--config', $StrictLookups) : @()
@@ -461,11 +522,9 @@ function Invoke-Loop($name) {
   }
   while ($true) {
     $how = (Test-Path -LiteralPath "$s.started") ? 'continue' : 'new'
-    if ($model -and -not (Test-ModelAvailable $set.OMP_BIN $model $extra)) {
-      Set-RunFailed $name "config: model $model $NoModel"
-      return
-    }
-    Write-Text "$s.route" "$model`t$tier`t$reason`t$model`n"
+    $chosen = Select-Model $name $set $how $extra
+    if ($chosen.Failed) { Set-RunFailed $name $chosen.Failed; return }
+    $model, $tier, $reason = $chosen.Model, $chosen.Tier, $chosen.Reason
     Add-Event $name 'start' ([ordered]@{ how = $how; model = $model ? $model : 'default'; tier = $tier; reason = $reason })
     # When omp was launched, in seconds: the watchdog doesn't count errors from before.
     Write-Text "$s.launched" "$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000)`n"
@@ -502,6 +561,12 @@ function Invoke-Loop($name) {
         return
       }
       Add-Log $name "goal is $($goal ? "still $goal" : 'unknown (Python or omp_session.py did not answer)') after a clean exit; restarting"
+    }
+    if ($code -ne 127 -and -not (Test-Path -LiteralPath "$s.started")) {
+      # The session was ended on purpose for a fresh one (T fresh): nothing to wait for.
+      $quick = 0; Add-Event $name 'fresh' @{}
+      Write-Host 'Starting a fresh session...'; Start-Sleep -Seconds 1
+      continue
     }
     $quick = $ran -lt 60 ? $quick + 1 : 0
     if ($max -gt 0 -and $quick -ge $max) {
@@ -568,6 +633,7 @@ switch ($command) {
       FIXED_MODEL   = $env:AUTO_OMP_MODEL
       REMIND_EVERY  = $every
       LOOKUPS       = $env:AUTO_OMP_LOOKUPS
+      ROUTER        = $env:AUTO_OMP_ROUTER ? "'$($env:AUTO_OMP_ROUTER -replace "'", "'\''")'" : ''  # as a word of bash's: the team reads it too
     }
     $file = ''
     if ($goal.StartsWith('@')) {
@@ -588,7 +654,7 @@ switch ($command) {
       Write-Text "$s.goal.md" "$goal`n"
       Write-Text "$s.dir" "$project`n"
       Write-Text "$s.env" (($settings.Keys | ForEach-Object { "$_=$($settings[$_])`n" }) -join '')
-      foreach ($x in 'started', 'done', 'failed', 'blocked', 'route', 'card.md') { [IO.File]::Delete("$s.$x") }
+      foreach ($x in 'started', 'done', 'failed', 'blocked', 'route', 'rerouted', 'card.md') { [IO.File]::Delete("$s.$x") }
       # The run's own copy: sessions it starts later must not depend on the file still being there.
       if ($card) { Write-Text "$s.card.md" $cardText }
     } catch { Stop-WithError "cannot write to ${StateDir}: $(Get-Reason $_)" }
@@ -654,7 +720,7 @@ switch ($command) {
     foreach ($x in 'blocked', 'failed') {
       if (Test-Path -LiteralPath "$s.$x") {
         $reason = (Read-Text "$s.$x").Trim()
-        "$($x.ToUpperInvariant()): $reason. $(Get-Cure $reason ": $(Get-Hint resume $project)")"
+        "$($x.ToUpperInvariant()): $reason. $(Get-Cure $name $reason ": $(Get-Hint resume $project)")"
       }
     }
     if (Test-Path -LiteralPath "$s.route") {

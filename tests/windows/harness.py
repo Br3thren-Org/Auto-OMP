@@ -29,6 +29,15 @@ def launcher():
     return _launcher
 
 
+def only_fakes(path, tmp):
+    """Refuse a PATH on which a program would find the real omp or Task Scheduler: a test that put a folder on its PATH with a : has
+    started both, for a model that costs money. No omp at all is no danger; Windows finds schtasks without a PATH."""
+    for name in "omp", "schtasks":
+        found = shutil.which(name, path=path)
+        if not os.path.normcase(found or "").startswith(os.path.normcase(tmp) + os.sep) and (found or name == "schtasks"):
+            raise AssertionError(f"this test's PATH has {found} for {name}, not the fake one")
+
+
 class WinEnv:
     def __init__(self, **extra):
         exe = launcher()
@@ -61,6 +70,7 @@ class WinEnv:
 
     def sh(self, *argv, check=True, **env):
         env = {**self.env, **env}
+        only_fakes(env["PATH"], self.tmp)
         r = subprocess.run([shutil.which(argv[0], path=env["PATH"]) or argv[0], *argv[1:]], cwd=self.home, env=env, capture_output=True,
                            text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=120)
         if check and r.returncode:

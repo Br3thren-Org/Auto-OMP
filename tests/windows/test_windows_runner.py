@@ -15,6 +15,7 @@ from .harness import ROOT, WinEnv
 
 sys.path.insert(0, ROOT)
 import omp_session  # noqa: E402
+from autoteam import roster  # noqa: E402
 
 RUN = "omp-my_app"
 NUDGE = "Continue the active goal: pick the next open item and keep working. Do not stop to report unless the goal is complete."
@@ -217,7 +218,8 @@ class Runner(unittest.TestCase):
         with WinEnv() as e:
             system = os.path.join(os.environ["SystemRoot"], "System32")
             store = os.path.join(os.environ["LOCALAPPDATA"], "Microsoft", "WindowsApps")  # pwsh, and the python.exe that opens the Store
-            only = os.pathsep.join((system, os.path.dirname(e.pwsh), store))
+            e.fake(os.path.join(e.tmp, "tasks only"), "schtasks", "sys.exit(1)")
+            only = os.pathsep.join((os.path.join(e.tmp, "tasks only"), system, os.path.dirname(e.pwsh), store))
             said = self.refused(e, e.project, "Build it", PATH=only, LOCALAPPDATA=e.tmp)
             for command in ("winget install marlocarlo.psmux", "winget install Git.Git", "winget install Python.Python.3.12",
                             "irm https://omp.sh/install.ps1 | iex"):
@@ -313,13 +315,13 @@ class Runner(unittest.TestCase):
             self.started(e, AUTO_OMP_BIN=own)
             e.omp("stop", e.project)
             os.remove(os.path.join(e.bin, "omp.exe"))
-            env = {"PATH": e.path() + os.pathsep + os.path.dirname(shutil.which("psmux"))}
-            e.omp("resume", e.project, **env)
+            e.env["PATH"] = e.path() + os.pathsep + os.path.dirname(shutil.which("psmux"))  # from here on: else the real one is next
+            e.omp("resume", e.project)
             e.until(lambda: len(e.calls()) > 1, 20, "a second start")
             e.omp("stop", e.project)
             os.rename(own, own + ".old")
             tasks = len(e.schtasks())
-            r = e.omp("resume", e.project, check=False, AUTO_OMP_BIN=another, **env)
+            r = e.omp("resume", e.project, check=False, AUTO_OMP_BIN=another)
             self.assertEqual(r.returncode, 1)
             self.assertIn(own, r.stderr)
             self.assertEqual(len(e.schtasks()), tasks)
@@ -875,6 +877,161 @@ class Runner(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertIn("'@goal.md'", r.stdout)
             self.assertNotRegex(r.stdout, r"[^']@goal")
+
+    # ---- for a team ----
+    def routes(self, e, *fields):
+        """What a team answers when the runner asks it for a session's model, as AUTO_OMP_ROUTER."""
+        return "cat '" + e.write("it's/route", "\t".join(fields) + "\n").replace("\\", "/").replace("'", "'\\''") + "'"
+
+    def route(self, e):
+        return e.read(e.runs, f"{RUN}.route").rstrip("\n").split("\t")
+
+    def test_a_router_chooses_the_model_of_a_session(self):
+        for models, fields, model, route in (
+                ("fake/default fake/strong", ("fake/strong", "strong", "size:L", "fake/fast"), "fake/strong", ["fake/strong", "strong", "size:L", "fake/strong"]),
+                ("fake/default fake/fast", ("fake/strong", "strong", "size:L", "fake/fast"), "fake/fast",
+                 ["fake/fast", "strong", "size:L; fallback: fake/strong isn't available", "fake/strong"]),
+                ("fake/default", ("", "default", "no rule", ""), "", ["", "default", "no rule", ""])):
+            with self.subTest(route), WinEnv(FAKE_OMP_MODELS=models) as e:
+                self.started(e, AUTO_OMP_ROUTER=self.routes(e, *fields))
+                self.assertEqual(values(e.calls()[0], "--model"), [model] * bool(model))
+                self.assertEqual(self.route(e), route)
+
+    def test_what_a_router_says_is_read_as_on_linux(self):
+        for router, model, route in (
+                ("printf 'fake/default\\ttop\\twhy\\t\\nfake/no\\tx\\tx\\tx\\n'", ["fake/default"], ["fake/default", "top", "why", "fake/default"]),  # its first line
+                ("printf 'fake/default\\r\\n'", ["fake/default"], ["fake/default", "", "", "fake/default"]),
+                ("true", [], ["", "", "", ""]),  # nothing is an answer too
+                ("echo", [], ["", "", "", ""]),
+                ('printf "[%s]" "$(basename "$PWD")" *', ["[my app][*]"], ["[my app][*]", "", "", "[my app][*]"])):  # as written, in the project
+            with self.subTest(router), WinEnv(FAKE_OMP_MODELS="offline") as e:
+                self.started(e, AUTO_OMP_ROUTER=router)
+                self.assertEqual((values(e.calls()[0], "--model"), self.route(e)), (model, route))
+                self.assertNotIn("the model router failed", e.read(e.runs, f"{RUN}.log"))
+                self.assertEqual(roster.read_team(os.path.join(e.runs, f"{RUN}.env"))["ROUTER"], router)
+
+    def test_a_router_without_an_answer_leaves_omps_default(self):
+        with WinEnv() as e:
+            self.started(e, AUTO_OMP_ROUTER="echo no >&2; exit 3")
+            self.assertEqual((values(e.calls()[0], "--model"), self.route(e)), ([], ["", "default", "the router failed, so omp's default", ""]))
+            self.assertIn("the model router failed; using omp's default model (no)", e.read(e.runs, f"{RUN}.log"))
+
+    def test_a_router_that_hangs_is_ended(self):
+        with WinEnv() as e:
+            hang = e.write("hang.py", "import os, sys, time\nopen(sys.argv[1], 'w').write(str(os.getpid()))\ntime.sleep(300)\n")
+            e.omp("start", e.project, "Build it", AUTO_OMP_ROUTER=f"'{sys.executable}' '{hang}' '{e.tmp}/hangs' ")
+            e.until(e.calls, 90, "omp's start")
+            self.assertEqual(self.route(e), ["", "default", "the router failed, so omp's default", ""])
+            self.assertIn("(no answer within 60 seconds)", e.read(e.runs, f"{RUN}.log"))
+            self.assertFalse(e.alive(int(e.read(e.tmp, "hangs"))))
+
+    def test_a_model_without_a_fallback_that_is_there_fails_the_run(self):
+        with WinEnv() as e:
+            router = self.routes(e, "fake/strong", "strong", "why", "fake/fast")
+            e.omp("start", e.project, "Build it", check=False, AUTO_OMP_ROUTER=router)
+            e.until(lambda: e.read(e.runs, f"{RUN}.failed"), 20, "the run to fail")
+            self.assertEqual(e.read(e.runs, f"{RUN}.failed"), "config: model fake/strong isn't available, nor is its fallback fake/fast (see 'omp models')\n")
+            self.assertEqual(e.calls(), [])
+            # The team is asked again by a resume, so that is what helps, and not AUTO_OMP_MODEL.
+            self.routes(e, "fake/strong", "strong", "why", "")
+            e.omp("resume", e.project, check=False)
+            e.until(lambda: len(e.events(RUN, "failed")) > 1, 20, "the run to fail again")
+            status = e.omp("status", e.project).stdout
+            self.assertRegex(status, r"FAILED: config: model fake/strong isn't available \(see 'omp models'\)\. Fix it, then: .* resume ")
+            self.assertNotIn("AUTO_OMP_MODEL", status)
+            self.routes(e, "fake/default", "default", "why", "")
+            e.omp("resume", e.project)
+            e.until(e.calls, 20, "omp's start")
+            self.assertEqual((goal_sent(e.calls()[0]), values(e.calls()[0], "--model")), ("Build it", ["fake/default"]))
+
+    def test_a_continued_session_keeps_its_model(self):
+        with WinEnv(FAKE_OMP_MODELS="fake/default fake/fast fake/strong") as e:
+            router = self.routes(e, "fake/fast", "fast", "size:S", "")
+            self.started(e, AUTO_OMP_ROUTER=router, AUTO_OMP_RESTART_DELAY="0")
+            self.routes(e, "fake/strong", "strong", "size:L", "")
+            e.write(f"h/.omp/auto-omp/{RUN}.rerouted", "fake/fast\n")
+            e.kill_omp()
+            e.until(lambda: len(e.calls()) > 1, 20, "omp's next start")
+            self.assertIn("--continue", e.calls()[1])
+            self.assertEqual(values(e.calls()[1], "--model"), ["fake/fast"])
+            self.assertEqual(e.read(e.runs, f"{RUN}.rerouted"), "fake/fast\n")  # it asked for another one
+            e.write(f"h/.omp/auto-omp/{RUN}.rerouted", "fake/strong\n")
+            self.routes(e, "fake/strong", "override", "set by hand", "")
+            e.kill_omp()
+            e.until(lambda: len(e.calls()) > 2, 20, "omp's third start")
+            self.assertEqual(values(e.calls()[2], "--model"), ["fake/strong"])
+            self.assertFalse(os.path.exists(os.path.join(e.runs, f"{RUN}.rerouted")))
+
+    def test_a_continued_session_whose_model_is_withdrawn_gets_another(self):
+        with WinEnv(FAKE_OMP_MODELS="fake/default fake/fast") as e:
+            self.started(e, AUTO_OMP_ROUTER=self.routes(e, "fake/fast", "fast", "size:S", ""))
+            self.routes(e, "fake/default", "strong", "size:L", "")
+            e.omp("resume", e.project, FAKE_OMP_MODELS="fake/default")
+            e.until(lambda: len(e.calls()) > 1, 20, "omp's next start")
+            self.assertEqual((e.calls()[1][0], values(e.calls()[1], "--model"), self.route(e)),
+                             ("--continue", ["fake/default"], ["fake/default", "strong", "size:L", "fake/default"]))
+            self.assertIn("the session's model fake/fast isn't available any more; choosing again", e.read(e.runs, f"{RUN}.log"))
+
+    def once(self, e, *lines):
+        """A program for FAKE_OMP_RUN that does this in the first session only."""
+        return [sys.executable, e.write("once.py", f"import os, subprocess, sys, time\nTMP, ROOT = {e.tmp!r}, {ROOT!r}\nif os.path.exists(TMP + '/asked'):\n    sys.exit()\n"
+                                        "open(TMP + '/asked', 'w').close()\n" + "\n".join(lines) + "\n")]
+
+    FRESH = "r = subprocess.run([sys.executable, '-X', 'utf8', ROOT + '/autoteam', 'fresh', '1']).returncode"
+
+    def test_an_agent_that_asks_for_a_fresh_session_gets_one(self):
+        with WinEnv() as e:
+            e.sh("git", "init", "-q", "-b", "main", e.project)
+            self.started(e, FAKE_OMP_RUN=json.dumps([self.once(e, self.FRESH, "sys.exit(r)")]), AUTO_OMP_RESTART_DELAY="600", AUTO_OMP_REMIND="general", AUTO_OMP_LOOKUPS="strict")
+            e.until(lambda: len(e.calls()) > 1, 30, "a new session")
+            self.assertIn("This session ends in 1 s; a fresh one starts from your role goal", e.ran()[0]["out"])
+            self.assertEqual(e.calls()[1], e.calls()[0])  # the goal, and all that the first one got
+            self.assertTrue(goal_sent(e.calls()[0]).startswith("Build it\n"))
+            self.assertEqual([x["event"] for x in e.events(RUN)], ["start", "exit", "fresh", "start"])
+            self.assertEqual(e.events(RUN, "exit")[0]["code"], "143")
+            self.assertEqual(e.read(e.runs, f"{RUN}.ending").strip(), str(e.pids()[0][1]))
+
+    def test_nothing_of_an_ended_session_goes_on_beside_the_next_but_omps_daemon(self):
+        with WinEnv() as e:
+            e.sh("git", "init", "-q", "-b", "main", e.project)
+            stays = "import os, subprocess, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); len(sys.argv) > 2 and subprocess.Popen([sys.executable, *sys.argv[2:]]); time.sleep(600)"
+            e.omp("start", e.project, "Build it", AUTO_OMP_RESTART_DELAY="600", FAKE_OMP_RUN=json.dumps([self.once(
+                e, "quiet = dict(stdin=-3, stdout=-3, stderr=-3)",
+                f"build = ['-c', {stays!r}, TMP + '/build']", f"subprocess.Popen([sys.executable, '-c', {stays!r}, TMP + '/server', *build], **quiet)",
+                f"subprocess.Popen([{os.path.join(e.bin, 'omp.exe')!r}, '__omp_worker_daemon'], cwd=TMP, **quiet)",
+                "while not all(os.path.exists(TMP + '/' + n) and os.path.getsize(TMP + '/' + n) for n in ('server', 'build', 'daemon')): time.sleep(0.1)",
+                self.FRESH, "time.sleep(600)")]))
+            server, build, daemon = (int(e.until(lambda: e.read(e.tmp, name), 20, name)) for name in ("server", "build", "daemon"))
+            e.until(e.calls, 40, "a new session, whose command ends at once")
+            self.assertEqual([pid for pid in (server, build, *e.pids()[0]) if e.alive(pid)], [])
+            self.assertTrue(e.alive(daemon))
+            self.assertEqual(e.read(e.runs, f"{RUN}.ending").strip(), str(e.pids()[0][1]))  # the session, and not the daemon
+            # It holds up nothing either.
+            e.omp("stop", e.project)
+            self.assertIn("running now:     no", e.omp("status", e.project).stdout)
+            self.assertFalse(any(map(e.alive, e.pids()[1])))
+
+    def test_a_team_s_agents_find_python(self):
+        look = json.dumps([["cmd", "/c", "where", "python"], ["cmd", "/c", "where", "runas"]])
+        with WinEnv(FAKE_OMP_RUN=look) as e:  # over ssh it is not on PATH
+            e.fake_python(os.path.join(e.tmp, "Programs", "Python", "Python312"), "sys.exit(subprocess.run([sys.executable, *sys.argv[1:]]).returncode)")
+            own = os.path.normcase(os.path.dirname(sys.executable))
+            path = os.pathsep.join(p for p in (e.path() + os.pathsep + os.path.dirname(shutil.which("psmux"))).split(os.pathsep) if os.path.normcase(p) != own)
+            env = {"PATH": path, "LOCALAPPDATA": e.tmp}
+            self.started(e, **env)
+            self.assertNotIn(own, map(os.path.normcase, map(os.path.dirname, e.ran()[0]["out"].splitlines())))  # a run on its own is as it was
+            e.omp("stop", e.project)
+            e.omp("start", e.project, "Build it", AUTO_OMP_ROUTER="true", **env)
+            e.until(lambda: len(e.calls()) > 1, 20, "the team's start")
+            python, runas = (r["out"].splitlines()[0] for r in e.ran()[2:])
+            self.assertTrue(os.path.samefile(python, sys.executable), python)
+            self.assertEqual(os.path.normcase(os.path.dirname(runas)), os.path.normcase(os.path.join(ROOT, "guard", "windows")))
+
+    def test_a_test_that_lost_its_fakes_starts_nothing(self):
+        with WinEnv() as e:
+            for path in (os.environ["PATH"], e.bin + ":" + os.environ["PATH"], os.environ["PATH"] + os.pathsep + e.bin):
+                with self.subTest(path[:20]), self.assertRaisesRegex(AssertionError, "not the fake one"):
+                    e.sh("cmd", "/c", "exit", PATH=path)
 
 
 def omp_session_file(e, project):

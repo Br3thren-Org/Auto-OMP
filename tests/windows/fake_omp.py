@@ -3,7 +3,7 @@ if that is "offline". Otherwise it logs its arguments to FAKE_DIR/calls, its pro
 its pane to FAKE_DIR/pane, the reminder card it got to FAKE_DIR/cards, and what the commands in FAKE_OMP_RUN (a JSON list)
 gave to FAKE_DIR/ran. It writes a session file as omp does, logs each line typed to it to FAKE_DIR/typed, and does what
 FAKE_OMP_DO says: stay (the default), refused (stay, but each call fails with a refused key), complete, quit (the goal still
-active) or crash."""
+active) or crash. As `omp __omp_worker_daemon` it is omp's daemon: it writes FAKE_DIR/daemon, and ends when that is deleted."""
 import json
 import os
 import subprocess
@@ -19,6 +19,14 @@ if A[:1] == ["models"]:
     if known == ["offline"]:
         sys.exit("no network")
     print(json.dumps({"models": [{"selector": m} for m in known if A[2].lower() in m.lower()]}))
+    sys.exit()
+
+
+if A[:1] == ["__omp_worker_daemon"]:
+    with open(os.path.join(D, "daemon"), "w") as f:
+        f.write(str(os.getppid()))
+    while os.path.exists(os.path.join(D, "daemon")):
+        time.sleep(0.2)
     sys.exit()
 
 
