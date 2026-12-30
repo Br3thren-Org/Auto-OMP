@@ -89,4 +89,6 @@ needs. They belong together: put a new version of all of them in place in one qu
 
 A running team pilot keeps its old code until `systemctl --user restart auto-team-pilot@<repo>`; don't restart it
 while it is planning, because that kills the planner. `architect` and `architect --resume` restart it themselves.
-An open view keeps its old updater until it is closed and opened again, while its keys and buttons run the new code.
+An open view keeps its old updater, while its keys and buttons run the new code. Closing the view and opening it again
+doesn't change that: "Close view" only detaches, and the view and its updater go on. End it, then open it again:
+`tmux -L auto-team-view-<name> kill-server`, then `auto-team.sh view <repo>`. That ends only the view, not the agents.

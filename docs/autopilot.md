@@ -49,7 +49,8 @@ status 3; with fewer than 10 open items it is no plan (status 1), whatever else 
 
   If planning fails, it tries again 20 minutes later. Log: `~/.omp/auto-team/<repo>/pilot.log`.
   `stop` turns the pilot off and `resume` turns it back on. Disable it with `AUTO_TEAM_AUTOPLAN=0`, or
-  cap it with `AUTO_TEAM_MAX_CYCLES=N`. With the autopilot off, `status` shows nothing of this log any more.
+  cap it with `AUTO_TEAM_MAX_CYCLES=N`. With the autopilot off, `status` shows nothing of this
+  log any more, except while an architect prepares the repository.
 
   After status 3 the pilot holds the team back only for what a plain `doctor` fails: a line the
   team's tools would not see, an id used twice, needs that cannot hold. Then `status` and the view
@@ -73,7 +74,7 @@ status 3; with fewer than 10 open items it is no plan (status 1), whatever else 
     problem: autopilot: the team did not start: fatal: '/home/you/code/my-app-coder1' already exists (all that this start printed is in /home/you/.omp/auto-team/my-app/pilot.log) — fix that, then: ./auto-team.sh start /home/you/code/my-app @/home/you/code/my-app/docs/goals/cycle-2/GOAL.md
   ```
 
-  A `start` that was killed (`kill -9`, the machine went down) could not say why it ended. `status` and the view then
+  A `start` that was killed (`kill -9`) could not say why it ended. `status` and the view then
   say so themselves, whether the autopilot is on or off: `the team did not start: it was killed before every agent was
   running`, with the command to run.
 
@@ -87,7 +88,7 @@ status 3; with fewer than 10 open items it is no plan (status 1), whatever else 
   with `another start of this team is under way; try again when it has finished`. Type it again a moment
   later. The same goes for the moments in which it acts on an architect's finished work.
 
-  A `start` or `architect` of yours that hangs (you suspended it with Ctrl-Z, or it waits in a git hook) holds
+  A `start`, `resume` or `architect` of yours that hangs (you suspended it with Ctrl-Z, or it waits in a git hook) holds
   the pilot up, because the pilot can't know what will come of it. After 5 minutes (`AUTO_TEAM_PILOT_HELD`,
   in seconds, see [All settings](settings.md#in-the-environment)) the pilot says so in its log and `status` shows it as a
   problem. End the command and run it again, or `stop` the team. When the command has ended, the pilot says that

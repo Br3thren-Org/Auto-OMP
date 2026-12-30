@@ -45,6 +45,8 @@
 | `resume` in the moments in which the autopilot or a `stop` holds the team | goes on | refused, as `start` is |
 | The autopilot of a team whose record has no `REPO` | `KeyError: 'REPO'` in its log (since step 4) | its log names the file and what is missing |
 | The help, for `stop` | ends a start that is under way first | ends a start or resume |
+| An agent's terminal server that hangs | `status`, `list`, `budget`, the view's updater and whatever else asks it wait for ever | a few seconds. The agent counts as running: the server has not said that the session is gone |
+| A command for which `env` can't be started (no process left) | the bash code has its environment; what had moved to Python by step 4 went on without `PATH`, `HOME` and `TMUX`, and `land-commit` was not refused to an agent | our error, status 1, and nothing is done |
 
 ## Review Focus
 
@@ -1312,13 +1314,18 @@ Every command now gets the caller's environment in the open file, also those tha
 
 The cycle that steps 2 and 3 had to run first is done: `openports`, eight items, on 30 December, with `start` on the running team, `add`, `cancel`, `retry`, `stop`, `resume` and `land-commit` in between. So step 4 can go live whenever the operator says so. It comes first, by its own plan, which also has the test with a throwaway team. Steps 4 and 5 can go live together if the operator says so; then the checks of both plans apply.
 
-Only with the operator's word, while no team lands or plans and no `start` or `resume` is under way:
+Only with the operator's word, while no team lands or plans and no `start` or `resume` is under way. A `resume` of step 4 holds no lock, so free locks don't show it: look for its process too (`pgrep -af '[a]utoteam resume'`), and look right before step 2.
 
-1. `git status --porcelain -uno` in the live copy says nothing. Note the commit it is at: that is the way back.
-2. `autoteam/` first, swapped in one step together with `team-state.py`, `team-rate.py` and `team-route.py`: the old `auto-team.sh` calls `team-state.py`'s command line, which is gone, so `status` and an open view fail in between. Keep that moment short, and keep the old files.
-3. Then `auto-team.sh`, renamed into place and never written in place: a bash that is reading it (an autopilot from before step 4, an open view's updater) reads on in the old file.
+1. `git status --porcelain -uno` in the live copy says nothing. Note the commit it is at: that is the way back. The files that change are those of `git diff --stat <that commit> <the new one> -- . ':!docs' ':!tests'`.
+2. `autoteam/` first, swapped in one step together with `team-state.py`, `team-rate.py`, `team-route.py` and `team-grid.py`. Keep the old files. `agent-budget.sh` has changed in a comment only: rename it into place too, never write it in place, because the runners read it.
+3. Then, at once, `auto-team.sh`, renamed into place and never written in place: a bash that is reading it (an autopilot from before step 4, an open view's updater) reads on in the old file.
 4. Restart the autopilots that run, never while one plans.
-5. A view that is open goes on: its keys call `auto-team.sh __ui`, which is the new one from now on, and its updater runs from the old code until the view is closed and opened again. Do that once for each open view.
+5. A view that is open goes on: its keys call `auto-team.sh __ui`, which is the new one from now on, but its updater runs the old code. Closing the view and opening it again doesn't change that: "Close view", `q` and Ctrl-a d only detach, and `view` then finds the updater alive and starts none. So once for each open view: `tmux -L auto-team-view-<name> kill-server`, then `auto-team.sh view <repo>`. That ends only the view, not the agents. Then check that each open view has its updater: `pgrep -af '__names <repo> auto-team-view-<name>'` shows one.
 6. `list`, `status` and `rate` for every team, against what they said before. `rate` now shows numbers for the teams in `/work`.
+7. Look for `the model router failed` in the runs' logs (`~/.omp/auto-omp/*.log`), with a time after the swap.
 
-Going back: `auto-team.sh` first, then `team-*.py` and `autoteam/`, then the autopilots. Close and open the views.
+Between 2 and 3 nothing fails visibly. The old `auto-team.sh` runs `team-state.py`, `team-rate.py` and `team-grid.py` as programs, and the new ones do nothing when they are run and end with status 0: `status` shows no agents, `logs`, `report` and `rate` print nothing, and a `view` opened then has no updater until `view` is typed again. Keep that moment short, and don't trust what these commands say in it.
+
+A command that is importing its modules at the moment of the swap can end in an `ImportError`. An agent runs its command again. A `__route` that fails so starts that session on omp's default model, which is what step 7 looks for.
+
+Going back, under the same conditions: `auto-team.sh` first, then `autoteam/`, `team-state.py`, `team-rate.py`, `team-route.py` and `team-grid.py` together, and `agent-budget.sh`, then the autopilots. The four `team-*.py` get their executable bits back as they were (`git ls-tree <the old commit>`: 755 for the first three, 644 for `team-grid.py`). End each open view and open it again, as in step 5.
