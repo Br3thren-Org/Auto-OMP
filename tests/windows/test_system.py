@@ -537,6 +537,35 @@ time.sleep(30)
                 self.assertEqual(p.wait(30), 0)
                 self.assertEqual(self.read(f"{self.dir}/said"), f"{p.pid} True\n")
 
+    def of_git_without_a_parent(self):
+        """A program of Git's whose parent has gone: only for such a one is Git's ps asked."""
+        name = f"{self.dir}/orphan"
+        subprocess.run([sys.executable, "-c", "import subprocess, sys; p = subprocess.Popen([sys.argv[1], '60'], stdout=-3, stderr=-3); open(sys.argv[2], 'w').write(str(p.pid))",
+                        windows.git_s("sleep"), name], check=True)
+        pid = self.pid_in("orphan")
+        self.addCleanup(system.tell_to_end, pid)
+        return pid
+
+    def test_without_git_the_processes_are_known_all_the_same(self):
+        orphan, asked = self.of_git_without_a_parent(), []
+        none = f"{self.dir}/none.exe"
+        real = windows.git_s
+        with mock.patch.object(windows, "git_s", lambda name: asked.append(name) or (none if name else real(""))):  # no ps.exe
+            self.assertIsNone(windows.family()[orphan][0])
+        self.assertIn("ps", asked)
+        with mock.patch.object(windows, "bash", side_effect=FileNotFoundError("no Git")):
+            self.assertIn(os.getppid(), [pid for pid, _ in windows.ancestors(os.getpid())])
+
+    def test_a_ps_of_git_s_that_hangs_holds_nobody_up(self):
+        # cat -e in its place: it waits for the end of an input that does not come.
+        code = "from autoteam.system import windows as w\nreal, w.ANSWER = w.git_s, 2\nw.git_s = lambda name: real(name and 'cat')\nprint(w.family()[int(sys.argv[1])][0])"
+        p = python(code, str(self.of_git_without_a_parent()), stdin=subprocess.PIPE)
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        began = time.monotonic()
+        self.assertEqual(p.stdout.readline(), "None\n")
+        self.assertGreater(time.monotonic() - began, 2)
+
     def test_processes_that_cannot_be_listed_are_an_error_and_not_none(self):
         with mock.patch.object(windows.kernel, "CreateToolhelp32Snapshot", lambda *_: (ctypes.set_last_error(5), ctypes.c_void_p(-1).value)[1]):
             with self.assertRaises(PermissionError):

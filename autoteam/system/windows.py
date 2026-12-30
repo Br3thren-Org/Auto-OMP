@@ -246,11 +246,18 @@ def created(pid):
         return began(h) if h else 0
 
 
-def git_parents():
-    """The parents that Git's own programs have among themselves, as {a process: its parent}. A program of Git's that its bash starts
-    from a script gets a new process, and the one that Windows calls its parent has ended: only Git's ps knows the real one. Nobody does
-    for the first of them, which a program that is not Git's has started, once it has become another (exec) more than once."""
-    said = subprocess.run([git_s("ps"), "-e"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode("utf-8", "replace")
+def git_parents(lost):
+    """The parents that Git's own programs have among themselves, as {a process: its parent}, if one of those that have lost theirs
+    is Git's. None if there is no Git, or if it does not answer. A program of Git's that its bash starts from a script gets a new
+    process, and the one that Windows calls its parent has ended: only Git's ps knows the real one. Nobody does for the first of them,
+    which a program that is not Git's has started, once it has become another (exec) more than once."""
+    try:
+        here = os.path.normcase(git_s(""))
+        if not any(os.path.normcase("".join(arguments(pid)[:1])).startswith(here) for pid in lost):
+            return {}
+        said = subprocess.run([git_s("ps"), "-e"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=ANSWER).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
     rows = re.findall(r"^\W*[A-Z]?\s+(\d+)\s+(\d+)\s+\d+\s+(\d+)\s", said, re.M)  # its number, its parent's and its group's among Git's, and its Windows number
     known = {own: int(pid) for own, _, pid in rows}
     return {int(pid): known.get(parent) for _, parent, pid in rows}
@@ -264,8 +271,7 @@ def family():
     every = processes()
     since = {pid: created(pid) for pid in every}
     lost = {pid for pid, (parent, _) in every.items() if not 0 < since.get(parent, 0) <= since[pid]}
-    here = os.path.normcase(git_s(""))
-    of_git = git_parents() if any(os.path.normcase("".join(arguments(pid)[:1])).startswith(here) for pid in lost if since[pid]) else {}
+    of_git = git_parents([pid for pid in lost if since[pid]])
     for pid, (parent, _) in every.items():  # one of Git's that has become a program of Windows' (exec) still runs, and waits for it: ps has only that one
         if parent in lost and pid not in lost and pid in of_git:
             of_git.setdefault(parent, of_git[pid])
