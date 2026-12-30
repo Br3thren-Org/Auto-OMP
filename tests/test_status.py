@@ -13,6 +13,7 @@ from harness import ROOT, ROSTER, Env  # noqa: E402
 sys.path.insert(0, ROOT)
 from autoteam.system import pilot_state  # noqa: E402
 
+VIEW = "auto-team-view-app"
 ITEM = "c1-001 (core, S, P0): Only — works"
 
 
@@ -161,6 +162,81 @@ class Status(unittest.TestCase):
         shown = lambda **env: [l.split()[2] for l in e.team("status", e.repo, **env).stdout.splitlines() if l.startswith("--- unread: ")]
         self.assertEqual(shown(), ["inbox-B", "inbox-a"])
         self.assertEqual(shown(LC_ALL=english), ["inbox-a", "inbox-B"])
+
+    @unittest.skipUnless(os.environ.get("OLD_TEAM"), "needs OLD_TEAM, the auto-team.sh of an older checkout")
+    def test_a_view_that_the_version_before_opened_goes_on_with_one_updater(self):
+        e = self.env()
+        self.a_team(e)
+        roster = os.path.join(e.home, ".omp/auto-team/app/roster")
+        updaters = lambda: e.sh("pgrep", "-f", f"__names {e.repo} {VIEW}$", check=False).stdout.split()
+        workers = lambda: e.sh("pgrep", "-f", f"team-state.py watch --repo {e.repo} ", check=False).stdout.split()  # what the older one starts
+        server = lambda: e.tmux(VIEW, "display", "-p", "#{pid}").stdout.strip()
+        for left in (False, True):  # whether the older updater has lost its first half, and only the worker is left
+            with self.subTest(left=left):
+                e.sh(os.environ["OLD_TEAM"], "view", e.repo, check=False)  # it cannot attach here, but the view is there
+                e.until(lambda: updaters() and workers(), 10, "the updater")
+                if left:
+                    e.sh("kill", *updaters())
+                    e.until(lambda: not updaters(), 10, "the first half's end")
+                first, worker, old = updaters(), workers(), server()
+                e.team("view", e.repo, check=False)
+                time.sleep(0.5)
+                self.assertEqual((updaters(), workers()), (first, worker))
+                e.team("__ui", e.repo, VIEW, "grid")
+                self.assertRegex(e.tmux(VIEW, "display", "-p", "-t", "view:", "#{window_name} #{window_panes}").stdout, "^grid [34]\n$")
+                e.sh("sed", "-i", "/^coder2/d" if not left else "$ a scout | reviewer | * | Reads", roster)
+                e.team("view", e.repo, check=False)  # another team: the view is built again
+                e.until(lambda: len(updaters()) == 1 and updaters() != first and not workers(), 10, "one new updater in the old one's place")
+                e.until(lambda: not os.path.exists(f"/proc/{old}"), 10, "the old view's end")
+                self.assertEqual(e.tmux(VIEW, "show", "-gv", "@agents").stdout, "tester coder1 keeper" + " scout" * left + "\n")
+                self.assertEqual(e.tmux(VIEW, "list-clients", "-F", "#{client_flags}").stdout.count("control-mode"), 1)
+                e.tmux(VIEW, "kill-server")
+                e.until(lambda: not updaters(), 10, "the updater's end with its view")
+
+    def test_a_view_of_a_team_whose_repository_has_moved(self):
+        e = self.env()
+        self.a_team(e)
+        new = os.path.join(e.home, "new/app")
+        os.mkdir(f"{e.home}/new")
+        os.rename(e.repo, new)
+        old = os.environ.get("OLD_TEAM")
+        for team in (e.scripts + "/auto-team.sh", *([old] if old else [])):
+            with self.subTest(team=team):
+                r = e.sh(team, "view", new, "--grid", cwd=e.home, check=False)
+                self.assertEqual((r.returncode, r.stderr), (1, "open terminal failed: not a terminal\n"))  # it came as far as tmux
+                self.assertEqual(e.tmux(VIEW, "display", "-p", "-t", "view:", "#{window_name} #{window_panes}", cwd=e.home).stdout, "grid 4\n")
+                e.until(lambda: e.tmux(VIEW, "show", "-gqv", "@st1", cwd=e.home).stdout.strip(), 10, "the updater's word on coder1")
+                e.sh(team, "__ui", e.repo, VIEW, "open", "coder1", cwd=e.home)
+                self.assertEqual(e.tmux(VIEW, "display", "-p", "-t", "view:", "#{window_name}", cwd=e.home).stdout, "coder1\n")
+                e.tmux(VIEW, "kill-server", cwd=e.home)
+                e.until(lambda: e.sh("pgrep", "-f", f"__names {e.repo} ", cwd=e.home, check=False).returncode, 10, "the updater's end")
+
+    def test_an_updater_that_writes_to_a_client_that_has_gone_goes_on(self):
+        e = self.env()
+        self.a_team(e)
+        code = """import os, sys
+sys.path.insert(0, sys.argv.pop(1))
+from autoteam import cli, view
+def watch(*_):
+    r, w = os.pipe()
+    os.close(r)
+    try:
+        os.write(w, b"list-windows")
+    except BrokenPipeError:
+        print("goes on")
+view.state.watch = watch
+cli.main()
+"""
+        self.assertEqual(e.sh(sys.executable, "-B", "-c", code, e.scripts, "__names", e.repo, VIEW).stdout, "goes on\n")
+
+    def test_a_key_in_a_view_that_is_gone_ends_with_tmuxs_own_word(self):
+        e = self.env()
+        self.a_team(e)
+        for act in (["grid"], ["size", "2"], ["page", "next"], ["click", "p1"], ["click", "grid"], ["layout"], ["open", "coder1"]):
+            with self.subTest(act):
+                r = e.team("__ui", e.repo, VIEW, *act, check=False)
+                self.assertEqual((r.returncode, r.stdout), (1, ""))
+                self.assertRegex(r.stderr, r"^(error connecting to|no server running on) [^\n]*\n$")
 
 
 if __name__ == "__main__":

@@ -1,16 +1,13 @@
-#!/usr/bin/env python3
-"""The state of a team, from its files (for auto-team.sh status, view, logs and report).
+"""The state of a team, from its files (for status, view, logs and report: autoteam/status.py and view.py, which import this).
 
   Team(...).snapshot()     where the team, its agents and its items stand, as a dictionary
   logs(team, agent, follow), report(team, hours)
-  team-state.py watch --repo R --roster F --runs D --home D [--batch-cap M] [--autopilot 0|1] --view <server> --out <state.json>
-                           write the snapshot to a file, and keep the view current, while the view exists
+  watch(team, view, out)   write the snapshot to a file, and keep the view (its tmux server) current, while the view exists
 
 What it trusts: the claims, queue and review locks in .git/auto-team, the runner's files (.route,
 .blocked, .failed, .done) and omp's session records. It never reads a tmux pane. Everything it prints
 from a session is cleaned to printable text, and # is replaced where tmux would expand it.
 """
-import argparse
 import collections
 import datetime
 import glob
@@ -57,7 +54,7 @@ def git(repo, *args):
     return r.stdout if r.returncode == 0 else ""
 
 
-def safe(name):  # auto-team.sh's safe()
+def safe(name):  # autoteam/roster.py's safe()
     return re.sub(rb"[^A-Za-z0-9_-]", b"_", os.fsencode(name)).decode().rstrip("_")  # bytes, like tr
 
 
@@ -717,7 +714,7 @@ def keep_overview(control, lines):
 def look(control, team, lines, looked):
     """An agent's screen has one size, and its grid tile and its own window in the view each ask for
     theirs. Give it to the one in front: the mirror in an agent's own window attaches with no say in
-    the size (auto-team.sh, mirror), and has the say, the tile losing it, while that window is current.
+    the size (autoteam/view.py, mirror), and has the say, the tile losing it, while that window is current.
     `looked` is the agent this was last done for (False: not known, so every agent is put right).
     Returns the agent whose window is in front now (or None), and whether its mirror took the
     setting: a window that has just been opened has no mirror attached yet for a moment."""
@@ -1023,23 +1020,3 @@ def report(team, hours):
     for name, c in sorted(by.items(), key=lambda x: -x[1]["calls"]):
         print(f"{omp.clean(name, 44):44} {c['calls']:7} {c['errors']:7} {c['retries']:7} {c['s'] / 3600:10.1f} {c['input'] / 1e6:8.1f} {c['cacheRead'] / 1e6:9.1f} {c['output'] / 1e6:9.2f}")
     print("\nsessions: " + (", ".join(f"{n} {k}" for k, n in events.most_common()) or "no runner events recorded yet"))
-
-
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["watch"])
-    for a in ("--repo", "--roster", "--runs", "--home"):
-        p.add_argument(a, required=True)
-    p.add_argument("--batch-cap", type=int, default=60)
-    p.add_argument("--autopilot", type=int, default=1)
-    p.add_argument("--view")
-    p.add_argument("--out")
-    a = p.parse_args()
-    watch(Team(a.repo, a.roster, a.runs, a.home, a.batch_cap, a.autopilot), a.view, a.out)
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except (KeyboardInterrupt, BrokenPipeError):
-        pass

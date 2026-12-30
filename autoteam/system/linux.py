@@ -272,6 +272,11 @@ def say_anyway(text):
     signal.signal(signal.SIGPIPE, before)
 
 
+def outlive_readers():
+    """From here on a pipe that nobody reads any more is an error to deal with, not the end of this program."""
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+
 @contextlib.contextmanager
 def cleaning_up(clean):
     """Run what follows, then clean(), however that ends. On INT, TERM and HUP too: the program then ends with 128 and

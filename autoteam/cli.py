@@ -78,16 +78,24 @@ WATCHING = {  # name: (where it is, how many arguments it needs, its usage, how 
     "report": ("status.report", 1, "report <repo> [hours]", 1),
     "attach": ("status.attach", 1, "attach <repo> [agent]", 1),
     "rate": ("status.rate", 1, "rate <repo> [seconds] [--watch | --short | --short-advisors]", sys.maxsize),
+    "view": ("view.view", 1, "view <repo> [--grid [tiles per page, 1-32]]", 2),
+    "__names": ("view.names", 2, "", 0),  # what keeps the view current
+    "__ui": ("view.ui", 2, "", 3),  # what its keys and buttons do
 }
 
 
 def command(name):
-    """A command as COMMANDS has it."""
+    """A command as COMMANDS has it, or None."""
     if name not in WATCHING:
-        return COMMANDS[name]
+        return COMMANDS.get(name)
     where, *rest = WATCHING[name]
     module, _, function = where.partition(".")
     return getattr(importlib.import_module(f"autoteam.{module}"), function), *rest
+
+
+def usage():
+    with open(os.path.join(os.path.dirname(__file__), "help.txt"), encoding="utf-8") as f:
+        print(f.read(), end="")
 
 
 def main():
@@ -98,13 +106,17 @@ def main():
         signal.signal(signal.SIGINT, signal.SIG_DFL)
     if hasattr(signal, "SIGPIPE"):
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-    name, args = sys.argv[1], [os.fsencode(a).decode("utf-8", "surrogateescape") for a in sys.argv[2:]]
-    run, needs, usage, *more = command(name)
+    name, *args = [os.fsencode(a).decode("utf-8", "surrogateescape") for a in sys.argv[1:]] or [""]
+    known = command(name)
+    if not known:
+        usage()
+        sys.exit(name != "help")
+    run, needs, how, *more = known
     if name in ("land", "land-batch", "land-commit", "add", "wontfix", "doctor", "start", "architect", "stop", "resume", "__pilot"):  # these take their time: what they say is seen at once, also in a pipe
         sys.stdout.reconfigure(line_buffering=True)
     try:
         if len(args) < needs:
-            raise Stop(f"usage: {SELF} {usage}")
+            raise Stop(f"usage: {SELF} {how}")
         status = run(*args[:needs + sum(more)]) or 0
         sys.stdout.flush()
     except (Stop, OSError) as e:  # OSError: a full disk, a directory that may not be written to

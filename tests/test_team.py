@@ -623,10 +623,11 @@ class View(unittest.TestCase):
             c.type(b"\x01o")
             e.until(lambda: self.window(e) == "overview" and shown(), 10, "the overview's window again")
             # The updater does that. Opening a view that has lost its updater starts one.
-            updater = lambda: subprocess.run(["pgrep", "-f", f"team-state.py watch --repo {e.repo} "], capture_output=True, text=True).stdout.split()
+            updater = lambda: subprocess.run(["pgrep", "-f", f"__names {e.repo} "], capture_output=True, text=True).stdout.split()
             for p in updater():
-                os.kill(int(p), signal.SIGKILL)
+                os.kill(int(p), signal.SIGTERM)
             e.until(lambda: not updater(), 5, "the updater's end")
+            self.assertNotIn("control-mode", e.tmux(VIEW, "list-clients", "-F", "#{client_flags}").stdout)  # nor is its client left
             e.tmux(VIEW, "kill-window", "-t", "view:=overview")
             c.type(b"\x01d"); e.until(c.ended, 8, "the detach")
             Client(e, 120, 30, T, "view", e.repo)

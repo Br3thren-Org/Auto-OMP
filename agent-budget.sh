@@ -1,4 +1,4 @@
-# Shared agent budget for auto-omp.sh, auto-claude.sh and auto-team.sh (sourced).
+# Shared agent budget for auto-omp.sh and auto-claude.sh (sourced). The team commands have the same rules in autoteam/budget.py.
 #
 # Many providers cap concurrent requests. The budget is AUTO_AGENT_BUDGET if set, else the number in
 # ~/.config/auto-omp/budget ('auto-team.sh budget N' writes it), else 4. Every run records how
