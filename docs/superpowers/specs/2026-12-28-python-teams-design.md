@@ -1,6 +1,6 @@
 # Teams in Python, for Linux and Windows
 
-Status: steps 1 to 4 of six are built and merged (#28, #30, #32, #34), and step 5 is planned. The operator chose Python for both systems over a second version in PowerShell and
+Status: steps 1 to 5 of six are built, and 1 to 4 are merged (#28, #30, #32, #34). The operator chose Python for both systems over a second version in PowerShell and
 over Go. A trial of what is new on Windows has passed; its results are at the end.
 
 ## Problem
@@ -42,7 +42,7 @@ A package `autoteam/` beside the scripts. Each module has one job, and only `sys
 
 | Module | Job |
 | --- | --- |
-| `cli.py` | the commands and their arguments, the help text |
+| `cli.py`, `help.txt` | the commands and their arguments, the help text |
 | `roster.py` | reads and checks the roster and its settings |
 | `board.py` | claims, queue, rejects, inboxes, team log: the files under `.git/auto-team` |
 | `gitrepo.py` | every git call: worktrees, merges, moving `main`, pushing |
@@ -59,7 +59,8 @@ A package `autoteam/` beside the scripts. Each module has one job, and only `sys
 | `batch.py` | the integrator's batch cap: the git hook, and what the autopilot does about a batch over it |
 | `pilot.py` | the autopilot: watching, the handover to the next cycle, the checks of the architect's work |
 | `doctor.py` | the checks before a start |
-| `view.py` | the live view's windows, grid and buttons |
+| `status.py` | what is printed once: `status`, `list`, `logs`, `report`, `rate`, and `attach` |
+| `view.py` | the live view's windows, grid, keys and buttons, and what keeps it current |
 | `system/linux.py`, `system/windows.py` | the same functions for each system, below |
 
 | `system` offers | Linux | Windows |

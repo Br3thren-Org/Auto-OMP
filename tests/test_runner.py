@@ -422,14 +422,14 @@ class Check(unittest.TestCase):
     def test_rate_watch_prints_from_one_process(self):
         import subprocess
         import tempfile
-        rate = os.path.join(ROOT, "team-rate.py")
+        rate = "import importlib, sys; sys.path.insert(0, sys.argv[1]); importlib.import_module('team-rate').main(sys.argv[2:])"
         with tempfile.TemporaryDirectory() as d:
             now = time.time()
             with open(os.path.join(d, "s.jsonl"), "w") as f:
                 f.write(json.dumps({"type": "message", "message": {
                     "role": "assistant", "provider": "fake", "completedAt": int(now * 1000),
                     "usage": {"output": 50, "input": 1}}}, separators=(",", ":")) + "\n")
-            p = subprocess.Popen([sys.executable, "-B", rate, "--watch", "--short", "--window", "60", f"a={d}"],
+            p = subprocess.Popen([sys.executable, "-B", "-c", rate, ROOT, "--watch", "--short", "--window", "60", f"a={d}"],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
                 line = p.stdout.readline()

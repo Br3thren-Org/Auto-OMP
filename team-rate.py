@@ -1,7 +1,7 @@
-#!/usr/bin/env python3
-"""Token throughput of a team, read from omp's session files (used by auto-team.sh rate/view).
+"""Token throughput of a team, read from omp's session files (for rate and the live view: autoteam/status.py and
+team-state.py, which import this).
 
-  team-rate.py [--window S] [--watch] [--short [--part workers|advisors]] <label>=<session dir> ...
+  main([--window S] [--watch] [--short [--part workers|advisors]] <label>=<session dir> ...)   prints it
 
 Every assistant message omp records carries its token usage and completion time, so the rate is
 real tokens produced over the window, not a snapshot of the live counters. Each agent's newest
@@ -466,32 +466,22 @@ def main(args):
     now = time.time()
     if watch:
         cache = {}
-        try:
-            while True:
-                if sys.stdout.isatty():
-                    print("\033[H\033[2J", end="", flush=True)
-                now = time.time()
-                keep = mem_keep(window)
-                w, adv, agents, active = gather(
-                    pairs, lambda p, s: usage_mem(cache, p, s, now, keep, MEM_ROWS), now, window)
-                for p in list(cache):
-                    if p not in active:
-                        del cache[p]
-                print("\n".join(lines(w, adv, agents, window, short, part)))
-                print()
-                print("(every 10 s; Ctrl-C to quit)", flush=True)
-                time.sleep(10)
-        except KeyboardInterrupt:
-            return 0
+        while True:
+            if sys.stdout.isatty():
+                print("\033[H\033[2J", end="", flush=True)
+            now = time.time()
+            keep = mem_keep(window)
+            w, adv, agents, active = gather(
+                pairs, lambda p, s: usage_mem(cache, p, s, now, keep, MEM_ROWS), now, window)
+            for p in list(cache):
+                if p not in active:
+                    del cache[p]
+            print("\n".join(lines(w, adv, agents, window, short, part)))
+            print()
+            print("(every 10 s; Ctrl-C to quit)", flush=True)
+            time.sleep(10)
     use_cache = window <= KEEP
     get = (lambda p, s: usage_cached(p, s, now, window)) if use_cache else (lambda p, s: list(usage(p, s)))
     w, adv, agents, _ = gather(pairs, get, now, window)
     print("\n".join(lines(w, adv, agents, window, short, part)))
     return 0
-
-
-if __name__ == "__main__":
-    try:
-        sys.exit(main(sys.argv[1:]))
-    except (KeyboardInterrupt, BrokenPipeError):
-        pass

@@ -1,16 +1,11 @@
-#!/usr/bin/env python3
-"""Even tmux layouts for a grid of 1 to 32 tiles (auto-team.sh view).
+"""Even tmux layouts for a grid of 1 to 32 tiles (for the live view: autoteam/view.py, which imports this).
 
-  team-grid.py <width> <height> <tiles>    prints a layout for `tmux select-layout`
+  layout(width, height, tiles)    a layout for `tmux select-layout`, or None when the tiles can't fit
 
 tmux's own `tiled` layout always uses a near-square grid and stretches whatever is left over on the
 last row, so 15 tiles end in two slivers and one huge one. Here every row gets the same number of
-tiles, or one fewer, and the shape that gives the smallest tile the most room wins. Exit 1 when the
-tiles can't fit.
+tiles, or one fewer, and the shape that gives the smallest tile the most room wins.
 """
-import sys
-
-MAX = 32
 TILE_W, TILE_H = 80, 24  # the screen a tile would like to show
 
 
@@ -69,14 +64,3 @@ def layout(w, h, n):
         y += rh + 1
     body = rows[0] if len(rows) == 1 else f"{w}x{h},0,0[{','.join(rows)}]"
     return f"{checksum(body):04x},{body}"
-
-
-if __name__ == "__main__":
-    try:
-        w, h, n = map(int, sys.argv[1:])
-    except ValueError:
-        sys.exit(__doc__)
-    out = layout(w, h, n) if 1 <= n <= MAX else None
-    if not out:
-        sys.exit(1)
-    print(out)

@@ -9,7 +9,7 @@ ODD = r"[\x00-\x1f\x7f\udc80-\udcff]"  # what bash only writes as $'...'
 
 
 def q(s):
-    """A word as bash's printf %q writes it: commands in messages are for a shell, and team files are read by one."""
+    """A word as bash's printf %q writes it: commands in messages are for a shell, and a team file's values are written like this."""
     if not s:
         return "''"
     if re.search(ODD, s):
