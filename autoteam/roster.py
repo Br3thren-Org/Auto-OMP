@@ -208,11 +208,19 @@ def team(here):
     return Team(here.main, me, here.team_dir, own_kind(me))
 
 
-def recorded(repo):
-    """A team as its file has it, wherever the caller stands: (its settings, its Roster)."""
+def settings_of(repo):
+    """The settings in a team's file, which says at least where the team's repository is."""
     settings = read_team(team_file(repo))
     if settings is None:
         raise Stop(f"no team recorded for {repo}")
+    if not settings.get("REPO"):
+        raise Stop(f"{team_file(repo)} has no REPO, which says where the team's repository is")
+    return settings
+
+
+def recorded(repo):
+    """A team as its file has it, wherever the caller stands: (its settings, its Roster)."""
+    settings = settings_of(repo)
     path = settings.get("ROSTER", "")
     if not os.path.isfile(path):  # recorded before rosters existed (CODERS=N): it gets one
         path = os.path.join(TEAM_HOME, os.path.basename(settings["REPO"]), "roster")
@@ -245,10 +253,9 @@ def team_of(repo, moved=False):
     the team's repository. Another repository of the same name has this team file too, and the team is where it says.
     moved: also if no repository is there any more; the program then goes to repo."""
     top = repo_root(repo)
-    settings = read_team(team_file(top))
-    if settings:
-        gone = moved and git("-C", settings["REPO"], "rev-parse", "--git-dir").returncode
-        os.chdir(top if gone else settings["REPO"])
+    place = settings_of(top)["REPO"]
+    gone = moved and git("-C", place, "rev-parse", "--git-dir").returncode
+    os.chdir(top if gone else place)
     return load_team(top)
 
 

@@ -10,15 +10,22 @@ import time
 from . import agents
 from .board import read
 from .budget import live_runs, setting
-from .gitrepo import Stop, newest_cycle
+from .gitrepo import Stop, git, here, newest_cycle
 from .life import OMP, find_agent, is_up
-from .roster import RUNS_DIR, TEAM_HOME, agent_dir, recorded, run_name, team_of
+from .roster import RUNS_DIR, TEAM_HOME, agent_dir, recorded, repo_root, run_name
 from .system import become, pilot_state
 from .texts import SELF, duration, in_order
 
 state = importlib.import_module("team-state")  # no name an import statement takes
 throughput = importlib.import_module("team-rate")
 UP = {"off": "stopped", "done": "finished", "blocked": "BLOCKED", "failed": "FAILED"}  # what status calls these; the rest is running
+
+
+def known(repo):
+    """What is recorded of a repository's team: (where it works, its settings, its Roster). Nothing here goes to that place: the
+    repository may have moved since, and its agents' logs, sessions and terminals are elsewhere."""
+    settings, roster = recorded(repo_root(repo))
+    return settings["REPO"], settings, roster
 
 
 def followed(repo, settings, roster):
@@ -41,16 +48,16 @@ def goal_state(directory):
 
 
 def status(repo, how=""):
-    team = team_of(repo)
-    s, home = team.settings, f"{TEAM_HOME}/{os.path.basename(team.repo)}"
-    snap = followed(team.repo, s, team.roster).snapshot()
+    top, s, roster = known(repo)
+    home = f"{TEAM_HOME}/{os.path.basename(top)}"
+    snap = followed(top, s, roster).snapshot()
     if how == "--json":
         print(json.dumps(snap, indent=1))
         return
     # The budget as it is written: one that is no number is no reason to show nothing.
-    print(f"agents in use: {sum(n for n, _ in live_runs())} of {setting()[0]}   team size: {len(team.agents)}")
+    print(f"agents in use: {sum(n for n, _ in live_runs())} of {setting()[0]}   team size: {len(roster.agents)}")
     most, architect = s.get("MAX_CYCLES", ""), s.get("PHASE") == "architect"
-    print(f"autopilot: {pilot_state(os.path.basename(team.repo)) if planned(s) else 'off'}   cycle: {newest_cycle('main') or 'none'}"
+    print(f"autopilot: {pilot_state(os.path.basename(top)) if planned(s) else 'off'}   cycle: {newest_cycle('main', top) or 'none'}"
           + (f"   (the autopilot has planned {s.get('CYCLE') or 0} of at most {most})" if re.fullmatch("[0-9]*[1-9][0-9]*", most) else ""))
     if architect:
         # One agent is preparing the repo (it shows below as the integrator, whose checkout it works in); the others start
@@ -59,20 +66,24 @@ def status(repo, how=""):
         print(f"phase: architect ({was.partition(':')[0]}, {duration(int((time.time() - since) / 60))})")
     if snap["alert"]:  # the team's problem line, which the view shows too
         print("  problem: " + state.omp.clean("{name}: {text} — {action}".format(**snap["alert"]), 1000))
-    for a, member in zip(snap["agents"], team.agents):
-        print(f"  {a['name']:<12} {a['kind']:<10} {UP.get(a['state'], 'running'):<8} {goal_state(agent_dir(team.repo, member.id)):<7} "
+    for a, member in zip(snap["agents"], roster.agents):
+        print(f"  {a['name']:<12} {a['kind']:<10} {UP.get(a['state'], 'running'):<8} {goal_state(agent_dir(top, member.id)):<7} "
               f"{state.omp.clean(a['model']) or '-':<28} {state.label(a)}")
-    print(f"  (details: {SELF} logs {team.repo} <agent>; runner logs: {RUNS_DIR}/)")
+    print(f"  (details: {SELF} logs {top} <agent>; runner logs: {RUNS_DIR}/)")
     print("".join(f"  pilot: {line}" for line in last_lines(f"{home}/pilot.log", 3)), end="")
+    if git("-C", top, "rev-parse", "--git-dir").returncode:
+        raise Stop(f"the team is recorded for {top}, and there is no repository there any more: its claims and queue can't be shown")
+    os.chdir(top)
+    board = here().team_dir
     print("--- claims ---")
     agents.claims()
     print("--- waiting for the integrator ---")
     agents.queue()
-    for f in in_order(f for f in os.listdir(team.dir) if re.fullmatch(r"inbox-.*\.md", f)) if os.path.isdir(team.dir) else []:
+    for f in in_order(f for f in os.listdir(board) if re.fullmatch(r"inbox-.*\.md", f)) if os.path.isdir(board) else []:
         print(f"--- unread: {f.removesuffix('.md')} ---")
-        print(read(f"{team.dir}/{f}").encode("utf-8", "surrogateescape")[:2000].decode("utf-8", "surrogateescape"), end="")
+        print(read(f"{board}/{f}").encode("utf-8", "surrogateescape")[:2000].decode("utf-8", "surrogateescape"), end="")
     print("--- recent ---")
-    print("".join(last_lines(f"{team.dir}/log", 8)), end="")
+    print("".join(last_lines(f"{board}/log", 8)), end="")
 
 
 def list_teams():
@@ -81,7 +92,7 @@ def list_teams():
     for name in (f.removesuffix(".team") for f in files):
         try:
             print(line_of(name))
-        except (Stop, OSError, KeyError, ValueError) as e:  # one bad record doesn't hide the others
+        except (Stop, OSError, ValueError) as e:  # one bad record doesn't hide the others
             sys.stdout.flush()
             print(f"auto-team: {e}", file=sys.stderr)
             print(f"{name}: can't be read ({TEAM_HOME}/{name}.team)")
@@ -99,24 +110,23 @@ def line_of(name):
 
 
 def logs(repo, who, follow=""):
-    team = team_of(repo)
-    state.logs(followed(team.repo, team.settings, team.roster), who, bool(follow))
+    state.logs(followed(*known(repo)), who, bool(follow))
 
 
 def report(repo, hours="24"):
-    team = team_of(repo)
+    team = known(repo)
     if not re.fullmatch("[0-9]+", hours or "24"):
         raise Stop("hours must be a number")
-    state.report(followed(team.repo, team.settings, team.roster), float(hours or 24))
+    state.report(followed(*team), float(hours or 24))
 
 
 def attach(repo, who="tester"):
-    team = team_of(repo)
-    become([OMP, "attach", agent_dir(team.repo, find_agent(team, who or "tester").id)])
+    top, _, roster = known(repo)
+    become([OMP, "attach", agent_dir(top, find_agent(roster, who or "tester").id)])
 
 
 def rate(repo, *args):
-    team, seconds, how = team_of(repo), "", ""
+    (top, _, roster), seconds, how = known(repo), "", ""
     for a in args:
         if a in ("--watch", "--short", "--short-advisors"):
             how = a
@@ -127,4 +137,4 @@ def rate(repo, *args):
     # The one-line monitors average over 5 minutes: over 1 a few big uncached calls swing them wildly.
     seconds = seconds or ("300" if how.startswith("--short") else "60")
     more = {"--short-advisors": ["--short", "--part", "advisors"]}.get(how, [how] if how else [])
-    return throughput.main([*more, "--window", seconds, *(f"{a.name}={state.omp.session_dir(agent_dir(team.repo, a.id))}" for a in team.agents)])
+    return throughput.main([*more, "--window", seconds, *(f"{a.name}={state.omp.session_dir(agent_dir(top, a.id))}" for a in roster.agents)])

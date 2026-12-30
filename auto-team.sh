@@ -177,7 +177,8 @@ HERE="$(dirname "$SELF")"
 case "${1:-}" in
   todo|claim|release|claims|mine|next|queue|inbox|tell|audit|audited|submit|accept|reject|review|reviewed|wait|route|__route|advisors|budget|fresh|__batch-guard) exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
   # These run the user's own commands or git hooks, or auto-omp.sh (start, architect, stop, resume, cancel, retry, attach, __pilot), which finds omp on
-  # the caller's PATH: they get this shell's environment and not what starting python3 makes of it (autoteam/cli.py).
+  # the caller's PATH: they get this shell's environment and not what starting python3 makes of it (autoteam/cli.py). So do the others that show
+  # a team (status, list, logs, report, rate), which run the caller's tmux, git and systemctl.
   heavy|land|land-batch|land-commit|add|wontfix|start|architect|stop|resume|cancel|retry|doctor|status|list|logs|report|rate|attach|__pilot) exec {env}< <(env -0); AUTO_TEAM_ENV=$env exec python3 -X utf8 "$HERE/autoteam" "$@" ;;
 esac
 STATE_PY="$HERE/team-state.py"

@@ -369,7 +369,10 @@ def stop_pilot(name):
 def pilot_state(name, quiet=False):
     """What systemd says of a team's autopilot, in a word: active, inactive, failed ... "" without an answer."""
     sys.stdout.flush()  # what was said before systemctl's error comes before it
-    said = subprocess.run(["systemctl", "--user", "is-active", pilot_unit(name)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL if quiet else None)
+    try:
+        said = subprocess.run(["systemctl", "--user", "is-active", pilot_unit(name)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL if quiet else None)
+    except FileNotFoundError:  # a system without it still has teams to show
+        return ""
     return said.stdout.decode().strip()
 
 
