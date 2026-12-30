@@ -11,8 +11,8 @@ from .gitrepo import Stop, git, here
 from .texts import q
 
 route = importlib.import_module("team-route")  # no name an import statement takes
-TEAM_HOME = os.environ.get("AUTO_TEAM_HOME") or os.path.expanduser("~/.omp/auto-team")
-RUNS_DIR = os.environ.get("AUTO_OMP_LOG_DIR") or os.path.expanduser("~/.omp/auto-omp")
+TEAM_HOME = os.environ.get("AUTO_TEAM_HOME") or os.path.expanduser("~/.omp/auto-team").replace(os.sep, "/")
+RUNS_DIR = os.environ.get("AUTO_OMP_LOG_DIR") or os.path.expanduser("~/.omp/auto-omp").replace(os.sep, "/")
 SPACE = " \t\n\v\f\r\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200a\u2028\u2029\u205f\u3000"  # bash's [[:space:]]: no-break ones stay
 PATHS = ("protect", "render-paths")  # settings whose lines add up; of every other one the last line counts
 

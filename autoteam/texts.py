@@ -1,10 +1,10 @@
 """Small pieces of what agents and the operator are told."""
 import contextlib
 import locale
-import os
 import re
 
-SELF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "auto-team.sh")  # what they are told to run
+from .system import PROGRAM, ROOT, TYPED as SELF  # noqa: F401  SELF: what they are told to run
+
 ODD = r"[\x00-\x1f\x7f\udc80-\udcff]"  # what bash only writes as $'...'
 
 
@@ -17,6 +17,9 @@ def q(s):
         return "$'" + "".join(named.get(c) or ("\\%03o" % (ord(c) & 0xFF) if c < " " or c == "\x7f" or "\udc80" <= c <= "\udcff" else c) for c in s) + "'"
     s = re.sub(r"""([ '"\\|&;()<>!{}*\[\]?^$`,])""", r"\\\1", s)
     return re.sub(r"^([~#])|(?<=[:=])~", lambda m: "\\" + m.group(), s)
+
+
+CALL = " ".join(map(q, PROGRAM))  # the program in a command line that a shell runs
 
 
 def quoted(s):

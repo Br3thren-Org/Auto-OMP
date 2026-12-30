@@ -14,8 +14,8 @@ from typing import NamedTuple
 
 from .board import clear, drop, read, write
 from .gitrepo import Stop, git, land_from, push_error, short
-from .system import limited, shell
-from .texts import SELF, q, some_of
+from .system import PROGRAM, limited, shell
+from .texts import q, some_of
 
 RENDER_AGAIN = 10  # minutes after a page check that could not run before the items waiting for it are tried again ahead of others
 
@@ -149,7 +149,7 @@ def fast_gate(team, log, run):
     tries = 0
     while True:
         with open(log, "ab") as out:
-            if not run([SELF, "heavy", *limited(team.gate_timeout, shell(team.fast_gate))], stdout=out, stderr=out):
+            if not run([*PROGRAM, "heavy", *limited(team.gate_timeout, shell(team.fast_gate))], stdout=out, stderr=out):
                 return 0
         tries += 1
         if tries > team.gate_retries:
@@ -182,7 +182,7 @@ def render_check(team, directory, log, name, run):
     drop(status)
     before = os.path.getsize(log) if os.path.exists(log) else 0
     with open(log, "ab") as out:
-        rc = run([SELF, "heavy", *limited(team.gate_timeout, ["bash", "-c", KEEP_STATUS, "_", team.render, status])],
+        rc = run([*PROGRAM, "heavy", *limited(team.gate_timeout, ["bash", "-c", KEEP_STATUS, "_", team.render, status])],
                  stdout=out, stderr=out, env={**os.environ, "AUTO_TEAM_SHOTS": shots})
     own = read(status).strip()  # nothing: the command did not end by itself
     drop(status)
@@ -278,7 +278,7 @@ def put_aside(log):
         raise
     print(f"put aside what was changed in tracked files here during the landing (its gate or page check may have done that itself): "
           f"{some_of([q(name) for name in names])}. It is in {f}, as a change to {short('HEAD')}. If you changed nothing there yourself, "
-          f"leave it. To get it back once the landing has ended: git -C {q(os.getcwd())} apply --whitespace=nowarn {q(f)}")
+          f"leave it. To get it back once the landing has ended: git -C {q(os.getcwd().replace(os.sep, '/'))} apply --whitespace=nowarn {q(f)}")
 
 
 def go_back(commit, log):

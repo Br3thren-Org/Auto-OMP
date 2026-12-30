@@ -9,7 +9,7 @@ import time
 
 from .board import drop, read, write
 from .system import as_shell, held_back, limited
-from .texts import SELF, q
+from .texts import CALL
 
 
 class Stop(Exception):
@@ -137,7 +137,7 @@ def install_batch_guard():
     for name in ("pre-merge-commit", "pre-commit"):
         f = f"{hooks}/{name}"
         if not os.path.exists(f) or "auto-team batch guard" in read(f):
-            write(f, f"#!/bin/sh\n# auto-team batch guard: no new items into an over-cap team/batch\nexec {q(SELF)} __batch-guard\n")
+            write(f, f"#!/bin/sh\n# auto-team batch guard: no new items into an over-cap team/batch\nexec {CALL} __batch-guard\n")
             os.chmod(f, os.stat(f).st_mode | 0o111)
 
 

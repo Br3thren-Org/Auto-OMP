@@ -9,7 +9,28 @@ import subprocess
 import sys
 import time
 
-from ..texts import SELF
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PROGRAM = [f"{ROOT}/auto-team.sh"]  # how this program is started
+TYPED = PROGRAM[0]  # what agents and the operator are told to run
+RUNNER = [f"{ROOT}/auto-omp.sh"]  # what starts and stops one agent
+
+PYTHON = PYTHON3 = "python3"  # what runs the team's scripts, and as the agents' commands name it
+PAGE_CHECK = True  # whether team-render.py works here
+INSTALL_PYTHON = "install one there, or link one as ~/.local/bin/python3, where the agents look first"
+
+
+def begin():
+    """What a command needs first of all: nothing here."""
+
+
+def unread(error):
+    """Whether it says that nobody reads the program's output any more: here that ends it by a signal."""
+    return False
+
+
+def patiently(do, *args):
+    """Replace, remove or read a file, whoever has it open."""
+    return do(*args)
 
 
 @contextlib.contextmanager
@@ -109,6 +130,14 @@ def working_directory(pid):
 def processes():
     """Every process, as {its number: (its parent, its name)}."""
     return {int(n): p for n in os.listdir("/proc") if n.isdigit() and (p := process(n))}
+
+
+def ancestors(pid):
+    """What started a process, and what started that: (its number, its name) of each, from the nearest on."""
+    while (p := process(pid)) and p[0] > 1:
+        pid = p[0]
+        if p := process(pid):
+            yield pid, p[1]
 
 
 def below(pid):
@@ -414,7 +443,7 @@ def cpus():
 
 def agents_path():
     """The PATH the agents' units run with. agent-budget.sh has it, for bash too."""
-    with open(os.path.join(os.path.dirname(SELF), "agent-budget.sh"), encoding="utf-8") as f:
+    with open(os.path.join(ROOT, "agent-budget.sh"), encoding="utf-8") as f:
         return re.search("^AGENT_PATH='(.*)'$", f.read(), re.M)[1].replace("%h", os.path.expanduser("~"))
 
 

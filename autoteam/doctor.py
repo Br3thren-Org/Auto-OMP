@@ -12,11 +12,11 @@ from .board import clear, drop, read, write
 from .gates import leaving_nothing, render_check, split
 from .gitrepo import Stop, backlog_ref, git, here, push_error
 from .roster import SPACE, TEAM_HOME, Roster, Team, check_roster, load_team, repo_root, team_file
-from .system import agents_path, cleaning_up, gently, held_back, limited, output_of, run_apart, shell, timed_out, within
-from .texts import SELF, q
+from .system import INSTALL_PYTHON, PAGE_CHECK, PYTHON, PYTHON3, agents_path, cleaning_up, gently, held_back, limited, output_of, run_apart, shell, timed_out, within
+from .texts import ROOT, SELF, q
 
 USAGE = "doctor <repo> [@roster-file] [--gate | --handoff]"
-SCRIPTS = os.path.dirname(SELF)
+SCRIPTS = ROOT
 
 
 class Report:
@@ -98,7 +98,9 @@ def checks(repo, roster, mode, report):
                 report.say("ok", f"tools: {tool} is on PATH")
             else:
                 report.say("FAIL", f"tools: '{tool}' (@needs in the roster) is not on PATH; install it before the start, or every agent that misses it installs its own")
-        if r.value("render"):
+        if r.value("render") and not PAGE_CHECK:
+            report.say("FAIL", "page check: there is none on this system, so nothing would ever land; take the @render lines out of the roster")
+        elif r.value("render"):
             check_render(r, report)
         if r.value("protect"):
             check_protect(r, report)
@@ -110,7 +112,7 @@ def checks(repo, roster, mode, report):
 def printed(argv, **options):
     """Run a short command (output_of): (its status, what it printed)."""
     status, out = output_of(argv, **options)
-    return status, out.decode("utf-8", "surrogateescape").rstrip("\n")
+    return status, out.decode("utf-8", "surrogateescape").replace(os.linesep, "\n").rstrip("\n")
 
 
 def printed_apart(argv, **options):
@@ -163,7 +165,7 @@ def goal_size(ref):
 def backlog_tool(verb, file, name, size, strict, roster):
     """Have team-backlog.py look at an open backlog: (whether it passes, its lines). In a process of its own: if that stops
     on the file, it is a finding and not the end of this program."""
-    r = subprocess.run(["python3", "-B", f"{SCRIPTS}/team-backlog.py", verb, name, str(size), str(int(strict)),
+    r = subprocess.run([PYTHON, "-B", f"{SCRIPTS}/team-backlog.py", verb, name, str(size), str(int(strict)),
                         *(f"{a.name}:{a.kind}:{a.lanes}" for a in roster.agents)], stdin=file, stdout=subprocess.PIPE)
     return not r.returncode, r.stdout.decode("utf-8", "surrogateescape").split("\n")[:-1]
 
@@ -224,16 +226,16 @@ def check_backlog(ref, roster, strict, report):
 def check_python(report):
     """The python3 that the agents' team commands run with (autoteam/): the one on their PATH, not the caller's."""
     path = agents_path()
-    fix = "the team's commands need 3.10 or later; install one there, or link one as ~/.local/bin/python3, where the agents look first"
-    own = shutil.which("python3", path=path)
+    fix = f"the team's commands need 3.10 or later; {INSTALL_PYTHON}"
+    own = shutil.which(PYTHON3, path=path)
     if not own:
         report.say("FAIL", f"python: there is no python3 on the agents' PATH ({path}), and {fix}")
         return
     # Through a shell, which has a status for a python3 that cannot be started at all.
-    status, version = printed(["bash", "-c", 'PATH=$1 exec "$0" -c "$2"', own, path,
+    status, version = printed([*shell('PATH=$1 exec "$0" -c "$2"'), own, path,
                                'import sys; print("%d.%d.%d" % tuple(sys.version_info[:3])); sys.exit(sys.version_info < (3, 10))'], stderr=subprocess.DEVNULL)
     if not status:
-        report.say("ok", f"python: the agents' python3 is {version} ({own})")
+        report.say("ok", f"python: the agents' {PYTHON3} is {version} ({own})")
     elif version:
         report.say("FAIL", f"python: the agents' python3 ({own}) is {version}, and {fix}")
     else:

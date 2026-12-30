@@ -9,9 +9,9 @@ from .doctor import backlog_tool, go
 from .gitrepo import Stop, git
 from .roster import TEAM_HOME, Roster, repo_root, route
 from .system import cleaning_up, run_apart, within
-from .texts import SELF, in_order
+from .texts import ROOT, in_order
 
-PLAN = os.path.join(os.path.dirname(SELF), "auto-plan.sh")
+PLAN = f"{ROOT}/auto-plan.sh"
 FORMAT = 3  # the status for a plan that is still not in the team's format after its one repair
 
 

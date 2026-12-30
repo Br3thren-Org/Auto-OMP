@@ -30,6 +30,7 @@ from .gitrepo import Stop  # noqa: E402
 from .heavy import heavy  # noqa: E402
 from .pilot import pilot  # noqa: E402
 from .planner import planner  # noqa: E402
+from .system import begin, unread  # noqa: E402
 from .texts import SELF  # noqa: E402
 
 COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how many more it may be given, if any)
@@ -103,6 +104,7 @@ def usage():
 def main():
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8", errors="surrogateescape")
+    begin()
     # As in a shell: a reader that stops early (| head), or Ctrl-C, ends the program without a word.
     if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:  # a job in a script's background ignores it
         signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -122,6 +124,8 @@ def main():
         status = run(*args[:needs + sum(more)]) or 0
         sys.stdout.flush()
     except (Stop, OSError) as e:  # OSError: a full disk, a directory that may not be written to
+        if unread(e):
+            os._exit(141)
         with contextlib.suppress(OSError):  # stdout itself may be what failed
             sys.stdout.flush()
         print(f"auto-team: {e}", file=sys.stderr)

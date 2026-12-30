@@ -16,7 +16,7 @@ from .goals import repair_goal
 from .life import UNDER_WAY, runner, running
 from .planner import FORMAT, PLAN
 from .roster import TEAM_HOME, agent_dir, load_team, read_team, settings_of, team_file
-from .system import lock_directory, output_of, stop_pilot
+from .system import PROGRAM, lock_directory, output_of, stop_pilot
 from .texts import SELF, duration
 
 RETRY = 1200  # seconds after a planning that failed
@@ -198,7 +198,7 @@ class Pilot:
         repo = self.team.repo
         command = f"{SELF} start {repo} @{goal}"
         while True:
-            status, out = output_of([SELF, "start", repo, f"@{goal}", f"@{self.team.roster.path}"], stderr=subprocess.STDOUT,
+            status, out = output_of([*PROGRAM, "start", repo, f"@{goal}", f"@{self.team.roster.path}"], stderr=subprocess.STDOUT,
                                     env={**os.environ, "AUTO_TEAM_PREFLIGHT": "0"})
             said = out.decode("utf-8", "surrogateescape").rstrip("\n")
             self.log(said)
@@ -419,7 +419,7 @@ class Pilot:
                 return  # a start or a new architect by hand: that goal is not its own
             write(at, "checking\n")
             self.note(f"the architect's goal is complete; running the checks ('{SELF} doctor {repo} --handoff')")
-        status, out = output_of([SELF, "doctor", repo, f"@{self.team.roster.path}", "--handoff"], stderr=subprocess.STDOUT)
+        status, out = output_of([*PROGRAM, "doctor", repo, f"@{self.team.roster.path}", "--handoff"], stderr=subprocess.STDOUT)
         said = out.decode("utf-8", "surrogateescape").rstrip("\n")
         with self.alone():
             # The checks can take minutes: a start, a stop or a new architect by hand meanwhile has the last word.
