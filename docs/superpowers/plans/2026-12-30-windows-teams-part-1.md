@@ -37,6 +37,8 @@ Until part 3 is done, `docs/windows.md` goes on saying that there are no teams o
 
 **Where tests run.** Linux tests on dev-box only, over ssh, never inside an omp session (`docs/development.md` says why). Windows tests in the desktop session of the VM `autoomp-win`, with ordinary rights: Task Scheduler and psmux behave differently over ssh. Never use `/work/src/Auto-OMP` or a real run of the VM's user. No test may take its fakes off its `PATH`.
 
+**On Windows the fakes are easily lost, and then a real omp starts.** While this was written a test put a folder on its `PATH` with a `:`. Windows took the first two entries for one, found the real `schtasks` and the real `omp.exe`, and a real agent worked in the test's directory for 38 minutes. Since then `tests/harness.py` starts nothing whose `PATH` doesn't have the fakes first (`only_fakes`); keep that. And a program that has a fake is started by its full path (`shutil.which`): given a bare name, Windows looks in System32 before it looks at `PATH`.
+
 ## What was found out before this was written
 
 On `autoomp-win` (Windows 11, Python 3.12.10, psmux 3.4.0, omp 19.8.15), 30 December:
@@ -1521,7 +1523,7 @@ exit 1
  import time
 +import unittest
 
-@@ -17,2 +22,16 @@ keeper | gatekeeper | * | Fast lane
+@@ -17,2 +22,24 @@ keeper | gatekeeper | * | Fast lane
  LEAD = "lead | integrator | * | Owns main\n"
 +WINDOWS = os.name == "nt"
 +if WINDOWS:
@@ -1534,11 +1536,19 @@ exit 1
 +        """The tests write files as they are to be read: no line end is changed."""
 +        return _open(file, mode, *args, newline="\n" if newline is None and "b" not in mode and mode != "r" else newline, **options)
 +    builtins.open = unix_open
++
++    class GuardedPopen(subprocess.Popen):
++        """Starts nothing for a test that has lost its fakes."""
++        def __init__(self, argv, *args, env=None, **options):
++            if env and "FAKE_DIR" in env:
++                only_fakes(env, env["FAKE_DIR"])
++            super().__init__(argv, *args, env=env, **options)
++    subprocess.Popen = GuardedPopen
 +    os.environ["PATH"] += os.pathsep + os.path.dirname(bash())  # many tests write their commands in it
 +else:
 +    import fcntl
 
-@@ -36,2 +55,57 @@ class Env:
+@@ -36,2 +63,57 @@ class Env:
 
 +        if WINDOWS:
 +            self._on_windows()
@@ -1596,12 +1606,12 @@ exit 1
 +                raise AssertionError(f"processes that use {self.tmp} are left")
 +
      def __enter__(self):
-@@ -40,2 +114,4 @@ class Env:
+@@ -40,2 +122,4 @@ class Env:
      def __exit__(self, *_):
 +        if WINDOWS:
 +            return self._end_windows()
          socks = os.path.join(self.tmp, "t", f"tmux-{os.getuid()}")
-@@ -47,3 +123,6 @@ class Env:
+@@ -47,3 +131,6 @@ class Env:
      def sh(self, *argv, cwd=None, check=True, **env):
 -        r = subprocess.run(argv, cwd=cwd or self.repo, env={**self.env, **env}, capture_output=True, text=True,
 +        env = {**self.env, **env}
@@ -1609,7 +1619,7 @@ exit 1
 +            argv = (shutil.which(argv[0], path=env["PATH"]) or argv[0], *argv[1:])
 +        r = subprocess.run(argv, cwd=cwd or self.repo, env=env, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
                             stdin=subprocess.DEVNULL, timeout=300)
-@@ -54,8 +133,11 @@ class Env:
+@@ -54,8 +141,11 @@ class Env:
      def team(self, *argv, **kw):
 -        return self.sh(os.path.join(self.scripts, "auto-team.sh"), *argv, **kw)
 +        return self.sh(self.T, *argv, **kw)
@@ -1623,13 +1633,22 @@ exit 1
 +            from autoteam.system import label
 +            return self.sh("psmux", "-L", label(server), *argv, **kw)
          return self.sh("tmux", "-L", server, *argv, **kw)
-@@ -73,3 +155,3 @@ class Env:
+@@ -73,3 +163,3 @@ class Env:
      def write(self, name, text):
 -        p = os.path.join(self.tmp, name)
 +        p = f"{self.tmp}/{name}"
          with open(p, "w") as f:
-@@ -101,2 +183,46 @@ def item(n, area, tags="", rest="works"):
+@@ -101,2 +191,55 @@ def item(n, area, tags="", rest="works"):
 
++def only_fakes(env, tmp):
++    """Refuse an environment in which a program would find the real omp or Task Scheduler: a test that put a folder on its PATH
++    with a : has started both, for a model that costs money. (On Linux DBUS_SESSION_BUS_ADDRESS keeps systemd out of reach.)"""
++    for name in "omp", "schtasks":
++        found = (shutil.which(name, path=env["PATH"]) or "nothing").replace("\\", "/")
++        if not found.startswith(tmp + "/"):
++            raise AssertionError(f"this test's PATH has {found} for {name}, not the fake one")
++
++
 +@contextlib.contextmanager
 +def held(path):
 +    """Hold the lock on a file that the program takes."""
@@ -1675,7 +1694,7 @@ exit 1
 +
 +
  class TeamCase:
-@@ -115,3 +241,3 @@ class TeamCase:
+@@ -115,3 +258,3 @@ class TeamCase:
          cwd = e.repo if who == "lead" else f"{e.repo}-{who}"
 -        return e.sh(os.path.join(e.scripts, "auto-team.sh"), *argv, cwd=cwd, check=False, **env)
 +        return e.sh(e.T, *argv, cwd=cwd, check=False, **env)
