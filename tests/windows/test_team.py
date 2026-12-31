@@ -1,0 +1,642 @@
+"""A team on Windows: what the shared tests that only Linux can run leave open, names and places that people really have, and
+commands that are killed. An agent's own commands are typed into its session, where the fake omp runs them (!<name>)."""
+import contextlib
+import ctypes
+import json
+import os
+import re
+import shutil
+import string
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from tests.harness import LEAD, ROOT, Env, TeamCase, delete, free, item
+
+if os.name == "nt":
+    from autoteam import system
+    from autoteam.roster import run_name
+
+TEAM = "coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n"
+KEEPER = "keeper | gatekeeper | * | Lands\n"
+# A gate that leaves its Windows number and a child's in ~/up, and hangs until it is ended, but passes once there is a ~/pass.
+HANGS = '[ -e "$HOME/pass" ] || { sleep 300 & echo $(cat /proc/$$/winpid /proc/$!/winpid) >"$HOME/up.new"; mv "$HOME/up.new" "$HOME/up"; wait; }'
+
+
+class Case(TeamCase, unittest.TestCase):
+    def env(self, roster=TEAM, items=1, **extra):
+        """An Env with a repository, and the arguments that start its team."""
+        e = Env(**extra)
+        self.addCleanup(e.__exit__)
+        e.git_repo([item(n + 1, "core") for n in range(items)])
+        return e, ("start", e.repo, "Build it", "@" + e.write("roster", LEAD + roster))
+
+    def checkout(self, e, who):
+        return e.repo if who == "lead" else f"{e.repo}-{who}"
+
+    def up(self, e, agents=("lead", "coder1", "coder2")):
+        """The agents whose terminal session is there."""
+        runs = {a: run_name(self.checkout(e, a)) for a in agents}
+        return [a for a, run in runs.items() if not e.tmux("auto-" + run, "has-session", "-t", run.lower(), check=False).returncode]
+
+    def sessions(self, e):
+        """Every agent's newest session, as the fake omp recorded it."""
+        names = {os.path.basename(self.checkout(e, a)): a for a in ("lead", "coder1", "coder2", "keeper", "eyes")}
+        return {names[s["dir"]]: s for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if s["dir"] in names}
+
+    def all_started(self, e, n=3):
+        e.until(lambda: len(self.sessions(e)) == n, 30, f"{n} sessions")
+        return {a: s["pid"] for a, s in self.sessions(e).items()}
+
+    def types(self, e, who, line):
+        """Have an agent run a line of bash in its session: (its status, what it said)."""
+        name, run = f"typed-{time.monotonic_ns()}", run_name(self.checkout(e, who))
+        e.write(name, line + "\n")
+        for keys in (("-l", "!" + name), ("Enter",)):
+            e.tmux("auto-" + run, "send-keys", "-t", run.lower(), *keys)
+        e.until(lambda: os.path.exists(f"{e.tmp}/{name}.said"), 60, f"the answer to {line}")
+        said, _, status = e.read(e.tmp, f"{name}.said").rpartition("= ")
+        return int(status), said
+
+    def program(self, e, *argv, cwd=None, **env):
+        """The program itself, without T.exe before it: it can be told to end, or killed, by its number."""
+        p = subprocess.Popen([*system.PROGRAM, *argv], cwd=cwd or e.home, env={**e.env, **env}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, encoding="utf-8")
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        return p
+
+    def hold(self, e, call, *argv):
+        """A command of the operator's that has got as far as a call of schtasks (a pattern), which waits: (it, what lets it go on)."""
+        for f in "reached", "go":
+            if os.path.exists(f"{e.tmp}/{f}"):
+                os.remove(f"{e.tmp}/{f}")
+        p = self.program(e, *argv, FAKE_HOLD=call)
+        self.addCleanup(e.write, "go", "")
+        e.until(lambda: os.path.exists(f"{e.tmp}/reached") or p.poll() is not None, 60, "schtasks to be called")
+        self.assertIsNone(p.poll())
+        return p, lambda: e.write("go", "")
+
+    def waits(self, p):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            p.wait(1)
+
+    def gone(self, e, pid, most=15):
+        e.until(lambda: pid not in system.processes(), most, f"process {pid} to end")
+
+    def hand_in(self, e, n=1):
+        """An item built by coder1 and reviewed by the keeper."""
+        i = f"c1-00{n}"
+        for who, line in (("coder1", f'git switch -q -c team/{i} main && echo {n} >{n} && git add {n} && git commit -qm {n} && "$0" submit {i} x'),
+                          ("keeper", f'"$0" review && git switch -q -c review/{i} team/{i} && "$0" reviewed {i} ok')):
+            e.sh("bash", "-c", line, e.T, cwd=self.checkout(e, who))
+
+    def main(self, e, *what):
+        return e.sh("git", *(what or ("rev-parse", "main"))).stdout.strip()
+
+
+class Start(Case):
+    def test_a_start_on_a_running_team_gives_every_agent_a_new_session(self):
+        e, start = self.env()
+        e.team(*start)
+        before = self.all_started(e)
+        self.assertIn("Stopping the running team first: tester, coder1, coder2 (their claims, branches and worktrees stay).\n", e.team(*start).stdout)
+        e.until(lambda: not set(before.values()) & {s["pid"] for s in self.sessions(e).values()}, 30, "three new sessions")
+        for pid in before.values():
+            self.gone(e, pid)
+        self.assertEqual(self.up(e), ["lead", "coder1", "coder2"])
+
+    def test_a_stop_ends_a_start_that_is_under_way(self):
+        e, start = self.env()
+        home = f"{e.home}/.omp/auto-team/app"
+        p, go = self.hold(e, "/run .*omp-app-coder1$", *start)
+        # Meanwhile no other gets in.
+        files = {f: e.read(home, f) for f in os.listdir(home)}
+        r = e.team("start", e.repo, "Another goal", check=False)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "auto-team: another start of this team is under way; try again when it has finished\n"))
+        self.assertIn("Nothing to resume: a start of this team is under way", e.team("resume", e.repo).stdout)
+        self.assertEqual({f: e.read(home, f) for f in os.listdir(home)}, files)
+        stop = self.program(e, "stop", e.repo)
+        self.assertEqual(stop.stdout.readline(), "A start of this team is under way: ending it first.\n")
+        self.waits(p)  # it finishes with the agent it is at
+        go()
+        said = p.communicate(timeout=60)[0]
+        self.assertEqual(p.returncode, 143, said)
+        self.assertIn("Started 'omp-app-coder1'", said)
+        self.assertNotIn("omp-app-coder2", said)
+        command, why = e.read(home, "start-failed").splitlines()
+        self.assertEqual(command, f"{e.SELF} start {e.repo} @{home}/goal.md")
+        self.assertRegex(why, r"\(status 143\)")
+        self.assertEqual((stop.wait(60), self.up(e)), (0, []))
+        e.team(*start)
+        self.assertEqual((self.up(e), os.path.exists(f"{home}/start-failed")), (["lead", "coder1", "coder2"], False))
+
+    def test_a_start_told_to_end_while_it_stops_the_team_can_be_made_again(self):
+        e, start = self.env()
+        e.team(*start)
+        land = f"{e.repo}/.git/auto-team/.land.lock"
+        p, go = self.hold(e, "/change .*omp-app-coder1 ", *start)
+        self.assertFalse(free(land))
+        system.tell_to_end(p.pid)
+        self.waits(p)
+        go()
+        self.assertEqual((p.wait(60), self.up(e), free(land)), (143, ["coder2"], True))
+        self.assertIn("Stopping the running team first: coder2 (", e.team(*start).stdout)
+        self.assertEqual(self.up(e), ["lead", "coder1", "coder2"])
+
+    def test_a_resume_told_to_end_finishes_the_agent_it_is_at(self):
+        e, start = self.env()
+        e.team(*start)
+        e.team("stop", e.repo)
+        p, go = self.hold(e, "/run .*omp-app$", "resume", e.repo)
+        self.assertIn("another start of this team is under way", e.team(*start, check=False).stderr)
+        system.tell_to_end(p.pid)
+        self.waits(p)
+        go()
+        self.assertEqual((p.communicate(timeout=60)[0], p.returncode, self.up(e)), ("Resumed 'omp-app'\n", 143, ["lead"]))
+
+    def test_a_cancel_holds_the_landing_lock_until_the_agent_has_stopped(self):
+        e, start = self.env(TEAM + KEEPER)
+        e.team(*start)
+        land = f"{e.repo}/.git/auto-team/.land.lock"
+        p, go = self.hold(e, "/change .*omp-app-keeper ", "cancel", e.repo, "keeper")
+        self.assertFalse(free(land))
+        system.tell_to_end(p.pid)
+        self.waits(p)
+        self.assertFalse(free(land))
+        go()
+        self.assertEqual((p.wait(60), self.up(e, ("lead", "keeper")), free(land)), (143, ["lead"], True))
+
+    def test_what_start_records_can_be_typed_again(self):
+        e, _ = self.env()
+        home, roster = f"{e.home}/.omp/auto-team/app", "@" + e.write("roster", LEAD + TEAM)
+        e.write("my goal.md", "Build it\r\n")
+        for given in "@my goal.md", "@" + f"{e.tmp}/my goal.md".replace("/", "\\"):
+            with self.subTest(given):
+                r = e.team("start", e.repo, given, roster, cwd=e.tmp, check=False, AUTO_OMP_MODEL="x")
+                self.assertEqual((r.returncode, self.up(e)), (1, []), r.stderr)
+                self.assertEqual(e.read(home, "start-failed").splitlines()[0], f"{e.SELF} start {e.repo} @{e.tmp}/my goal.md")
+        r = e.team("start", e.repo, f"@{e.tmp}/nothing", check=False)
+        self.assertEqual((r.returncode, r.stderr), (1, f"auto-team: cannot read {e.tmp}/nothing\n"))
+
+    def test_a_roster_with_a_page_check_is_refused_also_without_the_checks(self):
+        e, start = self.env(TEAM + "@render true\n")
+        for checks in "1", "0":
+            with self.subTest(checks):
+                r = e.team(*start, check=False, AUTO_TEAM_PREFLIGHT=checks)
+                self.assertEqual((r.returncode, self.up(e)), (1, []))
+                self.assertIn("there is no page check on this system" if checks == "0" else "FAIL  page check: there is none on this system", r.stderr)
+        self.assertEqual([f for f in os.listdir(f"{e.home}/.omp/auto-team/app") if f != ".lock"], [])
+
+    def test_with_the_autopilot_all_agents_start_and_then_it_says_that_there_is_none(self):
+        e, start = self.env()
+        r = e.team(*start, check=False, AUTO_TEAM_AUTOPLAN="1")
+        self.assertEqual((r.returncode, self.up(e)), (1, ["lead", "coder1", "coder2"]))
+        self.assertIn("the autopilot does not run on Windows yet", r.stderr)
+
+    def test_a_repository_moves_once_its_team_has_stopped(self):
+        e, start = self.env()
+        e.team(*start)
+        self.all_started(e)
+        os.mkdir(f"{e.home}/new")
+        with self.assertRaises(PermissionError):
+            os.rename(e.repo, f"{e.home}/new/app")
+        e.team("stop", e.repo)
+        os.rename(e.repo, f"{e.home}/new/app")
+        e.repo = f"{e.home}/new/app"
+        r = e.team("stop", e.repo, cwd=e.home)
+        self.assertEqual((r.stderr, self.up(e)), ("", []))
+
+
+    def test_a_stopped_run_of_somebody_s_own_is_not_replaced(self):
+        e, start = self.env()
+        mine = f"{e.home}/mine/app"
+        os.makedirs(mine)
+        e.omp("start", mine, "My own", AUTO_OMP_AGENTS="1")
+        e.omp("stop", mine)
+        r = e.team(*start, check=False)
+        self.assertEqual((r.returncode, self.up(e)), (1, []))
+        self.assertIn("lead did not start: auto-omp: the run 'omp-app' belongs to another project: " + mine.replace("/", "\\"), r.stderr)
+        self.assertEqual(e.read(e.runs, "omp-app.goal.md"), "My own\n")
+
+
+class Sessions(Case):
+    def test_only_the_session_of_the_agent_that_asks_ends(self):
+        e, start = self.env(TEAM + "eyes | auditor | * | Looks back\n")
+        e.team(*start)
+        before = self.all_started(e, 4)
+
+        def ended(who, others):
+            e.until(lambda: self.sessions(e)[who]["pid"] != before[who], 60, f"a new session of {who}")
+            self.gone(e, before[who])
+            self.assertEqual({a: s["pid"] for a, s in self.sessions(e).items() if a in others}, {a: before[a] for a in others})
+            self.assertTrue(all(before[a] in system.processes() for a in others))
+        run = f"{e.runs}/omp-app-coder1"
+        status, said = self.types(e, "coder1", f"{e.SELF} fresh 3")
+        self.assertEqual((status, said), (0, "This session ends in 3 s; a fresh one starts from your role goal (your claims, branches and inbox carry over). "
+                                             "Start nothing new now.\n"))
+        self.assertEqual((e.read(f"{run}.ending"), os.path.exists(f"{run}.started")), (f"{before['coder1']}\n", False))
+        ended("coder1", ("lead", "coder2", "eyes"))
+        self.assertIn("--goal", self.sessions(e)["coder1"]["argv"])
+        # An audit ends the session only where that is wanted, and a script between does not hide the session.
+        status, said = self.types(e, "eyes", f"AUTO_TEAM_FRESH=0 {e.SELF} audited")
+        self.assertRegex(said, r"\Aaudited up to \w+\n\Z")
+        script = e.write("audited.sh", f"#!/bin/sh\n{e.SELF} audited\n")
+        status, said = self.types(e, "eyes", f"sh '{script}'")
+        self.assertRegex(said, r"\Aaudited up to \w+\nThis session ends in 20 s; .*\n\Z")
+        ended("eyes", ("lead", "coder2"))
+
+    def test_a_rejected_item_ends_the_session_of_the_builder_who_takes_it_up(self):
+        e, start = self.env("coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n" + KEEPER + "@model fast fake/fast\n@model strong fake/strong\n@route builder fast\n",
+                            FAKE_OMP_MODELS="fake/default fake/fast fake/strong")
+        e.team(*start)
+        before = self.all_started(e, 4)
+        self.granted(e, "coder1", "c1-001")
+        self.hand_in(e)
+        self.assertEqual(self.run_as(e, "lead", "reject", "c1-001", "it does not work").returncode, 0)
+        status, said = self.types(e, "coder1", f"{e.SELF} inbox")
+        self.assertEqual(status, 0)
+        self.assertRegex(said, r"\AThis work is routed to fake/strong \(escalated: c1-001 was rejected 1x\); this session runs on fake/fast\.\nThis session ends in 5 s; .*\n\Z")
+        e.until(lambda: self.sessions(e)["coder1"]["pid"] != before["coder1"], 60, "a new session")
+        self.gone(e, before["coder1"])
+        now = self.sessions(e)
+        self.assertEqual(now["coder1"]["argv"][now["coder1"]["argv"].index("--model") + 1], "fake/strong")
+        self.assertEqual({a: s["pid"] for a, s in now.items() if a != "coder1"}, {a: pid for a, pid in before.items() if a != "coder1"})
+        self.assertTrue(all(pid in system.processes() for a, pid in before.items() if a != "coder1"))
+        # The next session finds the message and is not ended for the same model again.
+        self.assertRegex(self.types(e, "coder1", f"{e.SELF} inbox")[1], r"\A## c1-001 rejected\nit does not work\n\n\Z")
+
+    def test_land_commit_is_refused_to_an_agent(self):
+        e, start = self.env()
+        e.team(*start)
+        self.all_started(e)
+        e.sh("bash", "-c", "git switch -q -c op main && git commit -q --allow-empty -m op && git switch -q team/batch")
+        before = self.main(e)
+        for who in "lead", "coder1":
+            for flag in "", " --no-gate":
+                with self.subTest(who=who, flag=flag):
+                    status, said = self.types(e, who, f"{e.SELF} land-commit {e.repo} op{flag}")
+                    self.assertEqual((status, self.main(e)), (1, before))
+                    self.assertIn("land-commit is the operator's", said)
+        # The operator's own psmux is no agent's session.
+        e.team("land-commit", e.repo, "op", "--no-gate", TMUX="/tmp/psmux-1/default,1,0")
+        self.assertNotEqual(self.main(e), before)
+
+    def test_a_message_arrives_as_it_was_sent(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        for said in "50% \\n 'it' \"q\" ü ✔ 😀 %PATH% $HOME `x` \\\n  end", "a\\", '\\"', "- fix: it":
+            with self.subTest(said):
+                self.assertEqual(self.run_as(e, "lead", "tell", "coder1", said).returncode, 0)
+                self.assertEqual(self.run_as(e, "coder1", "inbox").stdout.split("\n", 1)[1], said + "\n\n")
+
+    def test_a_wait_that_ctrl_c_ends_says_nothing(self):
+        e = self.team("coder1 | builder | * | Coder\n", ["c1-001 (core, S, P0) [tester]: One — works"])
+        # In a console of its own, which gets the Ctrl-C with all that runs in it.
+        code = ("import os, signal, subprocess, sys, time\nsys.path.insert(0, sys.argv[1])\nfrom autoteam.system import windows\n"
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)\nwindows.kernel.SetConsoleCtrlHandler(None, False)\n"
+                "p = subprocess.Popen([*windows.PROGRAM, 'wait'])\ntime.sleep(4)\nassert p.poll() is None\nos.kill(0, signal.CTRL_C_EVENT)\nsys.exit(windows.as_shell(p.wait()))")
+        r = subprocess.run([sys.executable, "-c", code, ROOT], cwd=f"{e.repo}-coder1", env=e.env, capture_output=True, text=True, timeout=60,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (130, "", ""))
+
+    def test_help_for_a_reader_that_stops_early(self):
+        with Env() as e:
+            for word in "help", "nonsense":
+                with self.subTest(word):
+                    r = e.sh("bash", "-c", f'"$0" {word} | true; echo ${{PIPESTATUS[0]}}', e.T)  # true has gone before there is a line
+                    self.assertEqual((r.stdout, r.stderr), ("141\n", ""))
+
+
+class Land(Case):
+    def gates(self, e, p):
+        """The Windows numbers of the gate that runs, and of its child."""
+        e.until(lambda: os.path.exists(f"{e.home}/up") or p.poll() is not None, 30, "the gate to start")
+        self.assertIsNone(p.poll())
+        pids = [int(n) for n in e.read(e.home, "up").split()]
+        os.remove(f"{e.home}/up")
+        self.assertEqual(len(pids), 2)
+        self.assertTrue(all(n in system.processes() for n in pids))
+        return pids
+
+    def op(self, e):
+        e.sh("bash", "-c", "git switch -q -c op main && echo op >op && git add op && git commit -qm op && git switch -q team/batch")
+
+    def test_land_commit_told_to_end_ends_its_gate_and_leaves_nothing_behind(self):
+        for gate, limit in ((HANGS, ""), (HANGS, "@gate-timeout 5\n"), (f"trap '' TERM INT; {HANGS}", "")):
+            with self.subTest(gate=gate[:4], limit=limit):
+                e = self.team(f"coder1 | builder | * | Coder\n@fast-gate {gate}\n{limit}", [item(1, "core")])
+                self.op(e)
+                before = self.main(e), self.main(e, "worktree", "list")
+                p = self.program(e, "land-commit", e.repo, "op")
+                pids = self.gates(e, p)
+                for _ in range(3):  # a second time changes nothing
+                    system.tell_to_end(p.pid)
+                self.assertEqual(p.wait(30), 143)
+                self.assertEqual([n for n in pids if n in system.processes()], [])
+                self.assertEqual((self.main(e), self.main(e, "worktree", "list")), before)
+                self.assertEqual([d for d in os.listdir(e.home) if "-land." in d], [])
+                self.assertTrue(free(f"{e.repo}/.git/auto-team/.land.lock"))
+
+    def test_a_landing_that_is_killed_can_be_made_again(self):
+        e = self.team(TEAM + KEEPER + f"@fast-gate {HANGS}\n", [item(1, "core")])
+        self.hand_in(e)
+        self.op(e)
+        before = self.main(e)
+        for argv, where in ((("land",), f"{e.repo}-keeper"), (("land-commit", e.repo, "op"), e.repo)):
+            with self.subTest(argv[0]):
+                p = self.program(e, *argv, cwd=where)
+                pids = self.gates(e, p)
+                p.kill()
+                p.wait()
+                for pid in pids:
+                    self.gone(e, pid)
+                self.assertEqual((self.main(e), free(f"{e.repo}/.git/auto-team/.land.lock")), (before, True))
+        e.write("h/pass", "")
+        self.assertIn("LANDED: c1-001", e.team("land", cwd=f"{e.repo}-keeper").stdout)
+        self.assertIn("landed op on main", e.team("land-commit", e.repo, "op").stdout)
+        self.assertEqual(self.main(e, "show", "main:1", "main:op"), "1\nop")
+        self.assertIn("- [x] c1-001 DONE(", self.main(e, "show", "main:docs/goals/cycle-1/BACKLOG.md"))
+        self.assertEqual(os.listdir(f"{e.repo}/.git/auto-team/ready"), [])
+
+    def test_what_a_hook_leaves_behind_does_not_hold_up_land_commit(self):
+        e = self.team("coder1 | builder | * | Coder\n@fast-gate true\n", [item(1, "core")])
+        self.op(e)
+        with open(f"{e.repo}/.git/hooks/post-merge", "w") as f:
+            f.write('#!/bin/sh\nsleep 60 & cat /proc/$!/winpid >"$HOME/left"\n')
+        begun = time.monotonic()
+        with open(f"{e.tmp}/said", "w") as out:  # not a pipe: it would wait for the hook's program itself
+            r = subprocess.run([*system.PROGRAM, "land-commit", e.repo, "op"], cwd=e.home, env=e.env, stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+        self.addCleanup(system.tell_to_end, int(e.read(e.home, "left")))
+        self.assertLess(time.monotonic() - begun, 40)
+        self.assertEqual((r.returncode, self.main(e, "show", "main:op")), (0, "op"), e.read(e.tmp, "said"))
+        self.assertEqual([d for d in os.listdir(e.home) if "-land." in d], [], e.read(e.tmp, "said"))
+
+    def test_read_only_files_do_not_keep_a_checkout(self):
+        gate = "mkdir -p made/x; echo 1 >made/x/f; attrib +R 'made\\x\\f'; git init -q own; echo KEY=1 >own/a; git -C own add a; git -C own commit -qm a"
+        e = self.team(f"coder1 | builder | * | Coder\n@fast-gate {gate}\n", [item(1, "core")])
+        self.op(e)
+        r = e.team("land-commit", e.repo, "op")
+        self.assertEqual((r.stderr, [d for d in os.listdir(e.home) if "-land." in d]), ("", []))
+
+    def test_wontfix_gives_the_claim_back_when_it_is_cut_short(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core"), item(2, "core")])
+        claims = lambda: os.listdir(f"{e.repo}/.git/auto-team/claims")
+        reader, writer = os.pipe()  # whoever reads what it says has gone
+        os.close(reader)
+        r = subprocess.run([*system.PROGRAM, "wontfix", e.repo, "c1-001", "no"], cwd=e.repo, env=e.env, stdout=writer, stderr=subprocess.PIPE, text=True)
+        os.close(writer)
+        self.assertEqual((r.returncode, r.stderr, claims()), (141, "", []))
+        origin, up, go = (f"{e.tmp}/{n}" for n in ("origin.git", "up", "go"))
+        e.sh("git", "init", "-q", "--bare", origin)
+        e.sh("git", "remote", "add", "origin", origin)
+        with open(f"{e.repo}/.git/hooks/pre-push", "w") as f:
+            f.write(f"#!/bin/sh\n: >{up}\nwhile [ ! -e {go} ]; do sleep 0.1; done\n")
+        p = self.program(e, "wontfix", e.repo, "c1-002", "no")
+        self.addCleanup(e.write, "go", "")
+        e.until(lambda: os.path.exists(up), 20, "the push to start")
+        self.assertEqual(claims(), ["c1-002"])
+        system.tell_to_end(p.pid)
+        self.assertEqual((p.wait(20), claims()), (143, []))
+        e.write("go", "")  # the push goes on without it
+        e.until(lambda: e.sh("git", "rev-parse", "main", cwd=origin, check=False).stdout.strip() == self.main(e), 20, "main at origin")
+
+    def test_the_batch_guard_knows_what_git_is_doing(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        git = lambda line, **env: e.sh("bash", "-c", line, check=False, **env)
+        old = {"GIT_COMMITTER_DATE": f"{int(time.time()) - 7200} +0000"}
+        for branch in "one", "two":
+            self.assertEqual(git(f"git switch -q -c {branch} main && echo {branch} >{branch} && git add {branch} && git commit -qm {branch}").returncode, 0)
+        r = git("git switch -q team/batch && git merge -q --no-ff -m 'Merge one' one", **old)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = git("git merge -q --no-ff -m 'Merge two' two")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertRegex(r.stderr, r"team/batch has been open 2h0m, past the 60-minute cap, so no new items go into it\.")
+        git("git merge --abort; git reset -q --hard")
+        r = git("echo fix >one && git commit -qam fix")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("so it takes no fixes:", r.stderr)
+        git("git reset -q --hard")
+        for what in ("echo >>docs/goals/cycle-1/note && git add docs && git commit -qm note",
+                     "git update-ref refs/heads/main $(git commit-tree -p main -m on 'main^{tree}') && git merge -q --no-edit main",
+                     "git revert --no-edit -m 1 $(git log --format=%H --merges --grep='^Merge one')"):
+            with self.subTest(what):
+                r = git(what)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class Killed(Case):
+    """Not told to end: Task Manager, a crash, the power."""
+
+    def test_the_next_command_after_a_start_that_was_killed(self):
+        e, start = self.env()
+        p, go = self.hold(e, "/run .*omp-app-coder1$", *start)
+        p.kill()
+        p.wait()
+        go()
+        e.until(lambda: "coder1" in self.up(e), 30, "the agent it was at")  # its runner goes on alone
+        said = e.team("resume", e.repo).stdout
+        self.assertIn("ended before every agent was running", said)
+        command = re.search(r"'(python .*?)' starts the team", said)[1]
+        r = e.sh("bash", "-c", command, cwd=e.tmp)
+        self.assertIn("Stopping the running team first: tester, coder1 (", r.stdout)
+        self.assertEqual((self.up(e), os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed")), (["lead", "coder1", "coder2"], False))
+        # And one that was stopping the team before it.
+        p, go = self.hold(e, "/change .*omp-app-coder1 ", *start)
+        p.kill()
+        p.wait()
+        go()
+        e.until(lambda: "coder1" not in self.up(e), 30, "the agent it was at")
+        self.assertEqual((self.up(e), free(f"{e.repo}/.git/auto-team/.land.lock")), (["coder2"], True))
+        before = self.all_started(e)
+        e.team(*start)
+        e.until(lambda: not set(before.values()) & {s["pid"] for s in self.sessions(e).values()}, 30, "three new sessions")
+        self.assertEqual(self.up(e), ["lead", "coder1", "coder2"])
+
+    def test_the_next_command_after_a_stop_that_was_killed(self):
+        e, start = self.env()
+        e.team(*start)
+        for then, up in (("stop", []), ("resume", ["lead", "coder1", "coder2"])):
+            with self.subTest(then):
+                e.team(*start)
+                p, go = self.hold(e, "/change .*omp-app-coder1 ", "stop", e.repo)
+                p.kill()
+                p.wait()
+                go()
+                e.until(lambda: self.up(e) == ["coder2"], 30, "the agent it was at to end")
+                r = e.team(then, e.repo)
+                self.assertEqual((r.stderr, self.up(e)), ("", up))
+
+
+class Places(Case):
+    def whole(self, e, T, goal="Build it", crlf=False):
+        """A team from its start to its stop, with the commands as people and agents type them."""
+        end = "\r\n" if crlf else "\n"
+        roster = f"{LEAD}{TEAM}{KEEPER}@fast-gate test -f 1 && cat 1{end}@remind docs/card.md{end}".replace("\r\n", "\n").replace("\n", end)
+        for name, text in (("roster", roster), ("goal.md", goal + end), ("more", f"core, S, P1: More — it works as said{end}")):
+            with open(f"{e.home}/{name}", "w", newline="") as f:
+                f.write(text)
+        with open(f"{e.repo}/docs/card.md", "w", newline="") as f:
+            f.write(f"Mind the gap.{end}")
+
+        def run(line, cwd=e.home):
+            return e.sh("bash", "-c", line, cwd=cwd).stdout
+        started = run(f"{T} start '{e.repo}' @goal.md @roster")
+        self.assertIn(f"Team of 4 running on {self.main(e, 'rev-parse', '--show-toplevel')}. ", started)  # of a drive that subst made git says what it stands for
+        self.all_started(e, 4)
+        told = re.search(r"Team tool:\s*`([^`]+)`", self.sessions(e)["coder1"]["argv"][self.sessions(e)["coder1"]["argv"].index("--goal") + 1])[1]
+        self.assertEqual(told, T)
+        self.assertEqual(self.sessions(e)["coder1"]["card"].strip(), "Mind the gap.")
+        base = self.main(e)
+        run(f"{T} add '{e.repo}' @more")
+        self.assertIn("claimed c1-001", self.types(e, "coder1", f"{T} claim c1-001")[1])
+        said = self.types(e, "coder1", f"git switch -q -c team/c1-001 main && echo 1 >1 && git add 1 && git commit -qm 1 && {T} submit c1-001 'it is done'")[1]
+        self.assertIn("submitted c1-001", said)
+        self.assertIn("This session ends in 20 s", said)
+        said = self.types(e, "keeper", f"{T} review && git switch -q -c review/c1-001 team/c1-001 && AUTO_TEAM_FRESH=0 {T} reviewed c1-001 fine")[1]
+        self.assertIn("c1-001 marked reviewed", said)
+        self.assertIn("LANDED: c1-001", self.types(e, "keeper", f"AUTO_TEAM_FRESH=0 {T} land")[1])
+        self.assertEqual(self.main(e, "show", "main:1"), "1")
+        run(f"{T} wontfix . c1-002 'not now'", e.repo)
+        # No commit changes more of the backlog than its own line.
+        lines = self.main(e, "log", "--format=", "--numstat", "--no-merges", f"{base}..main", "--", "docs").splitlines()
+        self.assertEqual(sorted(lines), [f"1\t{n}\tdocs/goals/cycle-1/BACKLOG.md" for n in (0, 1, 1)])
+        self.assertEqual(self.main(e, "status", "--porcelain", "--untracked-files=no"), "")
+        self.assertIn("in use: 4\n", run(f"{T} budget"))
+        run(f"{T} stop '{e.repo}'")
+        self.assertEqual(self.up(e, ("lead", "coder1", "coder2", "keeper")), [])
+        self.assertIn("in use: 0\n", run(f"{T} budget"))
+
+    def settle(self, e, home, repo):
+        e.home, e.repo, e.runs = home, repo, f"{home}/.omp/auto-omp"
+        e.env.update(HOME=home, USERPROFILE=home.replace("/", "\\"))
+        os.makedirs(repo)
+
+    def test_a_home_and_a_project_with_a_blank_and_an_umlaut(self):
+        e = Env()
+        self.addCleanup(e.__exit__)
+        self.settle(e, f"{e.tmp}/Jo Dö", f"{e.tmp}/Jo Dö/my app")
+        # Auto-OMP lies there too.
+        e.scripts = f"{e.home}/Auto-OMP"
+        shutil.copytree(ROOT, e.scripts, ignore=lambda _, names: [n for n in names if n in (".git", "tests", "docs", ".superpowers", "__pycache__")])
+        e.write("fakes/T.to", f"{e.scripts}/autoteam")
+        e.git_repo([item(1, "core")])
+        self.whole(e, f'python "{e.scripts}/autoteam"')
+
+    def test_line_ends_of_windows_in_all_that_is_written_by_hand(self):
+        for kept in False, True:  # whether git has them in the repository as well
+            with self.subTest(kept=kept):
+                e = Env()
+                self.addCleanup(e.__exit__)
+                setting = lambda on: e.write("h/.gitconfig", f"[core]\n\tautocrlf = {on}\n")
+                setting("true")
+                e.git_repo([item(1, "core")])
+                backlog = f"{e.repo}/docs/goals/cycle-1/BACKLOG.md"
+                text = f"# Backlog\r\n\r\n- [ ] {item(1, 'core')}\r\n\r\nNotes, which stay as they are\r\n"
+                with open(backlog, "w", newline="") as f:
+                    f.write(text)
+                if kept:
+                    setting("false")
+                e.sh("git", "commit", "-qam", "by hand")
+                e.sh("git", "branch", "-f", "main", "HEAD")
+                setting("true")
+                blob = subprocess.run(["git", "show", "main:docs/goals/cycle-1/BACKLOG.md"], cwd=e.repo, env=e.env, capture_output=True).stdout
+                self.assertEqual(b"\r\n" in blob, kept)
+                self.whole(e, e.SELF, goal="Build it\r\n\r\nWell", crlf=True)
+
+    def test_another_drive(self):
+        letters = [f"{d}:" for d in reversed(string.ascii_uppercase)]
+        there = [d for d in letters if os.path.exists(d + "\\")]
+        with self.subTest("one that subst made"):
+            e = Env()
+            self.addCleanup(e.__exit__)
+            drive = next(d for d in letters if d not in there)
+            os.mkdir(f"{e.tmp}/drive")
+            subprocess.run(["subst", drive, f"{e.tmp}/drive".replace("/", "\\")], check=True)
+            self.addCleanup(subprocess.run, ["subst", drive, "/d"], check=True)
+            self.on(e, drive)
+        with self.subTest("one of its own"):
+            for drive in there:
+                if ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 3 and not os.environ["TEMP"].upper().startswith(drive):  # a fixed disk
+                    with contextlib.suppress(OSError):
+                        top = tempfile.mkdtemp(prefix="ao", dir=drive + "\\").replace("\\", "/")
+                        break
+            else:
+                self.skipTest("this machine has no other disk to write to")
+            self.addCleanup(delete, top)
+            e = Env()
+            self.addCleanup(e.__exit__)
+            self.on(e, top)
+
+    def test_a_place_behind_a_junction(self):
+        e = Env()
+        self.addCleanup(e.__exit__)
+        os.mkdir(f"{e.home}/real")
+        subprocess.run(["cmd", "/c", "mklink", "/J", f"{e.home}/link".replace("/", "\\"), f"{e.home}/real".replace("/", "\\")], check=True, stdout=subprocess.DEVNULL)
+        self.on(e, f"{e.home}/link")
+
+    def on(self, e, top):
+        e.repo = f"{top}/app"
+        os.mkdir(e.repo)
+        self.addCleanup(lambda: e.team("stop", e.repo, check=False))
+        e.git_repo([item(1, "core")])
+        self.whole(e, e.SELF)
+
+    def test_a_name_with_other_letters_is_the_same_to_the_program_and_the_runner(self):
+        for name in "äpp", "a😀 b", "Größe ü":
+            with self.subTest(name):
+                e = Env()
+                self.addCleanup(e.__exit__)
+                e.repo = f"{e.home}/{name}"
+                os.mkdir(e.repo)
+                e.git_repo([item(1, "core")])
+                start = "start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM)
+                e.team(*start)
+                self.assertEqual(self.up(e), ["lead", "coder1", "coder2"])
+                self.assertIn("in use: 3\n", e.team("budget").stdout)
+                self.assertIn("Stopping the running team first: ", e.team(*start).stdout)
+                self.assertIn("This session ends in 3 s", self.types(e, "coder1", f"{e.SELF} fresh 3")[1])
+                e.team("stop", e.repo)
+                self.assertEqual(self.up(e), [])
+
+    def test_a_path_in_other_letters_is_the_same_place(self):
+        """Windows finds App for app, and people type what they like."""
+        e, start = self.env()
+        e.team(*start)
+        other = e.repo.replace("/h/app", "/H/APP").replace("/", "\\")
+        self.assertIn("Stopping the running team first: ", e.team("start", other, "Second goal").stdout)
+        self.assertEqual(self.up(e), ["lead", "coder1", "coder2"])
+        e.team("stop", other)
+        self.assertEqual(self.up(e), [])
+
+
+class Command(Case):
+    """auto-team.ps1, for people."""
+
+    def ps1(self, e, *argv, **env):
+        return e.sh("pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", *argv, check=False, **env)
+
+    def test_it_hands_on_what_it_is_given(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        script = f"{e.scripts}/auto-team.ps1"
+        self.assertRegex(self.ps1(e, "-File", script, "help").stdout, r"\ARun a team ")
+        said = "it's \"so\" 50% \\ ü"
+        r = self.ps1(e, "-Command", "& '{}' tell coder1 '{}'; exit $LASTEXITCODE".format(script, said.replace("'", "''")))
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        r = self.ps1(e, "-Command", f"& '{script}' tell coder1 '- fix: it' ; exit $LASTEXITCODE")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(re.findall(r"(?m)^(?!##)(.+)$", self.run_as(e, "coder1", "inbox").stdout), [said, "- fix: it"])
+        r = self.ps1(e, "-File", script, "claim")
+        self.assertEqual((r.returncode, r.stderr), (1, f"auto-team: usage: {e.SELF} claim <item>\n"))
+
+    def test_without_python_it_says_how_to_get_one(self):
+        with Env() as e:
+            path = os.pathsep.join(d for d in e.env["PATH"].split(os.pathsep) if not any(os.path.exists(os.path.join(d, p)) for p in ("python.exe", "py.exe")))
+            r = self.ps1(e, "-File", f"{e.scripts}/auto-team.ps1", "help", PATH=path, LOCALAPPDATA=e.tmp)
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertIn("winget install Python.Python.3.12", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

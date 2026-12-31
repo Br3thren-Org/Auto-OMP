@@ -1,12 +1,13 @@
 """Fake schtasks: keeps each task's XML in FAKE_DIR/tasks and logs its calls to FAKE_DIR/schtasks. /run starts the task's
 program and waits for it; with FAKE_NO_LOGON it answers 0 and starts nothing, as the real one does when nobody is logged in.
 With FAKE_STOP_AFTER_QUERY the task is disabled right after a /query, as by a `stop` at that moment. What FAKE_REFUSE names
-(/change /query) fails."""
+(/change /query) fails. A call that FAKE_HOLD (a pattern) matches writes FAKE_DIR/reached and waits until there is a FAKE_DIR/go."""
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 from html import unescape
 
 A, D = sys.argv[1:], os.environ["FAKE_DIR"]
@@ -14,6 +15,10 @@ with open(os.path.join(D, "schtasks"), "a", encoding="utf-8") as f:
     f.write(json.dumps(A) + "\n")
 if A[0] in os.environ.get("FAKE_REFUSE", "").split():
     sys.exit("ERROR: Access is denied.")
+if os.environ.get("FAKE_HOLD") and re.search(os.environ["FAKE_HOLD"], " ".join(A)):
+    open(os.path.join(D, "reached"), "w").close()
+    while not os.path.exists(os.path.join(D, "go")):
+        time.sleep(0.1)
 os.makedirs(os.path.join(D, "tasks"), exist_ok=True)
 task = os.path.join(D, "tasks", A[A.index("/tn") + 1].strip("\\").replace("\\", "_") + ".xml")
 if A[0] == "/create":

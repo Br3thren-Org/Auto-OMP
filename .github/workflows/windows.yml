@@ -8,6 +8,12 @@ on:
       - 'guard/windows/**'
       - 'remind*'
       - strict-lookups.yml
+      - auto-team.ps1
+      - 'autoteam/**'
+      - 'team-*.py'
+      - tests/harness.py
+      - tests/test_claims.py
+      - tests/test_lint.py
       - 'tests/windows/**'
       - .github/workflows/windows.yml
       - .gitattributes
@@ -18,8 +24,12 @@ permissions:
   contents: read
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:  # side by side: one after the other they take most of an hour
+        tests: [tests.windows.test_windows_runner tests.windows.test_system, tests.windows.test_team, tests.test_claims tests.test_lint]
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,4 +43,4 @@ jobs:
           Expand-Archive $zip $folder
           $folder >> $env:GITHUB_PATH
       - name: Run the tests
-        run: python -B -m unittest discover -s tests/windows -t . -v
+        run: python -B -m unittest -v ${{ matrix.tests }}

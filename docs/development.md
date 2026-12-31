@@ -11,6 +11,7 @@
 | `autoteam/view.py` | The live view: its windows, grid, keys and buttons, and the process that keeps it current |
 | `autoteam/goals.py` | What the team's agents, their advisors and the architect are told: a change to these texts is made here |
 | `autoteam/planner.py` | The planner, with its prompt: a change to what it is told is made here |
+| `auto-team.ps1` | What `auto-team.sh` is on Linux, for people on Windows; agents call `python <Auto-OMP>/autoteam` there |
 | `auto-omp.sh` | A single omp agent in goal mode |
 | `auto-claude.sh` | A single Claude Code agent driven by `/goal` |
 | `auto-plan.sh` | A one-shot planner that writes the next cycle's goal and backlog; it starts `autoteam/planner.py` |
@@ -39,10 +40,29 @@ same change in the other:
 | `auto-omp.sh` | `auto-omp.ps1` |
 | `agent-budget.sh` | `agent-budget.ps1` |
 | `guard/` | `guard/windows/`: each refusal twice, for Git's `sh` and as `.cmd` for cmd and PowerShell |
-| `tests/test_runner.py`, `tests/test_habits.py` | `tests/windows/` |
+| `tests/test_runner.py` | `tests/windows/test_windows_runner.py` |
+| `auto-team.sh` | `auto-team.ps1` |
+| `autoteam/system/linux.py` | `autoteam/system/windows.py`: the same functions with the same arguments |
 
-Both use the same `omp_session.py`, `remind.ts`, `remind-card.md` and `strict-lookups.yml`. The other
+Both use the same `omp_session.py`, `remind.ts`, `remind-card.md`, `strict-lookups.yml` and `autoteam/`. The other
 scripts have no Windows version.
+
+Teams on Windows are not finished. The agents' commands, landing, `start`, `stop`, `resume`, `cancel`, `retry`, `route` and
+`budget` work; the autopilot, the architect, the planner, `status`, `logs`, `report`, `rate`, `attach` and the view don't yet. So a
+team is started there with `AUTO_TEAM_AUTOPLAN=0`. What is different on purpose:
+
+| What | Linux | Windows |
+| --- | --- | --- |
+| A test or build that leaves a process behind (a preview server) | it goes on | it ends with the command |
+| A landing that is killed while its gate runs | the gate goes on and holds the landing lock until it ends | the gate ends too, and the lock is free |
+| `T heavy` | nice 10, all of them together at most 70% of the machine | low priority, no common limit |
+| A time limit (`@gate-timeout`) | TERM, and KILL 30 s later | ended at once |
+| `@render` | the page check | `doctor` and `start` refuse the roster and say that Windows has no page check |
+| Moving a repository, or removing a worktree, while an agent stands in it | possible | Windows refuses it: stop the team first |
+| A stopped solo run of another project whose directory has the same name | a team's `start` replaces it | `start` refuses, and says how to remove it |
+| Files that are handed to a command (`T heavy cat <(...)`) | arrive | not possible |
+| A router (what a run asks for its next model) that hangs | the session waits for it | it is ended after 60 s, and omp's default model is taken |
+| What an agent's session leaves when it ends for a fresh one | omp ends it, but not what has a session of its own (`setsid`) | it is ended, a detached process too, if the processes that started it still run. One whose own parent had ended before goes on until `stop` |
 
 ## Tests and benchmark
 
@@ -72,12 +92,21 @@ The Windows tests need Windows, with PowerShell 7, Git, Python 3 and [psmux](htt
 on `PATH`. From the top of the repo:
 
 ```powershell
-python -B -m unittest discover -s tests/windows -t . -v    # about 11 minutes
+python -B -m unittest discover -s tests/windows -t . -v    # about 32 minutes
 python -B -m unittest tests.windows.test_windows_runner.Runner.test_resume_continues
+python -B -m unittest tests.test_claims tests.test_lint tests.test_agents tests.test_steer    # about 24 minutes
+python -B -m unittest tests.test_landing tests.test_life tests.test_habits                 # about 35 minutes
+python -B tests/windows/stress.py                          # four agents at once, about 8 minutes
 ```
 
 They use a fake omp and a fake Task Scheduler in a temporary home, with psmux data of their own. GitHub runs
-them on every pull request that touches the files of the Windows version (`.github/workflows/windows.yml`).
+`tests/windows`, `tests.test_claims` and `tests.test_lint` on every pull request that touches the files of the Windows version
+(`.github/workflows/windows.yml`). The other shared tests take 5 to 20 minutes each: run them by hand on a Windows machine
+before you merge a change to `autoteam/`. They need its desktop session, as Task Scheduler and psmux behave
+differently over ssh. Several can run side by side.
+
+A test of something that only Linux has is marked `@linux("why")` in the shared tests, and `tests/windows/test_team.py` tests what
+that leaves open. One that waits for a part of the Windows version that is still missing calls `later("why")`.
 
 ## Editing the scripts while runs are live
 

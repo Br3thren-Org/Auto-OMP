@@ -1,10 +1,15 @@
 """Isolated environment for tests and the benchmark: its own HOME, tmux socket directory, fake omp
 and fake systemctl. Nothing here reaches the real user manager, tmux server, omp config or network."""
+import builtins
+import contextlib
 import os
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+import unittest
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS)
@@ -15,6 +20,28 @@ keeper | gatekeeper | * | Fast lane
 @fast-gate true
 """
 LEAD = "lead | integrator | * | Owns main\n"
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    sys.path.insert(0, ROOT)
+    from autoteam.system import bash  # noqa: E402
+    from tests.windows.harness import launcher, only_fakes  # noqa: E402
+    _open = builtins.open
+
+    def unix_open(file, mode="r", *args, newline=None, **options):
+        """The tests write files as they are to be read: no line end is changed."""
+        return _open(file, mode, *args, newline="\n" if newline is None and "b" not in mode and mode != "r" else newline, **options)
+    builtins.open = unix_open
+
+    class GuardedPopen(subprocess.Popen):
+        """Starts nothing for a test that has lost its fakes."""
+        def __init__(self, argv, *args, env=None, **options):
+            if env and "FAKE_DIR" in env:
+                only_fakes(env["PATH"], env["FAKE_DIR"])
+            super().__init__(argv, *args, env=env, **options)
+    subprocess.Popen = GuardedPopen
+    os.environ["PATH"] += os.pathsep + os.path.dirname(bash())  # many tests write their commands in it
+else:
+    import fcntl
 
 
 class Env:
@@ -34,10 +61,57 @@ class Env:
                     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
                     "GIT_COMMITTER_EMAIL": "t@example.invalid", **extra}
 
+        if WINDOWS:
+            self._on_windows()
+
+    @property
+    def T(self):
+        """The program, for a shell and for Popen."""
+        return f"{self.tmp}/fakes/T.exe" if WINDOWS else f"{self.scripts}/auto-team.sh"
+
+    @property
+    def SELF(self):
+        """What it calls itself."""
+        return f"python {self.scripts}/autoteam".replace("\\", "/") if WINDOWS else self.T
+
+    @property
+    def RUNNER(self):
+        """What starts and stops one agent."""
+        if not WINDOWS:
+            return [f"{self.scripts}/auto-omp.sh"]
+        from autoteam.system import RUNNER
+        return [*RUNNER[:-1], f"{self.scripts}/auto-omp.ps1"]
+
+    def _on_windows(self):
+        """The fakes are .exe files, which start the .py beside them; psmux keeps its servers' files where it is told to."""
+        fakes = os.path.join(self.tmp, "fakes")
+        os.makedirs(fakes)
+        for name, program in (("omp", f"{TESTS}/windows/fake_omp.py"), ("schtasks", f"{TESTS}/windows/fake_schtasks.py")):
+            shutil.copy(launcher(), os.path.join(fakes, name + ".exe"))
+            shutil.copy(program, os.path.join(fakes, name + ".py"))
+        shutil.copy(os.path.join(ROOT, "omp_session.py"), fakes)
+        shutil.copy(launcher(), os.path.join(fakes, "T.exe"))
+        with open(os.path.join(fakes, "T.to"), "w", encoding="utf-8") as f:
+            f.write(self.scripts.replace("\\", "/") + "/autoteam")
+        shutil.copy(launcher(), os.path.join(fakes, "docker.exe"))  # the tests' machine need not have it
+        with open(os.path.join(fakes, "docker.py"), "w") as f:
+            f.write("print('fake docker')\n")
+        self.tmp, self.home, self.repo, self.runs = (p.replace("\\", "/") for p in (self.tmp, self.home, self.repo, self.runs))
+        self.env = {k: v for k, v in self.env.items() if not k.upper().startswith(("PSMUX", "FAKE_DIR"))}
+        self.env.update(USERPROFILE=self.home.replace("/", "\\"), PATH=fakes + os.pathsep + os.environ["PATH"], FAKE_PYTHON=sys.executable, FAKE_DIR=self.tmp,
+                        PSMUX_DATA_DIR=os.path.join(self.tmp, "t"), PSMUX_NO_WARM="1", PYTHONUTF8="1")
+        self.env.setdefault("FAKE_OMP_MODELS", "fake/default fake/fast fake/balanced fake/strong fake/auth fake/flaky")  # as the other fake omp has it
+
+    def _end_windows(self):
+        subprocess.run(["psmux", "kill-server", "-a"], env=self.env, capture_output=True)
+        delete(self.tmp)
+
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
+        if WINDOWS:
+            return self._end_windows()
         socks = os.path.join(self.tmp, "t", f"tmux-{os.getuid()}")
         for s in os.listdir(socks) if os.path.isdir(socks) else []:
             subprocess.run(["tmux", "-S", os.path.join(socks, s), "kill-server"], capture_output=True)
@@ -45,19 +119,25 @@ class Env:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def sh(self, *argv, cwd=None, check=True, **env):
-        r = subprocess.run(argv, cwd=cwd or self.repo, env={**self.env, **env}, capture_output=True, text=True,
+        env = {**self.env, **env}
+        if WINDOWS:  # as its shell finds a program
+            argv = (shutil.which(argv[0], path=env["PATH"]) or argv[0], *argv[1:])
+        r = subprocess.run(argv, cwd=cwd or self.repo, env=env, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
                            stdin=subprocess.DEVNULL, timeout=300)
         if check and r.returncode:
             raise AssertionError(f"{argv} -> {r.returncode}\n{r.stdout}\n{r.stderr}")
         return r
 
     def team(self, *argv, **kw):
-        return self.sh(os.path.join(self.scripts, "auto-team.sh"), *argv, **kw)
+        return self.sh(self.T, *argv, **kw)
 
     def omp(self, *argv, **kw):
-        return self.sh(os.path.join(self.scripts, "auto-omp.sh"), *argv, **kw)
+        return self.sh(*self.RUNNER, *argv, **kw)
 
     def tmux(self, server, *argv, **kw):
+        if WINDOWS:
+            from autoteam.system import label
+            return self.sh("psmux", "-L", label(server), *argv, **kw)
         return self.sh("tmux", "-L", server, *argv, **kw)
 
     def git_repo(self, items=()):
@@ -71,7 +151,7 @@ class Env:
         self.sh("git", "switch", "-q", "-c", "team/batch")
 
     def write(self, name, text):
-        p = os.path.join(self.tmp, name)
+        p = f"{self.tmp}/{name}"
         with open(p, "w") as f:
             f.write(text)
         return p
@@ -99,6 +179,84 @@ def item(n, area, tags="", rest="works"):
     return f"c1-00{n} ({area}, S, P0){tags}: Item {n} — {rest}"
 
 
+def delete(top):
+    """Remove a test's directory on Windows. It deletes nothing that a process still uses, so this also shows that none is left."""
+    until = time.time() + 20
+    while os.path.exists(top):
+        for d, _, files in os.walk(top):  # git writes its objects read-only
+            for f in files:
+                with contextlib.suppress(OSError):
+                    os.chmod(os.path.join(d, f), 0o600)
+        shutil.rmtree(top, ignore_errors=True)
+        if time.time() > until:
+            raise AssertionError(f"processes that use {top} are left")
+
+
+@contextlib.contextmanager
+def held(path):
+    """Hold the lock that the program takes on a file or a directory. BlockingIOError if somebody else has it."""
+    if WINDOWS:
+        from autoteam.system import take
+        with open(f"{path}/.lock" if os.path.isdir(path) else path, "a") as f:
+            if not take(f):
+                raise BlockingIOError(path)
+            yield
+        return
+    fd = os.open(path, os.O_RDONLY if os.path.isdir(path) else os.O_WRONLY | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def free(path):
+    """Whether nobody holds that lock."""
+    try:
+        with held(path):
+            return True
+    except BlockingIOError:
+        return False
+
+
+def tell(p):
+    """Tell a program of ours to end, as a stop does."""
+    if WINDOWS:
+        from autoteam.system import family, tell_to_end
+        for pid in [n for n, (parent, _) in family().items() if parent == p.pid] or [p.pid]:  # T.exe only starts it
+            tell_to_end(pid)
+    else:
+        p.terminate()
+
+
+def real(name):
+    """Where a program really is, for a script of bash's."""
+    return shlex.quote(shutil.which(name).replace("\\", "/"))
+
+
+def fake_program(path, script):
+    """A program of that path that runs a script of bash's, so that the team's program finds it on a PATH."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(script)
+    os.chmod(path, 0o755)
+    if WINDOWS:
+        shutil.copy(launcher(), path + ".exe")
+        with open(path + ".py", "w") as f:
+            f.write(f"import subprocess, sys\nsys.exit(subprocess.run([{bash()!r}, {path!r}, *sys.argv[1:]]).returncode)\n")
+
+
+def linux(why):
+    """For a test of what only Linux has."""
+    return unittest.skipIf(WINDOWS, f"Linux only: {why}")
+
+
+def later(why):
+    """For a test, or a subtest that calls it, of what does not work on Windows yet: the part of the plan that brings it takes this away."""
+    if WINDOWS:
+        raise unittest.SkipTest(f"not on Windows yet: {why}")
+
+
 class TeamCase:
     """For a TestCase that acts as a team's agents from their worktrees."""
 
@@ -113,7 +271,7 @@ class TeamCase:
 
     def run_as(self, e, who, *argv, **env):
         cwd = e.repo if who == "lead" else f"{e.repo}-{who}"
-        return e.sh(os.path.join(e.scripts, "auto-team.sh"), *argv, cwd=cwd, check=False, **env)
+        return e.sh(e.T, *argv, cwd=cwd, check=False, **env)
 
     def owner(self, e, iid):
         return e.read(e.repo, ".git/auto-team/claims", iid, "owner").strip()
