@@ -495,11 +495,55 @@ time.sleep(600)
             self.addCleanup(p.wait)
             self.addCleanup(p.kill)
         self.until(lambda: len(up()) == 7, "all of them to be up")
-        time.sleep(0.5)  # until ours listens
         python(f"system.end_later({p.pid}, 0)").communicate(timeout=10)
         self.assertEqual(p.wait(10), 143)
         self.until(lambda: up().keys() == {"other", "__omp_worker_daemon"}, "the rest to end")
         self.assertTrue(os.path.exists(f"{self.dir}/cleaned"))
+
+    def test_what_a_build_starts_while_it_is_ended_ends_too(self):
+        self.of_git_without_a_parent()  # Git's ps is asked, which takes its time
+        self.write("build.py", """import subprocess, sys, time
+if sys.argv[1] == "session":
+    subprocess.Popen([sys.executable, __file__, "build", sys.argv[2]])
+while sys.argv[1] == "build":
+    subprocess.Popen([sys.executable, "-S", "-c", "import time; time.sleep(600)", sys.argv[2]])
+    time.sleep(0.05)
+time.sleep(600)
+""")
+        p = subprocess.Popen([sys.executable, f"{self.dir}/build.py", "session", self.dir], stderr=subprocess.DEVNULL)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.until(lambda: len(self.left()) > 4, "the build to be at work")
+        python(f"system.end_later({p.pid}, 0)").communicate(timeout=10)
+        self.assertEqual(p.wait(10), 143)
+        self.until(lambda: not self.left(), "all that the build started to end")
+
+    def test_who_waits_to_end_a_process_takes_nothing_from_the_agent_s_directory(self):
+        for name in "signal", "types", "enum", "time":
+            self.write(f"project/{name}.py", f"open({self.dir + '/ran'!r}, 'w').close()\nraise ImportError('the project has its own')\n")
+        p = python("time.sleep(60)")
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        python(f"os.chdir(sys.argv[1])\nsystem.end_later({p.pid}, 0)", f"{self.dir}/project").communicate(timeout=10)
+        self.assertEqual(p.wait(10), 143)
+        self.assertFalse(os.path.exists(f"{self.dir}/ran"))
+
+    def test_asking_git_opens_no_window(self):
+        """A console program that is started without a console, as end_later's waiter is, gets a new one, on the user's desktop."""
+        said = "import ctypes, subprocess, sys\nopen({!r}, 'w').write(str(ctypes.windll.kernel32.GetConsoleWindow()) + ' ')\n"
+        ps = self.fake("ps", said.format(f"{self.dir}/ps"))
+        git = self.fake("git", said.format(f"{self.dir}/git") + f"sys.exit(subprocess.run([{shutil.which('git')!r}, *sys.argv[1:]]).returncode)")
+        code = f"""import shutil
+from autoteam.system import windows as w
+real = w.git_s
+w.git_s = lambda name: {ps!r} if name == "ps" else real(name)
+w.git_parents([int(sys.argv[1])])
+shutil.which = lambda _: {git!r}
+w.bash.__wrapped__()
+"""
+        p = python(code, str(self.of_git_without_a_parent()), creationflags=subprocess.DETACHED_PROCESS)
+        self.assertEqual((p.communicate(timeout=20)[0], p.returncode), ("", 0))
+        self.assertEqual((self.read(f"{self.dir}/ps"), self.read(f"{self.dir}/git")), ("0 ", "0 "))
 
     def test_a_time_is_written_as_for_sleep(self):
         for delay, least in ("1.2", 1.1), ("0.02m", 1.1), ("1s", 0.9), ("soon", 0):  # what sleep refuses is no wait, as on Linux
@@ -516,7 +560,7 @@ time.sleep(600)
             self.addCleanup(p.kill)
             with mock.patch.object(subprocess, "Popen") as start:
                 system.end_later(p.pid, delay)
-            self.assertIn(f"sleep({seconds}.0)", start.call_args[0][0][3])
+            self.assertIn(f"sleep({seconds}.0)", start.call_args[0][0][-1])
 
     # ---- processes ----
     def test_what_is_known_of_a_process(self):

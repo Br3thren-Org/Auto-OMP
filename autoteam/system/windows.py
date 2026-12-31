@@ -248,14 +248,15 @@ def created(pid):
 
 def git_parents(lost):
     """The parents that Git's own programs have among themselves, as {a process: its parent}, if one of those that have lost theirs
-    is Git's. None if there is no Git, or if it does not answer. A program of Git's that its bash starts from a script gets a new
+    is Git's. {} if there is no Git, or if it does not answer. A program of Git's that its bash starts from a script gets a new
     process, and the one that Windows calls its parent has ended: only Git's ps knows the real one. Nobody does for the first of them,
     which a program that is not Git's has started, once it has become another (exec) more than once."""
     try:
         here = os.path.normcase(git_s(""))
         if not any(os.path.normcase("".join(arguments(pid)[:1])).startswith(here) for pid in lost):
             return {}
-        said = subprocess.run([git_s("ps"), "-e"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=ANSWER).stdout.decode("utf-8", "replace")
+        said = subprocess.run([git_s("ps"), "-e"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=ANSWER,
+                              creationflags=subprocess.CREATE_NO_WINDOW).stdout.decode("utf-8", "replace")  # end_later's waiter has no console: ps would open one
     except (OSError, subprocess.TimeoutExpired):
         return {}
     rows = re.findall(r"^\W*[A-Z]?\s+(\d+)\s+(\d+)\s+\d+\s+(\d+)\s", said, re.M)  # its number, its parent's and its group's among Git's, and its Windows number
@@ -327,22 +328,20 @@ def ending(pid, began):
 
 def tell_to_end(pid):
     """A program of ours is told by an event (begin), which it heeds as Linux programs do a TERM; any other is ended."""
-    told_to_end(pid, 1 << 63)
-
-
-def told_to_end(pid, before):
-    """tell_to_end for a process that began before that time, not for another one that has its number since. Whether it could be
-    told: then it takes its commands along."""
     with opened(pid, 0x1001) as h:  # QUERY_LIMITED_INFORMATION and PROCESS_TERMINATE; while it is open no other process gets the number
-        if not h or began(h) > before:
-            return False
-        event = kernel.OpenEventW(2, False, ending(pid, began(h)))  # EVENT_MODIFY_STATE
-        if event:
-            kernel.SetEvent(event)
-            kernel.CloseHandle(event)
-        else:
-            kernel.TerminateProcess(h, 143)
-        return bool(event)
+        if h:
+            told_to_end(h)
+
+
+def told_to_end(h):
+    """tell_to_end for an opened process. Whether it could be told: then it takes its commands along."""
+    event = kernel.OpenEventW(2, False, ending(kernel.GetProcessId(h), began(h)))  # EVENT_MODIFY_STATE
+    if event:
+        kernel.SetEvent(event)
+        kernel.CloseHandle(event)
+    else:
+        kernel.TerminateProcess(h, 143)
+    return bool(event)
 
 
 def begin():
@@ -378,19 +377,36 @@ def as_sleep(time):
     return 0
 
 
+def parent_number(h):
+    """The number that an opened process has for its parent."""
+    basic = (ctypes.c_void_p * 6)()
+    ntdll.NtQueryInformationProcess(w.HANDLE(h), 0, basic, ctypes.sizeof(basic), None)
+    return basic[5]
+
+
 def end_with_all(h):
     """End a process, by its handle, and then what it has started. An omp that is told to end does that itself on Linux; here it can't be
     told, and its builds, servers and shells would go on beside the agent's next session. Not its daemon (family)."""
-    pid, since = kernel.GetProcessId(h), began(h)
     kernel.TerminateProcess(h, 143)
-    kernel.WaitForSingleObject(h, 10_000)
     now = time.time_ns() // 100 + 116_444_736_000_000_000  # as Windows counts (began)
-    every, us = family(), os.getpid()  # what an agent's own T has started is below omp too: this program
-    # family() knows no parent that has ended. But while the handle is open nobody else gets its number: who names it is its child, unless he is older.
-    todo = [child for child, (parent, _) in processes().items() if parent == pid and created(child) >= since and child != us and omp_helper(child) != DAEMON]
-    for one in todo:
-        if not told_to_end(one, now):
-            todo += [child for child, (parent, _) in every.items() if parent == one and child != us and child not in todo]
+    every = family()  # for the parents that only Git knows, and only while they run
+    todo, seen = [h], {kernel.GetProcessId(h), os.getpid()}  # what an agent's own T has started is below omp too: this program
+    for h in todo:
+        if told_to_end(h):
+            continue
+        # Only one that has ended starts nothing more. While its handle is open nobody else gets its number: who names it is its child, unless he is older.
+        kernel.WaitForSingleObject(h, 10_000)
+        pid, since = kernel.GetProcessId(h), began(h)
+        for child, (parent, _) in processes().items():
+            of_git = every.get(child, (0,))[0] == pid
+            if child in seen or parent != pid and not of_git:
+                continue
+            c = kernel.OpenProcess(0x101001, False, child)  # as in end_later
+            if c and (parent_number(c) == pid and began(c) >= since or of_git and began(c) <= now) and omp_helper(child) != DAEMON:
+                seen.add(child)
+                todo.append(c)
+            elif c:
+                kernel.CloseHandle(c)
 
 
 def end_later(pid, seconds):
@@ -400,7 +416,8 @@ def end_later(pid, seconds):
     with opened(pid, 0x101001) as h:  # SYNCHRONIZE, QUERY_LIMITED_INFORMATION and PROCESS_TERMINATE
         if h:
             os.set_handle_inheritable(h, True)
-            subprocess.Popen([sys.executable, "-S", "-c", f"import sys, time; sys.path.insert(0, {ROOT!r}); from autoteam.system import end_with_all; "
+            # -I: else Python looks for its own modules in the agent's directory first, and a signal.py there would be run here.
+            subprocess.Popen([sys.executable, "-I", "-S", "-c", f"import sys, time; sys.path.insert(0, {ROOT!r}); from autoteam.system import end_with_all; "
                               f"time.sleep({as_sleep(seconds)}); end_with_all({h})"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              startupinfo=subprocess.STARTUPINFO(lpAttributeList={"handle_list": [h]}),
@@ -652,7 +669,7 @@ def bash():
     git = shutil.which("git")
     found = above(git or r"C:\Program Files\Git\cmd\git.exe")
     if git and not found:  # it only calls the real one, as Scoop's does
-        found = above(os.path.normpath(os.fsdecode(subprocess.run([git, "--exec-path"], stdout=subprocess.PIPE).stdout.strip())))
+        found = above(os.path.normpath(os.fsdecode(subprocess.run([git, "--exec-path"], stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW).stdout.strip())))
     if not found:
         raise FileNotFoundError(f"Git's bash is not beside {git}: install Git for Windows (winget install Git.Git)")
     return found

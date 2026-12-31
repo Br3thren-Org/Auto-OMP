@@ -1003,7 +1003,7 @@ class Runner(unittest.TestCase):
                 self.FRESH, "time.sleep(600)")]))
             server, build, daemon = (int(e.until(lambda: e.read(e.tmp, name), 20, name)) for name in ("server", "build", "daemon"))
             e.until(e.calls, 40, "a new session, whose command ends at once")
-            self.assertEqual([pid for pid in (server, build, *e.pids()[0]) if e.alive(pid)], [])
+            e.until(lambda: not any(map(e.alive, (server, build, *e.pids()[0]))), 20, "what the first session had started to end")
             self.assertTrue(e.alive(daemon))
             self.assertEqual(e.read(e.runs, f"{RUN}.ending").strip(), str(e.pids()[0][1]))  # the session, and not the daemon
             # It holds up nothing either.
