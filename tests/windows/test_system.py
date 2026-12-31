@@ -749,6 +749,11 @@ while not os.path.exists("end"):
         self.assertLess(took, 8)
 
     # ---- names that people have ----
+    def test_an_environment_with_more_in_it_keeps_every_name_as_it_is(self):
+        code = "e = system.environment(added_here='1', MIXED_here='2')\nprint(sorted((k, v) for k, v in e.items() if 'here' in k.lower()))"
+        p = python(code, env={**os.environ, "Some_here": "a", "Mixed_here": "b"})
+        self.assertEqual(p.communicate(timeout=20)[0], "[('MIXED_here', '2'), ('Some_here', 'a'), ('added_here', '1')]\n")
+
     def test_a_name_with_a_blank_an_umlaut_and_what_a_shell_reads(self):
         ask = "import sys; sys.path.insert(0, sys.argv[1]); from autoteam import system, texts\n"
         for name in "Jo D\u00f6", "O'Brien (x) & Co":

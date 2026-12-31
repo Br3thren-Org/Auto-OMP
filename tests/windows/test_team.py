@@ -65,7 +65,7 @@ class Case(TeamCase, unittest.TestCase):
         """The program itself, without T.exe before it: it can be told to end, or killed, by its number."""
         p = subprocess.Popen([*system.PROGRAM, *argv], cwd=cwd or e.home, env={**e.env, **env}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, encoding="utf-8")
-        self.addCleanup(p.communicate)
+        self.addCleanup(lambda: p.stdout.closed or p.communicate())
         self.addCleanup(p.kill)
         return p
 
@@ -83,6 +83,13 @@ class Case(TeamCase, unittest.TestCase):
     def waits(self, p):
         with self.assertRaises(subprocess.TimeoutExpired):
             p.wait(1)
+
+    def at_work(self, e, pid):
+        """Whether a session of this test's still runs: its number alone may be another process's by now."""
+        return e.tmp in " ".join(system.arguments(pid)).replace("\\", "/")
+
+    def ended(self, e, pid):
+        e.until(lambda: not self.at_work(e, pid), 15, f"the session of process {pid} to end")
 
     def gone(self, e, pid, most=15):
         e.until(lambda: pid not in system.processes(), most, f"process {pid} to end")
@@ -106,7 +113,7 @@ class Start(Case):
         self.assertIn("Stopping the running team first: tester, coder1, coder2 (their claims, branches and worktrees stay).\n", e.team(*start).stdout)
         e.until(lambda: not set(before.values()) & {s["pid"] for s in self.sessions(e).values()}, 30, "three new sessions")
         for pid in before.values():
-            self.gone(e, pid)
+            self.ended(e, pid)
         self.assertEqual(self.up(e), ["lead", "coder1", "coder2"])
 
     def test_a_stop_ends_a_start_that_is_under_way(self):
@@ -229,17 +236,17 @@ class Sessions(Case):
         e.team(*start)
         before = self.all_started(e, 4)
 
-        def ended(who, others):
+        def renewed(who, others):
             e.until(lambda: self.sessions(e)[who]["pid"] != before[who], 60, f"a new session of {who}")
-            self.gone(e, before[who])
+            self.ended(e, before[who])
             self.assertEqual({a: s["pid"] for a, s in self.sessions(e).items() if a in others}, {a: before[a] for a in others})
-            self.assertTrue(all(before[a] in system.processes() for a in others))
+            self.assertTrue(all(self.at_work(e, before[a]) for a in others))
         run = f"{e.runs}/omp-app-coder1"
         status, said = self.types(e, "coder1", f"{e.SELF} fresh 3")
         self.assertEqual((status, said), (0, "This session ends in 3 s; a fresh one starts from your role goal (your claims, branches and inbox carry over). "
                                              "Start nothing new now.\n"))
         self.assertEqual((e.read(f"{run}.ending"), os.path.exists(f"{run}.started")), (f"{before['coder1']}\n", False))
-        ended("coder1", ("lead", "coder2", "eyes"))
+        renewed("coder1", ("lead", "coder2", "eyes"))
         self.assertIn("--goal", self.sessions(e)["coder1"]["argv"])
         # An audit ends the session only where that is wanted, and a script between does not hide the session.
         status, said = self.types(e, "eyes", f"AUTO_TEAM_FRESH=0 {e.SELF} audited")
@@ -247,7 +254,7 @@ class Sessions(Case):
         script = e.write("audited.sh", f"#!/bin/sh\n{e.SELF} audited\n")
         status, said = self.types(e, "eyes", f"sh '{script}'")
         self.assertRegex(said, r"\Aaudited up to \w+\nThis session ends in 20 s; .*\n\Z")
-        ended("eyes", ("lead", "coder2"))
+        renewed("eyes", ("lead", "coder2"))
 
     def test_a_rejected_item_ends_the_session_of_the_builder_who_takes_it_up(self):
         e, start = self.env("coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n" + KEEPER + "@model fast fake/fast\n@model strong fake/strong\n@route builder fast\n",
@@ -261,11 +268,11 @@ class Sessions(Case):
         self.assertEqual(status, 0)
         self.assertRegex(said, r"\AThis work is routed to fake/strong \(escalated: c1-001 was rejected 1x\); this session runs on fake/fast\.\nThis session ends in 5 s; .*\n\Z")
         e.until(lambda: self.sessions(e)["coder1"]["pid"] != before["coder1"], 60, "a new session")
-        self.gone(e, before["coder1"])
+        self.ended(e, before["coder1"])
         now = self.sessions(e)
         self.assertEqual(now["coder1"]["argv"][now["coder1"]["argv"].index("--model") + 1], "fake/strong")
         self.assertEqual({a: s["pid"] for a, s in now.items() if a != "coder1"}, {a: pid for a, pid in before.items() if a != "coder1"})
-        self.assertTrue(all(pid in system.processes() for a, pid in before.items() if a != "coder1"))
+        self.assertTrue(all(self.at_work(e, pid) for a, pid in before.items() if a != "coder1"))
         # The next session finds the message and is not ended for the same model again.
         self.assertRegex(self.types(e, "coder1", f"{e.SELF} inbox")[1], r"\A## c1-001 rejected\nit does not work\n\n\Z")
 
@@ -310,16 +317,17 @@ class Sessions(Case):
                     self.assertEqual((r.stdout, r.stderr), ("141\n", ""))
 
 
-    def test_a_command_of_the_agent_s_gets_the_caller_s_git_settings(self):
-        e = self.team("coder1 | builder | * | Coder\n@fast-gate env | grep -a GIT_CONFIG >$HOME/gate; true\n", [item(1, "core")])
-        show = "env | grep -a 'GIT_CONFIG' | sort"
+    def test_a_command_of_the_agent_s_gets_the_caller_s_environment(self):
+        show = "env | grep -aE 'GIT_CONFIG|_someName|^http_proxy' | sort"
+        e = self.team(f"coder1 | builder | * | Coder\n@fast-gate {show} >$HOME/gate\n", [item(1, "core")])
+        cased = {"ORG_GRADLE_PROJECT_someName": "1", "http_proxy": "x"}  # Windows takes HTTP_PROXY for the same, a shell does not
         own = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.safecrlf", "GIT_CONFIG_VALUE_0": "false"}
-        for given in {}, own, {"GIT_CONFIG_COUNT": "0"}:
+        for given in {}, own, {"GIT_CONFIG_COUNT": "0"}, cased:
             with self.subTest(given):
                 self.assertEqual(self.run_as(e, "coder1", "heavy", "sh", "-c", show, **given).stdout, "".join(f"{k}={v}\n" for k, v in given.items()))
         e.sh("bash", "-c", "git switch -q -c op main && git commit -q --allow-empty -m op && git switch -q team/batch")
-        e.team("land-commit", e.repo, "op")
-        self.assertEqual((os.path.exists(f"{e.home}/gate"), e.read(e.home, "gate")), (True, ""))
+        e.team("land-commit", e.repo, "op", **cased)
+        self.assertEqual(e.read(e.home, "gate"), "".join(f"{k}={v}\n" for k, v in cased.items()))
 
 
 class Land(Case):
@@ -469,10 +477,15 @@ class Killed(Case):
 
     def test_a_start_while_the_runner_of_a_killed_one_is_still_at_work(self):
         """Only the program is killed: what it had start an agent goes on, and must not bring that up with the old goal beside the new start."""
-        for names in ("lead", "coder1", "coder2"), ("lead", "coder2"):  # the second roster does not have the agent it was at
-            with self.subTest(names):
-                e, start = self.env()
-                p, go = self.hold(e, "/run .*omp-app-coder1$", *start)
+        # The second roster does not have the agent it was at. "app (2)" ends in a letter that a run's name has not, but its agents' have a _ for it.
+        for repo, names in ("app", ("lead", "coder1", "coder2")), ("app", ("lead", "coder2")), ("app (2)", ("lead", "coder2")):
+            with self.subTest(repo=repo, names=names):
+                e = Env()
+                self.addCleanup(e.__exit__)
+                e.repo = f"{e.home}/{repo}"
+                os.makedirs(e.repo, exist_ok=True)
+                e.git_repo([item(1, "core")])
+                p, go = self.hold(e, "/run .*-coder1$", "start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM))
                 p.kill()
                 p.wait()
                 roster = e.write("second", "".join(line + "\n" for line in (LEAD + TEAM).splitlines() if line.split()[0] in names))
@@ -482,19 +495,32 @@ class Killed(Case):
                 reader.start()
                 # The worst moment to let it go on: the new start has looked who is up, and has come to the agents.
                 with contextlib.suppress(AssertionError):
-                    e.until(lambda: "Started 'omp-app' " in "".join(lines), 12, every=0.05)
+                    e.until(lambda: f"Started '{run_name(e.repo)}' " in "".join(lines), 12, every=0.05)
                 go()
                 reader.join(90)
                 said = "".join(lines)
-                p.stdout.read()  # its runner has ended too
-                self.assertEqual((second.wait(), self.up(e)), (0, [*names]), said)
+                p.communicate(timeout=60)  # its runner has ended too
+                self.assertEqual((second.wait(10), self.up(e)), (0, [*names]), said)
                 self.assertNotIn("did not start", said)
                 self.assertIn(f"Team of {len(names)} running", said)
-                goals = lambda: [os.path.basename(s["dir"]) for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if s["pid"] in system.processes()
+                goals = lambda: [os.path.basename(s["dir"]) for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if self.at_work(e, s["pid"])
                                  and "Second goal" in s["argv"][s["argv"].index("--goal") + 1]]
                 e.until(lambda: len(goals()) >= len(names), 30, "every agent's session")
-                everyone = [s["dir"] for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if s["pid"] in system.processes()]
+                everyone = [s["dir"] for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if self.at_work(e, s["pid"])]
                 self.assertEqual((sorted(goals()), sorted(everyone)), ([os.path.basename(self.checkout(e, a)) for a in names],) * 2)
+
+    def test_a_runner_at_work_is_named_and_one_of_another_project_holds_up_nobody(self):
+        e, start = self.env()
+        web = f"{e.home}/app-web"
+        os.mkdir(web)
+        p = subprocess.Popen([*e.RUNNER, "start", web, "My own"], cwd=e.home, env={**e.env, "FAKE_HOLD": "/run"}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        self.addCleanup(p.wait, 60)
+        self.addCleanup(e.write, "go", "")
+        e.until(lambda: os.path.exists(f"{e.tmp}/reached"), 60, "schtasks to be called")
+        self.assertIn("Team of 3 running", e.team(*start, timeout=50).stdout)
+        self.assertEqual(system.runner_at_work(e.runs, ["omp-app", "omp-app-coder1"], 1), "")
+        said = system.runner_at_work(e.runs, ["omp-app", "omp-app-web"], 1)
+        self.assertRegex(said, rf"\Aauto-omp\.ps1 has been starting or stopping omp-app-web for 1 seconds.* Stop-Process -Id {p.pid}\Z")
 
     def test_the_next_command_after_a_stop_that_was_killed(self):
         e, start = self.env()

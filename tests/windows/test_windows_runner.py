@@ -742,11 +742,7 @@ class Runner(unittest.TestCase):
 
     def background(self, e, *argv, **env):
         """A command of auto-omp.ps1 that is not waited for."""
-        p = subprocess.Popen([e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", e.script, *argv], cwd=e.home, env={**e.env, **env}, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
-        self.addCleanup(p.communicate)
-        self.addCleanup(p.kill)
-        return p
+        return e.background(e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", e.script, *argv, **env)
 
     def held(self, e, *argv, **env):
         """One that has got as far as /run, which waits: (it, what lets it go on)."""
@@ -773,6 +769,16 @@ class Runner(unittest.TestCase):
                     self.one_session(e)
                 self.assertFalse(os.path.exists(os.path.join(e.runs, RUN + ".lock")))  # neither the loop nor psmux has it
 
+    def test_a_start_has_the_lock_before_it_looks_for_its_programs(self):
+        with WinEnv() as e:
+            e.fake(os.path.join(e.tmp, "slow"), "python", "import time\nopen(os.path.join(os.environ['FAKE_DIR'], 'asked'), 'w').close()\ntime.sleep(4)\nprint('Python 3.12.0')")
+            p = self.background(e, "start", e.project, "Build it", PATH=os.path.join(e.tmp, "slow") + os.pathsep + e.env["PATH"])
+            e.until(lambda: os.path.exists(os.path.join(e.tmp, "asked")), 20, "the look for Python")
+            self.assertTrue(os.path.exists(os.path.join(e.runs, RUN + ".lock")))
+            p.kill()
+            p.wait()
+            e.until(lambda: not os.path.exists(os.path.join(e.runs, RUN + ".lock")), 5, "the lock to go with it")
+
     def test_a_window_does_not_keep_the_lock_of_what_was_typed_in_it(self):
         with WinEnv() as e:
             call = lambda *argv: f"& '{e.script}' " + " ".join(f"'{a}'" for a in argv) + f"; Test-Path '{e.runs}\\{RUN}.lock'"
@@ -783,6 +789,7 @@ class Runner(unittest.TestCase):
 
     def test_a_command_that_hangs_is_waited_for_a_minute_and_named(self):
         with WinEnv() as e:
+            e.write(f"h/.omp/auto-omp/{RUN}.lock", "123456789")  # as a power cut may leave it
             first, go = self.held(e, "start", e.project, "Build it")
             r = e.omp("stop", e.project, check=False)
             go()
@@ -797,9 +804,7 @@ class Runner(unittest.TestCase):
                 self.started(e)
                 e.omp("stop", e.project)
                 e.sh("schtasks", "/change", "/tn", f"\\Auto-OMP\\{RUN}", "/enable")
-                logon = subprocess.Popen([os.path.join(e.bin, "schtasks.exe"), "/run", "/tn", f"\\Auto-OMP\\{RUN}"], env={**e.env, "FAKE_HOLD": "/query"}, stdout=subprocess.DEVNULL)
-                self.addCleanup(logon.wait)
-                self.addCleanup(logon.kill)
+                e.background(os.path.join(e.bin, "schtasks.exe"), "/run", "/tn", f"\\Auto-OMP\\{RUN}", FAKE_HOLD="/query")
                 e.until(lambda: os.path.exists(os.path.join(e.tmp, "reached")), 30, "the launch to look at its task")
                 p = self.background(e, command, e.project, *goal)
                 with self.assertRaises(subprocess.TimeoutExpired):

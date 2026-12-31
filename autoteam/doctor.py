@@ -13,7 +13,7 @@ from .board import clear, drop, read, write
 from .gates import leaving_nothing, render_check, split
 from .gitrepo import Stop, backlog_ref, git, here, push_error
 from .roster import SPACE, TEAM_HOME, Roster, Team, check_roster, load_team, repo_root, team_file
-from .system import INSTALL_PYTHON, PAGE_CHECK, PYTHON, PYTHON3, ROOT, agents_path, cleaning_up, gently, held_back, limited, output_of, run_apart, shell, timed_out, within
+from .system import INSTALL_PYTHON, PAGE_CHECK, PYTHON, PYTHON3, ROOT, agents_path, cleaning_up, environment, gently, held_back, limited, output_of, run_apart, shell, timed_out, within
 from .texts import SELF, q
 
 USAGE = "doctor <repo> [@roster-file] [--gate | --handoff]"
@@ -251,7 +251,7 @@ def check_push(report):
         return
     url = r.stdout.rstrip("\n")
     status, out = printed(within(30, ["git", "push", "--dry-run", "--no-verify", "origin", "main"]),
-                          stderr=subprocess.STDOUT, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+                          stderr=subprocess.STDOUT, env=environment(GIT_TERMINAL_PROMPT="0"))
     if not status:
         report.say("ok", f"push: 'git push --dry-run origin main' works ({url})")
     else:

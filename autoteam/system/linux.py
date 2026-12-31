@@ -105,9 +105,14 @@ def units(name):
     return name.encode("utf-8", "surrogateescape").decode("latin-1")
 
 
-def runners_ended(directory, name, most=60):
-    """Whether nothing is starting or stopping a team's agents any more: here systemd does that, one after the other."""
-    return True
+def runner_at_work(directory, runs, most=60):
+    """Nothing to wait for before a team's agents are started: here systemd starts and stops a run, one after the other."""
+    return ""
+
+
+def environment(**more):
+    """This program's environment and more, for a command."""
+    return {**os.environ, **more}
 
 
 def in_a_run():

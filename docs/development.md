@@ -66,7 +66,7 @@ What is different on purpose:
 | `@render` | the page check | `doctor` and `start` refuse the roster and say that Windows has no page check |
 | Moving a repository or a worktree while an agent stands in it | possible | Windows refuses it: stop the team first |
 | Removing a worktree while an agent stands in it | it is gone | its files are gone too, and what was not committed with them. Only the empty directory stays, and the next `start` fills it again |
-| A stopped solo run of another project whose directory has the same name | a team's `start` replaces it | `start` refuses, and says how to remove it |
+| A run of another project whose directory has the same name, and that isn't up | a team's `start` replaces it | `start` replaces only a team's agent that was stopped or has finished. It refuses a solo run, and an agent that Task Scheduler would start again (after a logout, or a failed run), and says how to remove it |
 | Files that are handed to a command (`T heavy cat <(...)`) | arrive | not possible |
 | A router (what a run asks for its next model) that hangs | the session waits for it | it is ended after 60 s, and omp's default model is taken |
 | What an agent's session leaves when it ends for a fresh one | omp ends it, but not what has a session of its own (`setsid`) | it is ended, a detached process too, if the processes that started it still run. One whose own parent had ended before goes on until `stop` |

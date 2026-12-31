@@ -14,8 +14,8 @@ from .budget import fits
 from .gitrepo import Stop, git, here, install_batch_guard
 from .goals import goal, watchdog
 from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of
-from .system import (PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, held_back,
-                     lock_directory, patiently, runners_ended, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
+from .system import (PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, environment, held_back,
+                     lock_directory, patiently, runner_at_work, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
 from .texts import CALL, SELF, q
 
 OMP = RUNNER[-1]
@@ -246,8 +246,8 @@ def kept_settings(recorded):
 
 def run_settings(team, habits, who, **more):
     """The environment auto-omp.sh is to start a run with: its habits, and whom it asks for the model of each session."""
-    return {**os.environ, "AUTO_OMP_REMIND": habits.card, "AUTO_OMP_REMIND_EVERY": habits.every, "AUTO_OMP_LOOKUPS": habits.lookups,
-            "AUTO_OMP_ROUTER": f"{CALL} __route {q(team.repo)} {who} ", **more}
+    return environment(AUTO_OMP_REMIND=habits.card, AUTO_OMP_REMIND_EVERY=habits.every, AUTO_OMP_LOOKUPS=habits.lookups,
+                       AUTO_OMP_ROUTER=f"{CALL} __route {q(team.repo)} {who} ", **more)
 
 
 def start(repo, project, spec=""):
@@ -291,9 +291,13 @@ def start_locked(top, home, project, spec):
             if (os.environ.get("AUTO_TEAM_PREFLIGHT") or "1") != "0":
                 preflight(top, new)
             os.chdir(top)
-            if not runners_ended(RUNS_DIR, run_name(top)):  # what a killed start or stop was at: its agent would come up beside this team
-                raise Stop("an agent of this team has been starting or stopping for a minute; try again when that has finished")
-            roster, solo, agents = Roster(new), run_name(top), running(top)
+            roster, solo, before = Roster(new), run_name(top), recorded.get("ROSTER", "")
+            # What a killed start or stop was at: its agent would come up beside this team.
+            both = [*roster.agents, *(Roster(before).agents if os.path.isfile(before) else [])]
+            busy = runner_at_work(RUNS_DIR, dict.fromkeys(run_name(agent_dir(top, a.id)) for a in both))
+            if busy:
+                raise Stop(busy)
+            agents = running(top)
             if roster.value("render") and not PAGE_CHECK:  # doctor says so too, but may have been left out
                 raise Stop("the roster has an @render line, and there is no page check on this system, so nothing would ever land; take the @render lines out of it")
             size = len(roster.agents)

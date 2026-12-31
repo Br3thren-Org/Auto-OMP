@@ -55,11 +55,16 @@ class WinEnv:
                     "FAKE_PYTHON": sys.executable, "FAKE_DIR": self.tmp, "AUTO_AGENT_BUDGET": "50",
                     "PATH": self.bin + os.pathsep + os.environ["PATH"], **extra}
         self.pwsh, self.script = shutil.which("pwsh"), os.path.join(ROOT, "auto-omp.ps1")
+        self.behind = []  # what background() has started
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
+        for p in self.behind:  # first of all: one that outlives the fakes finds the real Task Scheduler
+            if p.poll() is None:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            p.stdout.closed or p.communicate(timeout=60)
         self.sh("psmux", "kill-server", "-a", check=False)
         # Windows deletes nothing that a process still uses, so this also shows that none is left.
         self.until(self._deleted, 20, f"the processes that use {self.tmp} to end")
@@ -80,6 +85,14 @@ class WinEnv:
     def omp(self, *argv, check=True, **env):
         return self.sh(self.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", self.script,
                        *argv, check=check, **env)
+
+    def background(self, *argv, **env):
+        """A command that is not waited for. It ends with this environment at the latest."""
+        env = {**self.env, **env}
+        only_fakes(env["PATH"], self.tmp)
+        p = subprocess.Popen(argv, cwd=self.home, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+        self.behind.append(p)
+        return p
 
     def mux(self, name, *argv):
         return self.sh("psmux", "-L", "auto-" + re.sub("_(?=_)", "+", name.lower()), *argv, check=False)

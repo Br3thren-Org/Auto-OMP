@@ -292,17 +292,24 @@ function Stop-Session($name) {
   if (Test-Live $name) { Stop-WithError "psmux could not end '$name'. End it in Task Manager (psmux.exe)" }
 }
 
+function Exit-Run {
+  if ($RunLock) { $RunLock.Dispose() }
+  if ($NoStateDir) { try { [IO.Directory]::Delete($StateDir) } catch {} }  # only an empty one goes: nothing was started
+}
+
 # start, resume and stop of one run go one after the other, as systemctl has it on Linux: also beside one whose caller was killed.
 # The file lasts as long as this process, however that ends. What this process starts doesn't have it.
 function Enter-Run($name) {
   $file = Join-Path $StateDir "$name.lock"; $clock = [Diagnostics.Stopwatch]::StartNew()
+  $script:NoStateDir = -not (Test-Path -LiteralPath $StateDir)
   while ($true) {
-    try { $script:RunLock = [IO.FileStream]::new($file, 'OpenOrCreate', 'Write', 'Read', 1, [IO.FileOptions]::DeleteOnClose); break }
+    try { $null = [IO.Directory]::CreateDirectory($StateDir); $script:RunLock = [IO.FileStream]::new($file, 'OpenOrCreate', 'Write', 'Read', 1, [IO.FileOptions]::DeleteOnClose); break }
     catch {
       $problem = $_.Exception.GetBaseException()
       $held = $problem.HResult -eq -2147024864  # a sharing violation
-      # Access is denied while Windows is deleting the file, too.
-      if (-not $held -and ($problem -isnot [UnauthorizedAccessException] -or $clock.Elapsed.TotalSeconds -gt 2)) { Stop-WithError "cannot write to ${StateDir}: $(Get-Reason $_)" }
+      # While Windows is deleting the file access is denied too, and a start that was refused takes the folder away that it has made.
+      $passing = $problem -is [UnauthorizedAccessException] -or $problem -is [IO.DirectoryNotFoundException]
+      if (-not $held -and (-not $passing -or $clock.Elapsed.TotalSeconds -gt 2)) { Stop-WithError "cannot write to ${StateDir}: $(Get-Reason $_)" }
     }
     if ($clock.Elapsed.TotalSeconds -gt 60) {
       $who = try { Read-Text $file } catch { '' }
@@ -310,6 +317,7 @@ function Enter-Run($name) {
     }
     Start-Sleep -Milliseconds 100
   }
+  $script:RunLock.SetLength(0)  # after a power cut an older one can still be there, with a longer number
   $script:RunLock.Write($Utf8.GetBytes("$PID")); $script:RunLock.Flush()
 }
 
@@ -627,14 +635,15 @@ if ($at -eq 1 -or ($at -gt 1 -and $line[$at - 1] -match '^(--?|/)f(i|il|ile)?$' 
     -not ($line[1..($at - 1)] -match '^(--?|/)(c|co|com.*|cwa|noe.*)$'))) { $words = @($line | Select-Object -Skip ($at + 1)) }
 $command = $words[0]; $rest = @($words | Select-Object -Skip 1)
 
-$RunLock = $null
+$RunLock = $null; $NoStateDir = $false
 try { switch ($command) {
   'start' {
     if ($rest.Count -lt 2) { Stop-WithError "usage: auto-omp.ps1 start <project-dir> <goal-text | '@goal-file'>" }
     if ($rest.Count -gt 2) { Stop-WithError 'the goal has to be one argument: put it in quotes' }
     $project = Get-Project $rest[0]; $goal = "$($rest[1])"
-    $omp = Get-Programs
     $name = Get-RunName $project; $s = Join-Path $StateDir $name
+    Enter-Run $name  # first of all: a team's start that follows a killed one looks for this lock
+    $omp = Get-Programs
     if ($env:AUTO_OMP_MODEL -and $env:AUTO_OMP_MODEL -notmatch '^[^/]+/.+$') { Stop-WithError "AUTO_OMP_MODEL must be <provider>/<model> (see 'omp models')" }
     $config = $env:AUTO_OMP_CONFIG
     if ($config) {
@@ -679,8 +688,6 @@ try { switch ($command) {
     Assert-GoalFits $goal $card
     if (-not (Test-Budget $agents $name)) { Stop-WithError "not starting '$name' (stop a run, or lower AUTO_OMP_AGENTS)" }
 
-    try { $null = [IO.Directory]::CreateDirectory($StateDir) } catch { Stop-WithError "cannot write to ${StateDir}: $(Get-Reason $_)" }
-    Enter-Run $name
     Wait-Launch $name
     $live = Test-Live $name; $done = Test-Path -LiteralPath "$s.done"
     # A team's agent takes the place of any team's agent of that name, as on Linux: of its own team's in any case (one that a killed
@@ -838,5 +845,5 @@ try { switch ($command) {
     }
     exit 1
   }
-} } finally { if ($RunLock) { $RunLock.Dispose() } }  # called from a window this script has no process of its own that ends
+} } finally { Exit-Run }  # called from a window this script has no process of its own that ends
 exit 0  # or a window is left with the exit code of the last program that ran here

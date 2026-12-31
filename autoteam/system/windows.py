@@ -5,7 +5,6 @@ import contextlib
 import ctypes
 import errno
 import functools
-import glob
 import msvcrt
 import os
 import posixpath
@@ -42,6 +41,8 @@ for name, result, *takes in (
         ("AssignProcessToJobObject", w.BOOL, w.HANDLE, w.HANDLE), ("TerminateJobObject", w.BOOL, w.HANDLE, w.UINT), ("LocalFree", w.HLOCAL, w.HLOCAL),
         ("QueryInformationJobObject", w.BOOL, w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, w.LPVOID),
         ("IsProcessInJob", w.BOOL, w.HANDLE, w.HANDLE, ctypes.POINTER(w.BOOL)),
+        ("GetEnvironmentStringsW", w.LPVOID), ("FreeEnvironmentStringsW", w.BOOL, w.LPVOID),
+        ("CreateFileW", w.HANDLE, w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE),
         ("GetProcessId", w.DWORD, w.HANDLE), ("GetProcessTimes", w.BOOL, w.HANDLE, *[ctypes.POINTER(w.FILETIME)] * 4)):
     getattr(kernel, name).restype, getattr(kernel, name).argtypes = result, takes
 
@@ -142,7 +143,7 @@ def label(server):
 def tmux(server, *args, **options):
     """Have a psmux server do something, or say something: subprocess.run's answer, as text."""
     return subprocess.run([psmux(), "-L", label(server), *args], encoding="utf-8", errors="surrogateescape",
-                          env={**os.environ, "PSMUX_NO_WARM": "1"}, **{"stdout": subprocess.PIPE, **options})
+                          env=environment(PSMUX_NO_WARM="1"), **{"stdout": subprocess.PIPE, **options})
 
 
 def terminal_alive(server, session):
@@ -166,22 +167,33 @@ def units(name):
     return re.sub("[^\0-\uffff]", "__", name)
 
 
-def runners_ended(directory, name, most=60):
-    """Whether no auto-omp.ps1 is starting or stopping a run of this name, or of one that begins with it and a -, after so many
-    seconds at most. One goes on if the start that called it is killed, and its agent comes up only then."""
+def runner_at_work(directory, runs, most=60):
+    """Waits until no auto-omp.ps1 starts or stops one of these runs any more: one goes on if the start that called it is killed, and
+    its agent comes up only then. After so many seconds it says which one still does and how to end it, else ""."""
     until = time.monotonic() + most
-    for f in glob.glob(f"{glob.escape(directory)}/{name}.lock") + glob.glob(f"{glob.escape(directory)}/{name}-*.lock"):
+    for run in runs:
+        file = f"{directory}/{run}.lock"
         while True:
             try:
-                open(f, "r+b").close()  # held, it can't be written to
+                open(file, "r+b").close()  # held, it can't be written to
                 break
             except FileNotFoundError:
                 break
             except PermissionError:
                 if time.monotonic() > until:
-                    return False
+                    return (f"auto-omp.ps1 has been starting or stopping {run} for {most} seconds. Try again when it has finished, or, if it hangs, "
+                            f"end it: Stop-Process -Id {read_beside(file)}")
                 time.sleep(0.1)
-    return True
+    return ""
+
+
+def read_beside(path):
+    """What is in a file that its holder will delete: Python's own open does not allow him that, and is refused."""
+    h = kernel.CreateFileW(path, 0x80000000, 7, None, 3, 0, None)  # GENERIC_READ, shared for all, OPEN_EXISTING
+    if h == ctypes.c_void_p(-1).value:
+        return ""
+    with open(msvcrt.open_osfhandle(h, os.O_RDONLY), encoding="utf-8") as f:
+        return f.read()
 
 
 def in_a_run():
@@ -381,17 +393,31 @@ def told_to_end(h):
 CALLERS = "AUTO_TEAM_GIT_CONFIG_COUNT"  # the caller's own GIT_CONFIG_COUNT, once begin() has added to it
 
 
-def callers_environment():
-    """This program's environment without what begin() has added for its own gits: a test or a build gets what the caller has."""
-    env = dict(os.environ)
-    count = env.pop(CALLERS, None)
+def environment(**more):
+    """This program's environment and more, for a command. Not a copy of os.environ: that has every name in capitals, and a shell or
+    a build tool tells http_proxy from HTTP_PROXY."""
+    block, at, own = kernel.GetEnvironmentStringsW(), 0, {}
+    while line := ctypes.wstring_at(block + at):
+        at += (len(line.encode("utf-16-le", "surrogatepass")) // 2 + 1) * 2
+        name, _, value = line[1:].partition("=")  # that of a drive's directory begins with a =
+        own[line[0] + name] = value
+    kernel.FreeEnvironmentStringsW(block)
+    changed = {name.upper() for name in more}
+    return {name: value for name, value in own.items() if name.upper() not in changed} | more
+
+
+def as_the_caller_s():
+    """Take out of this program's environment what begin() has added for its own gits: a test or a build gets what the caller has. In
+    place, or its names would all be in capitals (environment)."""
+    count = os.environ.pop(CALLERS, None)
     if count:
         n = 0 if count == "none" else int(count)
-        for name in "COUNT", f"KEY_{n}", f"VALUE_{n}":
-            env.pop(f"GIT_CONFIG_{name}", None)
-        if count != "none":
-            env["GIT_CONFIG_COUNT"] = count
-    return env
+        for name in f"KEY_{n}", f"VALUE_{n}":
+            os.environ.pop(f"GIT_CONFIG_{name}", None)
+        if count == "none":
+            os.environ.pop("GIT_CONFIG_COUNT", None)
+        else:
+            os.environ["GIT_CONFIG_COUNT"] = count
 
 
 def begin():
@@ -643,7 +669,8 @@ class Apart:
 
 def run_through(argv):
     """Run a command and end as it ends. Nothing that it started stays behind."""
-    with Apart(program(argv), env=callers_environment(), creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS) as command:
+    as_the_caller_s()
+    with Apart(program(argv), creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS) as command:
         return command.wait()
 
 

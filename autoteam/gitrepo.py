@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from .board import drop, read, write
-from .system import as_shell, held_back, limited, output_until_told
+from .system import as_shell, environment, held_back, limited, output_until_told
 from .texts import CALL
 
 
@@ -167,7 +167,7 @@ def commit_backlog(ref, text, message):
     old, _, path = ref.partition(":")
     with tempfile.TemporaryDirectory() as d:
         def made(*args, **options):
-            r = git(*args, errors=None, env={**os.environ, "GIT_INDEX_FILE": f"{d}/index"}, **options)
+            r = git(*args, errors=None, env=environment(GIT_INDEX_FILE=f"{d}/index"), **options)
             r.check_returncode()
             return r.stdout.rstrip("\n")
         try:
