@@ -58,6 +58,20 @@ class Life(TeamCase, unittest.TestCase):
             self.assertEqual([free(f) for f in (f"{e.home}/.omp/auto-team/app", f"{e.repo}/.git/auto-team/.land.lock")], [True, True])
             e.team("stop", e.repo)
 
+    def test_a_start_with_a_roster_of_its_own_does_not_need_the_recorded_one(self):
+        e = self.team(TEAM, [item(1, "core")])
+        roster = f"{e.home}/.omp/auto-team/app/roster"
+        if WINDOWS:
+            e.sh("icacls", roster.replace("/", "\\"), "/deny", f"{os.environ['USERNAME']}:(RD)")
+        else:
+            os.chmod(roster, 0)
+        with self.assertRaises(PermissionError):
+            open(roster).close()
+        r = e.team("start", e.repo, "Second goal", "@" + e.write("other", LEAD + TEAM.splitlines()[0] + "\n"))
+        self.assertIn("Team of 2 running", r.stdout)
+        self.assertEqual((r.stderr, self.up(e), e.read(roster)), ("", ["", "-coder1"], e.read(e.tmp, "other")))
+        e.team("stop", e.repo)
+
     def test_a_refused_start_leaves_the_running_team_alone(self):
         e = self.team(TEAM, [item(1, "core")], running=True)
         home, start = f"{e.home}/.omp/auto-team/app", (e.T, "start", e.repo, "Second goal")

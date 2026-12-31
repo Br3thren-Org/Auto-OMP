@@ -507,7 +507,9 @@ class Killed(Case):
                                  and "Second goal" in s["argv"][s["argv"].index("--goal") + 1]]
                 e.until(lambda: len(goals()) >= len(names), 30, "every agent's session")
                 everyone = [s["dir"] for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if self.at_work(e, s["pid"])]
-                self.assertEqual((sorted(goals()), sorted(everyone)), ([os.path.basename(self.checkout(e, a)) for a in names],) * 2)
+                self.assertEqual((sorted(goals()), sorted(everyone)), ([os.path.basename(self.checkout(e, a)) for a in names],) * 2,
+                                 "\n".join(f"{n} {name} below {parent}: {' '.join(system.arguments(n))}" for n, (parent, name) in system.processes().items()
+                                           if name in ("omp", "psmux") or self.at_work(e, n)))
 
     def test_a_runner_at_work_is_named_and_one_of_another_project_holds_up_nobody(self):
         e, start = self.env()

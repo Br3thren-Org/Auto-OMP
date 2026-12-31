@@ -293,7 +293,9 @@ def start_locked(top, home, project, spec):
             os.chdir(top)
             roster, solo, before = Roster(new), run_name(top), recorded.get("ROSTER", "")
             # What a killed start or stop was at: its agent would come up beside this team.
-            both = [*roster.agents, *(Roster(before).agents if os.path.isfile(before) else [])]
+            both = [*roster.agents]
+            with contextlib.suppress(OSError):  # there is none, or it can't be read: this start does not need it
+                both += Roster(before).agents
             busy = runner_at_work(RUNS_DIR, dict.fromkeys(run_name(agent_dir(top, a.id)) for a in both))
             if busy:
                 raise Stop(busy)
