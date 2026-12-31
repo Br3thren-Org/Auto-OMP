@@ -52,8 +52,8 @@ Teams on Windows are not finished. The agents' commands with `heavy` and landing
 tried further. The autopilot, the architect, the planner, `status`, `list`, `logs`, `report`, `rate`, `attach` and the view don't work yet. So a
 team is started there with `AUTO_TEAM_AUTOPLAN=0`.
 
-Two kinds of files are only there: `~/.omp/auto-team/<repo>/.lock`, which a start of that team holds, and `~/.omp/auto-omp/<run>.lock`, which is
-there while `auto-omp.ps1` starts, resumes or stops that run, and has the number of its process in it.
+Two kinds of files are only there: `~/.omp/auto-team/<repo>/.lock`, which `start`, `architect`, `resume` and `stop` hold while they work on that team,
+and which stays, and `~/.omp/auto-omp/<run>.lock`, which is there while `auto-omp.ps1` starts, resumes or stops that run, and has the number of its process in it.
 
 What is different on purpose:
 
@@ -64,12 +64,24 @@ What is different on purpose:
 | `T heavy` | nice 10, all of them together at most 70% of the machine | low priority, no common limit |
 | A time limit (`@gate-timeout`) | TERM, and KILL 30 s later | ended at once |
 | `@render` | the page check | `doctor` and `start` refuse the roster and say that Windows has no page check |
-| Moving a repository or a worktree while an agent stands in it | possible | Windows refuses it: stop the team first |
+| Moving a repository or a worktree while an agent stands in it | possible | Windows refuses this, and only this (removing: see the next row): stop the team first |
 | Removing a worktree while an agent stands in it | it is gone | its files are gone too, and what was not committed with them. Only the empty directory stays, and the next `start` fills it again |
 | A run of another project whose directory has the same name, and that isn't up | a team's `start` replaces it | `start` replaces only a team's agent that was stopped or has finished. It refuses a solo run, and an agent that Task Scheduler would start again (after a logout, or a failed run), and says how to remove it |
 | Files that are handed to a command (`T heavy cat <(...)`) | arrive | not possible |
 | A router (what a run asks for its next model) that hangs | the session waits for it | it is ended after 60 s, and omp's default model is taken |
 | What an agent's session leaves when it ends for a fresh one | omp ends it, but not what has a session of its own (`setsid`) | it is ended, a detached process too, if the processes that started it still run. One whose own parent had ended before goes on until `stop` |
+
+Known limits on Windows:
+
+- A `.cmd` or `.bat` that has no bash script of the same name beside it gets its arguments through cmd, which reads `|`, `%` and `&` in them as its own.
+  npm's commands have such a script.
+- When an agent's command goes through several scripts in Git's bash that replace each other (`exec`), its omp may not be found. `T fresh` says so then,
+  and the session goes on.
+- A program that runs as administrator below an agent is not seen as its work, and doesn't end with the session.
+- If the clock is set back while a team runs, a process may look older than the one that started it. A session is then not ended when it should be;
+  the command says so.
+- omp has one shared daemon for all of a user's sessions. If an agent's omp had started it, `stop` ends it too: other sessions lose what ran in it, and
+  start a new one.
 
 ## Tests and benchmark
 
