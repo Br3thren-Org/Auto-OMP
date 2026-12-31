@@ -80,10 +80,12 @@ Known limits on Windows:
 - A program that runs as administrator below an agent is not seen as its work, and doesn't end with the session.
 - PowerShell 7 from the Microsoft Store (where winget may get it from): Windows keeps it out of the job that ends a test or build with all it
   started. So it is looked for when the command ends, runs out of time or is told to end, and is ended with all below it. Two cases remain. If the
-  program itself is killed (Task Manager), what its gate had running in such a PowerShell goes on, although the landing lock is free. And one that was
-  started by a process that had ended before the command did, and that was not the command itself, is not found. The PowerShell from GitHub has
-  neither: it stays in the job (tried with the .zip of 7.4.6; the .msi should do the same). A Python from the Store probably leaves the job as
-  well, and is found and ended in the same way; that has not been tried.
+  program itself is killed (Task Manager), what its gate had running in such a PowerShell goes on, or stays suspended if the kill came while it was
+  being ended, although the landing lock is free. And one that was started by a process that had ended before the command did, and that was not the
+  command itself, is not found. The PowerShell from GitHub has neither: it stays in the job (tried with the .zip of 7.4.6; the .msi should do the
+  same). A Python from the Store probably leaves the job as well, and is found and ended in the same way; that has not been tried.
+- Agents have `PYTHONUTF8=1` in their environment (`auto-omp.ps1` sets it), and a person who types `land-commit` or `doctor --gate` doesn't. So a gate
+  whose Python reads UTF-8 files without naming the encoding can pass in an agent's landing and fail there.
 - If the clock is set back while a team runs, a process may look older than the one that started it. A session is then not ended when it should be;
   the command says so.
 - omp has one shared daemon for all of a user's sessions. If an agent's omp had started it, `stop` ends it too: other sessions lose what ran in it, and

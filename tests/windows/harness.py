@@ -71,7 +71,12 @@ def started_in(top):
         elif h:
             windows.kernel.CloseHandle(h)
     if bare:  # programs that Git's bash has started: Windows sees next to nothing of their variables, but Git's /proc has them all
-        said = subprocess.run(windows.shell("grep -aHz -e ^FAKE_DIR= -e ^[0-9] /proc/[0-9]*/environ /proc/[0-9]*/winpid 2>/dev/null"), stdout=subprocess.PIPE, timeout=20).stdout
+        with tempfile.TemporaryFile() as f:  # not a pipe: that is waited for until all have let go of it, whatever the limit
+            with windows.Apart(windows.shell("grep -aHz -e ^FAKE_DIR= -e ^[0-9] /proc/[0-9]*/environ /proc/[0-9]*/winpid 2>/dev/null"), stdin=subprocess.DEVNULL, stdout=f) as grep:
+                if grep.wait(20) is None:
+                    raise AssertionError(f"Git's /proc does not answer, so what is left of {top} is not known, and its fakes stay")
+            f.seek(0)
+            said = f.read()
         known = {}
         for number, file, value in re.findall(r"/proc/(\d+)/(\w+):([^\0]*)", said.decode("utf-8", "replace")):
             known.setdefault(number, {})[file] = value.strip()

@@ -216,7 +216,9 @@ class Start(Case):
             with self.subTest(given):
                 r = e.team("start", e.repo, given, roster, cwd=e.tmp, check=False, AUTO_OMP_MODEL="x")
                 self.assertEqual((r.returncode, self.up(e)), (1, []), r.stderr)
-                command, _, goal = e.read(home, "start-failed").splitlines()[0].partition(" @")
+                recorded = e.read(home, "start-failed").splitlines()[0]
+                self.assertNotIn("\\", recorded)  # a bash would take them away
+                command, _, goal = recorded.partition(" @")
                 self.assertEqual((command, full(goal)), (f"{e.SELF} start {full(e.repo)}", full(f"{e.tmp}/my goal.md")))
         r = e.team("start", e.repo, f"@{e.tmp}/nothing", check=False)
         self.assertEqual((r.returncode, r.stderr), (1, f"auto-team: cannot read {e.tmp}/nothing\n"))
