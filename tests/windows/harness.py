@@ -128,10 +128,10 @@ class Stays:
         for name, text in (("deep.sh", f"#!/bin/bash\ncat /proc/$$/winpid >{self.deep}.new; mv {self.deep}.new {self.deep}; sleep 60; true\n"),
                            ("stays.ps1", f"$p = Start-Process -NoNewWindow -PassThru ping -ArgumentList '-n', '60', '127.0.0.1'\nSet-Content {self.two} \"$PID $($p.Id)\"\n"
                                          f"& '{windows.bash()}' -c '{there}/deep.sh; true'\n")):
-            with open(f"{there}/{name}", "w", newline="\n") as f:
+            with open(f"{there}/{name}", "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
         self.line = f"pwsh -NoProfile -ExecutionPolicy Bypass -File {there}/stays.ps1 >/dev/null"
-        self.left = f"{self.line} & until [ -e {self.deep} ]; do sleep 0.1; done"  # it goes on behind the command
+        self.left = f"{self.line} & n=0; until [ -e {self.deep} ] || [ $((n += 1)) -gt 600 ]; do sleep 0.1; done"  # it goes on behind the command
 
     def up(self):
         return os.path.exists(self.deep)
@@ -145,7 +145,7 @@ class Stays:
         """Which of the three still run. They are ended then."""
         pids = []
         for path in self.two, self.deep:
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 pids += [int(n) for n in f.read().split()]
         found = []
         for name, pid in zip(("pwsh", "ping", "the script"), pids, strict=True):
@@ -168,7 +168,7 @@ class WinEnv:
             shutil.copy(exe, os.path.join(self.bin, name + ".exe"))
             shutil.copy(os.path.join(HERE, f"fake_{name}.py"), os.path.join(self.bin, name + ".py"))
         shutil.copy(os.path.join(ROOT, "omp_session.py"), self.bin)
-        keep = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AUTO_", "PI_", "TMUX", "PSMUX", "OMP_", "FAKE_"))}
+        keep = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AUTO_", "PI_", "TMUX", "PSMUX", "OMP_", "FAKE_", "PYTHONUTF8"))}
         self.env = {**keep, "USERPROFILE": self.home, "PSMUX_DATA_DIR": os.path.join(self.tmp, "mux"), "PSMUX_NO_WARM": "1",
                     "FAKE_PYTHON": sys.executable, "FAKE_DIR": self.tmp, "AUTO_AGENT_BUDGET": "50",
                     "PATH": self.bin + os.pathsep + os.environ["PATH"], **extra}

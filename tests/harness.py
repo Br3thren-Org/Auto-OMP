@@ -28,13 +28,17 @@ if WINDOWS:
     _open = builtins.open
 
     def unix_open(file, mode="r", *args, newline=None, **options):
-        """The tests write files as they are to be read: no line end is changed."""
+        """The tests write files as they are to be read: no line end is changed, and they are UTF-8, as on Linux."""
+        if "b" not in mode and len(args) < 2:
+            options.setdefault("encoding", "utf-8")
         return _open(file, mode, *args, newline="\n" if newline is None and "b" not in mode and mode != "r" else newline, **options)
     builtins.open = unix_open
 
     class GuardedPopen(subprocess.Popen):
-        """Starts nothing for a test that has lost its fakes."""
+        """Starts nothing for a test that has lost its fakes. Text through a pipe is UTF-8, as on Linux."""
         def __init__(self, argv, *args, env=None, **options):
+            if options.get("text"):
+                options["encoding"] = options.get("encoding") or "utf-8"
             if env and "FAKE_DIR" in env:
                 only_fakes(env["PATH"], env["FAKE_DIR"])
             super().__init__(argv, *args, env=env, **options)
@@ -94,12 +98,12 @@ class Env:
         with open(os.path.join(fakes, "T.to"), "w", encoding="utf-8") as f:
             f.write(self.scripts.replace("\\", "/") + "/autoteam")
         shutil.copy(launcher(), os.path.join(fakes, "docker.exe"))  # the tests' machine need not have it
-        with open(os.path.join(fakes, "docker.py"), "w") as f:
+        with open(os.path.join(fakes, "docker.py"), "w", encoding="utf-8") as f:
             f.write("print('fake docker')\n")
         self.tmp, self.home, self.repo, self.runs = (p.replace("\\", "/") for p in (self.tmp, self.home, self.repo, self.runs))
-        self.env = {k: v for k, v in self.env.items() if not k.upper().startswith(("PSMUX", "FAKE_DIR"))}
+        self.env = {k: v for k, v in self.env.items() if not k.upper().startswith(("PSMUX", "FAKE_DIR", "PYTHONUTF8"))}  # whoever types a command has no PYTHONUTF8
         self.env.update(USERPROFILE=self.home.replace("/", "\\"), PATH=fakes + os.pathsep + os.environ["PATH"], FAKE_PYTHON=sys.executable, FAKE_DIR=self.tmp,
-                        PSMUX_DATA_DIR=os.path.join(self.tmp, "t"), PSMUX_NO_WARM="1", PYTHONUTF8="1")
+                        PSMUX_DATA_DIR=os.path.join(self.tmp, "t"), PSMUX_NO_WARM="1")
         self.env.setdefault("FAKE_OMP_MODELS", "fake/default fake/fast fake/balanced fake/strong fake/auth fake/flaky")  # as the other fake omp has it
 
     def __enter__(self):
@@ -140,7 +144,7 @@ class Env:
         self.sh("git", "init", "-q", "-b", "main")
         d = os.path.join(self.repo, "docs/goals/cycle-1")
         os.makedirs(d)
-        with open(os.path.join(d, "BACKLOG.md"), "w") as f:
+        with open(os.path.join(d, "BACKLOG.md"), "w", encoding="utf-8") as f:
             f.write("".join(f"- [ ] {i}\n" for i in items))
         self.sh("git", "add", "-A")
         self.sh("git", "commit", "-qm", "init")
@@ -148,13 +152,13 @@ class Env:
 
     def write(self, name, text):
         p = f"{self.tmp}/{name}"
-        with open(p, "w") as f:
+        with open(p, "w", encoding="utf-8") as f:
             f.write(text)
         return p
 
     def read(self, *parts):
         try:
-            with open(os.path.join(*parts)) as f:
+            with open(os.path.join(*parts), encoding="utf-8") as f:
                 return f.read()
         except OSError:
             return ""
@@ -169,6 +173,16 @@ class Env:
                 return time.time() - t0
             time.sleep(every)
         raise AssertionError(f"timed out after {timeout}s waiting for {what}")
+
+
+def full(path):
+    """A place as git and the program name it: Windows can write a directory with a short name as well (RUNNER~1), as TEMP often is."""
+    return os.path.realpath(path).replace("\\", "/") if WINDOWS else path
+
+
+def until_there(path):
+    """Shell that waits for a file, two minutes at most: a script that a test has lost must not start its sleeps for ever."""
+    return f"n=0; until [ -e {path} ] || [ $((n += 1)) -gt 1200 ]; do sleep 0.1; done"
 
 
 def item(n, area, tags="", rest="works"):
@@ -237,12 +251,12 @@ def real(name):
 def fake_program(path, script):
     """A program of that path that runs a script of bash's, so that the team's program finds it on a PATH."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write(script)
     os.chmod(path, 0o755)
     if WINDOWS:
         shutil.copy(launcher(), path + ".exe")
-        with open(path + ".py", "w") as f:
+        with open(path + ".py", "w", encoding="utf-8") as f:
             f.write(f"import subprocess, sys\nsys.exit(subprocess.run([{bash()!r}, {path!r}, *sys.argv[1:]]).returncode)\n")
 
 

@@ -25,7 +25,7 @@ if A[:1] == ["models"]:
 
 
 if A[:1] == ["__omp_worker_daemon"]:
-    with open(os.path.join(D, "daemon"), "w") as f:
+    with open(os.path.join(D, "daemon"), "w", encoding="utf-8") as f:
         f.write(str(os.getppid()))
     while os.path.exists(os.path.join(D, "daemon")):
         time.sleep(0.2)
@@ -46,7 +46,7 @@ if card:
     log("cards", {"every": every, "card": text})
 log("started", {"dir": os.path.basename(os.getcwd()), "pid": os.getppid(), "argv": A, "every": every, "card": text})
 for command in json.loads(os.environ.get("FAKE_OMP_RUN", "[]")):
-    r = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
+    r = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
     log("ran", {"command": command, "code": r.returncode, "out": r.stdout, "err": r.stderr})
 log("calls", A)
 do = os.environ.get("FAKE_OMP_DO", "stay")

@@ -10,7 +10,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import ROOT, WINDOWS, Env, TeamCase, fake_program, held, item, linux, real, tell  # noqa: E402
+from harness import ROOT, WINDOWS, Env, TeamCase, fake_program, full, held, item, linux, real, tell, until_there  # noqa: E402
 
 
 class Landing(TeamCase, unittest.TestCase):
@@ -97,7 +97,7 @@ class Landing(TeamCase, unittest.TestCase):
         e.sh("git", "remote", "add", "origin", origin)
         hook = f"{e.repo}/.git/hooks/pre-push"
         with open(hook, "w") as f:
-            f.write(f"#!/bin/sh\n: >{up}\nwhile [ ! -e {go} ]; do sleep 0.1; done\n")
+            f.write(f"#!/bin/sh\n: >{up}\n{until_there(go)}\n")
         os.chmod(hook, 0o755)
         p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "wontfix", e.repo, "c1-002", "no"], cwd=e.repo, env=e.env, start_new_session=True,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -181,7 +181,7 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
     def test_wontfix_told_to_end_waits_for_the_git_that_moves_main(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
         up, go = f"{e.tmp}/up", f"{e.tmp}/go"
-        env = self.slow_git(e, "update-ref", f": >{up}; while [ ! -e {go} ]; do sleep 0.1; done")
+        env = self.slow_git(e, "update-ref", f": >{up}; {until_there(go)}")
         p = subprocess.Popen([e.T, "wontfix", e.repo, "c1-001", "no"], cwd=e.repo, env=env, start_new_session=True,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(p.wait)
@@ -231,14 +231,14 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
         origin, up, go = (f"{e.tmp}/{n}" for n in ("origin.git", "up", "go"))
         e.sh("bash", "-c", 'git init -q --bare "$0" && git remote add origin "$0" && git switch -q -c op main && git commit -q --allow-empty -m op && git switch -q team/batch', origin)
-        self.hook(e, "pre-push", f"pwd >{up}.new; mv {up}.new {up}\nwhile [ ! -e {go} ]; do sleep 0.1; done\ngit rev-parse --show-toplevel >{up}")
+        self.hook(e, "pre-push", f"pwd >{up}.new; mv {up}.new {up}\n{until_there(go)}\ngit rev-parse --show-toplevel >{up}")
         p = subprocess.Popen([e.T, "land-commit", e.repo, "op", "--no-gate"], cwd=e.repo, env=e.env, start_new_session=True,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(p.wait)
         self.addCleanup(lambda: open(go, "w").close())  # it ends the hook
         e.until(lambda: os.path.exists(up), 20, "the push to start")
         checkout = e.read(up).strip().replace("\\", "/")
-        self.assertTrue(checkout.startswith(f"{e.repo}-land."), checkout)
+        self.assertTrue(checkout.startswith(f"{full(e.repo)}-land."), checkout)
         tell(p)
         with self.assertRaises(subprocess.TimeoutExpired):
             p.wait(1)
@@ -296,7 +296,7 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
         return e.sh("git", "rev-parse", "main").stdout
 
     def test_a_landing_says_what_it_does_while_it_does_it(self):
-        e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@fast-gate while [ ! -e $HOME/go ]; do sleep 0.1; done\n", [item(1, "core")])
+        e = self.team(f"coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@fast-gate {until_there('$HOME/go')}\n", [item(1, "core")])
         self.hand_in(e, "coder1", 1)
         p = subprocess.Popen([e.T, "land"], cwd=f"{e.repo}-keeper", env=e.env, stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.kill)
@@ -373,7 +373,7 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
         self.assertEqual((len(self.patches(e)), r.stdout.count("put aside")), (2, 2), r.stdout)
 
     KEEPER = "coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@gate-retries 0\n"
-    WAITS = ": >$HOME/up; while [ ! -e $HOME/go ]; do sleep 0.1; done; "
+    WAITS = f": >$HOME/up; {until_there('$HOME/go')}; "
 
     def patches(self, e):
         return sorted(f for f in os.listdir(f"{e.repo}/.git/auto-team") if f.endswith(".patch"))
@@ -416,7 +416,7 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
                 said, = (l for l in out.splitlines() if "put aside" in l)
                 patch, = self.patches(e)
                 self.assertRegex(patch, r"\Aland-\d+\.patch\Z")
-                self.assertIn(f"{e.repo}/.git/auto-team/{patch}", said)
+                self.assertIn(f"{full(e.repo)}/.git/auto-team/{patch}", said)
                 self.assertIn("notes", said)
                 self.assertIn("If you changed nothing there yourself, leave it.", said)
                 e.sh("bash", "-c", said[said.index("git -C "):], cwd=e.tmp)

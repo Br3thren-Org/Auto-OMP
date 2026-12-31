@@ -21,7 +21,7 @@ if os.name == "nt":
 def python(code, *args, **options):
     """A program of its own that has the module as `system`."""
     head = f"import os, sys, time\nsys.path.insert(0, {ROOT!r})\nfrom autoteam import system\n"
-    return subprocess.Popen([sys.executable, "-B", "-X", "utf8", "-c", head + code, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **options)
+    return subprocess.Popen([sys.executable, "-B", "-X", "utf8", "-c", head + code, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", **options)
 
 
 @unittest.skipUnless(os.name == "nt", "Windows only")
@@ -40,7 +40,7 @@ class System(unittest.TestCase):
 
     def read(self, path):
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 return f.read()
         except OSError:  # not there yet, or just being written
             return ""
@@ -67,7 +67,7 @@ class System(unittest.TestCase):
         p = python("with system.lock(sys.argv[1]):\n    print('has it', flush=True)\n    time.sleep(60)", path)
         self.assertEqual(p.stdout.readline(), "has it\n")
         self.assertIsNone(system.try_lock(path))
-        with open(path) as f:  # it can be read all the same
+        with open(path, encoding="utf-8") as f:  # it can be read all the same
             self.assertEqual(f.read(), "")
         p.kill()
         p.communicate()
@@ -93,7 +93,7 @@ class System(unittest.TestCase):
 
     def test_a_file_that_somebody_reads_is_replaced_when_he_is_done(self):
         for name in "old", "new":
-            with open(f"{self.dir}/{name}", "w") as f:
+            with open(f"{self.dir}/{name}", "w", encoding="utf-8") as f:
                 f.write(name)
         p = python("with open(sys.argv[1]):\n    print('reads', flush=True)\n    time.sleep(0.5)", f"{self.dir}/old")
         self.addCleanup(p.communicate)
@@ -210,7 +210,7 @@ with system.cleaning_up(lambda: print('cleaned', flush=True)):
     def test_told_to_end_while_one_command_follows_another(self):
         for n in range(30):
             with self.subTest(after_ms=n * 3):
-                p = python("system.begin()\nprint('up', flush=True)\ntry:\n    while True:\n        system.run_apart(['cmd', '/c', 'exit'])\nfinally:\n    print('never')")
+                p = python("system.begin()\nprint('up', flush=True)\ntry:\n    for _ in range(300):\n        system.run_apart(['cmd', '/c', 'exit'])\nfinally:\n    print('never')")
                 self.assertEqual(p.stdout.readline(), "up\n")
                 time.sleep(0.05 + n * 0.003)
                 system.tell_to_end(p.pid)
@@ -220,7 +220,7 @@ with system.cleaning_up(lambda: print('cleaned', flush=True)):
         status, out = system.output_of([sys.executable, "-c", "import sys, time\nfor _ in range(3):\n    sys.stdout.write('x' * 300_000); sys.stdout.flush(); time.sleep(0.3)"])
         self.assertEqual((status, len(out)), (0, 900_000))
         p = subprocess.Popen([sys.executable, "-B", "-W", "always", "-c", f"import sys\nsys.path.insert(0, {ROOT!r})\nfrom autoteam import system\n" + self.CLEAN +
-                              "    system.output_of([sys.executable, '-c', 'import time; print(1, flush=True); time.sleep(600)'])"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                              "    system.output_of([sys.executable, '-c', 'import time; print(1, flush=True); time.sleep(600)'])"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
         self.assertEqual(p.stdout.readline(), "up\n")
         time.sleep(1)
         system.tell_to_end(p.pid)
@@ -235,7 +235,7 @@ with system.cleaning_up(lambda: print('cleaned', flush=True)):
 
     def write(self, name, text):
         os.makedirs(os.path.dirname(f"{self.dir}/{name}"), exist_ok=True)
-        with open(f"{self.dir}/{name}", "w", newline="") as f:
+        with open(f"{self.dir}/{name}", "w", encoding="utf-8", newline="") as f:
             f.write(text)
 
     def test_cmd_does_not_read_what_is_meant_for_npm(self):
@@ -314,7 +314,7 @@ with open(sys.argv[2], 'wb') as f:
                 self.assertEqual((status, out.decode()), (7 if command == "exit 7" else 0, said))
 
     def test_what_windows_cannot_start_goes_through_bash_with_its_arguments(self):
-        with open(f"{self.dir}/said.sh", "w", newline="\n") as f:
+        with open(f"{self.dir}/said.sh", "w", encoding="utf-8", newline="\n") as f:
             f.write('#!/bin/sh\nprintf "[%s]" "$@"\n')
         status, out = system.output_of(system.program([f"{self.dir}/said.sh", "a b", 'c"d', "e\\", "$HOME", "*"]))
         self.assertEqual((status, out.decode()), (0, '[a b][c"d][e\\][$HOME][*]'))
@@ -369,11 +369,11 @@ with open(sys.argv[2], 'wb') as f:
     def test_what_a_script_starts_while_it_is_ended_ends_too(self):
         """Below a pwsh from the Store: only Git's ps knows whose these are, and only while the script runs."""
         for n in range(6):
-            mark = f"60.{os.getpid()}{n}"
+            mark = f"20.{os.getpid()}{n}"
             sleeps = lambda: [pid for pid, (_, name) in system.processes().items() if name == "sleep" and system.arguments(pid)[1:] == [mark]]
-            self.write("busy.sh", f"#!/bin/bash\nwhile :; do sleep {mark} & : >{self.dir}/up{n}; sleep 0.02; done\n")
+            self.write("busy.sh", f"#!/bin/bash\nfor i in {{1..300}}; do sleep {mark} & : >{self.dir}/up{n}; sleep 0.02; done\n")  # it ends by itself, should this test lose it
             self.assertEqual(system.run_apart(system.shell(f"pwsh -NoProfile -Command \"& '{system.bash()}' -c '{self.dir}/busy.sh; true'\" >/dev/null & "
-                                                           f"until [ -e {self.dir}/up{n} ]; do sleep 0.05; done")), 0)
+                                                           f"i=0; until [ -e {self.dir}/up{n} ] || [ $((i += 1)) -gt 400 ]; do sleep 0.05; done")), 0)
             left = sleeps()
             for pid in left:
                 os.kill(pid, 9)
@@ -581,8 +581,8 @@ time.sleep(600)
         self.write("build.py", """import subprocess, sys, time
 if sys.argv[1] == "session":
     subprocess.Popen([sys.executable, __file__, "build", sys.argv[2]])
-while sys.argv[1] == "build":
-    subprocess.Popen([sys.executable, "-S", "-c", "import time; time.sleep(600)", sys.argv[2]])
+for _ in range(400 if sys.argv[1] == "build" else 0):  # it ends by itself, should the test lose it
+    subprocess.Popen([sys.executable, "-S", "-c", "import time; time.sleep(60)", sys.argv[2]])
     time.sleep(0.05)
 time.sleep(600)
 """)
@@ -770,7 +770,9 @@ elif kind == "__omp_worker_daemon":
     subprocess.Popen([OMP, "__omp_worker_shell_process"])
 else:
     subprocess.run([sys.executable, "-B", "ask.py"])
-while not os.path.exists("end"):
+for _ in range(1200):
+    if os.path.exists("end"):
+        break
     time.sleep(0.1)
 """.replace("OMP", repr(f"{self.dir}/fakes/omp.exe".replace("/", "\\"))))
         session = subprocess.Popen([omp, "session"], cwd=self.dir)

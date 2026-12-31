@@ -19,7 +19,7 @@ wrong = []
 def agent(e, n):
     for i in range(ROUNDS):
         p = subprocess.Popen([bash(), "-c", ROUND, e.T, f"c1-{n}{i:03}", f"c{(n + 1) % AGENTS}"], cwd=f"{e.repo}-c{n}", env=e.env, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
         try:
             out = p.communicate(timeout=60)[0]
         except subprocess.TimeoutExpired:

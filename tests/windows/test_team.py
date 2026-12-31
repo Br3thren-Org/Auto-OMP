@@ -15,7 +15,7 @@ import threading
 import time
 import unittest
 
-from tests.harness import LEAD, ROOT, Env, TeamCase, delete, fake_program, free, item, real
+from tests.harness import LEAD, ROOT, Env, TeamCase, delete, fake_program, free, full, item, real, until_there
 from tests.windows.harness import Stays, WinEnv, store_powershell
 
 if os.name == "nt":
@@ -114,7 +114,7 @@ class Surroundings(Case):
             with self.subTest(kind.__name__):
                 there = tempfile.mkdtemp(prefix="wit").replace("\\", "/")  # not in the environment: that must not wait for a directory in use
                 self.addCleanup(delete, there)
-                with open(f"{there}/late.py", "w") as f:
+                with open(f"{there}/late.py", "w", encoding="utf-8") as f:
                     f.write("import os, shutil, subprocess, time\nopen('up.new', 'w').write(str(os.getpid()))\nos.rename('up.new', 'up')\ntime.sleep(4)\n"
                             "open('called', 'w').write(str(shutil.which('schtasks')))\nsubprocess.run(['schtasks', '/query', '/tn', 'Auto-OMP-none'])\n")
                 # And a program of Git's bash, which gives such a one no variables but Windows' own.
@@ -166,7 +166,7 @@ class Start(Case):
         self.assertIn("Started 'omp-app-coder1'", said)
         self.assertNotIn("omp-app-coder2", said)
         command, why = e.read(home, "start-failed").splitlines()
-        self.assertEqual(command, f"{e.SELF} start {e.repo} @{home}/goal.md")
+        self.assertEqual(command, f"{e.SELF} start {full(e.repo)} @{home}/goal.md")
         self.assertRegex(why, r"\(status 143\)")
         self.assertEqual((stop.wait(60), self.up(e)), (0, []))
         e.team(*start)
@@ -216,7 +216,8 @@ class Start(Case):
             with self.subTest(given):
                 r = e.team("start", e.repo, given, roster, cwd=e.tmp, check=False, AUTO_OMP_MODEL="x")
                 self.assertEqual((r.returncode, self.up(e)), (1, []), r.stderr)
-                self.assertEqual(e.read(home, "start-failed").splitlines()[0], f"{e.SELF} start {e.repo} @{e.tmp}/my goal.md")
+                command, _, goal = e.read(home, "start-failed").splitlines()[0].partition(" @")
+                self.assertEqual((command, full(goal)), (f"{e.SELF} start {full(e.repo)}", full(f"{e.tmp}/my goal.md")))
         r = e.team("start", e.repo, f"@{e.tmp}/nothing", check=False)
         self.assertEqual((r.returncode, r.stderr), (1, f"auto-team: cannot read {e.tmp}/nothing\n"))
 
@@ -238,6 +239,28 @@ class Start(Case):
         self.assertIn("AUTO_TEAM_AUTOPLAN=0", r.stderr)
         e.sh("bash", "-c", re.search(r"'(python .*? stop .*?)' stops them", r.stderr)[1])
         self.assertEqual(self.up(e), [])
+
+    def test_the_checks_read_a_backlog_as_utf_8(self):
+        """Python on Windows reads and prints in the account's code page. Whoever types the command has not told it otherwise."""
+        e, start = self.env()
+        backlog = f"{e.repo}/docs/goals/cycle-1/BACKLOG.md"
+        self.assertNotIn("PYTHONUTF8", e.env)
+        for line, status, said in (("- [ ] c1-001 (core, S, P0): Árbol 😀 — läuft, wie man es erwartet ✔\n- [ ] c1-002 (core, S, P0): Zwei — läuft, wie man es erwartet", 0, "ok    backlog format: every open item in docs/goals/cycle-1/BACKLOG.md is in the team's format"),
+                                   ("* [ ] Ärger — Größe ✔", 1, "FAIL  backlog format: line 1: the team would not see this item; an item starts at the first column with "
+                                                                 "'- [ ] <id> ': * [ ] Ärger — Größe ✔")):
+            with self.subTest(line), open(backlog, "w", encoding="utf-8") as f:
+                f.write(line + "\n")
+                f.flush()
+                e.sh("git", "commit", "-qam", "items")
+                e.sh("git", "branch", "-f", "main", "HEAD")
+                r = subprocess.run([e.T, "doctor", *start[1:2], start[3]], cwd=e.home, env=e.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+                self.assertIn(said.encode() + b"\n", r.stdout)  # as bytes: no line ends in CRLF
+                self.assertEqual(r.returncode, status, r.stdout.decode("utf-8", "replace"))
+        with open(backlog, "wb") as f:
+            f.write("- [ ] c1-001 (core, S, P0): Café - works\n".encode("latin-1"))
+        e.sh("git", "commit", "-qam", "latin-1")
+        e.sh("git", "branch", "-f", "main", "HEAD")
+        self.assertIn("backlog: could not be read", e.team("doctor", e.repo, start[3], check=False).stdout)
 
     def test_a_repository_moves_once_its_team_has_stopped(self):
         e, start = self.env()
@@ -327,7 +350,7 @@ class Sessions(Case):
         e.team(*start)
         keeper = self.all_started(e, 4)["keeper"]
         e.sh("bash", "-c", 'git switch -q -c team/c1-001 main && echo 1 >1 && git add 1 && git commit -qm 1 && "$0" submit c1-001 x', e.T, cwd=f"{e.repo}-coder1")
-        with open(f"{e.runs}/omp-app-keeper.ending", "w") as f:
+        with open(f"{e.runs}/omp-app-keeper.ending", "w", encoding="utf-8") as f:
             f.write(f"{keeper}\n")
         self.assertIn("you are reviewing c1-001", self.types(e, "keeper", f"{e.SELF} review")[1])
         # One that is ending itself gets none.
@@ -363,7 +386,7 @@ class Sessions(Case):
         code = ("import os, signal, subprocess, sys, time\nsys.path.insert(0, sys.argv[1])\nfrom autoteam.system import windows\n"
                 "signal.signal(signal.SIGINT, signal.SIG_IGN)\nwindows.kernel.SetConsoleCtrlHandler(None, False)\n"
                 "p = subprocess.Popen([*windows.PROGRAM, 'wait'])\ntime.sleep(4)\nassert p.poll() is None\nos.kill(0, signal.CTRL_C_EVENT)\nsys.exit(windows.as_shell(p.wait()))")
-        r = subprocess.run([sys.executable, "-c", code, ROOT], cwd=f"{e.repo}-coder1", env=e.env, capture_output=True, text=True, timeout=60,
+        r = subprocess.run([sys.executable, "-c", code, ROOT], cwd=f"{e.repo}-coder1", env=e.env, capture_output=True, encoding="utf-8", timeout=60,
                            creationflags=subprocess.CREATE_NO_WINDOW)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (130, "", ""))
 
@@ -475,10 +498,10 @@ class Land(Case):
     def test_what_a_hook_leaves_behind_does_not_hold_up_land_commit(self):
         e = self.team("coder1 | builder | * | Coder\n@fast-gate true\n", [item(1, "core")])
         self.op(e)
-        with open(f"{e.repo}/.git/hooks/post-merge", "w") as f:
+        with open(f"{e.repo}/.git/hooks/post-merge", "w", encoding="utf-8") as f:
             f.write('#!/bin/sh\nsleep 60 & cat /proc/$!/winpid >"$HOME/left"\n')
         begun = time.monotonic()
-        with open(f"{e.tmp}/said", "w") as out:  # not a pipe: it would wait for the hook's program itself
+        with open(f"{e.tmp}/said", "w", encoding="utf-8") as out:  # not a pipe: it would wait for the hook's program itself
             r = subprocess.run([*system.PROGRAM, "land-commit", e.repo, "op"], cwd=e.home, env=e.env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, timeout=50)
         self.addCleanup(system.tell_to_end, int(e.read(e.home, "left")))
         self.assertLess(time.monotonic() - begun, 40)
@@ -497,14 +520,14 @@ class Land(Case):
         claims = lambda: os.listdir(f"{e.repo}/.git/auto-team/claims")
         reader, writer = os.pipe()  # whoever reads what it says has gone
         os.close(reader)
-        r = subprocess.run([*system.PROGRAM, "wontfix", e.repo, "c1-001", "no"], cwd=e.repo, env=e.env, stdout=writer, stderr=subprocess.PIPE, text=True, timeout=60)
+        r = subprocess.run([*system.PROGRAM, "wontfix", e.repo, "c1-001", "no"], cwd=e.repo, env=e.env, stdout=writer, stderr=subprocess.PIPE, encoding="utf-8", timeout=60)
         os.close(writer)
         self.assertEqual((r.returncode, r.stderr, claims()), (141, "", []))
         origin, up, go = (f"{e.tmp}/{n}" for n in ("origin.git", "up", "go"))
         e.sh("git", "init", "-q", "--bare", origin)
         e.sh("git", "remote", "add", "origin", origin)
-        with open(f"{e.repo}/.git/hooks/pre-push", "w") as f:
-            f.write(f"#!/bin/sh\n: >{up}\nwhile [ ! -e {go} ]; do sleep 0.1; done\n")
+        with open(f"{e.repo}/.git/hooks/pre-push", "w", encoding="utf-8") as f:
+            f.write(f"#!/bin/sh\n: >{up}\n{until_there(go)}\n")
         p = self.program(e, "wontfix", e.repo, "c1-002", "no")
         self.addCleanup(e.write, "go", "")
         e.until(lambda: os.path.exists(up), 20, "the push to start")
@@ -607,7 +630,7 @@ class Killed(Case):
         e, start = self.env()
         reached, go = f"{e.tmp}/reached", f"{e.tmp}/go"
         # The runner has its lock and looks for Python; the run's files come later.
-        fake_program(f"{e.tmp}/slow/python", f'if [ "$*" = --version ]; then : >{reached}; until [ -e {go} ]; do sleep 0.1; done; fi\nexec {real("python")} "$@"\n')
+        fake_program(f"{e.tmp}/slow/python", f'if [ "$*" = --version ]; then : >{reached}; {until_there(go)}; fi\nexec {real("python")} "$@"\n')
         p = self.program(e, *start, AUTO_TEAM_PREFLIGHT="0", PATH=f"{e.tmp}/slow{os.pathsep}{e.env['PATH']}")
         self.addCleanup(e.write, "go", "")
         e.until(lambda: os.path.exists(reached) or p.poll() is not None, 60, "the runner to look for Python")
@@ -655,13 +678,15 @@ class Places(Case):
         end = "\r\n" if crlf else "\n"
         roster = f"{LEAD}{TEAM}{KEEPER}@fast-gate test -f 1 && cat 1{end}@remind docs/card.md{end}".replace("\r\n", "\n").replace("\n", end)
         for name, text in (("roster", roster), ("goal.md", goal + end), ("more", f"core, S, P1: More — it works as said{end}")):
-            with open(f"{e.home}/{name}", "w", newline="") as f:
+            with open(f"{e.home}/{name}", "w", encoding="utf-8", newline="") as f:
                 f.write(text)
-        with open(f"{e.repo}/docs/card.md", "w", newline="") as f:
+        with open(f"{e.repo}/docs/card.md", "w", encoding="utf-8", newline="") as f:
             f.write(f"Mind the gap.{end}")
 
         def run(line, cwd=e.home):
-            return e.sh("bash", "-c", line, cwd=cwd).stdout
+            said = e.sh("bash", "-c", line, cwd=cwd).stdout
+            said.encode()  # all of it is UTF-8, also what auto-omp.ps1 has said
+            return said
         repo = shlex.quote(e.repo)
         started = run(f"{T} start {repo} @goal.md @roster")
         self.assertIn(f"Team of 4 running on {self.main(e, 'rev-parse', '--show-toplevel')}. ", started)  # of a drive that subst made git says what it stands for
@@ -720,7 +745,7 @@ class Places(Case):
                 e.git_repo([item(1, "core")])
                 backlog = f"{e.repo}/docs/goals/cycle-1/BACKLOG.md"
                 text = f"# Backlog\r\n\r\n- [ ] {item(1, 'core')}\r\n\r\nNotes, which stay as they are\r\n"
-                with open(backlog, "w", newline="") as f:
+                with open(backlog, "w", encoding="utf-8", newline="") as f:
                     f.write(text)
                 if kept:
                     setting("false")
