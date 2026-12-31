@@ -51,6 +51,11 @@ $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $fal
 $PSNativeCommandArgumentPassing = 'Standard'
 $env:PYTHONUTF8 = '1'; $env:PSMUX_NO_WARM = '1'
 $Utf8 = [Text.UTF8Encoding]::new($false)
+# Whoever reads this through a pipe (a team, Git's bash) takes it for UTF-8. PowerShell writes the console's code page there, which is an
+# old one, until psmux changes it. Not [Console]::OutputEncoding: that would change it for the caller's window.
+function Get-Writer($stream) { $writer = [IO.StreamWriter]::new($stream, $Utf8); $writer.AutoFlush = $true; $writer }
+if ([Console]::IsOutputRedirected) { [Console]::SetOut((Get-Writer ([Console]::OpenStandardOutput()))) }
+if ([Console]::IsErrorRedirected) { [Console]::SetError((Get-Writer ([Console]::OpenStandardError()))) }
 $StateDir = $env:AUTO_OMP_LOG_DIR ? $env:AUTO_OMP_LOG_DIR : (Join-Path $HOME '.omp' 'auto-omp')
 $SessionPy = Join-Path $PSScriptRoot 'omp_session.py'
 $RemindExt = Join-Path $PSScriptRoot 'remind.ts'; $GeneralCard = Join-Path $PSScriptRoot 'remind-card.md'

@@ -30,6 +30,7 @@ TYPED = "python " + (f'"{PROGRAM[-1]}"' if re.search(r"[^\w:/.~-]", ROOT) else P
 # What starts and stops one agent.
 RUNNER = [shutil.which("pwsh") or "pwsh", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", posixpath.join(ROOT, "auto-omp.ps1")]
 PYTHON3 = "python"  # as the agents' commands name it
+UTF8 = {"PYTHONIOENCODING": "utf-8"}  # what a Python script needs in its environment to read and print UTF-8: else it takes the account's code page
 PAGE_CHECK = False  # whether team-render.py works here
 INSTALL_PYTHON = "winget install Python.Python.3.12"
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)

@@ -1138,6 +1138,18 @@ class Runner(unittest.TestCase):
             python = e.ran()[0]["out"].splitlines()[0]
             self.assertTrue(os.path.samefile(python, sys._base_executable), python)
 
+    def test_what_it_says_through_a_pipe_is_utf_8(self):
+        """The team reads it, and so does Git's bash. The code page of a console is an old one, until psmux has been in it."""
+        console = windows.ctypes.WinDLL("kernel32")
+        self.addCleanup(console.SetConsoleOutputCP, console.GetConsoleOutputCP())
+        self.assertTrue(console.SetConsoleOutputCP(850))
+        with WinEnv() as e:
+            project = e.folder("Dö ✔ Ελ")
+            r = subprocess.run([e.pwsh, "-NoProfile", "-File", e.script, "start", project, "Build it"], cwd=e.home, env=e.env, stdin=subprocess.DEVNULL, capture_output=True)
+            self.assertIn(f"Started 'omp-D' in {project} (".encode(), r.stdout, r.stderr)
+            r = subprocess.run([e.pwsh, "-NoProfile", "-File", e.script, "start", project + "no", "Build it"], cwd=e.home, env=e.env, stdin=subprocess.DEVNULL, capture_output=True)
+            self.assertEqual(r.stderr, f"auto-omp: no such directory: {project}no\r\n".encode())
+
     def test_a_run_ends_with_its_environment(self):
         """What the fake Task Scheduler and psmux have started, too."""
         with contextlib.ExitStack() as handles:

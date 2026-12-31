@@ -15,6 +15,7 @@ TYPED = PROGRAM[0]  # what agents and the operator are told to run
 RUNNER = [os.path.join(ROOT, "auto-omp.sh")]  # what starts and stops one agent
 
 PYTHON = PYTHON3 = "python3"  # what runs the team's scripts, and as the agents' commands name it
+UTF8 = {}  # what a Python script needs in its environment to read and print UTF-8: nothing here, the locale says it
 PAGE_CHECK = True  # whether team-render.py works here
 INSTALL_PYTHON = "install one there, or link one as ~/.local/bin/python3, where the agents look first"
 

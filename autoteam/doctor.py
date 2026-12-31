@@ -13,7 +13,7 @@ from .board import clear, drop, read, write
 from .gates import leaving_nothing, render_check, split
 from .gitrepo import Stop, backlog_ref, git, here, push_error
 from .roster import SPACE, TEAM_HOME, Roster, Team, check_roster, load_team, repo_root, team_file
-from .system import INSTALL_PYTHON, PAGE_CHECK, PYTHON, PYTHON3, ROOT, agents_path, cleaning_up, environment, gently, held_back, limited, output_of, run_apart, shell, timed_out, within
+from .system import INSTALL_PYTHON, PAGE_CHECK, PYTHON, PYTHON3, ROOT, UTF8, agents_path, cleaning_up, environment, gently, held_back, limited, output_of, run_apart, shell, timed_out, within
 from .texts import SELF, q
 
 USAGE = "doctor <repo> [@roster-file] [--gate | --handoff]"
@@ -166,8 +166,8 @@ def backlog_tool(verb, file, name, size, strict, roster):
     """Have team-backlog.py look at an open backlog: (whether it passes, its lines). In a process of its own: if that stops
     on the file, it is a finding and not the end of this program."""
     r = subprocess.run([PYTHON, "-B", posixpath.join(ROOT, "team-backlog.py"), verb, name, str(size), str(int(strict)),
-                        *(f"{a.name}:{a.kind}:{a.lanes}" for a in roster.agents)], stdin=file, stdout=subprocess.PIPE)
-    return not r.returncode, r.stdout.decode("utf-8", "surrogateescape").split("\n")[:-1]
+                        *(f"{a.name}:{a.kind}:{a.lanes}" for a in roster.agents)], stdin=file, stdout=subprocess.PIPE, env=environment(**UTF8))
+    return not r.returncode, r.stdout.decode("utf-8", "surrogateescape").replace(os.linesep, "\n").split("\n")[:-1]
 
 
 @contextlib.contextmanager
