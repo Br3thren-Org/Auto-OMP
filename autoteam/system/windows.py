@@ -1,5 +1,6 @@
 """Windows: locks, terminal sessions and processes. What Linux does with signals, sessions and scopes is done here with events
-and job objects: everything a command starts belongs to its job, and ends when the job does."""
+and job objects: everything a command starts belongs to its job, and ends when the job does. Only a PowerShell from the Store does not:
+Windows puts it in a job of its own, and it is found by its parent (Apart)."""
 import _thread
 import contextlib
 import ctypes
@@ -463,29 +464,39 @@ def parent_number(h):
     return basic[5]
 
 
+def now():
+    """The time as began has it."""
+    return time.time_ns() // 100 + 116_444_736_000_000_000
+
+
+def started_by(h, every, seen, asked=0, of_git=()):
+    """Opens what an opened process has started, of the processes in every, and adds their numbers to seen. While its handle is open nobody
+    else gets its number: who names it is its child, unless he is older. of_git is family()'s answer to a question asked at that time,
+    for the parents that only Git knows. Not omp's daemon (family)."""
+    pid, since = kernel.GetProcessId(h), began(h)
+    for child, (parent, _) in every.items():
+        by_git = since <= asked and child in of_git and of_git[child][0] == pid  # one that began later may have the number of somebody else in that list
+        if child in seen or parent != pid and not by_git:
+            continue
+        c = kernel.OpenProcess(0x101001, False, child)  # as in end_later
+        if c and (parent_number(c) == pid and began(c) >= since or by_git and began(c) <= asked) and omp_helper(child) != DAEMON:
+            seen.add(child)
+            yield c
+        elif c:
+            kernel.CloseHandle(c)
+
+
 def end_with_all(h):
     """End a process, by its handle, and then what it has started. An omp that is told to end does that itself on Linux; here it can't be
     told, and its builds, servers and shells would go on beside the agent's next session. Not its daemon (family)."""
     kernel.TerminateProcess(h, 143)
-    now = time.time_ns() // 100 + 116_444_736_000_000_000  # as Windows counts (began)
-    every = family()  # for the parents that only Git knows, and only while they run
+    git = now(), family()  # for the parents that only Git knows, and only while they run
     todo, seen = [h], {kernel.GetProcessId(h), os.getpid()}  # what an agent's own T has started is below omp too: this program
     for h in todo:
         if told_to_end(h):
             continue
-        # Only one that has ended starts nothing more. While its handle is open nobody else gets its number: who names it is its child, unless he is older.
-        kernel.WaitForSingleObject(h, 10_000)
-        pid, since = kernel.GetProcessId(h), began(h)
-        for child, (parent, _) in processes().items():
-            of_git = since <= now and every.get(child, (0,))[0] == pid  # one that began later may have the number of somebody else in that list
-            if child in seen or parent != pid and not of_git:
-                continue
-            c = kernel.OpenProcess(0x101001, False, child)  # as in end_later
-            if c and (parent_number(c) == pid and began(c) >= since or of_git and began(c) <= now) and omp_helper(child) != DAEMON:
-                seen.add(child)
-                todo.append(c)
-            elif c:
-                kernel.CloseHandle(c)
+        kernel.WaitForSingleObject(h, 10_000)  # only one that has ended starts nothing more
+        todo.extend(started_by(h, processes(), seen, *git))
 
 
 def end_later(pid, seconds):
@@ -608,7 +619,8 @@ def program(argv):
 
 class Apart:
     """A command with everything it starts, in a job: what is left of it ends with this object, or with this program. Only if this
-    program is killed (not told to end) between the command's start and its place in the job, a process stays that never runs."""
+    program is killed (not told to end) something stays: a PowerShell from the Store with all below it, which is not in the job, and
+    between the command's start and its place in the job a process that never runs."""
 
     def __init__(self, argv, **options):
         self.argv, self.options, self.child = argv, options, None
@@ -654,18 +666,38 @@ class Apart:
         return found
 
     def __exit__(self, *_):
-        """What is left of it is ended and waited for, 10 s at most: until then it holds its files and the directory it stands in."""
+        """What is left of it is ended and waited for, 10 s at most: until then it holds its files and the directory it stands in. So is what
+        is not in the job, and what that has started. Its parents lead to it, from the command itself, ended or not, and from all that is
+        still in the job. It is not found if one between has ended before: then nothing says whose it is."""
         with held_back():
-            self.limit(0x2008)  # ACTIVE_PROCESS as well: from here on nothing in it starts another
-            left, until = self.left(), time.monotonic() + 10
-            kernel.TerminateJobObject(self.job, 1)
-            if self.child:
-                kernel.TerminateProcess(int(self.child._handle), 1)  # if it did not get into the job
-                self.child.wait()
-            for h in left:
-                kernel.WaitForSingleObject(h, max(0, int((until - time.monotonic()) * 1000)))
-                kernel.CloseHandle(h)
-            kernel.CloseHandle(self.job)
+            try:
+                self.limit(0x2008)  # ACTIVE_PROCESS as well: from here on nothing in it starts another
+                until, own, git = time.monotonic() + 10, [int(self.child._handle)] if self.child else [], ()
+                todo = own + self.left()
+                seen = {kernel.GetProcessId(h) for h in todo}
+
+                def escaped():
+                    every, before = processes(), len(todo)
+                    for h in todo:
+                        todo.extend(started_by(h, every, seen, *git))
+                    return len(todo) > before
+                over = all(kernel.WaitForSingleObject(h, 0) == 0 for h in todo)
+                if escaped():  # all of them while they still run and are each other's parents
+                    git, over = (now(), family()), False
+                    escaped()
+                while not over:
+                    kernel.TerminateJobObject(self.job, 1)
+                    for h in todo:
+                        kernel.TerminateProcess(h, 1)  # what is not in the job; the command too, if it did not get into it
+                    for h in todo:
+                        kernel.WaitForSingleObject(h, max(0, int((until - time.monotonic()) * 1000)))
+                    over = time.monotonic() > until or not escaped()  # what one had started meanwhile
+                for h in todo[len(own):]:
+                    kernel.CloseHandle(h)
+                if self.child:
+                    self.child.wait()
+            finally:
+                kernel.CloseHandle(self.job)
 
 
 def run_through(argv):
@@ -677,7 +709,7 @@ def run_through(argv):
 
 def run_holding(held, argv, env=None, **options):
     """Run a command under the lock on the open file held. If this program is killed, the command ends with it: so whoever gets the
-    lock then finds nothing of it at work."""
+    lock then finds nothing of it at work, but for a PowerShell from the Store (Apart)."""
     with Apart(argv, env=env, **options) as command:
         return command.wait()
 

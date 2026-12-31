@@ -331,6 +331,54 @@ with open(sys.argv[2], 'wb') as f:
         p.communicate()
         self.until(lambda: self.gone(gate), "the gate to end")
 
+    def over(self, pid):
+        with windows.opened(pid, 0x100000) as h:  # SYNCHRONIZE
+            return not h or not windows.kernel.WaitForSingleObject(h, 0)
+
+    @unittest.skipUnless("\\WindowsApps\\" in (shutil.which("pwsh") or ""), "only a pwsh from the Store is put in a job of its own")
+    def test_a_powershell_from_the_store_ends_with_its_command_too(self):
+        """In a gate's script, with a program that it has started, and a script of bash's whose parent only Git knows."""
+        self.write("deep.sh", f"#!/bin/bash\ncat /proc/$$/winpid >{self.dir}/deep.new; mv {self.dir}/deep.new {self.dir}/deep; sleep 60; true\n")
+        self.write("stays.ps1", f"$p = Start-Process -NoNewWindow -PassThru ping -ArgumentList '-n', '60', '127.0.0.1'\nSet-Content {self.dir}/two \"$PID $($p.Id)\"\n"
+                                f"& '{system.bash()}' -c '{self.dir}/deep.sh; true'\n")
+        pwsh = f"pwsh -NoProfile -ExecutionPolicy Bypass -File {self.dir}/stays.ps1 >/dev/null"
+        waits, left = f"echo; {pwsh}; true", f"{pwsh} & until [ -s {self.dir}/deep ]; do sleep 0.1; done"
+        other = subprocess.Popen(["pwsh", "-NoProfile", "-Command", "Start-Sleep 300"])  # the test's, as the command is
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+
+        def told(argv):
+            p = python(self.CLEAN + "    system.run_apart(sys.argv[1:])", *argv)
+            self.pid_in("deep")
+            system.tell_to_end(p.pid)
+            self.assertEqual(p.communicate(timeout=20)[0].split(), ["up", "cleaned"])
+            return p.returncode
+        for what, status, run in (("a time limit", 124, lambda: system.run_apart(system.within(10, system.shell(waits)), stdout=subprocess.DEVNULL)),
+                                  ("a time limit, left behind", 124, lambda: system.run_apart(system.within(10, system.shell(left + "; sleep 60")))),
+                                  ("told", 143, lambda: told(system.shell(f"{pwsh}; true"))),
+                                  ("told, left behind", 143, lambda: told(system.shell(left + "; sleep 60"))),
+                                  ("left behind", 0, lambda: system.run_apart(system.shell(left)))):
+            with self.subTest(what):
+                for f in "two", "deep":
+                    if os.path.exists(f"{self.dir}/{f}"):
+                        os.remove(f"{self.dir}/{f}")
+                self.assertEqual(run(), status)
+                pids = [int(n) for n in f"{self.read(f'{self.dir}/two')} {self.read(f'{self.dir}/deep')}".split()]
+                still = [name for name, pid in zip(("pwsh", "ping", "the script"), pids) if not self.over(pid)]
+                for pid in pids:
+                    if not self.over(pid):
+                        os.kill(pid, 9)
+                self.assertEqual((len(pids), still), (3, []))
+                self.assertIsNone(other.poll())
+
+    def test_what_stays_in_the_job_costs_no_question_to_git(self):
+        stays = "import subprocess, sys; subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(600)', sys.argv[1]])"
+        with mock.patch.object(windows, "family", side_effect=AssertionError("asked")):
+            for options in {}, {"creationflags": subprocess.CREATE_NO_WINDOW}:
+                self.assertEqual(system.run_apart(["cmd", "/c", "exit 3"], **options), 3)
+                self.assertEqual(system.run_apart([sys.executable, "-S", "-c", stays, self.dir], **options), 0)
+        self.assertEqual(self.left(), [])
+
     def test_a_time_limit_and_the_status_it_leaves(self):
         began = time.monotonic()
         status = system.run_apart(system.within(1, system.shell(f"cat /proc/$$/winpid >{self.dir}/slow; exec sleep 60")))
