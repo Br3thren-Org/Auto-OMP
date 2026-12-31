@@ -398,7 +398,7 @@ def end_with_all(h):
         kernel.WaitForSingleObject(h, 10_000)
         pid, since = kernel.GetProcessId(h), began(h)
         for child, (parent, _) in processes().items():
-            of_git = every.get(child, (0,))[0] == pid
+            of_git = since <= now and every.get(child, (0,))[0] == pid  # one that began later may have the number of somebody else in that list
             if child in seen or parent != pid and not of_git:
                 continue
             c = kernel.OpenProcess(0x101001, False, child)  # as in end_later

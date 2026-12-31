@@ -518,6 +518,36 @@ time.sleep(600)
         self.assertEqual(p.wait(10), 143)
         self.until(lambda: not self.left(), "all that the build started to end")
 
+    def test_who_had_the_number_of_a_build_s_new_process_loses_no_child(self):
+        """The list of all processes is older than what a build starts meanwhile: that may have the number of somebody else in it, whose child lives on."""
+        self.write("build.py", """import os, subprocess, sys, time
+what, there = sys.argv[1:]
+if what == "session":
+    subprocess.Popen([sys.executable, __file__, "build", there])
+if what == "build":
+    open(there + "/up", "w").close()
+    while not os.path.exists(there + "/go"):
+        time.sleep(0.01)
+    p = subprocess.Popen([sys.executable, __file__, "new", there])
+    with open(there + "/new", "w") as f:
+        f.write(str(p.pid))
+time.sleep(600)
+""")
+        stranger, session = (subprocess.Popen([sys.executable, f"{self.dir}/build.py", what, self.dir], stderr=subprocess.DEVNULL) for what in ("stranger", "session"))
+        for p in stranger, session:
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+        self.until(lambda: os.path.exists(f"{self.dir}/up"), "the build to be at work")
+
+        def family():
+            time.sleep(0.1)  # the new one begins later than the list
+            self.write("go", "")
+            return {stranger.pid: (self.pid_in("new"), "python")}
+        with mock.patch.object(windows, "family", family), windows.opened(session.pid, 0x101001) as h:
+            windows.end_with_all(h)
+        self.until(lambda: self.left() == [stranger.pid], "the session and all below it to end, and nothing else")
+        self.assertIsNone(stranger.poll())
+
     def test_who_waits_to_end_a_process_takes_nothing_from_the_agent_s_directory(self):
         for name in "signal", "types", "enum", "time":
             self.write(f"project/{name}.py", f"open({self.dir + '/ran'!r}, 'w').close()\nraise ImportError('the project has its own')\n")
