@@ -16,7 +16,7 @@ import time
 import unittest
 
 from tests.harness import LEAD, ROOT, Env, TeamCase, delete, fake_program, free, item, real
-from tests.windows.harness import WinEnv
+from tests.windows.harness import Stays, WinEnv, store_powershell
 
 if os.name == "nt":
     from autoteam import system
@@ -117,17 +117,19 @@ class Surroundings(Case):
                 with open(f"{there}/late.py", "w") as f:
                     f.write("import os, shutil, subprocess, time\nopen('up.new', 'w').write(str(os.getpid()))\nos.rename('up.new', 'up')\ntime.sleep(4)\n"
                             "open('called', 'w').write(str(shutil.which('schtasks')))\nsubprocess.run(['schtasks', '/query', '/tn', 'Auto-OMP-none'])\n")
-                starts = "import subprocess, sys, time\nsubprocess.Popen([sys.executable, 'late.py'], stdin=-3, stdout=-3, stderr=-3)\ntime.sleep(60)"
+                # And a program of Git's bash, which gives such a one no variables but Windows' own.
+                starts = ("import subprocess, sys, time\nsubprocess.Popen([sys.executable, 'late.py'], stdin=-3, stdout=-3, stderr=-3)\n"
+                          "subprocess.Popen([sys.argv[1], '-c', ' sleep 60 & cat /proc/$!/winpid >git.new; mv git.new git'], stdin=-3, stdout=-3, stderr=-3)\ntime.sleep(60)")
                 with contextlib.ExitStack() as handles:
                     with self.assertRaisesRegex(AssertionError, "as a test fails"), kind() as e:
-                        p = subprocess.Popen([sys.executable, "-c", starts], cwd=there, env=e.env)
-                        e.until(lambda: os.path.exists(f"{there}/up"), 20, "the command's own process")
-                        h = handles.enter_context(system.opened(int(e.read(there, "up")), 0x101000))  # SYNCHRONIZE and QUERY_LIMITED_INFORMATION
+                        p = subprocess.Popen([sys.executable, "-c", starts, system.bash()], cwd=there, env=e.env)
+                        e.until(lambda: os.path.exists(f"{there}/up") and os.path.exists(f"{there}/git"), 20, "the command's own processes")
+                        both = [handles.enter_context(system.opened(int(e.read(there, f)), 0x100000)) for f in ("up", "git")]  # SYNCHRONIZE
                         p.kill()
                         p.wait()
-                        self.assertEqual(system.kernel.WaitForSingleObject(h, 500), 0x102)  # WAIT_TIMEOUT: within the test it goes on
+                        self.assertEqual([system.kernel.WaitForSingleObject(h, 500) for h in both], [0x102] * 2)  # WAIT_TIMEOUT: within the test they go on
                         raise AssertionError("as a test fails")
-                    self.assertEqual((system.kernel.WaitForSingleObject(h, 0), os.path.exists(e.tmp)), (0, False))
+                    self.assertEqual(([system.kernel.WaitForSingleObject(h, 0) for h in both], os.path.exists(e.tmp)), ([0, 0], False))
                 time.sleep(5)
                 self.assertEqual(e.read(there, "called"), "")
                 with self.assertRaises(AssertionError):
@@ -414,6 +416,40 @@ class Land(Case):
                 self.assertEqual((self.main(e), self.main(e, "worktree", "list")), before)
                 self.assertEqual([d for d in os.listdir(e.home) if "-land." in d], [])
                 self.assertTrue(free(f"{e.repo}/.git/auto-team/.land.lock"))
+
+    @store_powershell
+    def test_a_powershell_from_the_store_ends_before_the_landing_lock_is_free(self):
+        """Told to end, as with an agent's session: T land and T heavy clean nothing up, but what they run ends first."""
+        with contextlib.ExitStack() as left:
+            there = tempfile.mkdtemp(prefix="wit").replace("\\", "/")
+            left.callback(delete, there)
+            stays = Stays(there)
+            e = self.team(TEAM + KEEPER + f"@fast-gate echo; {stays.line}; true\n", [item(1, "core")])
+            self.hand_in(e)
+            board, land = f"{e.repo}/.git/auto-team", f"{e.repo}/.git/auto-team/.land.lock"
+
+            def state():
+                """main, and every file of the board but the landing's own log."""
+                files = [os.path.join(d, f) for d, _, names in os.walk(board) for f in names if not f.startswith("land-") and d != f"{board}\\slots"]
+                return self.main(e), {f: e.read(f) for f in files}
+            before = state()
+            for argv in ("land",), ("heavy", "bash", "-c", f"{stays.line}; true"):
+                with self.subTest(argv[0]):
+                    stays.again()
+                    p = self.program(e, *argv, cwd=f"{e.repo}-keeper")
+                    e.until(lambda: stays.up() or p.poll() is not None, 40, "the command to be at work")
+                    self.assertEqual((p.poll(), free(land)), (None, argv[0] != "land"))
+                    for _ in range(3):
+                        system.tell_to_end(p.pid)
+                    e.until(lambda: free(land) if argv[0] == "land" else p.poll() is not None, 20, "the end", every=0.01)
+                    still = stays.still()
+                    self.assertEqual(p.wait(20), 143)
+                    after = state()
+                    self.assertEqual(after[0], before[0])
+                    self.assertEqual({f: text for f, text in after[1].items() if before[1].get(f) != text}, {} if argv[0] == "heavy" else {f"{board}\\.land.lock": ""})
+                    self.assertLessEqual(before[1].keys(), after[1].keys())
+                    before = after
+                    self.assertEqual(still, [])
 
     def test_a_landing_that_is_killed_can_be_made_again(self):
         e = self.team(TEAM + KEEPER + f"@fast-gate {HANGS}\n", [item(1, "core")])

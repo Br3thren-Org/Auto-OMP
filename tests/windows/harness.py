@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 
 from autoteam.system import windows
 
@@ -58,13 +59,27 @@ def variables(h):
 def started_in(top):
     """Handles of all processes that an environment has started, whoever their parent is or was: they have its FAKE_DIR. Not a job
     object: Windows puts a PowerShell from the Store in one of its own, and it is not in that of the process that started it."""
-    found = []
+    ours = lambda v: v.startswith("FAKE_DIR=") and os.path.normcase(v[9:]) == os.path.normcase(top)
+    found, bare = [], {}
     for pid in windows.processes():
         h = pid != os.getpid() and windows.kernel.OpenProcess(0x100411, False, pid)  # SYNCHRONIZE, QUERY_INFORMATION, VM_READ and PROCESS_TERMINATE
-        if h and any(v.startswith("FAKE_DIR=") and os.path.normcase(v[9:]) == os.path.normcase(top) for v in variables(h)):
+        has = variables(h) if h else []
+        if any(map(ours, has)):
             found.append(h)
+        elif len(has) > 1 and not any(v.startswith("USERPROFILE=") for v in has):
+            bare[pid] = h
         elif h:
             windows.kernel.CloseHandle(h)
+    if bare:  # programs that Git's bash has started: Windows sees next to nothing of their variables, but Git's /proc has them all
+        said = subprocess.run(windows.shell("grep -aHz -e ^FAKE_DIR= -e ^[0-9] /proc/[0-9]*/environ /proc/[0-9]*/winpid 2>/dev/null"), stdout=subprocess.PIPE, timeout=20).stdout
+        known = {}
+        for number, file, value in re.findall(r"/proc/(\d+)/(\w+):([^\0]*)", said.decode("utf-8", "replace")):
+            known.setdefault(number, {})[file] = value.strip()
+        for own in known.values():
+            if ours(own.get("environ", "")) and int(own.get("winpid", 0)) in bare:
+                found.append(bare.pop(int(own["winpid"])))
+    for h in bare.values():
+        windows.kernel.CloseHandle(h)
     return found
 
 
@@ -103,6 +118,44 @@ def delete(top, last=None):
             raise AssertionError(f"processes that use {top} are left")
 
 
+store_powershell = unittest.skipUnless("\\WindowsApps\\" in (shutil.which("pwsh") or ""), "only a pwsh from the Store is put in a job of its own")
+
+
+class Stays:
+    """A pwsh at work in a command, with a program that it has started, and a script of bash's whose parent only Git knows."""
+    def __init__(self, there):
+        self.two, self.deep = f"{there}/two", f"{there}/deep"
+        for name, text in (("deep.sh", f"#!/bin/bash\ncat /proc/$$/winpid >{self.deep}.new; mv {self.deep}.new {self.deep}; sleep 60; true\n"),
+                           ("stays.ps1", f"$p = Start-Process -NoNewWindow -PassThru ping -ArgumentList '-n', '60', '127.0.0.1'\nSet-Content {self.two} \"$PID $($p.Id)\"\n"
+                                         f"& '{windows.bash()}' -c '{there}/deep.sh; true'\n")):
+            with open(f"{there}/{name}", "w", newline="\n") as f:
+                f.write(text)
+        self.line = f"pwsh -NoProfile -ExecutionPolicy Bypass -File {there}/stays.ps1 >/dev/null"
+        self.left = f"{self.line} & until [ -e {self.deep} ]; do sleep 0.1; done"  # it goes on behind the command
+
+    def up(self):
+        return os.path.exists(self.deep)
+
+    def again(self):
+        for f in self.two, self.deep:
+            if os.path.exists(f):
+                os.remove(f)
+
+    def still(self):
+        """Which of the three still run. They are ended then."""
+        pids = []
+        for path in self.two, self.deep:
+            with open(path) as f:
+                pids += [int(n) for n in f.read().split()]
+        found = []
+        for name, pid in zip(("pwsh", "ping", "the script"), pids, strict=True):
+            with windows.opened(pid, 0x100001) as h:  # SYNCHRONIZE and PROCESS_TERMINATE
+                if h and windows.kernel.WaitForSingleObject(h, 0):
+                    windows.kernel.TerminateProcess(h, 1)
+                    found.append(name)
+        return found
+
+
 class WinEnv:
     def __init__(self, **extra):
         exe = launcher()
@@ -128,7 +181,7 @@ class WinEnv:
     def __exit__(self, *_):
         end(self.tmp, "bin")
         for p in self.behind:
-            p.stdout.closed or p.communicate()
+            p.stdout.closed or p.communicate(timeout=60)
 
     def sh(self, *argv, check=True, **env):
         env = {**self.env, **env}

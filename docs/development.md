@@ -81,8 +81,9 @@ Known limits on Windows:
 - PowerShell 7 from the Microsoft Store (where winget may get it from): Windows keeps it out of the job that ends a test or build with all it
   started. So it is looked for when the command ends, runs out of time or is told to end, and is ended with all below it. Two cases remain. If the
   program itself is killed (Task Manager), what its gate had running in such a PowerShell goes on, although the landing lock is free. And one that was
-  started by a process that had ended before the command did, and that was not the command itself, is not found. The PowerShell from GitHub's .msi
-  has neither.
+  started by a process that had ended before the command did, and that was not the command itself, is not found. The PowerShell from GitHub has
+  neither: it stays in the job (tried with the .zip of 7.4.6; the .msi should do the same). A Python from the Store probably leaves the job as
+  well, and is found and ended in the same way; that has not been tried.
 - If the clock is set back while a team runs, a process may look older than the one that started it. A session is then not ended when it should be;
   the command says so.
 - omp has one shared daemon for all of a user's sessions. If an agent's omp had started it, `stop` ends it too: other sessions lose what ran in it, and

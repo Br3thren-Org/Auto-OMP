@@ -382,7 +382,8 @@ def tell_to_end(pid):
 
 
 def told_to_end(h):
-    """tell_to_end for an opened process. Whether it could be told: then it takes its commands along."""
+    """tell_to_end for an opened process. Whether it could be told: then it ends the commands that it runs (Apart) itself, and then
+    itself, also if it has nothing to clean up (end_open)."""
     event = kernel.OpenEventW(2, False, ending(kernel.GetProcessId(h), began(h)))  # EVENT_MODIFY_STATE
     if event:
         kernel.SetEvent(event)
@@ -478,7 +479,7 @@ def started_by(h, every, seen, asked=0, of_git=()):
         by_git = since <= asked and child in of_git and of_git[child][0] == pid  # one that began later may have the number of somebody else in that list
         if child in seen or parent != pid and not by_git:
             continue
-        c = kernel.OpenProcess(0x101001, False, child)  # as in end_later
+        c = kernel.OpenProcess(0x101801, False, child)  # as in end_later, and SUSPEND_RESUME
         if c and (parent_number(c) == pid and began(c) >= since or by_git and began(c) <= asked) and omp_helper(child) != DAEMON:
             seen.add(child)
             yield c
@@ -617,6 +618,21 @@ def program(argv):
     return [found, *argv[1:]]
 
 
+OPEN = []  # the commands that run just now, each started while those before it ran
+
+
+def end_open(*_):
+    """What being told to end does while a command runs, if it would else end this program on the spot: the commands end first, and then
+    the program on the spot all the same, with nothing else of it run. Not as cleaning_up does it: a landing would go on from its gate."""
+    ignore_ends()  # a second word has nothing to add
+    try:
+        for command in OPEN[::-1]:
+            with contextlib.suppress(OSError):  # the others end all the same
+                command.__exit__()
+    finally:
+        os._exit(143)
+
+
 class Apart:
     """A command with everything it starts, in a job: what is left of it ends with this object, or with this program. Only if this
     program is killed (not told to end) something stays: a PowerShell from the Store with all below it, which is not in the job, and
@@ -630,6 +646,9 @@ class Apart:
         flags = self.options.pop("creationflags", 0) | 4  # CREATE_SUSPENDED: until it belongs to the job, or what it starts first would not
         try:
             must(self.limit(0x2000), "SetInformationJobObject")  # KILL_ON_JOB_CLOSE
+            OPEN.append(self)
+            if signal.getsignal(signal.SIGTERM) is signal.SIG_DFL:
+                signal.signal(signal.SIGTERM, end_open)
             with held_back():  # told to end before the last of these lines, this program would leave a held process that nobody knows
                 self.child = subprocess.Popen(self.argv, creationflags=flags, **self.options)
                 must(kernel.AssignProcessToJobObject(self.job, int(self.child._handle)), "AssignProcessToJobObject")
@@ -658,7 +677,7 @@ class Apart:
         members, found = Members(), []
         kernel.QueryInformationJobObject(self.job, 3, ctypes.byref(members), ctypes.sizeof(members), None)
         for pid in members.pids[:members.listed]:
-            h, ours = kernel.OpenProcess(0x101000, False, pid), w.BOOL()  # SYNCHRONIZE and QUERY_LIMITED_INFORMATION
+            h, ours = kernel.OpenProcess(0x101800, False, pid), w.BOOL()  # SYNCHRONIZE, QUERY_LIMITED_INFORMATION and SUSPEND_RESUME
             if h and kernel.IsProcessInJob(h, self.job, ctypes.byref(ours)) and ours:  # not one that has got the number since
                 found.append(h)
             elif h:
@@ -670,10 +689,11 @@ class Apart:
         is not in the job, and what that has started. Its parents lead to it, from the command itself, ended or not, and from all that is
         still in the job. It is not found if one between has ended before: then nothing says whose it is."""
         with held_back():
+            own = [int(self.child._handle)] if self.child else []
+            todo, until, git = own[:], time.monotonic() + 10, ()
             try:
                 self.limit(0x2008)  # ACTIVE_PROCESS as well: from here on nothing in it starts another
-                until, own, git = time.monotonic() + 10, [int(self.child._handle)] if self.child else [], ()
-                todo = own + self.left()
+                todo += self.left()
                 seen = {kernel.GetProcessId(h) for h in todo}
 
                 def escaped():
@@ -681,10 +701,14 @@ class Apart:
                     for h in todo:
                         todo.extend(started_by(h, every, seen, *git))
                     return len(todo) > before
-                over = all(kernel.WaitForSingleObject(h, 0) == 0 for h in todo)
-                if escaped():  # all of them while they still run and are each other's parents
-                    git, over = (now(), family()), False
-                    escaped()
+                over, held = all(kernel.WaitForSingleObject(h, 0) == 0 for h in todo), 0
+                while escaped() and time.monotonic() < until:  # all of them while they still run and are each other's parents
+                    over = False
+                    # Held still: what a script of Git's bash starts after the question to its ps has no parent that is known. The job's too, or
+                    # they would complain meanwhile that they can start nothing.
+                    for h in todo[held:]:
+                        ntdll.NtSuspendProcess(w.HANDLE(h))
+                    held, git = len(todo), (now(), family())
                 while not over:
                     kernel.TerminateJobObject(self.job, 1)
                     for h in todo:
@@ -692,12 +716,18 @@ class Apart:
                     for h in todo:
                         kernel.WaitForSingleObject(h, max(0, int((until - time.monotonic()) * 1000)))
                     over = time.monotonic() > until or not escaped()  # what one had started meanwhile
+            finally:  # also if the processes could not be listed: what has been found ends
+                kernel.CloseHandle(self.job)
+                for h in todo:
+                    kernel.TerminateProcess(h, 1)
                 for h in todo[len(own):]:
                     kernel.CloseHandle(h)
                 if self.child:
                     self.child.wait()
-            finally:
-                kernel.CloseHandle(self.job)
+                if self in OPEN:
+                    OPEN.remove(self)
+        if not OPEN and signal.getsignal(signal.SIGTERM) is end_open:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
 
 def run_through(argv):

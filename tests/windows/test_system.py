@@ -15,7 +15,7 @@ sys.path.insert(0, ROOT)
 if os.name == "nt":
     from autoteam import system
     from autoteam.system import windows
-    from tests.windows.harness import launcher
+    from tests.windows.harness import Stays, launcher, store_powershell
 
 
 def python(code, *args, **options):
@@ -191,9 +191,11 @@ with system.cleaning_up(lambda: print('cleaned', flush=True)):
     windows.kernel.AssignProcessToJobObject = told
     system.run_apart([sys.executable, '-c', 'import time; time.sleep(600)', sys.argv[1]])
 """
-        p = python(code, self.dir)
-        self.assertEqual((p.communicate(timeout=15)[0], p.returncode), ("told\ncleaned\n", 143))
-        self.until(lambda: not self.left(), "the command to end")
+        for cleans, said in (True, "told\ncleaned\n"), (False, "told\n"):
+            with self.subTest(cleans=cleans):
+                p = python(code if cleans else code.replace("with system.cleaning_up(lambda: print('cleaned', flush=True)):", "if True:"), self.dir)
+                self.assertEqual((p.communicate(timeout=15)[0], p.returncode), (said, 143))
+                self.until(lambda: not self.left(), "the command to end")
 
     def test_told_to_end_at_any_moment_a_command_goes_too(self):
         for n in range(20):
@@ -204,6 +206,15 @@ with system.cleaning_up(lambda: print('cleaned', flush=True)):
                 system.tell_to_end(p.pid)
                 self.assertEqual((p.communicate(timeout=15)[0], p.returncode), ("cleaned\n", 143))
             self.until(lambda: not self.left(), "the command to end")
+
+    def test_told_to_end_while_one_command_follows_another(self):
+        for n in range(30):
+            with self.subTest(after_ms=n * 3):
+                p = python("system.begin()\nprint('up', flush=True)\ntry:\n    while True:\n        system.run_apart(['cmd', '/c', 'exit'])\nfinally:\n    print('never')")
+                self.assertEqual(p.stdout.readline(), "up\n")
+                time.sleep(0.05 + n * 0.003)
+                system.tell_to_end(p.pid)
+                self.assertEqual((p.communicate(timeout=15)[0], p.returncode), ("", 143))
 
     def test_what_a_command_said_is_whole_and_it_can_be_told_to_end_meanwhile(self):
         status, out = system.output_of([sys.executable, "-c", "import sys, time\nfor _ in range(3):\n    sys.stdout.write('x' * 300_000); sys.stdout.flush(); time.sleep(0.3)"])
@@ -331,45 +342,62 @@ with open(sys.argv[2], 'wb') as f:
         p.communicate()
         self.until(lambda: self.gone(gate), "the gate to end")
 
-    def over(self, pid):
-        with windows.opened(pid, 0x100000) as h:  # SYNCHRONIZE
-            return not h or not windows.kernel.WaitForSingleObject(h, 0)
-
-    @unittest.skipUnless("\\WindowsApps\\" in (shutil.which("pwsh") or ""), "only a pwsh from the Store is put in a job of its own")
+    @store_powershell
     def test_a_powershell_from_the_store_ends_with_its_command_too(self):
-        """In a gate's script, with a program that it has started, and a script of bash's whose parent only Git knows."""
-        self.write("deep.sh", f"#!/bin/bash\ncat /proc/$$/winpid >{self.dir}/deep.new; mv {self.dir}/deep.new {self.dir}/deep; sleep 60; true\n")
-        self.write("stays.ps1", f"$p = Start-Process -NoNewWindow -PassThru ping -ArgumentList '-n', '60', '127.0.0.1'\nSet-Content {self.dir}/two \"$PID $($p.Id)\"\n"
-                                f"& '{system.bash()}' -c '{self.dir}/deep.sh; true'\n")
-        pwsh = f"pwsh -NoProfile -ExecutionPolicy Bypass -File {self.dir}/stays.ps1 >/dev/null"
-        waits, left = f"echo; {pwsh}; true", f"{pwsh} & until [ -s {self.dir}/deep ]; do sleep 0.1; done"
+        stays = Stays(self.dir)
         other = subprocess.Popen(["pwsh", "-NoProfile", "-Command", "Start-Sleep 300"])  # the test's, as the command is
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
 
-        def told(argv):
-            p = python(self.CLEAN + "    system.run_apart(sys.argv[1:])", *argv)
-            self.pid_in("deep")
+        def told(line):
+            p = python(self.CLEAN + "    system.run_apart(system.shell(sys.argv[1]))", line)
+            self.until(stays.up, "the command to be at work")
             system.tell_to_end(p.pid)
             self.assertEqual(p.communicate(timeout=20)[0].split(), ["up", "cleaned"])
             return p.returncode
-        for what, status, run in (("a time limit", 124, lambda: system.run_apart(system.within(10, system.shell(waits)), stdout=subprocess.DEVNULL)),
-                                  ("a time limit, left behind", 124, lambda: system.run_apart(system.within(10, system.shell(left + "; sleep 60")))),
-                                  ("told", 143, lambda: told(system.shell(f"{pwsh}; true"))),
-                                  ("told, left behind", 143, lambda: told(system.shell(left + "; sleep 60"))),
-                                  ("left behind", 0, lambda: system.run_apart(system.shell(left)))):
+        for what, status, run in (("a time limit", 124, lambda: system.run_apart(system.within(10, system.shell(f"echo; {stays.line}; true")), stdout=subprocess.DEVNULL)),
+                                  ("a time limit, left behind", 124, lambda: system.run_apart(system.within(10, system.shell(stays.left + "; sleep 60")))),
+                                  ("told", 143, lambda: told(f"{stays.line}; true")),
+                                  ("told, left behind", 143, lambda: told(stays.left + "; sleep 60")),
+                                  ("left behind", 0, lambda: system.run_apart(system.shell(stays.left)))):
             with self.subTest(what):
-                for f in "two", "deep":
-                    if os.path.exists(f"{self.dir}/{f}"):
-                        os.remove(f"{self.dir}/{f}")
-                self.assertEqual(run(), status)
-                pids = [int(n) for n in f"{self.read(f'{self.dir}/two')} {self.read(f'{self.dir}/deep')}".split()]
-                still = [name for name, pid in zip(("pwsh", "ping", "the script"), pids) if not self.over(pid)]
-                for pid in pids:
-                    if not self.over(pid):
-                        os.kill(pid, 9)
-                self.assertEqual((len(pids), still), (3, []))
+                stays.again()
+                self.assertEqual((run(), stays.still()), (status, []))
                 self.assertIsNone(other.poll())
+
+    @store_powershell
+    def test_what_a_script_starts_while_it_is_ended_ends_too(self):
+        """Below a pwsh from the Store: only Git's ps knows whose these are, and only while the script runs."""
+        for n in range(6):
+            mark = f"60.{os.getpid()}{n}"
+            sleeps = lambda: [pid for pid, (_, name) in system.processes().items() if name == "sleep" and system.arguments(pid)[1:] == [mark]]
+            self.write("busy.sh", f"#!/bin/bash\nwhile :; do sleep {mark} & : >{self.dir}/up{n}; sleep 0.02; done\n")
+            self.assertEqual(system.run_apart(system.shell(f"pwsh -NoProfile -Command \"& '{system.bash()}' -c '{self.dir}/busy.sh; true'\" >/dev/null & "
+                                                           f"until [ -e {self.dir}/up{n} ]; do sleep 0.05; done")), 0)
+            left = sleeps()
+            for pid in left:
+                os.kill(pid, 9)
+            self.assertEqual(left, [])
+
+    @store_powershell
+    def test_what_has_been_found_ends_also_if_the_rest_cannot_be_looked_for(self):
+        stays = Stays(self.dir)
+        with mock.patch.object(windows, "family", side_effect=OSError("no list")), self.assertRaisesRegex(OSError, "no list"):
+            system.run_apart(system.shell(stays.left))
+        time.sleep(1)  # they are ended, but not waited for
+        self.assertEqual(stays.still(), ["the script"])  # only Git knows its parent
+
+    @store_powershell
+    def test_a_program_that_cleans_nothing_up_ends_its_commands_all_the_same(self):
+        """All of them, if one runs while another does; and nothing else of the program runs then, however often it is told."""
+        stays = Stays(self.dir)
+        p = python("system.begin()\ntry:\n    with system.Apart([sys.executable, '-c', 'import time; time.sleep(600)', sys.argv[1]]):\n"
+                   "        system.run_apart(system.shell(sys.argv[2] + '; true'))\nfinally:\n    print('never')", self.dir, stays.line)
+        self.until(stays.up, "the command to be at work")
+        for _ in range(3):
+            system.tell_to_end(p.pid)
+        self.assertEqual((p.wait(20), stays.still()), (143, []))
+        self.assertEqual((p.communicate(timeout=20)[0], self.left()), ("", []))
 
     def test_what_stays_in_the_job_costs_no_question_to_git(self):
         stays = "import subprocess, sys; subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(600)', sys.argv[1]])"
@@ -747,7 +775,8 @@ while not os.path.exists("end"):
 """.replace("OMP", repr(f"{self.dir}/fakes/omp.exe".replace("/", "\\"))))
         session = subprocess.Popen([omp, "session"], cwd=self.dir)
         self.addCleanup(session.wait)
-        self.addCleanup(self.until, lambda: not any(system.arguments(pid)[:1] == [omp] for pid in system.processes()), "omp and its helpers to end")
+        # Also what the session's own omp.exe ran, which goes on alone: it must see the file before that is deleted.
+        self.addCleanup(self.until, lambda: not any(omp[:-4] in " ".join(system.arguments(pid)[:2]) for pid in system.processes()), "omp and its helpers to end")
         self.addCleanup(self.write, "end", "")
         self.until(lambda: self.read(f"{self.dir}/said"), "the daemon's command to answer")
         self.assertEqual(self.read(f"{self.dir}/said"), "None 0\n")
