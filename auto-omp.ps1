@@ -292,20 +292,54 @@ function Stop-Session($name) {
   if (Test-Live $name) { Stop-WithError "psmux could not end '$name'. End it in Task Manager (psmux.exe)" }
 }
 
+# start, resume and stop of one run go one after the other, as systemctl has it on Linux: also beside one whose caller was killed.
+# The file lasts as long as this process, however that ends. What this process starts doesn't have it.
+function Enter-Run($name) {
+  $file = Join-Path $StateDir "$name.lock"; $clock = [Diagnostics.Stopwatch]::StartNew()
+  while ($true) {
+    try { $script:RunLock = [IO.FileStream]::new($file, 'OpenOrCreate', 'Write', 'Read', 1, [IO.FileOptions]::DeleteOnClose); break }
+    catch {
+      $problem = $_.Exception.GetBaseException()
+      $held = $problem.HResult -eq -2147024864  # a sharing violation
+      # Access is denied while Windows is deleting the file, too.
+      if (-not $held -and ($problem -isnot [UnauthorizedAccessException] -or $clock.Elapsed.TotalSeconds -gt 2)) { Stop-WithError "cannot write to ${StateDir}: $(Get-Reason $_)" }
+    }
+    if ($clock.Elapsed.TotalSeconds -gt 60) {
+      $who = try { Read-Text $file } catch { '' }
+      Stop-WithError "another start, resume or stop has been at work on '$name' for 60 seconds. Try again when it has finished, or, if it hangs, end it: Stop-Process -Id $who"
+    }
+    Start-Sleep -Milliseconds 100
+  }
+  $script:RunLock.Write($Utf8.GetBytes("$PID")); $script:RunLock.Flush()
+}
+
+# What Task Scheduler has started for a run and is still opening its session (after a logon, or a start that was killed) comes first:
+# beside it a task has no second instance, and schtasks /run says nothing of that. Not schtasks /end: it ends cmd alone.
+function Wait-Launch($name) {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  while ($launch = Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction Ignore | Where-Object { "$($_.CommandLine)".Contains((Get-LaunchArguments $name)) }) {
+    if ($clock.Elapsed.TotalSeconds -gt 30) { Stop-WithError "Task Scheduler has been launching '$name' for 30 seconds. If that hangs, end it: taskkill /t /f /pid $(@($launch)[0].ProcessId)" }
+    Start-Sleep -Milliseconds 200
+  }
+}
+
 function Get-TaskName($name) { "\Auto-OMP\$name" }
 
 # A path as an argument of a command line: a backslash at its end (D:\) would swallow the quote.
 function Get-Quoted($path) { '"' + ($path -replace '\\$', '\\') + '"' }
 
-# cmd starts pwsh, because it looks for it at every logon: an update of PowerShell can remove the path it has today.
 # In quotes cmd leaves all of a path alone but %NAME%, so each % stands outside of them. The backslashes before it are doubled
 # then, because they come before a quote.
+function Get-CmdQuoted($path) { (Get-Quoted $path) -replace '(\\*)%', '$1$1"^%"' }
+
+function Get-LaunchArguments($name) { "__launch $name $(Get-CmdQuoted $StateDir)" }
+
+# cmd starts pwsh, because it looks for it at every logon: an update of PowerShell can remove the path it has today.
 function Get-TaskXml($name) {
   $e = { param($t) [Security.SecurityElement]::Escape($t) }
   $me = & $e ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
   $command = & $e (Join-Path ([Environment]::SystemDirectory) 'cmd.exe')
-  $script, $state = $PSCommandPath, $StateDir | ForEach-Object { (Get-Quoted $_) -replace '(\\*)%', '$1$1"^%"' }
-  $arguments = & $e "/d /s /c `"pwsh -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $script __launch $name $state`""
+  $arguments = & $e "/d /s /c `"pwsh -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $(Get-CmdQuoted $PSCommandPath) $(Get-LaunchArguments $name)`""
   @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -593,18 +627,14 @@ if ($at -eq 1 -or ($at -gt 1 -and $line[$at - 1] -match '^(--?|/)f(i|il|ile)?$' 
     -not ($line[1..($at - 1)] -match '^(--?|/)(c|co|com.*|cwa|noe.*)$'))) { $words = @($line | Select-Object -Skip ($at + 1)) }
 $command = $words[0]; $rest = @($words | Select-Object -Skip 1)
 
-switch ($command) {
+$RunLock = $null
+try { switch ($command) {
   'start' {
     if ($rest.Count -lt 2) { Stop-WithError "usage: auto-omp.ps1 start <project-dir> <goal-text | '@goal-file'>" }
     if ($rest.Count -gt 2) { Stop-WithError 'the goal has to be one argument: put it in quotes' }
     $project = Get-Project $rest[0]; $goal = "$($rest[1])"
     $omp = Get-Programs
     $name = Get-RunName $project; $s = Join-Path $StateDir $name
-    # An agent of a team takes the place of one that a team had elsewhere (its repository has moved) and that has stopped, as on Linux.
-    if (-not $env:AUTO_OMP_ROUTER -or (Test-Live $name) -or -not (Test-Path -LiteralPath "$s.env") -or -not (Read-Settings "$s.env").ROUTER) { Assert-OwnRun $name $project }
-    # The window of a run that ended stays open until somebody presses Enter in it.
-    $ended = (Test-Path -LiteralPath "$s.done") -or (Test-Path -LiteralPath "$s.failed")
-    if (-not $ended -and (Test-Live $name)) { Stop-WithError "already running: watch it with  $(Get-Hint attach $project)  (or stop it first)" }
     if ($env:AUTO_OMP_MODEL -and $env:AUTO_OMP_MODEL -notmatch '^[^/]+/.+$') { Stop-WithError "AUTO_OMP_MODEL must be <provider>/<model> (see 'omp models')" }
     $config = $env:AUTO_OMP_CONFIG
     if ($config) {
@@ -649,8 +679,19 @@ switch ($command) {
     Assert-GoalFits $goal $card
     if (-not (Test-Budget $agents $name)) { Stop-WithError "not starting '$name' (stop a run, or lower AUTO_OMP_AGENTS)" }
 
+    try { $null = [IO.Directory]::CreateDirectory($StateDir) } catch { Stop-WithError "cannot write to ${StateDir}: $(Get-Reason $_)" }
+    Enter-Run $name
+    Wait-Launch $name
+    $live = Test-Live $name; $done = Test-Path -LiteralPath "$s.done"
+    # A team's agent takes the place of any team's agent of that name, as on Linux: of its own team's in any case (one that a killed
+    # start has still brought up), of another's once that has stopped: Task Scheduler does not start it any more.
+    $ofTeams = $env:AUTO_OMP_ROUTER -and (Test-Path -LiteralPath "$s.env") -and (Read-Settings "$s.env").ROUTER
+    if (-not $ofTeams -or $live -or (-not $done -and (Get-Task $name).Enabled)) { Assert-OwnRun $name $project }
+    # The window of a run that ended stays open until somebody presses Enter in it.
+    if ($live -and -not $ofTeams -and -not $done -and -not (Test-Path -LiteralPath "$s.failed")) {
+      Stop-WithError "already running: watch it with  $(Get-Hint attach $project)  (or stop it first)"
+    }
     try {
-      $null = [IO.Directory]::CreateDirectory($StateDir)
       Stop-Session $name
       Write-Text "$s.goal.md" "$goal`n"
       Write-Text "$s.dir" "$project`n"
@@ -668,7 +709,10 @@ switch ($command) {
   'resume' {
     if (-not $rest.Count) { Stop-WithError 'usage: auto-omp.ps1 resume <project-dir>' }
     $null = Get-Project $rest[0]
-    $name, $null = Get-RecordedRun $rest[0]; $s = Join-Path $StateDir $name
+    $name, $project = Get-RecordedRun $rest[0]; $s = Join-Path $StateDir $name
+    Enter-Run $name
+    Assert-OwnRun $name $project  # meanwhile another may have taken the name
+    Wait-Launch $name
     try { $set = Read-Settings "$s.env"; if (-not $set.OMP_BIN) { throw 'nothing in it' } }
     catch { Stop-WithError "cannot read this run's settings, $s.env: $(Get-Reason $_). Begin anew with start" }
     $null = Get-Programs $set.OMP_BIN
@@ -695,6 +739,8 @@ switch ($command) {
     if (-not $rest.Count) { Stop-WithError 'usage: auto-omp.ps1 stop <project-dir>' }
     Assert-Mux
     $name, $project = Get-RecordedRun $rest[0]
+    Enter-Run $name
+    Assert-OwnRun $name $project  # meanwhile another may have taken the name
     # A launch that is under way sees the disabled task and ends the session it opened.
     & schtasks /change /tn (Get-TaskName $name) /disable *> $null
     $refused = $LASTEXITCODE -ne 0
@@ -792,5 +838,5 @@ switch ($command) {
     }
     exit 1
   }
-}
+} } finally { if ($RunLock) { $RunLock.Dispose() } }  # called from a window this script has no process of its own that ends
 exit 0  # or a window is left with the exit code of the last program that ran here

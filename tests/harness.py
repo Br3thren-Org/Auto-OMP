@@ -118,12 +118,12 @@ class Env:
         time.sleep(0.3)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def sh(self, *argv, cwd=None, check=True, **env):
+    def sh(self, *argv, cwd=None, check=True, timeout=300, **env):
         env = {**self.env, **env}
         if WINDOWS:  # as its shell finds a program
             argv = (shutil.which(argv[0], path=env["PATH"]) or argv[0], *argv[1:])
         r = subprocess.run(argv, cwd=cwd or self.repo, env=env, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
-                           stdin=subprocess.DEVNULL, timeout=300)
+                           stdin=subprocess.DEVNULL, timeout=timeout)
         if check and r.returncode:
             raise AssertionError(f"{argv} -> {r.returncode}\n{r.stdout}\n{r.stderr}")
         return r
@@ -217,6 +217,23 @@ def free(path):
             return True
     except BlockingIOError:
         return False
+
+
+def users_of(path):
+    """The numbers of the processes that have a file open, on Windows: its Restart Manager knows."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Info(ctypes.Structure):
+        _fields_ = [("pid", w.DWORD), ("began", w.FILETIME), ("name", w.WCHAR * 256), ("service", w.WCHAR * 64), ("rest", w.DWORD * 4)]
+    rm, session, needed, n, why, infos = ctypes.WinDLL("rstrtmgr"), w.DWORD(), w.UINT(), w.UINT(64), w.DWORD(), (Info * 64)()
+    assert not rm.RmStartSession(ctypes.byref(session), 0, ctypes.create_unicode_buffer(33))
+    try:
+        assert not rm.RmRegisterResources(session, 1, (w.LPCWSTR * 1)(path.replace("/", "\\")), 0, None, 0, None)
+        assert not rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(n), infos, ctypes.byref(why))
+        return {i.pid for i in infos[:n.value]}
+    finally:
+        rm.RmEndSession(session)
 
 
 def tell(p):

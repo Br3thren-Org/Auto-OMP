@@ -5,6 +5,7 @@ import contextlib
 import ctypes
 import errno
 import functools
+import glob
 import msvcrt
 import os
 import posixpath
@@ -163,6 +164,24 @@ def end_terminal(server):
 def units(name):
     """A name in the units that auto-omp.ps1 counts when it makes a run's name of it: Windows' own, of which an emoji is two."""
     return re.sub("[^\0-\uffff]", "__", name)
+
+
+def runners_ended(directory, name, most=60):
+    """Whether no auto-omp.ps1 is starting or stopping a run of this name, or of one that begins with it and a -, after so many
+    seconds at most. One goes on if the start that called it is killed, and its agent comes up only then."""
+    until = time.monotonic() + most
+    for f in glob.glob(f"{glob.escape(directory)}/{name}.lock") + glob.glob(f"{glob.escape(directory)}/{name}-*.lock"):
+        while True:
+            try:
+                open(f, "r+b").close()  # held, it can't be written to
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError:
+                if time.monotonic() > until:
+                    return False
+                time.sleep(0.1)
+    return True
 
 
 def in_a_run():
@@ -359,6 +378,22 @@ def told_to_end(h):
     return bool(event)
 
 
+CALLERS = "AUTO_TEAM_GIT_CONFIG_COUNT"  # the caller's own GIT_CONFIG_COUNT, once begin() has added to it
+
+
+def callers_environment():
+    """This program's environment without what begin() has added for its own gits: a test or a build gets what the caller has."""
+    env = dict(os.environ)
+    count = env.pop(CALLERS, None)
+    if count:
+        n = 0 if count == "none" else int(count)
+        for name in "COUNT", f"KEY_{n}", f"VALUE_{n}":
+            env.pop(f"GIT_CONFIG_{name}", None)
+        if count != "none":
+            env["GIT_CONFIG_COUNT"] = count
+    return env
+
+
 def begin():
     """What a command needs first of all: its lines end as on Linux, because agents read them in a bash, and it can be told to end."""
     for name in "stdout", "stderr":
@@ -366,8 +401,10 @@ def begin():
             setattr(sys, name, open(os.devnull, "w"))
         getattr(sys, name).reconfigure(newline="\n")
     # Git for Windows turns line ends into CRLF in a checkout and warns of each file that has others: not an error, and no news.
-    n = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
-    os.environ.update({"GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": "core.safecrlf", f"GIT_CONFIG_VALUE_{n}": "false"})
+    if CALLERS not in os.environ:  # else a program of ours that started this one has done it
+        count = os.environ.get("GIT_CONFIG_COUNT") or "none"  # not "": Windows hands on no variable without a value
+        n = 0 if count == "none" else int(count)
+        os.environ.update({"GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": "core.safecrlf", f"GIT_CONFIG_VALUE_{n}": "false", CALLERS: count})
     event = kernel.CreateEventW(None, True, False, ending(os.getpid(), created(os.getpid())))
 
     def wait():
@@ -606,7 +643,7 @@ class Apart:
 
 def run_through(argv):
     """Run a command and end as it ends. Nothing that it started stays behind."""
-    with Apart(program(argv), creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS) as command:
+    with Apart(program(argv), env=callers_environment(), creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS) as command:
         return command.wait()
 
 

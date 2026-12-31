@@ -105,6 +105,11 @@ def units(name):
     return name.encode("utf-8", "surrogateescape").decode("latin-1")
 
 
+def runners_ended(directory, name, most=60):
+    """Whether nothing is starting or stopping a team's agents any more: here systemd does that, one after the other."""
+    return True
+
+
 def in_a_run():
     """Whether an agent is calling: each one runs in a tmux server of its own, which auto-omp.sh names after its run
     (run_name), and what it starts inherits that. The view's server has another name."""

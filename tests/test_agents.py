@@ -11,7 +11,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import ROOT, WINDOWS, Env, TeamCase, fake_program, held, item, linux, real, tell  # noqa: E402
+from harness import ROOT, WINDOWS, Env, TeamCase, fake_program, held, item, linux, real, users_of  # noqa: E402
 
 
 class Agents(TeamCase, unittest.TestCase):
@@ -221,8 +221,8 @@ class Agents(TeamCase, unittest.TestCase):
                     p = subprocess.Popen([e.T, *command], cwd=e.repo if who == "lead" else f"{e.repo}-{who}", env=e.env,
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                     self.addCleanup(p.communicate)
-                    if WINDOWS:  # nothing shows who waits for a lock
-                        time.sleep(3)
+                    if WINDOWS:  # who has the file open that this test has locked waits for the lock
+                        e.until(lambda: users_of(f"{board}/.lock") - {os.getpid()} or p.poll() is not None, 60, "the command to reach the lock")
                     else:
                         e.until(lambda: re.search(rf"-> FLOCK .* {p.pid} ", e.read("/proc/locks")) or p.poll() is not None, 60, "the command to reach the lock")
                     self.assertIsNone(p.poll(), "it did not wait for the lock")

@@ -1,11 +1,11 @@
 """What landing does that no other test covers."""
 import os
 import re
-import select
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unittest
 
@@ -22,7 +22,11 @@ class Landing(TeamCase, unittest.TestCase):
         self.addCleanup(tell, p)  # which ends the sleep too
         self.assertEqual(p.stdout.readline(), "up\n")
         ask = "import os, sys; sys.path.insert(0, sys.argv[1]); from autoteam import batch; print(batch.busy_with(int(sys.argv[2])))"
-        self.assertRegex(e.sh(sys.executable, "-c", ask, ROOT, str(os.getpid())).stdout, r"python.*\n" if WINDOWS else r"auto-?team\S* heavy")  # cut after 80 letters, and there python's path comes first
+        said = e.sh(sys.executable, "-c", ask, ROOT, str(os.getpid())).stdout
+        if WINDOWS:  # python's path comes first there, and the line is cut after 80 letters
+            self.assertEqual(said, f"{sys.executable} {e.SELF.removeprefix('python ')} heavy sh -c echo up; exec sleep 30 "[:80] + "\n")
+        else:
+            self.assertRegex(said, r"auto-?team\S* heavy")
 
     def test_the_backlog_is_found_below_the_top_of_a_checkout(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core"), item(2, "core") + " needs: c1-001"])
@@ -297,8 +301,12 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
         p = subprocess.Popen([e.T, "land"], cwd=f"{e.repo}-keeper", env=e.env, stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.kill)
         self.addCleanup(e.write, "h/go", "")  # else a gate that outlives a failed test runs for ever
-        self.assertTrue(WINDOWS or select.select([p.stdout], [], [], 15)[0], "nothing said while the gate runs")
-        self.assertIn("running the fast gate", p.stdout.readline())
+        said = []
+        reader = threading.Thread(target=lambda: said.append(p.stdout.readline()), daemon=True)
+        reader.start()
+        reader.join(15)
+        self.assertTrue(said, "nothing said while the gate runs")
+        self.assertIn("running the fast gate", said[0])
         e.write("h/go", "")
         self.assertIn("LANDED: c1-001", p.communicate(timeout=30)[0])
 
@@ -498,7 +506,7 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
         e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@fast-gate true\n", [item(1, "core")])
         self.hand_in(e, "coder1", 1)
         self.on_main(e, "1")
-        r = e.sh(e.T, "land", "c1-001", "c1-001", cwd=f"{e.repo}-keeper", check=False)
+        r = e.sh(e.T, "land", "c1-001", "c1-001", cwd=f"{e.repo}-keeper", check=False, timeout=60)
         self.assertEqual((r.returncode, r.stdout.count("CONFLICT: c1-001 conflicts with main")), (1, 1), r.stdout[:2000])
 
     def test_a_batch_finishes_although_an_item_is_not_queued(self):

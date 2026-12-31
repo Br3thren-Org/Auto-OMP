@@ -47,9 +47,15 @@ same change in the other:
 Both use the same `omp_session.py`, `remind.ts`, `remind-card.md`, `strict-lookups.yml` and `autoteam/`. The other
 scripts have no Windows version.
 
-Teams on Windows are not finished. The agents' commands, landing, `start`, `stop`, `resume`, `cancel`, `retry`, `route` and
-`budget` work; the autopilot, the architect, the planner, `status`, `logs`, `report`, `rate`, `attach` and the view don't yet. So a
-team is started there with `AUTO_TEAM_AUTOPLAN=0`. What is different on purpose:
+Teams on Windows are not finished. The agents' commands with `heavy` and landing, `add`, `wontfix`, `land-commit`, `start`,
+`stop`, `resume`, `cancel`, `retry`, `route`, `advisors` and `budget` work. `doctor` makes the checks that `start` needs, and has not been
+tried further. The autopilot, the architect, the planner, `status`, `list`, `logs`, `report`, `rate`, `attach` and the view don't work yet. So a
+team is started there with `AUTO_TEAM_AUTOPLAN=0`.
+
+Two kinds of files are only there: `~/.omp/auto-team/<repo>/.lock`, which a start of that team holds, and `~/.omp/auto-omp/<run>.lock`, which is
+there while `auto-omp.ps1` starts, resumes or stops that run, and has the number of its process in it.
+
+What is different on purpose:
 
 | What | Linux | Windows |
 | --- | --- | --- |
@@ -58,7 +64,8 @@ team is started there with `AUTO_TEAM_AUTOPLAN=0`. What is different on purpose:
 | `T heavy` | nice 10, all of them together at most 70% of the machine | low priority, no common limit |
 | A time limit (`@gate-timeout`) | TERM, and KILL 30 s later | ended at once |
 | `@render` | the page check | `doctor` and `start` refuse the roster and say that Windows has no page check |
-| Moving a repository, or removing a worktree, while an agent stands in it | possible | Windows refuses it: stop the team first |
+| Moving a repository or a worktree while an agent stands in it | possible | Windows refuses it: stop the team first |
+| Removing a worktree while an agent stands in it | it is gone | its files are gone too, and what was not committed with them. Only the empty directory stays, and the next `start` fills it again |
 | A stopped solo run of another project whose directory has the same name | a team's `start` replaces it | `start` refuses, and says how to remove it |
 | Files that are handed to a command (`T heavy cat <(...)`) | arrive | not possible |
 | A router (what a run asks for its next model) that hangs | the session waits for it | it is ended after 60 s, and omp's default model is taken |
@@ -92,7 +99,7 @@ The Windows tests need Windows, with PowerShell 7, Git, Python 3 and [psmux](htt
 on `PATH`. From the top of the repo:
 
 ```powershell
-python -B -m unittest discover -s tests/windows -t . -v    # about 32 minutes
+python -B -m unittest discover -s tests/windows -t . -v    # about 40 minutes
 python -B -m unittest tests.windows.test_windows_runner.Runner.test_resume_continues
 python -B -m unittest tests.test_claims tests.test_lint tests.test_agents tests.test_steer    # about 24 minutes
 python -B -m unittest tests.test_landing tests.test_life tests.test_habits                 # about 35 minutes

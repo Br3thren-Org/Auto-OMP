@@ -740,6 +740,101 @@ class Runner(unittest.TestCase):
             e.until(lambda: len(e.calls()) > 1, 20, "the second project's start")
             self.assertEqual(e.read(e.runs, "omp-app.dir").strip(), second)
 
+    def background(self, e, *argv, **env):
+        """A command of auto-omp.ps1 that is not waited for."""
+        p = subprocess.Popen([e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", e.script, *argv], cwd=e.home, env={**e.env, **env}, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        return p
+
+    def held(self, e, *argv, **env):
+        """One that has got as far as /run, which waits: (it, what lets it go on)."""
+        p = self.background(e, *argv, FAKE_HOLD="/run", **env)
+        e.until(lambda: os.path.exists(os.path.join(e.tmp, "reached")), 30, "the call of schtasks")
+        return p, lambda: e.write("go", "")
+
+    def one_session(self, e):
+        e.until(lambda: sum(e.alive(pid) for pid, _ in e.pids()) == 1, 30, "one omp, and no more")
+
+    def test_two_commands_for_one_run_go_one_after_the_other(self):
+        for second, says in ((("start", "Another goal"), "already running"), (("resume",), "Resumed"), (("stop",), "stopped")):
+            with self.subTest(second[0]), WinEnv() as e:
+                first, go = self.held(e, "start", e.project, "Build it")
+                p = self.background(e, second[0], e.project, *second[1:])
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    p.wait(5)
+                self.assertEqual((e.calls(), e.read(e.runs, RUN + ".goal.md")), ([], "Build it\n"))
+                go()
+                self.assertEqual((first.wait(60), first.returncode), (0, 0))
+                self.assertIn(says, p.communicate(timeout=60)[0])
+                self.assertEqual(e.live(RUN), second[0] != "stop")
+                if second[0] != "stop":
+                    self.one_session(e)
+                self.assertFalse(os.path.exists(os.path.join(e.runs, RUN + ".lock")))  # neither the loop nor psmux has it
+
+    def test_a_window_does_not_keep_the_lock_of_what_was_typed_in_it(self):
+        with WinEnv() as e:
+            call = lambda *argv: f"& '{e.script}' " + " ".join(f"'{a}'" for a in argv) + f"; Test-Path '{e.runs}\\{RUN}.lock'"
+            lines = call("start", e.project, "Build it"), call("start", e.project, "Another goal"), call("stop", e.project)  # the second is refused
+            r = e.sh(e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "; ".join(lines))
+            self.assertEqual(re.findall("(?m)^(True|False)", r.stdout), ["False"] * 3)
+            self.assertIn("already running", r.stderr)
+
+    def test_a_command_that_hangs_is_waited_for_a_minute_and_named(self):
+        with WinEnv() as e:
+            first, go = self.held(e, "start", e.project, "Build it")
+            r = e.omp("stop", e.project, check=False)
+            go()
+            self.assertEqual(first.wait(60), 0)
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertRegex(r.stderr, rf"has been at work on '{RUN}' for 60 seconds.*Stop-Process -Id {first.pid}\b")
+
+    def test_a_launch_that_is_under_way_comes_first(self):
+        """As at a logon. Task Scheduler starts no second instance of a task beside the first, and says that it did."""
+        for command, *goal in ("start", "Another goal"), ("resume",):
+            with self.subTest(command), WinEnv() as e:
+                self.started(e)
+                e.omp("stop", e.project)
+                e.sh("schtasks", "/change", "/tn", f"\\Auto-OMP\\{RUN}", "/enable")
+                logon = subprocess.Popen([os.path.join(e.bin, "schtasks.exe"), "/run", "/tn", f"\\Auto-OMP\\{RUN}"], env={**e.env, "FAKE_HOLD": "/query"}, stdout=subprocess.DEVNULL)
+                self.addCleanup(logon.wait)
+                self.addCleanup(logon.kill)
+                e.until(lambda: os.path.exists(os.path.join(e.tmp, "reached")), 30, "the launch to look at its task")
+                p = self.background(e, command, e.project, *goal)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    p.wait(6)
+                self.assertEqual(e.read(e.runs, RUN + ".goal.md"), "Build it\n")
+                e.write("go", "")
+                said = p.communicate(timeout=60)[0]
+                self.assertIn("already running" if goal else "Resumed", said)  # the session of the launch is this run's own
+                self.one_session(e)
+
+    def test_an_agent_of_another_team_is_replaced_only_once_it_has_stopped(self):
+        router = {"AUTO_OMP_ROUTER": "true __route x y", "AUTO_OMP_AGENTS": "1"}
+        with WinEnv() as e:
+            first, second = e.folder("a", "app"), e.folder("b", "app")
+            other = "belongs to another project: " + first
+            p, go = self.held(e, "start", first, "Build it", **router)  # it is just being launched
+            q = self.background(e, "start", second, "Another goal", **router)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                q.wait(5)
+            go()
+            self.assertEqual(p.wait(60), 0)
+            self.assertIn(other, q.communicate(timeout=60)[0])
+            self.assertIn(other, e.omp("start", second, "Another goal", check=False, **router).stderr)  # it is live
+            e.mux("omp-app", "kill-server")  # as after a logout: its task starts it again
+            self.assertIn(other, e.omp("start", second, "Another goal", check=False, **router).stderr)
+            self.assertEqual(e.read(e.runs, "omp-app.goal.md"), "Build it\n")
+            e.omp("stop", first)
+            self.assertIn(other, e.omp("start", second, "Another goal", check=False).stderr)  # who is no team's takes no team's
+            e.omp("start", second, "Another goal", **router)
+            self.assertEqual(e.read(e.runs, "omp-app.goal.md"), "Another goal\n")
+            # An agent that is up in the same place makes way for the team's start, a run of somebody's own does not.
+            e.omp("start", second, "Third goal", **router)
+            self.assertEqual(e.read(e.runs, "omp-app.goal.md"), "Third goal\n")
+            self.assertIn("already running", e.omp("start", second, "Fourth goal", check=False).stderr)
+
     def test_run_names_that_differ_only_in_case_are_one_name(self):
         with WinEnv() as e:
             first, second = e.folder("a", "App"), e.folder("b", "app")

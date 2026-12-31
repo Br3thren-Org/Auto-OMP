@@ -15,7 +15,7 @@ from .gitrepo import Stop, git, here, install_batch_guard
 from .goals import goal, watchdog
 from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of
 from .system import (PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, held_back,
-                     lock_directory, patiently, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
+                     lock_directory, patiently, runners_ended, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
 from .texts import CALL, SELF, q
 
 OMP = RUNNER[-1]
@@ -291,6 +291,8 @@ def start_locked(top, home, project, spec):
             if (os.environ.get("AUTO_TEAM_PREFLIGHT") or "1") != "0":
                 preflight(top, new)
             os.chdir(top)
+            if not runners_ended(RUNS_DIR, run_name(top)):  # what a killed start or stop was at: its agent would come up beside this team
+                raise Stop("an agent of this team has been starting or stopping for a minute; try again when that has finished")
             roster, solo, agents = Roster(new), run_name(top), running(top)
             if roster.value("render") and not PAGE_CHECK:  # doctor says so too, but may have been left out
                 raise Stop("the roster has an @render line, and there is no page check on this system, so nothing would ever land; take the @render lines out of it")

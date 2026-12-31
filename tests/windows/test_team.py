@@ -10,6 +10,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -309,6 +310,18 @@ class Sessions(Case):
                     self.assertEqual((r.stdout, r.stderr), ("141\n", ""))
 
 
+    def test_a_command_of_the_agent_s_gets_the_caller_s_git_settings(self):
+        e = self.team("coder1 | builder | * | Coder\n@fast-gate env | grep -a GIT_CONFIG >$HOME/gate; true\n", [item(1, "core")])
+        show = "env | grep -a 'GIT_CONFIG' | sort"
+        own = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.safecrlf", "GIT_CONFIG_VALUE_0": "false"}
+        for given in {}, own, {"GIT_CONFIG_COUNT": "0"}:
+            with self.subTest(given):
+                self.assertEqual(self.run_as(e, "coder1", "heavy", "sh", "-c", show, **given).stdout, "".join(f"{k}={v}\n" for k, v in given.items()))
+        e.sh("bash", "-c", "git switch -q -c op main && git commit -q --allow-empty -m op && git switch -q team/batch")
+        e.team("land-commit", e.repo, "op")
+        self.assertEqual((os.path.exists(f"{e.home}/gate"), e.read(e.home, "gate")), (True, ""))
+
+
 class Land(Case):
     def gates(self, e, p):
         """The Windows numbers of the gate that runs, and of its child."""
@@ -367,7 +380,7 @@ class Land(Case):
             f.write('#!/bin/sh\nsleep 60 & cat /proc/$!/winpid >"$HOME/left"\n')
         begun = time.monotonic()
         with open(f"{e.tmp}/said", "w") as out:  # not a pipe: it would wait for the hook's program itself
-            r = subprocess.run([*system.PROGRAM, "land-commit", e.repo, "op"], cwd=e.home, env=e.env, stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+            r = subprocess.run([*system.PROGRAM, "land-commit", e.repo, "op"], cwd=e.home, env=e.env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, timeout=50)
         self.addCleanup(system.tell_to_end, int(e.read(e.home, "left")))
         self.assertLess(time.monotonic() - begun, 40)
         self.assertEqual((r.returncode, self.main(e, "show", "main:op")), (0, "op"), e.read(e.tmp, "said"))
@@ -385,7 +398,7 @@ class Land(Case):
         claims = lambda: os.listdir(f"{e.repo}/.git/auto-team/claims")
         reader, writer = os.pipe()  # whoever reads what it says has gone
         os.close(reader)
-        r = subprocess.run([*system.PROGRAM, "wontfix", e.repo, "c1-001", "no"], cwd=e.repo, env=e.env, stdout=writer, stderr=subprocess.PIPE, text=True)
+        r = subprocess.run([*system.PROGRAM, "wontfix", e.repo, "c1-001", "no"], cwd=e.repo, env=e.env, stdout=writer, stderr=subprocess.PIPE, text=True, timeout=60)
         os.close(writer)
         self.assertEqual((r.returncode, r.stderr, claims()), (141, "", []))
         origin, up, go = (f"{e.tmp}/{n}" for n in ("origin.git", "up", "go"))
@@ -453,6 +466,35 @@ class Killed(Case):
         e.team(*start)
         e.until(lambda: not set(before.values()) & {s["pid"] for s in self.sessions(e).values()}, 30, "three new sessions")
         self.assertEqual(self.up(e), ["lead", "coder1", "coder2"])
+
+    def test_a_start_while_the_runner_of_a_killed_one_is_still_at_work(self):
+        """Only the program is killed: what it had start an agent goes on, and must not bring that up with the old goal beside the new start."""
+        for names in ("lead", "coder1", "coder2"), ("lead", "coder2"):  # the second roster does not have the agent it was at
+            with self.subTest(names):
+                e, start = self.env()
+                p, go = self.hold(e, "/run .*omp-app-coder1$", *start)
+                p.kill()
+                p.wait()
+                roster = e.write("second", "".join(line + "\n" for line in (LEAD + TEAM).splitlines() if line.split()[0] in names))
+                second = self.program(e, "start", e.repo, "Second goal", "@" + roster, AUTO_TEAM_PREFLIGHT="0")
+                lines = []
+                reader = threading.Thread(target=lambda: lines.extend(iter(second.stdout.readline, "")))
+                reader.start()
+                # The worst moment to let it go on: the new start has looked who is up, and has come to the agents.
+                with contextlib.suppress(AssertionError):
+                    e.until(lambda: "Started 'omp-app' " in "".join(lines), 12, every=0.05)
+                go()
+                reader.join(90)
+                said = "".join(lines)
+                p.stdout.read()  # its runner has ended too
+                self.assertEqual((second.wait(), self.up(e)), (0, [*names]), said)
+                self.assertNotIn("did not start", said)
+                self.assertIn(f"Team of {len(names)} running", said)
+                goals = lambda: [os.path.basename(s["dir"]) for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if s["pid"] in system.processes()
+                                 and "Second goal" in s["argv"][s["argv"].index("--goal") + 1]]
+                e.until(lambda: len(goals()) >= len(names), 30, "every agent's session")
+                everyone = [s["dir"] for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if s["pid"] in system.processes()]
+                self.assertEqual((sorted(goals()), sorted(everyone)), ([os.path.basename(self.checkout(e, a)) for a in names],) * 2)
 
     def test_the_next_command_after_a_stop_that_was_killed(self):
         e, start = self.env()
