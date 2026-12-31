@@ -8,8 +8,8 @@ import tempfile
 import time
 
 from .board import drop, read, write
-from .system import as_shell, held_back, limited
-from .texts import SELF, q
+from .system import as_shell, environment, held_back, limited, output_until_told
+from .texts import CALL
 
 
 class Stop(Exception):
@@ -137,7 +137,7 @@ def install_batch_guard():
     for name in ("pre-merge-commit", "pre-commit"):
         f = f"{hooks}/{name}"
         if not os.path.exists(f) or "auto-team batch guard" in read(f):
-            write(f, f"#!/bin/sh\n# auto-team batch guard: no new items into an over-cap team/batch\nexec {q(SELF)} __batch-guard\n")
+            write(f, f"#!/bin/sh\n# auto-team batch guard: no new items into an over-cap team/batch\nexec {CALL} __batch-guard\n")
             os.chmod(f, os.stat(f).st_mode | 0o111)
 
 
@@ -167,7 +167,7 @@ def commit_backlog(ref, text, message):
     old, _, path = ref.partition(":")
     with tempfile.TemporaryDirectory() as d:
         def made(*args, **options):
-            r = git(*args, errors=None, env={**os.environ, "GIT_INDEX_FILE": f"{d}/index"}, **options)
+            r = git(*args, errors=None, env=environment(GIT_INDEX_FILE=f"{d}/index"), **options)
             r.check_returncode()
             return r.stdout.rstrip("\n")
         try:
@@ -224,7 +224,7 @@ def push_main(team_dir):
         return
     # Not subprocess.run: if this program is told to end, the push goes on, and with its time limit.
     p = subprocess.Popen(limited(2, ["git", "push", "-q", "origin", "main"]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    out, status = p.communicate()[0].decode("utf-8", "surrogateescape").rstrip("\n"), as_shell(p.returncode)
+    out, status = output_until_told(p).decode("utf-8", "surrogateescape").rstrip("\n"), as_shell(p.returncode)
     if out:
         print("\n".join(out.split("\n")[-3:]))
     # git's exit status decides: origin/main need not be a branch this repository tracks.

@@ -11,6 +11,7 @@
 | `autoteam/view.py` | The live view: its windows, grid, keys and buttons, and the process that keeps it current |
 | `autoteam/goals.py` | What the team's agents, their advisors and the architect are told: a change to these texts is made here |
 | `autoteam/planner.py` | The planner, with its prompt: a change to what it is told is made here |
+| `auto-team.ps1` | What `auto-team.sh` is on Linux, for people on Windows; agents call `python <Auto-OMP>/autoteam` there |
 | `auto-omp.sh` | A single omp agent in goal mode |
 | `auto-claude.sh` | A single Claude Code agent driven by `/goal` |
 | `auto-plan.sh` | A one-shot planner that writes the next cycle's goal and backlog; it starts `autoteam/planner.py` |
@@ -39,10 +40,56 @@ same change in the other:
 | `auto-omp.sh` | `auto-omp.ps1` |
 | `agent-budget.sh` | `agent-budget.ps1` |
 | `guard/` | `guard/windows/`: each refusal twice, for Git's `sh` and as `.cmd` for cmd and PowerShell |
-| `tests/test_runner.py`, `tests/test_habits.py` | `tests/windows/` |
+| `tests/test_runner.py` | `tests/windows/test_windows_runner.py` |
+| `auto-team.sh` | `auto-team.ps1` |
+| `autoteam/system/linux.py` | `autoteam/system/windows.py`: the same functions with the same arguments |
 
-Both use the same `omp_session.py`, `remind.ts`, `remind-card.md` and `strict-lookups.yml`. The other
+Both use the same `omp_session.py`, `remind.ts`, `remind-card.md`, `strict-lookups.yml` and `autoteam/`. The other
 scripts have no Windows version.
+
+Teams on Windows are not finished. The agents' commands with `heavy` and landing, `add`, `wontfix`, `land-commit`, `start`,
+`stop`, `resume`, `cancel`, `retry`, `route`, `advisors` and `budget` work. `doctor` makes the checks that `start` needs, and has not been
+tried further. The autopilot, the architect, the planner, `status`, `list`, `logs`, `report`, `rate`, `attach` and the view don't work yet. So a
+team is started there with `AUTO_TEAM_AUTOPLAN=0`.
+
+Two kinds of files are only there: `~/.omp/auto-team/<repo>/.lock`, which `start`, `architect`, `resume` and `stop` hold while they work on that team,
+and which stays, and `~/.omp/auto-omp/<run>.lock`, which is there while `auto-omp.ps1` starts, resumes or stops that run, and has the number of its process in it.
+
+What is different on purpose:
+
+| What | Linux | Windows |
+| --- | --- | --- |
+| A test or build that leaves a process behind (a preview server) | it goes on | it ends with the command |
+| A landing that is killed while its gate runs | the gate goes on and holds the landing lock until it ends | the gate ends too, and the lock is free |
+| `T heavy` | nice 10, all of them together at most 70% of the machine | low priority, no common limit |
+| A time limit (`@gate-timeout`) | TERM, and KILL 30 s later | ended at once |
+| `@render` | the page check | `doctor` and `start` refuse the roster and say that Windows has no page check |
+| Moving a repository or a worktree while an agent stands in it | possible | Windows refuses this, and only this (removing: see the next row): stop the team first |
+| Removing a worktree while an agent stands in it | it is gone | its files are gone too, and what was not committed with them. Only the empty directory stays, and the next `start` fills it again |
+| A run of another project whose directory has the same name, and that isn't up | a team's `start` replaces it | `start` replaces only a team's agent that was stopped or has finished. It refuses a solo run, and an agent that Task Scheduler would start again (after a logout, or a failed run), and says how to remove it |
+| Files that are handed to a command (`T heavy cat <(...)`) | arrive | not possible |
+| A router (what a run asks for its next model) that hangs | the session waits for it | it is ended after 60 s, and omp's default model is taken |
+| What an agent's session leaves when it ends for a fresh one | omp ends it, but not what has a session of its own (`setsid`) | it is ended, a detached process too, if the processes that started it still run. One whose own parent had ended before goes on until `stop` |
+
+Known limits on Windows:
+
+- A `.cmd` or `.bat` that has no bash script of the same name beside it gets its arguments through cmd, which reads `|`, `%` and `&` in them as its own.
+  npm's commands have such a script.
+- When an agent's command goes through several scripts in Git's bash that replace each other (`exec`), its omp may not be found. `T fresh` says so then,
+  and the session goes on.
+- A program that runs as administrator below an agent is not seen as its work, and doesn't end with the session.
+- PowerShell 7 from the Microsoft Store (where winget may get it from): Windows keeps it out of the job that ends a test or build with all it
+  started. So it is looked for when the command ends, runs out of time or is told to end, and is ended with all below it. Two cases remain. If the
+  program itself is killed (Task Manager), what its gate had running in such a PowerShell goes on, or stays suspended if the kill came while it was
+  being ended, although the landing lock is free. And one that was started by a process that had ended before the command did, and that was not the
+  command itself, is not found. The PowerShell from GitHub has neither: it stays in the job (tried with the .zip of 7.4.6; the .msi should do the
+  same). A Python from the Store probably leaves the job as well, and is found and ended in the same way; that has not been tried.
+- Agents have `PYTHONUTF8=1` in their environment (`auto-omp.ps1` sets it), and a person who types `land-commit` or `doctor --gate` doesn't. So a gate
+  whose Python reads UTF-8 files without naming the encoding can pass in an agent's landing and fail there.
+- If the clock is set back while a team runs, a process may look older than the one that started it. A session is then not ended when it should be;
+  the command says so.
+- omp has one shared daemon for all of a user's sessions. If an agent's omp had started it, `stop` ends it too: other sessions lose what ran in it, and
+  start a new one.
 
 ## Tests and benchmark
 
@@ -72,12 +119,21 @@ The Windows tests need Windows, with PowerShell 7, Git, Python 3 and [psmux](htt
 on `PATH`. From the top of the repo:
 
 ```powershell
-python -B -m unittest discover -s tests/windows -t . -v    # about 11 minutes
+python -B -m unittest discover -s tests/windows -t . -v    # about 40 minutes
 python -B -m unittest tests.windows.test_windows_runner.Runner.test_resume_continues
+python -B -m unittest tests.test_claims tests.test_lint tests.test_agents tests.test_steer    # about 24 minutes
+python -B -m unittest tests.test_landing tests.test_life tests.test_habits                 # about 35 minutes
+python -B tests/windows/stress.py                          # four agents at once, about 8 minutes
 ```
 
 They use a fake omp and a fake Task Scheduler in a temporary home, with psmux data of their own. GitHub runs
-them on every pull request that touches the files of the Windows version (`.github/workflows/windows.yml`).
+`tests/windows`, `tests.test_claims` and `tests.test_lint` on every pull request that touches the files of the Windows version
+(`.github/workflows/windows.yml`). The other shared tests take 5 to 20 minutes each: run them by hand on a Windows machine
+before you merge a change to `autoteam/`. They need its desktop session, as Task Scheduler and psmux behave
+differently over ssh. Several can run side by side.
+
+A test of something that only Linux has is marked `@linux("why")` in the shared tests, and `tests/windows/test_team.py` tests what
+that leaves open. One that waits for a part of the Windows version that is still missing calls `later("why")`.
 
 ## Editing the scripts while runs are live
 

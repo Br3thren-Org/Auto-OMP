@@ -8,11 +8,12 @@ from typing import NamedTuple
 
 from .board import read, write
 from .gitrepo import Stop, git, here
+from .system import units
 from .texts import q
 
 route = importlib.import_module("team-route")  # no name an import statement takes
-TEAM_HOME = os.environ.get("AUTO_TEAM_HOME") or os.path.expanduser("~/.omp/auto-team")
-RUNS_DIR = os.environ.get("AUTO_OMP_LOG_DIR") or os.path.expanduser("~/.omp/auto-omp")
+TEAM_HOME = os.environ.get("AUTO_TEAM_HOME") or os.path.expanduser("~/.omp/auto-team").replace(os.sep, "/")
+RUNS_DIR = os.environ.get("AUTO_OMP_LOG_DIR") or os.path.expanduser("~/.omp/auto-omp").replace(os.sep, "/")
 SPACE = " \t\n\v\f\r\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200a\u2028\u2029\u205f\u3000"  # bash's [[:space:]]: no-break ones stay
 PATHS = ("protect", "render-paths")  # settings whose lines add up; of every other one the last line counts
 
@@ -104,7 +105,7 @@ class Roster:
         if card == "off":
             card = ""
         elif card and card != "general":
-            card = os.path.join(repo, os.path.expanduser(card) if card.startswith("~/") else card)
+            card = os.path.join(repo, os.path.expanduser(card) if card.startswith("~/") else card).replace(os.sep, "/")
             if not (os.path.isfile(card) and os.access(card, os.R_OK) and read(card).strip(SPACE)):
                 wrong.append(f"@remind: no such card, or nothing in it: {card} (it takes 'general', or a file in the repo)")
                 card = ""
@@ -266,8 +267,8 @@ def gen_roster(coders, path):
 
 
 def safe(name):
-    """Byte for byte what auto-omp.sh's session_name makes of it."""
-    return re.sub(rb"[^A-Za-z0-9_-]", b"_", name.encode("utf-8", "surrogateescape")).rstrip(b"_").decode()
+    """What the runner makes of a directory's name: each unit of it that is no letter, digit, _ or - is a _."""
+    return re.sub("[^A-Za-z0-9_-]", "_", units(name)).rstrip("_")
 
 
 def run_name(directory):

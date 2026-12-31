@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 from typing import NamedTuple
 
-from .system import lock
+from .system import lock, patiently
 
 
 class Entry(NamedTuple):
@@ -23,9 +23,11 @@ class Entry(NamedTuple):
 
 def read(path):
     """A file's text, or "" if there is none: another agent may just have removed it."""
-    try:
+    def text():
         with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
             return f.read()
+    try:
+        return patiently(text)
     except FileNotFoundError:
         return ""
 
@@ -51,7 +53,7 @@ def drop(path):
     """Remove a file or a directory, if it is there."""
     remove = shutil.rmtree if os.path.isdir(path) else os.remove
     with contextlib.suppress(FileNotFoundError):
-        remove(path)
+        patiently(remove, path)
 
 
 def clear(directory):
@@ -101,7 +103,7 @@ class Board:
         else this could bring back one that has just been removed."""
         new = self.path(f".entry-{os.getpid()}")
         write(new, text)
-        os.replace(new, path)
+        patiently(os.replace, new, path)
 
     def submit(self, item, coder, branch, commit, note):
         """Queue an item. The new entry is placed before an earlier one goes, so ready/ holds one at every moment.

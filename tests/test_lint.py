@@ -6,7 +6,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import ROOT  # noqa: E402
+from harness import ROOT, WINDOWS  # noqa: E402
 
 sys.path.insert(0, ROOT)
 backlog = importlib.import_module("team-backlog")
@@ -141,7 +141,7 @@ class Lint(unittest.TestCase):
 class Command(unittest.TestCase):
     def run_it(self, text, *argv):
         r = subprocess.run([sys.executable, "-B", os.path.join(ROOT, "team-backlog.py"), *argv], input=text,
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=60, **({"env": {**os.environ, "PYTHONIOENCODING": "utf-8"}} if WINDOWS else {}))  # as doctor starts it
         self.assertEqual(r.stderr, "")
         return r.returncode, r.stdout.splitlines()
 

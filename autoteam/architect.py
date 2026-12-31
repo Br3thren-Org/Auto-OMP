@@ -13,7 +13,7 @@ from .goals import architect_goal
 from .life import LEFT, OMP, choose_roster, contents, create, habits_or_without, kept_settings, only_one, run_settings, runner
 from .roster import TEAM_HOME, Roster, agent_dir, check_roster, read_team, repo_root, run_name, save_team, team_file, team_of
 from .system import cleaning_up, restart_pilot, stop_pilot
-from .texts import SELF, q
+from .texts import CALL, SELF
 
 USAGE = f"architect <repo> <brief | @brief-file> [coders | @roster-file] [--hold]   |   {SELF} architect <repo> --resume"
 
@@ -47,7 +47,7 @@ def send_back(top, home):
     most = team.roster.number("handoff-repairs", 2)
     write(f"{home}/handoff-repairs", f"{most - 1 if most else -1}\n")
     write(f"{home}/architect", "working\n")
-    status = restart_pilot(os.path.basename(top), q(SELF))
+    status = restart_pilot(os.path.basename(top), CALL)
     if not status:
         print(f"The checks run again within two minutes ('{SELF} status {top}' shows how they went). If they fail, the architect is sent back once more.")
     return status
@@ -125,7 +125,7 @@ def begin(top, home, brief, spec, hold):
             raise Stop(f"the architect did not start (the reason is above); nothing is running. Fix that and run '{SELF} architect' again")
         write(f"{home}/architect", "working\n")
         write(f"{home}/started", f"{int(time.time())}\n")
-        status = restart_pilot(name, q(SELF))
+        status = restart_pilot(name, CALL)
         if status:
             print(f"auto-team: the autopilot did not start (the reason is above), and nobody else checks the architect's work: stopped it. "
                   f"Fix that and run '{SELF} architect' again", file=sys.stderr)

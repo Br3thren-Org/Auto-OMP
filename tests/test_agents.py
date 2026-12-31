@@ -1,6 +1,5 @@
 """What the agents' commands do that no other test covers: output cut short, places and files with odd names."""
 import ast
-import fcntl
 import os
 import re
 import shutil
@@ -12,7 +11,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import ROOT, Env, TeamCase, item  # noqa: E402
+from harness import ROOT, WINDOWS, Env, TeamCase, fake_program, held, item, linux, real, users_of  # noqa: E402
 
 
 class Agents(TeamCase, unittest.TestCase):
@@ -22,7 +21,7 @@ class Agents(TeamCase, unittest.TestCase):
         for n in range(3000):  # more than a pipe holds
             with open(f"{ready}/{10**18 + n}-x-{n}", "w") as f:
                 f.write(f"item: x-{n}\ncoder: coder1\nbranch: team/x-{n}\ncommit: abc\n\nnote\n")
-        r = e.sh("bash", "-c", '"$0" queue | head -1', f"{e.scripts}/auto-team.sh", cwd=e.repo)
+        r = e.sh("bash", "-c", '"$0" queue | head -1', e.T, cwd=e.repo)
         self.assertTrue(r.stdout.startswith("[fast] item: x-0 "), r.stdout)
         self.assertEqual(r.stderr, "")
 
@@ -59,10 +58,11 @@ class Agents(TeamCase, unittest.TestCase):
         os.mkdir(os.path.join(e.repo, ".git/auto-team/ready/1-x"))  # not an entry: reading it fails
         r = self.run_as(e, "lead", "queue")
         self.assertEqual((r.returncode, r.stdout), (1, "team/batch: 1 items, open 0m\n"))
-        self.assertRegex(r.stderr, r"\Aauto-team: .*Is a directory.*\n\Z")
-        r = e.sh("bash", "-c", '"$0" claims >/dev/full', f"{e.scripts}/auto-team.sh", check=False)
+        self.assertRegex(r.stderr, r"\Aauto-team: .*(Is a directory|Permission denied).*\n\Z")
+        cannot, why = ("1</dev/null", "Bad file descriptor") if WINDOWS else (">/dev/full", "No space left")  # there only Git's own programs know /dev/full
+        r = e.sh("bash", "-c", f'"$0" claims {cannot}', e.T, check=False)
         self.assertEqual(r.returncode, 1)
-        self.assertRegex(r.stderr, r"\Aauto-team: .*No space left.*\n\Z")
+        self.assertRegex(r.stderr, rf"\Aauto-team: .*{why}.*\n\Z")
 
     def test_a_repository_with_an_odd_name_in_a_latin1_locale(self):
         e = Env()
@@ -104,13 +104,14 @@ class Agents(TeamCase, unittest.TestCase):
         e = self.team("".join(f"c{n} | builder | * | Coder\n" for n in range(6)), [item(1, "core")])
         old = os.environ.get("OLD_TEAM")  # an older checkout's auto-team.sh, for the time both are in use
         for _ in range(8):
-            ps = [subprocess.Popen([old if old and n % 2 else f"{e.scripts}/auto-team.sh", "claim", "c1-001"], cwd=f"{e.repo}-c{n}",
+            ps = [subprocess.Popen([old if old and n % 2 else e.T, "claim", "c1-001"], cwd=f"{e.repo}-c{n}",
                                    env=e.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for n in range(6)]
             won = [n for n, p in enumerate(ps) if "claimed c1-001\n" in p.communicate()[0]]
             self.assertEqual(len(won), 1)
             self.assertEqual(self.owner(e, "c1-001"), f"c{won[0]}")
             self.run_as(e, "c0", "release", "c1-001")
 
+    @linux("arguments that are no text; Windows' are always text")
     def test_a_message_arrives_as_it_was_sent(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
         said = b"50% \\n 'it' \xc3\xbc \xff\n  end"
@@ -121,7 +122,7 @@ class Agents(TeamCase, unittest.TestCase):
 
     def test_every_message_arrives_once_whichever_programs_send_and_read(self):
         e = self.team("coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n", [item(1, "core")])
-        new = f"{e.scripts}/auto-team.sh"
+        new = e.T
         programs = (new, os.environ.get("OLD_TEAM") or new)
         send = 'for i in {1..8}; do "$0" tell coder1 "message $1-$i" >/dev/null || exit; done'
         # The second of two readers may find the inbox gone: bash's then shows cat's error, with status 0.
@@ -200,10 +201,10 @@ class Agents(TeamCase, unittest.TestCase):
         e, board = self.under_review()
         # coder1 submits again while reviewed looks whether everything is committed.
         os.mkdir(f"{e.tmp}/bin")
-        os.chmod(e.write("bin/git", f'#!/bin/bash\nif [[ $1 == status && ! -e {e.tmp}/once ]]; then\n  touch {e.tmp}/once\n'
-                                    f'  (cd {e.repo}-coder1 && {e.scripts}/auto-team.sh submit c1-001 two) >/dev/null || exit 9\nfi\n'
-                                    f'exec {shutil.which("git")} "$@"\n'), 0o755)
-        r = self.run_as(e, "coder2", "reviewed", "c1-001", "fine", PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+        fake_program(f"{e.tmp}/bin/git", f'#!/bin/bash\nif [[ $1 == status && ! -e {e.tmp}/once ]]; then\n  touch {e.tmp}/once\n'
+                     f'  (cd {e.repo}-coder1 && {e.T} submit c1-001 two) >/dev/null || exit 9\nfi\n'
+                     f'exec {real("git")} "$@"\n')
+        r = self.run_as(e, "coder2", "reviewed", "c1-001", "fine", PATH=f"{e.tmp}/bin{os.pathsep}{e.env['PATH']}")
         self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "auto-team: c1-001 is not in the review queue\n"))
         commit = e.sh("git", "rev-parse", "--short", "team/c1-001").stdout
         self.assertEqual([e.read(board, "ready", n) for n in os.listdir(f"{board}/ready")],
@@ -216,12 +217,14 @@ class Agents(TeamCase, unittest.TestCase):
         for who, *command in (("coder2", "reviewed", "c1-001", "fine"), ("coder1", "submit", "c1-001", "two"), ("lead", "accept", "c1-001")):
             with self.subTest(command[0]):
                 e, board = self.under_review()
-                with open(f"{board}/.lock", "a") as f:
-                    fcntl.flock(f, fcntl.LOCK_EX)
-                    p = subprocess.Popen([f"{e.scripts}/auto-team.sh", *command], cwd=e.repo if who == "lead" else f"{e.repo}-{who}", env=e.env,
+                with held(f"{board}/.lock"):
+                    p = subprocess.Popen([e.T, *command], cwd=e.repo if who == "lead" else f"{e.repo}-{who}", env=e.env,
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                     self.addCleanup(p.communicate)
-                    e.until(lambda: re.search(rf"-> FLOCK .* {p.pid} ", e.read("/proc/locks")) or p.poll() is not None, 60, "the command to reach the lock")
+                    if WINDOWS:  # who has the file open that this test has locked waits for the lock
+                        e.until(lambda: users_of(f"{board}/.lock") - {os.getpid()} or p.poll() is not None, 60, "the command to reach the lock")
+                    else:
+                        e.until(lambda: re.search(rf"-> FLOCK .* {p.pid} ", e.read("/proc/locks")) or p.poll() is not None, 60, "the command to reach the lock")
                     self.assertIsNone(p.poll(), "it did not wait for the lock")
                     entries = os.listdir(f"{board}/ready")
                     self.assertEqual(len(entries), 1)
@@ -241,6 +244,7 @@ class Agents(TeamCase, unittest.TestCase):
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertIn("Item 1 — works", r.stdout)
 
+    @linux("it names its process through /proc; tests/windows has its own")
     def test_work_for_another_model_ends_the_session(self):
         e = self.team("coder1 | builder | * | Coder\n@model fast fake/fast\n@model strong fake/strong\n"
                       "@route builder fast\n@route size:S strong\n", [item(1, "core")])
@@ -272,6 +276,22 @@ class Agents(TeamCase, unittest.TestCase):
         # The next session finds the message, and is not ended for the same model again.
         self.assertRegex(self.run_as(e, "coder1", "inbox").stdout, r"\A## from tester \(.*\)\nhello\n\n\Z")
 
+    @linux("it names its process through /proc; tests/windows has its own")
+    def test_the_number_of_a_session_that_has_ended_means_nothing_to_the_next(self):
+        e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n", [item(1, "core")])
+        e.sh("bash", "-c", 'git switch -q -c team/c1-001 main && git commit -q --allow-empty -m 1 && "$0" submit c1-001 x', e.T, cwd=f"{e.repo}-coder1")
+        session = e.write("session.py", "import os, subprocess, sys\nopen('/proc/self/comm', 'w').write('omp')\nopen(sys.argv[1], 'w').write(f'{os.getpid()}\\n')\n"
+                                        "subprocess.run(sys.argv[2:], check=True)\n")
+        run = f"{e.runs}/omp-app-keeper"
+        for running, said in ((False, "This session is ending"), (True, "you are reviewing c1-001")):  # its runner writes .started before each session
+            with self.subTest(running=running):
+                if running:
+                    open(f"{run}.started", "w").close()
+                elif os.path.exists(f"{run}.started"):
+                    os.remove(f"{run}.started")
+                self.assertIn(said, e.sh(sys.executable, session, f"{run}.ending", e.T, "review", cwd=f"{e.repo}-keeper").stdout)
+
+    @linux("a signal only Linux has")
     def test_a_wait_that_is_interrupted_says_nothing(self):
         e = self.team("coder1 | builder | * | Coder\n", ["c1-001 (core, S, P0) [tester]: One — works"])
         p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "wait"], cwd=f"{e.repo}-coder1", env=e.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -287,7 +307,7 @@ class Agents(TeamCase, unittest.TestCase):
         e.sh("bash", "-c", "git rm -rq docs && git commit -qm none && git update-ref refs/heads/main HEAD")
         for limit in ("", "60"):  # an empty one is none: the wait is as long as without it
             with self.subTest(limit=limit):
-                p = subprocess.Popen([f"{e.scripts}/auto-team.sh", "wait"], cwd=f"{e.repo}-coder1", env={**e.env, "AUTO_TEAM_WAIT": limit},
+                p = subprocess.Popen([e.T, "wait"], cwd=f"{e.repo}-coder1", env={**e.env, "AUTO_TEAM_WAIT": limit},
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 self.addCleanup(p.communicate)
                 self.addCleanup(p.kill)
@@ -307,18 +327,18 @@ class Agents(TeamCase, unittest.TestCase):
             with self.subTest(who=who):
                 below = os.path.join(e.repo if who == "lead" else f"{e.repo}-{who}", "below")
                 os.mkdir(below)
-                r = e.sh(f"{e.scripts}/auto-team.sh", "wait", cwd=below, check=False, AUTO_TEAM_WAIT="0")
+                r = e.sh(e.T, "wait", cwd=below, check=False, AUTO_TEAM_WAIT="0")
                 self.assertEqual((r.returncode, r.stdout, r.stderr), (0, says, ""))
 
     def test_a_wait_reads_a_backlog_again_that_could_not_be_read(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
         os.mkdir(f"{e.tmp}/bin")
-        os.chmod(e.write("bin/git", f'#!/bin/bash\nif [[ $1 == show && ! -e {e.tmp}/once ]]; then touch {e.tmp}/once; exit 128; fi\n'
-                                    f'exec {shutil.which("git")} "$@"\n'), 0o755)
+        fake_program(os.path.join(e.tmp, "bin/git"), f'#!/bin/bash\nif [[ $1 == show && ! -e {e.tmp}/once ]]; then touch {e.tmp}/once; exit 128; fi\n'
+                                    f'exec {real("git")} "$@"\n')
         # The program itself, with pauses that take no time and end the test after the second.
         code = ("import sys, time\nsys.path.insert(0, sys.argv[1])\nfrom autoteam import agents\n"
                 "pauses = iter((15, 15))\ntime.sleep = lambda s: next(pauses)\nagents.wait()\n")
-        r = e.sh(sys.executable, "-B", "-X", "utf8", "-c", code, e.scripts, cwd=f"{e.repo}-coder1", check=False, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+        r = e.sh(sys.executable, "-B", "-X", "utf8", "-c", code, e.scripts, cwd=f"{e.repo}-coder1", check=False, PATH=f"{e.tmp}/bin{os.pathsep}{e.env['PATH']}")
         self.assertTrue(os.path.exists(f"{e.tmp}/once"))
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "1 item(s) can be claimed: T todo\n", ""))
 
@@ -330,6 +350,7 @@ class Agents(TeamCase, unittest.TestCase):
                 self.assertEqual((r.returncode, r.stdout, r.stderr),
                                  (1, "", f"auto-team: AUTO_TEAM_WAIT is '{limit}', but it takes a whole number of seconds\n"))
 
+    @linux("Windows has no page check")
     def test_who_is_woken_for_an_item_whose_page_check_could_not_run(self):
         e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Fast lane\n@render true\n@render-paths site\n", [item(1, "core")])
         self.granted(e, "coder1", "c1-001")
@@ -361,6 +382,7 @@ class Agents(TeamCase, unittest.TestCase):
         self.assertEqual(told("../outside"), nothing)  # git cannot tell: then it needs one
         self.assertRegex(e.read(board, "refused-render-paths"), r"\A\d+\n\.\./outside\nfatal: .*outside repository.*\n\Z")
 
+    @linux("it names its process through /proc; tests/windows has its own")
     def test_a_finished_audit_ends_the_session(self):
         e = self.team("eyes | auditor | * | Looks back\n", [item(1, "core")])
         out = f"{e.tmp}/out"

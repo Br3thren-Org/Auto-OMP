@@ -1,4 +1,5 @@
 """What starting and stopping a team does that no other test covers."""
+import contextlib
 import os
 import shutil
 import signal
@@ -8,7 +9,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import LEAD, ROOT, Env, TeamCase, item  # noqa: E402
+from harness import LEAD, ROOT, WINDOWS, Env, TeamCase, free, full, held, item, later, linux, real, tell, until_there  # noqa: E402
 
 TEAM = "coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n"
 
@@ -23,7 +24,7 @@ class Life(TeamCase, unittest.TestCase):
         lets it go on)."""
         reached, go = f"{e.tmp}/reached", f"{e.tmp}/go"
         os.mkdir(f"{e.tmp}/bin")
-        os.chmod(e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in {call}) : >{reached}; until [ -e {go} ]; do sleep 0.1; done ;; esac\n'
+        os.chmod(e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in {call}) : >{reached}; {until_there(go)} ;; esac\n'
                                           f'exec {shutil.which("systemctl", path=e.env["PATH"])} "$@"\n'), 0o755)
         p = subprocess.Popen([f"{e.scripts}/auto-team.sh", *argv], env={**e.env, "PATH": f"{e.tmp}/bin:{e.env['PATH']}"},
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -35,8 +36,8 @@ class Life(TeamCase, unittest.TestCase):
     def goal_of(self, e, agent):
         return "second" if "Second goal" in e.read(e.runs, f"omp-app{agent}.goal.md") else "first"
 
-    def free(self, e, path):
-        return not e.sh("flock", "-n", path, "true", check=False).returncode
+    def sed(self, e, change, path):
+        e.sh("bash", "-c", 'sed -i "$0" "$1"', change, path)
 
     def test_a_start_on_a_running_team_restarts_all_of_it(self):
         with Env(FAKE_OMP_IDLE="1", AUTO_AGENT_BUDGET="3") as e:  # the budget has room for one team, not for two
@@ -54,22 +55,36 @@ class Life(TeamCase, unittest.TestCase):
             self.assertIn("coder2", e.team("claims").stdout)
             self.assertTrue(os.path.isdir(f"{e.repo}-coder2"))
             # The locks of a start are free again: neither the agents nor systemd have them.
-            self.assertEqual([self.free(e, f) for f in (f"{e.home}/.omp/auto-team/app", f"{e.repo}/.git/auto-team/.land.lock")], [True, True])
+            self.assertEqual([free(f) for f in (f"{e.home}/.omp/auto-team/app", f"{e.repo}/.git/auto-team/.land.lock")], [True, True])
             e.team("stop", e.repo)
+
+    def test_a_start_with_a_roster_of_its_own_does_not_need_the_recorded_one(self):
+        e = self.team(TEAM, [item(1, "core")])
+        roster = f"{e.home}/.omp/auto-team/app/roster"
+        if WINDOWS:
+            e.sh("icacls", roster.replace("/", "\\"), "/deny", f"{os.environ['USERNAME']}:(RD)")
+        else:
+            os.chmod(roster, 0)
+        with self.assertRaises(PermissionError):
+            open(roster).close()
+        r = e.team("start", e.repo, "Second goal", "@" + e.write("other", LEAD + TEAM.splitlines()[0] + "\n"))
+        self.assertIn("Team of 2 running", r.stdout)
+        self.assertEqual((r.stderr, self.up(e), e.read(roster)), ("", ["", "-coder1"], e.read(e.tmp, "other")))
+        e.team("stop", e.repo)
 
     def test_a_refused_start_leaves_the_running_team_alone(self):
         e = self.team(TEAM, [item(1, "core")], running=True)
-        home, start = f"{e.home}/.omp/auto-team/app", (f"{e.scripts}/auto-team.sh", "start", e.repo, "Second goal")
+        home, start = f"{e.home}/.omp/auto-team/app", (e.T, "start", e.repo, "Second goal")
 
         def recorded():
             return {f: e.read(home, f) for f in os.listdir(home)}, e.read(home + ".team"), e.read(e.runs, "omp-app-coder1.goal.md")
         before = recorded()
-        for why, argv, env in (("not enough agent budget for a team of 10", (*start, "9"), {"AUTO_AGENT_BUDGET": "5"}),
-                               ("a landing is in progress; try again when it's finished\n", ("flock", f"{e.repo}/.git/auto-team/.land.lock", *start), {}),
-                               ("another start of this team is under way; try again when it has finished\n", ("flock", home, *start), {}),
-                               ("another start of this team is under way; try again when it has finished\n", ("flock", home, f"{e.scripts}/auto-team.sh", "resume", e.repo), {})):
-            with self.subTest(why):
-                r = e.sh(*argv, check=False, **env)
+        for why, argv, lock in (("not enough agent budget for a team of 10", (*start, "9"), None),
+                                ("a landing is in progress; try again when it's finished\n", start, f"{e.repo}/.git/auto-team/.land.lock"),
+                                ("another start of this team is under way; try again when it has finished\n", start, home),
+                                ("another start of this team is under way; try again when it has finished\n", (e.T, "resume", e.repo), home)):
+            with self.subTest(why), held(lock) if lock else contextlib.nullcontext():
+                r = e.sh(*argv, check=False, AUTO_AGENT_BUDGET="50" if lock else "5")
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn(f"auto-team: {why}", r.stderr)
                 self.assertNotIn("Stopping", r.stdout)
@@ -95,6 +110,7 @@ class Life(TeamCase, unittest.TestCase):
                     e.team("start", e.repo, "Third goal", "@" + e.write("roster", LEAD + TEAM))
         e.omp("stop", f"{e.repo}-mine")
 
+    @linux("it waits in systemctl, or reads what systemd was told")
     def test_a_second_start_is_refused_while_one_is_under_way(self):
         e = self.team(TEAM, [item(1, "core")], running=True)
         home = f"{e.home}/.omp/auto-team/app"
@@ -110,6 +126,7 @@ class Life(TeamCase, unittest.TestCase):
         self.assertFalse(os.path.exists(f"{home}/start-failed"))
         e.team("stop", e.repo)
 
+    @linux("it waits in systemctl, or reads what systemd was told")
     def test_a_start_that_ends_while_it_stops_the_team_can_be_made_again(self):
         four = "".join(f"coder{n} | builder | * | Coder\n" for n in range(1, 5))
         e = self.team(four, [item(1, "core")], running=True)
@@ -120,7 +137,7 @@ class Life(TeamCase, unittest.TestCase):
         # Told to end while the third of five is being stopped: that one has stopped, the others work on.
         p, go = self.held(e, "*disable*omp-app-coder2.service*", "start", e.repo, "Second goal")
         self.assertEqual(up(), ["-coder2", "-coder3", "-coder4"])
-        self.assertFalse(self.free(e, land))
+        self.assertFalse(free(land))
         p.send_signal(signal.SIGTERM)
         with self.assertRaises(subprocess.TimeoutExpired):
             p.wait(1)
@@ -128,7 +145,7 @@ class Life(TeamCase, unittest.TestCase):
             f.write("start with a plan\nauto-team: another start of this team is under way\n")
         go()
         self.assertEqual(p.wait(60), 143)
-        self.assertEqual((up(), self.free(e, land)), (["-coder3", "-coder4"], True))
+        self.assertEqual((up(), free(land)), (["-coder3", "-coder4"], True))
         command, why = e.read(failed).splitlines()
         self.assertEqual(command, f"{e.scripts}/auto-team.sh start {e.repo} @{e.home}/.omp/auto-team/app/goal.md")
         self.assertRegex(why, r"^this start ended with an error \(status 143\)")
@@ -178,22 +195,23 @@ class Life(TeamCase, unittest.TestCase):
                     before = recorded()
                 r = e.team("start", e.repo, "Second goal", roster, check=False)
                 self.assertEqual((r.returncode, "Stopping" in r.stdout), (1, False))
-                self.assertIn(f"is running in {runs_in}, ", r.stderr)
+                self.assertIn(f"is running in {full(runs_in)}, ", r.stderr)
                 self.assertEqual(self.up(e), ([] if gone else [""]) + ["-coder1", "-coder2"])
                 self.assertEqual(recorded(), before)
                 self.assertFalse(os.path.exists(f"{e.repo}-coder1"))
         e.team("stop", first)
 
     def test_a_repository_that_has_moved_can_be_started_at_its_new_place(self):
-        e = self.team(TEAM, [item(1, "core")], running=True)  # the worktrees stay where they are
+        e = self.team(TEAM, [item(1, "core")], running=not WINDOWS)  # the worktrees stay where they are. Windows moves no directory that an agent stands in
         os.mkdir(f"{e.home}/new")
         os.rename(e.repo, f"{e.home}/new/app")
         e.repo = f"{e.home}/new/app"
         e.team("start", e.repo, "Second goal")
-        self.assertEqual([e.read(e.runs, f"omp-app{a}.dir") for a in self.up(e)], [f"{e.repo}{a}\n" for a in ("", "-coder1", "-coder2")])
+        self.assertEqual([e.read(e.runs, f"omp-app{a}.dir").replace(os.sep, "/") for a in self.up(e)], [f"{full(e.repo)}{a}\n" for a in ("", "-coder1", "-coder2")])
         self.assertEqual({self.goal_of(e, a) for a in self.up(e)}, {"second"})
         e.team("stop", e.repo)
 
+    @linux("links need a right on Windows that few have")
     def test_a_repository_with_an_odd_name_behind_a_link(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             os.mkdir(f"{e.home}/real")
@@ -235,7 +253,7 @@ class Life(TeamCase, unittest.TestCase):
             for command in ("start", "start without it", "stop", "stop without it"):
                 with self.subTest(command, pruned=pruned):
                     e = self.team(TEAM, [item(1, "core")], running=True)
-                    shutil.rmtree(f"{e.repo}-coder2")
+                    shutil.rmtree(f"{e.repo}-coder2", ignore_errors=WINDOWS)  # there the directory itself stays, empty, while the agent stands in it
                     if pruned:
                         e.sh("git", "worktree", "prune")
                     if command.startswith("start"):
@@ -256,9 +274,12 @@ class Life(TeamCase, unittest.TestCase):
         e = self.team(TEAM, [item(1, "core")])
         e.omp("start", f"{e.repo}-coder1", "My own", AUTO_OMP_AGENTS="1")  # a solo run in that agent's worktree
         r = e.team("start", e.repo, "Second goal")
-        self.assertIn(f"coder1 did not start: auto-omp: already running — attach with: {e.scripts}/auto-omp.sh attach {e.repo}-coder1 (or stop it first)\n", r.stdout)
+        attach = f"— attach with: {e.scripts}/auto-omp.sh attach {e.repo}-coder1 "
+        if WINDOWS:
+            attach = ": watch it with  & '{}' attach '{}'  ".format(*(p.replace("/", "\\") for p in (e.RUNNER[-1], full(f"{e.repo}-coder1"))))
+        self.assertIn(f"coder1 did not start: auto-omp: already running{'' if WINDOWS else ' '}{attach}(or stop it first)\n", r.stdout)
         self.assertEqual([self.goal_of(e, a) for a in ("", "-coder1", "-coder2")], ["second", "first", "second"])
-        self.assertIn(f"Team of 2 running on {e.repo}. ", r.stdout)
+        self.assertIn(f"Team of 2 running on {full(e.repo)}. ", r.stdout)
         self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
         e.team("stop", e.repo)
 
@@ -273,8 +294,10 @@ class Life(TeamCase, unittest.TestCase):
         self.assertNotIn("coder1 did not start", r.stdout)
         self.assertEqual((self.up(e), self.goal_of(e, "-coder1"), e.read(home, "started")), ([], "first", started))
         command, *why = e.read(home, "start-failed").splitlines()
-        self.assertEqual((command, why[0]), (f"{e.scripts}/auto-team.sh start {e.repo} @{home}/goal.md", reason))
-        self.assertIn("problem: autopilot: the team did not start: " + reason, e.team("status", e.repo).stdout)
+        self.assertEqual((command, why[0]), (f"{e.SELF} start {full(e.repo)} @{home}/goal.md", reason))
+        with self.subTest("status"):
+            later("status: part 3")
+            self.assertIn("problem: autopilot: the team did not start: " + reason, e.team("status", e.repo).stdout)
         self.assertIn("Team of 3 running", e.team("start", e.repo, f"@{home}/goal.md").stdout)
         self.assertEqual((self.up(e), os.path.exists(f"{home}/start-failed")), (["", "-coder1", "-coder2"], False))
         e.team("stop", e.repo)
@@ -294,9 +317,10 @@ class Life(TeamCase, unittest.TestCase):
     def test_a_cancelled_gatekeeper_leaves_no_lock(self):
         e = self.team(TEAM + "keeper | gatekeeper | * | Lands\n", [item(1, "core")], running=True)
         e.team("cancel", e.repo, "keeper")
-        self.assertEqual(e.sh("flock", "-n", f"{e.repo}/.git/auto-team/.land.lock", "echo", "free").stdout, "free\n")
+        self.assertTrue(free(f"{e.repo}/.git/auto-team/.land.lock"))
         e.team("stop", e.repo)
 
+    @linux("it waits in systemctl, or reads what systemd was told")
     def test_a_cancel_holds_the_landing_lock_until_the_agent_has_stopped(self):
         e = self.team(TEAM + "keeper | gatekeeper | * | Lands\n", [item(1, "core")], running=True)
         free = ("flock", "-n", f"{e.repo}/.git/auto-team/.land.lock", "true")
@@ -320,7 +344,7 @@ class Life(TeamCase, unittest.TestCase):
                              ("retry <repo> <agent>", "retry", e.repo), ("budget [N]", "budget", "")):
             with self.subTest(argv):
                 r = e.team(*argv, check=False)
-                self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", f"auto-team: usage: {e.scripts}/auto-team.sh {usage}\n"))
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", f"auto-team: usage: {e.SELF} {usage}\n"))
         for says, *argv in (("'' is neither a tier nor a <provider/model>", "route", e.repo, "coder1", ""),
                             ("no agent '' in this team (agents: lead coder1 coder2)", "route", e.repo, "", "auto"),
                             ("coder1 isn't running", "cancel", e.repo, "coder1", "more")):
@@ -332,9 +356,9 @@ class Life(TeamCase, unittest.TestCase):
 
     def test_the_old_and_the_new_program_run_one_team(self):
         """Only with OLD_TEAM set (the auto-team.sh of before) are these two programs; without it one does it all."""
-        old = os.environ.get("OLD_TEAM") or f"{ROOT}/auto-team.sh"
-        for first, then in ((old, f"{ROOT}/auto-team.sh"), (f"{ROOT}/auto-team.sh", old)):
-            with self.subTest(started_by=first), Env(FAKE_OMP_IDLE="1") as e:
+        for order in (1, -1):
+            with Env(FAKE_OMP_IDLE="1") as e, self.subTest(new_first=order < 0):
+                first, then = (os.environ.get("OLD_TEAM") or e.T, e.T)[::order]
                 e.git_repo([item(1, "core")])
                 e.sh(first, "start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM))
                 self.assertEqual(self.up(e), ["", "-coder1", "-coder2"])
@@ -355,14 +379,14 @@ class Life(TeamCase, unittest.TestCase):
             e.git_repo([item(1, "core")])
             many = "".join(f"c{n} | builder | * | C\n" for n in range(7))  # more than six start two seconds apart
             argv = ["start", e.repo, "Build it", "@" + e.write("roster", LEAD + many)]
-            p = subprocess.Popen([f"{e.scripts}/auto-team.sh", *argv], cwd=e.repo, env=e.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            p = subprocess.Popen([e.T, *argv], cwd=e.repo, env=e.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.addCleanup(p.kill)
             e.until(lambda: os.path.exists(f"{e.runs}/omp-app-c1.dir"), 40, "the third agent")
-            p.terminate()
+            tell(p)
             self.assertEqual(p.wait(20), 143)
             home = f"{e.home}/.omp/auto-team/app"
             command, *why = e.read(home, "start-failed").splitlines()
-            self.assertEqual(command, f"{e.scripts}/auto-team.sh start {e.repo} @{home}/goal.md")
+            self.assertEqual(command, f"{e.SELF} start {full(e.repo)} @{home}/goal.md")
             self.assertRegex("\n".join(why), r"^this start ended with an error \(status 143\) before every agent was running")
             self.assertEqual([f for f in os.listdir(home) if f.endswith(".new")], [])
             e.team(*argv)
@@ -370,6 +394,7 @@ class Life(TeamCase, unittest.TestCase):
             self.assertEqual(len([f for f in os.listdir(e.runs) if f.endswith(".dir")]), 8)
             e.team("stop", e.repo)
 
+    @linux("a python3 that a version manager puts first")
     def test_agents_get_the_omp_that_the_caller_s_shell_finds(self):
         # python3 may be a script of a version manager, which puts directories of its own first in PATH.
         with Env(FAKE_OMP_IDLE="1") as e:
@@ -393,12 +418,13 @@ class Life(TeamCase, unittest.TestCase):
             roster = e.write("roster", LEAD + TEAM + "@remind-every 3\n")  # a second warning, after the one about origin
             e.team("start", e.repo, "Build it", "@" + roster)  # makes the worktrees: that is said by the start itself
             e.team("stop", e.repo)
-            r = e.sh("bash", "-c", '"$@" | head -1; echo ${PIPESTATUS[0]}', "_", f"{e.scripts}/auto-team.sh", "start", e.repo, "Build it")
+            r = e.sh("bash", "-c", '"$@" | head -1; echo ${PIPESTATUS[0]}', "_", e.T, "start", e.repo, "Build it")
             self.assertRegex(r.stdout, r"\Awarn .*\n141\n\Z")  # it ends of the last line, when all is done
             self.assertEqual((r.stderr, self.up(e)), ("", ["", "-coder1", "-coder2"]))
             self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
             e.team("stop", e.repo)
 
+    @linux("open files that are handed on")
     def test_a_goal_may_come_through_a_pipe(self):
         e = self.team(TEAM, [item(1, "core")])
         for how in ('printf "Piped\\r\\n\\n" | "$0" start "$1" @/dev/stdin', '"$0" start "$1" @<(printf "Piped\\r\\n\\n")'):
@@ -408,6 +434,7 @@ class Life(TeamCase, unittest.TestCase):
                     self.assertTrue(f.read().endswith(b"\n\nPiped\r\n\n"))
                 e.team("stop", e.repo)
 
+    @linux("links need a right on Windows that few have")
     def test_a_link_on_main_does_not_lead_the_env_file_out_of_a_worktree(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             e.git_repo([item(1, "core")])
@@ -418,6 +445,7 @@ class Life(TeamCase, unittest.TestCase):
             self.assertEqual((os.path.exists(f"{e.tmp}/outside"), self.up(e)), (False, []))
             self.assertIn("(status 1)", e.read(e.home, ".omp/auto-team/app/start-failed"))
 
+    @linux("ulimit, umask and file modes")
     def test_an_env_file_that_cannot_be_copied_whole_is_not_there(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             e.git_repo([item(1, "core")])
@@ -433,6 +461,7 @@ class Life(TeamCase, unittest.TestCase):
             self.assertEqual(e.read(f"{e.repo}-coder1/.env"), keys)
             e.team("stop", e.repo)
 
+    @linux("ulimit, umask and file modes")
     def test_a_goal_that_cannot_be_written_is_not_one_that_cannot_be_read(self):
         e = self.team(TEAM, [item(1, "core")])
         home = f"{e.home}/.omp/auto-team/app"
@@ -445,6 +474,7 @@ class Life(TeamCase, unittest.TestCase):
         r = e.team("start", e.repo, f"@{e.tmp}/nothing", check=False)
         self.assertEqual((r.returncode, r.stderr), (1, f"auto-team: cannot read {e.tmp}/nothing\n"))
 
+    @linux("ulimit, umask and file modes")
     def test_copies_have_the_mode_that_the_caller_s_umask_allows(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             e.git_repo([item(1, "core")])
@@ -462,11 +492,12 @@ class Life(TeamCase, unittest.TestCase):
                     e.team("stop", e.repo)
                     os.remove(copies[2])
 
+    @linux("it waits in systemctl, or reads what systemd was told")
     def test_what_tells_a_start_or_a_resume_to_end_waits_until_the_autopilot_runs(self):
         for command in "start", "resume":
             with self.subTest(command):
                 e = self.team(TEAM, [item(1, "core")])
-                e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
+                self.sed(e, "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
                 e.env["AUTO_TEAM_AUTOPLAN"] = ""
                 p, go = self.held(e, "*enable*auto-team-pilot*", command, e.repo, *["Build it"] * (command == "start"))
                 p.send_signal(signal.SIGTERM)
@@ -478,6 +509,7 @@ class Life(TeamCase, unittest.TestCase):
                 self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
                 e.team("stop", e.repo)
 
+    @linux("it waits in systemctl, or reads what systemd was told")
     def test_a_start_ends_when_systemd_refuses_the_autopilot(self):
         with Env(FAKE_OMP_IDLE="1", AUTO_TEAM_AUTOPLAN="1") as e:
             e.git_repo([item(1, "core")])
@@ -491,9 +523,10 @@ class Life(TeamCase, unittest.TestCase):
             self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
             e.team("stop", e.repo)
 
+    @linux("it waits in systemctl, or reads what systemd was told")
     def test_a_resume_ends_when_systemd_refuses_the_autopilot(self):
         e = self.team(TEAM, [item(1, "core")])
-        e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
+        self.sed(e, "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
         os.remove(f"{e.home}/.config/systemd/user/auto-team-heavy.slice")
         os.mkdir(f"{e.tmp}/bin")
         real = shutil.which("systemctl", path=e.env["PATH"])
@@ -524,11 +557,12 @@ class Life(TeamCase, unittest.TestCase):
         e.sh("git", "config", "core.hooksPath", "own")
         self.assertEqual(resumed("# auto-team batch guard, an older one\n", ours), ("# auto-team batch guard, an older one\n", ours))
 
+    @linux("Windows moves no directory that an agent stands in; tests/windows has its own")
     def test_a_stop_after_the_repository_has_moved(self):
         for again in (False, True):  # whether something has made the old path again
             with self.subTest(again=again):
                 e = self.team(TEAM, [item(1, "core")], running=True)
-                e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
+                self.sed(e, "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
                 e.team("resume", e.repo)
                 pilot = f"{e.home}/.fake-systemd/auto-team-pilot@app.service"
                 self.assertTrue(os.path.exists(pilot))
@@ -540,6 +574,7 @@ class Life(TeamCase, unittest.TestCase):
                 self.assertEqual((r.returncode, r.stderr), (0, ""))
                 self.assertEqual((self.up(e, cwd=e.home), os.path.exists(pilot)), ([], False))
 
+    @linux("it waits in systemctl, or reads what systemd was told")
     def test_a_resume_told_to_end_finishes_the_agent_it_is_at(self):
         e = self.team(TEAM, [item(1, "core")])
         p, go = self.held(e, "*restart*auto-omp@omp-app.service*", "resume", e.repo)
@@ -575,7 +610,7 @@ class Life(TeamCase, unittest.TestCase):
             start = "start", e.repo, "x", "@" + e.write("roster", LEAD + TEAM)
             e.team(*start)
             e.team("stop", e.repo)
-            for own, used in (("omp-app-coder1-tests", 1), ("0", 0)):  # an agent's own "tmux new -d", still there when its run has gone
+            for own, used in (("omp-app-coder1-tests", 0 if WINDOWS else 1), ("0", 0)):  # (psmux takes only the name itself.) An agent's own "tmux new -d", still there when its run has gone
                 e.tmux("auto-omp-app-coder1", "kill-server", check=False)
                 time.sleep(0.5)
                 e.tmux("auto-omp-app-coder1", "new-session", "-d", "-s", own, "sleep 300")
@@ -606,7 +641,7 @@ class Life(TeamCase, unittest.TestCase):
 
     def test_a_budget_file_counts_if_it_is_there(self):
         with Env(AUTO_AGENT_BUDGET="") as e:
-            file = os.path.join(e.home, ".config/auto-omp/budget")
+            file = f"{e.home}/.config/auto-omp/budget"
             os.makedirs(file)  # one that cannot be read
             self.assertEqual(e.team("budget").stdout, "agent budget: 4 (default)\nin use: 0\n")
             os.rmdir(file)
@@ -652,6 +687,7 @@ class Life(TeamCase, unittest.TestCase):
         r = e.team("route", e.repo, "coder2", "fast", check=False)
         self.assertEqual(r.stderr, "auto-team: the roster has no '@model fast <provider/model>' line\n")
 
+    @linux("it names its process through /proc; tests/windows has its own")
     def test_fresh_ends_the_session_that_asks(self):
         e = self.team(TEAM, [item(1, "core")])
         run = f"{e.runs}/omp-app-coder1"
@@ -680,7 +716,7 @@ class Life(TeamCase, unittest.TestCase):
             f.write("coder3 | builder | * | Coder\n")
         r = e.team("advisors", e.repo, check=False)
         self.assertNotEqual(r.returncode, 0)
-        self.assertEqual((r.stdout, r.stderr), ("", f"fatal: cannot change to '{e.repo}-coder3': No such file or directory\n"))
+        self.assertEqual((r.stdout, r.stderr), ("", f"fatal: cannot change to '{full(e.repo)}-coder3': No such file or directory\n"))
         self.assertFalse(os.path.exists(f"{e.repo}-coder3"))  # start would take it for the worktree
 
     def test_advisors_of_a_roster_that_start_has_not_checked(self):
@@ -690,7 +726,7 @@ class Life(TeamCase, unittest.TestCase):
         e.team("advisors", e.repo)
         builder = e.read(f"{e.repo}-coder1/.omp/WATCHDOG.yml")
         self.assertIn("    reviewInterval: 05\n", builder)
-        e.sh("sed", "-i", "s/coder1 | builder/coder1 | coder/", os.path.join(e.home, ".omp/auto-team/app/roster"))
+        self.sed(e, "s/coder1 | builder/coder1 | coder/", os.path.join(e.home, ".omp/auto-team/app/roster"))
         os.remove(f"{e.repo}-coder1/.omp/WATCHDOG.yml")
         e.team("advisors", e.repo)
         self.assertEqual(e.read(f"{e.repo}-coder1/.omp/WATCHDOG.yml"), builder)

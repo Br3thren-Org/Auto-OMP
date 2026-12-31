@@ -10,10 +10,10 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import ROOT, ROSTER, TESTS, Env  # noqa: E402
+from harness import ROOT, ROSTER, TESTS, WINDOWS, Env, later  # noqa: E402
 
 ITEMS = [f"c1-00{i} (core, S, P0): Item {i} — works" for i in range(1, 4)]
-EXT, STRICT = os.path.join(ROOT, "remind.ts"), os.path.join(ROOT, "strict-lookups.yml")
+EXT, STRICT = (os.path.join(ROOT, f).replace(os.sep, "/") for f in ("remind.ts", "strict-lookups.yml"))
 OWN = "Use the deploy skill before you touch deploy/.\n"
 with open(os.path.join(ROOT, "remind-card.md")) as f:
     GENERAL = f.read().strip()
@@ -34,6 +34,8 @@ class Case(unittest.TestCase):
         """An Env whose omp writes down how it was started, then is the fake one, idle."""
         e = Env(FAKE_OMP_IDLE="1", **extra)
         e.started = os.path.join(e.tmp, "started")
+        if WINDOWS:  # the fake omp there writes it itself
+            return e
         os.makedirs(os.path.join(e.tmp, "bin"))
         p = e.write("bin/omp", f"""#!/usr/bin/env python3
 import json, os, sys
@@ -56,7 +58,8 @@ os.execv({TESTS + "/fakes/omp"!r}, ["omp"] + sys.argv[1:])
 
     def values(self, start, flag):
         a = start["argv"]
-        return [a[i + 1] for i, x in enumerate(a[:-1]) if x == flag]
+        got = [a[i + 1] for i, x in enumerate(a[:-1]) if x == flag]
+        return got if flag == "--goal" else [f.replace(os.sep, "/") for f in got]  # the others are files
 
 
 class Solo(Case):
@@ -85,7 +88,7 @@ class Solo(Case):
         with self.env() as e:
             e.git_repo()
             e.write("card.md", OWN)
-            e.sh(ROOT + "/auto-omp.sh", "start", e.repo, "Build it", cwd=e.tmp, AUTO_OMP_REMIND="card.md", AUTO_OMP_REMIND_EVERY="7")
+            e.omp("start", e.repo, "Build it", cwd=e.tmp, AUTO_OMP_REMIND="card.md", AUTO_OMP_REMIND_EVERY="7")
             s = self.starts(e, 1)[0]
             self.assertEqual((s["card"], s["every"]), (OWN, "7"))
             self.assertTrue(self.values(s, "--goal")[0].endswith("\n\n" + OWN.strip()))
@@ -166,6 +169,7 @@ class Team(Case):
             e.team("stop", e.repo)
 
     def test_the_architect_gets_them_too(self):
+        later("architect: part 2")
         with self.env() as e:
             e.git_repo(ITEMS)
             e.sh("git", "switch", "-q", "main")
@@ -217,7 +221,9 @@ class Team(Case):
             for s in self.starts(e, 4):
                 self.assertEqual((s["card"], self.values(s, "--config")), (None, [e.home + "/.omp/auto-team/app/omp.yml"]))
             e.team("stop", e.repo)
-            self.assertNotIn("habits: ", e.team("status", e.repo).stdout)  # nothing runs without it now
+            with self.subTest("status"):
+                later("status: part 3")
+                self.assertNotIn("habits: ", e.team("status", e.repo).stdout)  # nothing runs without it now
 
     def test_a_wrong_interval_keeps_the_card_at_the_usual_one(self):
         with self.env() as e:
@@ -225,7 +231,9 @@ class Team(Case):
             e.team("start", e.repo, "The goal", self.roster(e, "@remind general\n@remind-every often\n"), AUTO_TEAM_PREFLIGHT="0")
             for s in self.starts(e, 4):
                 self.assertEqual((s["card"].strip(), s["every"]), (GENERAL, "15"))
-            self.assertRegex(e.team("status", e.repo).stdout, r"problem: .*habits: .*@remind-every")
+            with self.subTest("status"):
+                later("status: part 3")
+                self.assertRegex(e.team("status", e.repo).stdout, r"problem: .*habits: .*@remind-every")
             e.team("stop", e.repo)
 
 

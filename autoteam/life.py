@@ -13,12 +13,12 @@ from .board import Board, drop, read, write
 from .budget import fits
 from .gitrepo import Stop, git, here, install_batch_guard
 from .goals import goal, watchdog
-from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of
-from .system import (arguments, as_shell, cap_heavy_commands, cleaning_up, end_later, end_terminal, held_back, lock_directory, process, say_anyway,
-                     start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
-from .texts import SELF, q
+from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of, unquote
+from .system import (PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, environment, held_back,
+                     lock_directory, patiently, runner_at_work, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
+from .texts import CALL, SELF, q
 
-OMP = os.path.join(os.path.dirname(SELF), "auto-omp.sh")
+OMP = RUNNER[-1]
 UNDER_WAY = "another start of this team is under way; try again when it has finished"
 LEFT = ("architect", "handoff-since", "handoff-repairs", "handoff-seal", "handoff-cycle")  # what an architect's part leaves in the team's directory
 
@@ -30,13 +30,7 @@ def run_state():
 
 def session_pid():
     """The calling session's process: the topmost omp above this one (omp's helpers are called omp too)."""
-    top, pid = None, os.getppid()
-    while pid > 1 and (p := process(pid)):
-        parent, name = p
-        if name == "omp":
-            top = pid
-        pid = parent
-    return top
+    return next((pid for pid, name in reversed([*ancestors(os.getpid())]) if name == "omp"), None)
 
 
 def fresh_session(delay):
@@ -50,8 +44,7 @@ def fresh_session(delay):
     if pid is None:
         print("(no omp process above this shell: no fresh session)")
         return False
-    with contextlib.suppress(FileNotFoundError):
-        os.remove(f"{run}.started")
+    drop(f"{run}.started")
     write(f"{run}.ending", f"{pid}\n")
     end_later(pid, delay)
     print(f"This session ends in {delay} s; a fresh one starts from your role goal (your claims, branches and inbox carry over). Start nothing new now.")
@@ -59,8 +52,10 @@ def fresh_session(delay):
 
 
 def session_ending():
-    """Whether fresh_session has already set the end of the calling session."""
-    return read(f"{run_state()}.ending").rstrip("\n") == str(session_pid())
+    """Whether fresh_session has already set the end of the calling session. .ending stays, and its number may be a later session's
+    by now: but the runner writes .started before each new one."""
+    run = run_state()
+    return not os.path.exists(f"{run}.started") and read(f"{run}.ending").rstrip("\n") == str(session_pid())
 
 
 def may_end(team):
@@ -107,12 +102,24 @@ def runner(verb, directory, *args, **options):
     """Have auto-omp.sh do something with one agent's run. What tells this program to end waits until it has: a run that
     is half started or half stopped is nobody's."""
     with held_back():
-        return subprocess.run([OMP, verb, directory, *args], **options)
+        return subprocess.run([*RUNNER, verb, directory, *args], **options)
 
 
 def is_up(run):
     """Whether a run's terminal is up."""
     return terminal_alive("auto-" + run, run)
+
+
+def asked(run):
+    """Whom a run asks for the model of each session, "" if nobody. Of all its settings only this one is a bash word on Windows too:
+    auto-omp.ps1 writes the others, such as omp's path, as they are."""
+    router = re.search("^ROUTER=(.*)", read(f"{run}.env"), re.M)
+    return unquote(router[1]) if router else ""
+
+
+def directory_of(run):
+    """Where a run works, as its runner has recorded it; "" if there is no such run."""
+    return read(f"{run}.dir").rstrip("\n").replace(os.sep, "/")
 
 
 def running(repo):
@@ -126,9 +133,9 @@ def running(repo):
              if line.startswith("worktree ")}
     found = {}
     for run in sorted(f.removesuffix(".dir") for f in glob.glob(f"{glob.escape(RUNS_DIR)}/*.dir")):
-        directory = read(f"{run}.dir").rstrip("\n")
-        asks = (read_team(f"{run}.env") or {}).get("ROUTER", "")
-        ours = " __route " in asks if os.path.realpath(directory) in trees else f" __route {q(repo)} " in asks and not os.path.exists(directory)
+        directory = directory_of(run)
+        asks = asked(run)
+        ours = " __route " in asks if os.path.realpath(directory) in trees else f" __route {q(repo)} " in asks and (not os.path.exists(directory) or emptied(directory))
         if ours and is_up(os.path.basename(run)):
             found[os.path.basename(run)] = directory
     return found
@@ -141,7 +148,7 @@ def check_names(top, roster, agents):
     for a in roster.agents:
         directory = agent_dir(top, a.id)
         run = run_name(directory)
-        there = read(f"{RUNS_DIR}/{run}.dir").rstrip("\n")
+        there = directory_of(f"{RUNS_DIR}/{run}")
         if not there or os.path.realpath(there) == os.path.realpath(directory) or not is_up(run):
             continue
         if os.path.exists(there) if a.id == "tester" else run not in agents:
@@ -243,8 +250,8 @@ def kept_settings(recorded):
 
 def run_settings(team, habits, who, **more):
     """The environment auto-omp.sh is to start a run with: its habits, and whom it asks for the model of each session."""
-    return {**os.environ, "AUTO_OMP_REMIND": habits.card, "AUTO_OMP_REMIND_EVERY": habits.every, "AUTO_OMP_LOOKUPS": habits.lookups,
-            "AUTO_OMP_ROUTER": " ".join(map(q, (SELF, "__route", team.repo, who))) + " ", **more}
+    return environment(AUTO_OMP_REMIND=habits.card, AUTO_OMP_REMIND_EVERY=habits.every, AUTO_OMP_LOOKUPS=habits.lookups,
+                       AUTO_OMP_ROUTER=f"{CALL} __route {q(team.repo)} {who} ", **more)
 
 
 def start(repo, project, spec=""):
@@ -272,7 +279,7 @@ def start_locked(top, home, project, spec):
     with cleaning_up(ended):
         try:
             # Relative paths are the caller's: they are read before the checks go to the repository.
-            command = f"{SELF} start {top} @{os.path.abspath(project[1:]) if project.startswith('@') else f'{home}/goal.md'}\n"
+            command = f"{SELF} start {top} @{os.path.abspath(project[1:]).replace(os.sep, '/') if project.startswith('@') else f'{home}/goal.md'}\n"
             if project.startswith("@"):
                 try:
                     given = contents(project[1:])
@@ -288,7 +295,17 @@ def start_locked(top, home, project, spec):
             if (os.environ.get("AUTO_TEAM_PREFLIGHT") or "1") != "0":
                 preflight(top, new)
             os.chdir(top)
-            roster, solo, agents = Roster(new), run_name(top), running(top)
+            roster, solo, before = Roster(new), run_name(top), recorded.get("ROSTER", "")
+            # What a killed start or stop was at: its agent would come up beside this team.
+            both = [*roster.agents]
+            with contextlib.suppress(OSError):  # there is none, or it can't be read: this start does not need it
+                both += Roster(before).agents
+            busy = runner_at_work(RUNS_DIR, dict.fromkeys(run_name(agent_dir(top, a.id)) for a in both))
+            if busy:
+                raise Stop(busy)
+            agents = running(top)
+            if roster.value("render") and not PAGE_CHECK:  # doctor says so too, but may have been left out
+                raise Stop("the roster has an @render line, and there is no page check on this system, so nothing would ever land; take the @render lines out of it")
             size = len(roster.agents)
             check_names(top, roster, agents)
             # What is stopped below doesn't count against the budget.
@@ -311,8 +328,8 @@ def start_locked(top, home, project, spec):
                 # the command that starts this team, and whatever ends a start early adds why. It goes when a start gets
                 # through, so one that fails keeps the pilot waiting.
                 with held_back():
-                    os.replace(new, f"{home}/roster")
-                    os.replace(new_goal, f"{home}/goal.md")
+                    patiently(os.replace, new, f"{home}/roster")
+                    patiently(os.replace, new_goal, f"{home}/goal.md")
                     write(failed, command)
                     begun = True
                 save_team(top, f"{home}/roster", settings)
@@ -329,7 +346,11 @@ def start_locked(top, home, project, spec):
             with held_back():  # what ends the program in here would leave a team without its autopilot, and no reason
                 drop(failed)  # every agent is started: the pilot may read this team from now on
                 begun = False
-                refused = settings["AUTOPLAN"] == "1" and start_pilot(name, q(SELF))
+                try:
+                    refused = settings["AUTOPLAN"] == "1" and start_pilot(name, CALL)
+                except SystemExit as e:  # this system has no autopilot
+                    sys.exit(f"{e}\nThe agents have started all the same, and work without it. '{SELF} stop {top}' stops them. To go on, start the team "
+                             "again with AUTO_TEAM_AUTOPLAN=0, which gives every agent a new session; without that 'resume' is refused too.")
             if refused:
                 sys.exit(refused)
             print(f"Team of {up} running on {top}. '{SELF} status {top}' to check on it, '{SELF} view {top}' to watch it.")
@@ -403,7 +424,7 @@ def launch(team, home):
     env_file = f"{team.repo}/.env"
     for a in team.agents[1:]:
         d = agent_dir(team.repo, a.id)
-        if not os.path.isdir(d):
+        if not os.path.isdir(d) or emptied(d):
             # -f: also one that was deleted and that git still has on record. What is in the way at that path is refused all the same.
             refused = git("worktree", "add", "-f", "-q", "--detach", d, "main", errors=None).returncode
             if refused:
@@ -461,6 +482,10 @@ def stop(repo):
         team = team_of(repo, moved=True)  # the pilot and the agents in the worktrees still run
         stop_pilot(name)  # only now: until it ends, a start may switch it on
         dirs = checkouts(team)
+        # As in start: what a killed one was at comes up only after this, and may not even be recorded yet.
+        busy = runner_at_work(RUNS_DIR, [run_name(d) for d in dirs])
+        if busy:
+            print(f"{busy}. Stopping the agents all the same.")
         for d in dirs:
             runner("stop", d)
         for d in running(team.repo).values():
@@ -491,7 +516,7 @@ def resume_locked(team, name, home, architect):
     # The pilot hands the architect's work over whether the autopilot is on or off.
     if architect or autopilot:
         with held_back():
-            status = start_pilot(name, q(SELF))
+            status = start_pilot(name, CALL)
         if status:
             sys.exit(status)
     dirs = checkouts(team)
@@ -603,7 +628,7 @@ def show_route(repo, *change):
         if to != "auto":
             lines.append(f"{a.id}\t{to}")
         write(f"{f}.tmp", "".join(line + "\n" for line in lines))
-        os.replace(f"{f}.tmp", f)
+        patiently(os.replace, f"{f}.tmp", f)
         print(f"{a.name}: {to}, from its next session")
     row = "{:<12} {:<10} {:<9} {:<40} {}".format
     print(row("agent", "kind", "tier", "next session's model", "why"))
@@ -628,7 +653,7 @@ def write_advisors(team, home):
         if "/.omp/" not in read(exclude).split("\n"):
             write(exclude, "/.omp/\n", "a")
         write(f"{f}.tmp", watchdog(team, a.kind, f"{home}/{a.id}.md"))
-        os.replace(f"{f}.tmp", f)
+        patiently(os.replace, f"{f}.tmp", f)
 
 
 def advisors(repo):

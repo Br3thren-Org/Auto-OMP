@@ -51,6 +51,11 @@ $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $fal
 $PSNativeCommandArgumentPassing = 'Standard'
 $env:PYTHONUTF8 = '1'; $env:PSMUX_NO_WARM = '1'
 $Utf8 = [Text.UTF8Encoding]::new($false)
+# Whoever reads this through a pipe (a team, Git's bash) takes it for UTF-8. PowerShell writes the console's code page there, which is an
+# old one, until psmux changes it. Not [Console]::OutputEncoding: that would change it for the caller's window.
+function Get-Writer($stream) { $writer = [IO.StreamWriter]::new($stream, $Utf8); $writer.AutoFlush = $true; $writer }
+if ([Console]::IsOutputRedirected) { [Console]::SetOut((Get-Writer ([Console]::OpenStandardOutput()))) }
+if ([Console]::IsErrorRedirected) { [Console]::SetError((Get-Writer ([Console]::OpenStandardError()))) }
 $StateDir = $env:AUTO_OMP_LOG_DIR ? $env:AUTO_OMP_LOG_DIR : (Join-Path $HOME '.omp' 'auto-omp')
 $SessionPy = Join-Path $PSScriptRoot 'omp_session.py'
 $RemindExt = Join-Path $PSScriptRoot 'remind.ts'; $GeneralCard = Join-Path $PSScriptRoot 'remind-card.md'
@@ -168,16 +173,19 @@ function Add-Event($name, $event, $fields) {
 
 $NoModel = "isn't available (see 'omp models')"
 
-# What to do about the reason a run ended for. <resume> is how to say that it can be resumed.
-function Get-Cure($reason, $resume) {
-  if ($reason.EndsWith($NoModel)) { return 'Set AUTO_OMP_MODEL to one that it lists, then start the run again (resume keeps the old model)' }
+# What to do about the reason a run ended for. <resume> is how to say that it can be resumed. One with a router asks for the
+# model again then.
+function Get-Cure($name, $reason, $resume) {
+  if ($reason.EndsWith($NoModel) -and -not (Select-String -LiteralPath (Join-Path $StateDir "$name.env") -Pattern "^ROUTER='" -Quiet -ErrorAction Ignore)) {
+    return 'Set AUTO_OMP_MODEL to one that it lists, then start the run again (resume keeps the old model)'
+  }
   "Fix it, then$resume"
 }
 
 function Set-RunFailed($name, $reason) {
   Write-Text (Join-Path $StateDir "$name.failed") "$reason`n"
   Add-Event $name 'failed' @{ reason = $reason }
-  $text = "FAILED: $reason. $(Get-Cure $reason ' resume this run')."
+  $text = "FAILED: $reason. $(Get-Cure $name $reason ' resume this run')."
   Add-Log $name $text
   Write-Host $text
 }
@@ -289,20 +297,62 @@ function Stop-Session($name) {
   if (Test-Live $name) { Stop-WithError "psmux could not end '$name'. End it in Task Manager (psmux.exe)" }
 }
 
+function Exit-Run {
+  if ($RunLock) { $RunLock.Dispose() }
+  if ($NoStateDir) { try { [IO.Directory]::Delete($StateDir) } catch {} }  # only an empty one goes: nothing was started
+}
+
+# start, resume and stop of one run go one after the other, as systemctl has it on Linux: also beside one whose caller was killed.
+# The file lasts as long as this process, however that ends. What this process starts doesn't have it.
+function Enter-Run($name) {
+  $file = Join-Path $StateDir "$name.lock"; $clock = [Diagnostics.Stopwatch]::StartNew()
+  $script:NoStateDir = -not (Test-Path -LiteralPath $StateDir)
+  while ($true) {
+    try { $null = [IO.Directory]::CreateDirectory($StateDir); $script:RunLock = [IO.FileStream]::new($file, 'OpenOrCreate', 'Write', 'Read', 1, [IO.FileOptions]::DeleteOnClose); break }
+    catch {
+      $problem = $_.Exception.GetBaseException()
+      $held = $problem.HResult -eq -2147024864  # a sharing violation
+      # While Windows is deleting the file access is denied too, and a start that was refused takes the folder away that it has made.
+      $passing = $problem -is [UnauthorizedAccessException] -or $problem -is [IO.DirectoryNotFoundException]
+      if (-not $held -and (-not $passing -or $clock.Elapsed.TotalSeconds -gt 2)) { Stop-WithError "cannot write to ${StateDir}: $(Get-Reason $_)" }
+    }
+    if ($clock.Elapsed.TotalSeconds -gt 60) {
+      $who = try { Read-Text $file } catch { '' }
+      Stop-WithError "another start, resume or stop has been at work on '$name' for 60 seconds. Try again when it has finished, or, if it hangs, end it: Stop-Process -Id $who"
+    }
+    Start-Sleep -Milliseconds 100
+  }
+  $script:RunLock.SetLength(0)  # after a power cut an older one can still be there, with a longer number
+  $script:RunLock.Write($Utf8.GetBytes("$PID")); $script:RunLock.Flush()
+}
+
+# What Task Scheduler has started for a run and is still opening its session (after a logon, or a start that was killed) comes first:
+# beside it a task has no second instance, and schtasks /run says nothing of that. Not schtasks /end: it ends cmd alone.
+function Wait-Launch($name) {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  while ($launch = Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction Ignore | Where-Object { "$($_.CommandLine)".Contains((Get-LaunchArguments $name)) }) {
+    if ($clock.Elapsed.TotalSeconds -gt 30) { Stop-WithError "Task Scheduler has been launching '$name' for 30 seconds. If that hangs, end it: taskkill /t /f /pid $(@($launch)[0].ProcessId)" }
+    Start-Sleep -Milliseconds 200
+  }
+}
+
 function Get-TaskName($name) { "\Auto-OMP\$name" }
 
 # A path as an argument of a command line: a backslash at its end (D:\) would swallow the quote.
 function Get-Quoted($path) { '"' + ($path -replace '\\$', '\\') + '"' }
 
-# cmd starts pwsh, because it looks for it at every logon: an update of PowerShell can remove the path it has today.
 # In quotes cmd leaves all of a path alone but %NAME%, so each % stands outside of them. The backslashes before it are doubled
 # then, because they come before a quote.
+function Get-CmdQuoted($path) { (Get-Quoted $path) -replace '(\\*)%', '$1$1"^%"' }
+
+function Get-LaunchArguments($name) { "__launch $name $(Get-CmdQuoted $StateDir)" }
+
+# cmd starts pwsh, because it looks for it at every logon: an update of PowerShell can remove the path it has today.
 function Get-TaskXml($name) {
   $e = { param($t) [Security.SecurityElement]::Escape($t) }
   $me = & $e ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
   $command = & $e (Join-Path ([Environment]::SystemDirectory) 'cmd.exe')
-  $script, $state = $PSCommandPath, $StateDir | ForEach-Object { (Get-Quoted $_) -replace '(\\*)%', '$1$1"^%"' }
-  $arguments = & $e "/d /s /c `"pwsh -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $script __launch $name $state`""
+  $arguments = & $e "/d /s /c `"pwsh -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $(Get-CmdQuoted $PSCommandPath) $(Get-LaunchArguments $name)`""
   @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -383,6 +433,62 @@ function Test-ModelAvailable($binary, $model, $extra) {
   $model -in $selectors -or ($model -replace ':[a-z]+$', '') -in $selectors
 }
 
+# Git's bash, by its full path: a bare bash can be WSL's. Looked for above the git on PATH, or, if that only calls the real one
+# as Scoop's does, above that.
+function Get-Bash {
+  $git = Find-Program 'git'
+  foreach ($top in { $git }, { (Invoke-Captured $git @('--exec-path') 20)?.Trim() }) {
+    $top = & $top
+    while ($top -and ($top = Split-Path $top)) { if (Test-Path -LiteralPath "$top\bin\bash.exe") { return "$top\bin\bash.exe" } }
+  }
+}
+
+# The model for the session about to start, as auto-omp.sh chooses it: the model, the tier, why, and Failed if the model isn't
+# available and nothing may replace it. <run>.route records them, with what was asked for before any fallback. A continued
+# session keeps its model unless one was set by hand.
+function Select-Model($name, $set, $how, $extra) {
+  $s = Join-Path $StateDir $name
+  $model = $set.FIXED_MODEL; $fallback = ''
+  $tier, $reason = $model ? ('override', 'AUTO_OMP_MODEL') : ('default', "omp's default")
+  if ($set.ROUTER) {
+    $bash = Get-Bash
+    # With a blank before it: only such an argument gets quotes, and Git's bash takes the quotes in any other for its own.
+    $said = $bash ? (Invoke-Captured $bash @('-c', " $($set.ROUTER)") 60) : $null
+    if ($null -ne $said) { $model, $tier, $reason, $fallback = ($said -split '\r?\n')[0] -split "`t", 4 }
+    else {
+      $reason = "the router failed, so omp's default"
+      Add-Log $name "the model router failed; using omp's default model ($($bash ? $Trouble : "Git's bash not found"))"
+    }
+  }
+  $wanted = $model
+  if ((Test-Path -LiteralPath "$s.rerouted") -and (Read-Text "$s.rerouted").TrimEnd("`r", "`n") -ceq "$wanted") { [IO.File]::Delete("$s.rerouted") }  # the reroute arrived
+  if ($how -eq 'continue' -and $tier -ne 'override' -and (Test-Path -LiteralPath "$s.route")) {
+    $old, $oldTier, $oldReason, $null = (Read-Text "$s.route").TrimEnd("`r", "`n") -split "`t"
+    if (-not $old -or (Test-ModelAvailable $set.OMP_BIN $old $extra)) { return @{ Model = $old; Tier = $oldTier; Reason = $oldReason } }
+    Add-Log $name "the session's model $old isn't available any more; choosing again"
+  }
+  if ($model -and -not (Test-ModelAvailable $set.OMP_BIN $model $extra)) {
+    if (-not $fallback) { return @{ Failed = "config: model $model $NoModel" } }
+    if (-not (Test-ModelAvailable $set.OMP_BIN $fallback $extra)) {
+      return @{ Failed = "config: model $model isn't available, nor is its fallback $fallback (see 'omp models')" }
+    }
+    Add-Log $name "model $model isn't available; using the configured fallback $fallback"
+    $reason += "; fallback: $model isn't available"; $model = $fallback
+  }
+  Write-Text "$s.route" "$model`t$tier`t$reason`t$wanted`n"
+  @{ Model = $model; Tier = $tier; Reason = $reason }
+}
+
+# The folder of the Python that the team's commands need as `python`, if PATH has none, or only the one that opens the Store. Not a
+# virtual environment's, which its project may remove.
+function Get-PythonFolder {
+  $python = Get-Python
+  if ($python -and $python -ne (Find-Program 'python')) {
+    $real = (Invoke-Captured $python @('-c', 'import sys; print(sys._base_executable)') 20)?.Trim()  # $python can be py.exe
+    if ($real) { Split-Path $real }
+  }
+}
+
 # Types one line into the run's session.
 function Send-Line($name, $text) {
   Invoke-Mux $name send-keys -t (Get-SessionName $name) -l $text *> $null
@@ -444,14 +550,17 @@ function Start-Watcher($name) {
 function Invoke-Loop($name) {
   $s = Join-Path $StateDir $name
   $set = Read-Settings "$s.env"
+  $set.ROUTER = $set.ROUTER -replace "^'|'$" -replace "'\\''", "'"
+  if ($set.ROUTER) {
+    $folder = Get-PythonFolder
+    if ($folder) { $env:PATH = "$folder;$env:PATH" }
+  }
   # First on PATH: sudo, gsudo and runas that refuse and say why. A guard, not a sandbox: the real ones still work with
   # their extension (runas.exe, sudo.exe) or full path.
   if ($set.ALLOW_SUDO -ne '1') { $env:PATH = (Join-Path $PSScriptRoot 'guard' 'windows') + ';' + $env:PATH }
   $project = (Read-Text "$s.dir").TrimEnd("`r", "`n")
   Set-Location -LiteralPath $project
   $delay = [int]$set.RESTART_DELAY; $max = [int]$set.MAX_RESTARTS; $quick = 0
-  $model = $set.FIXED_MODEL
-  $tier, $reason = $model ? ('override', 'AUTO_OMP_MODEL') : ('default', "omp's default")
   [string[]]$extra = $set.OMP_CONFIG ? ('--config', $set.OMP_CONFIG) : @()
   # Before your overlay, which has the last word.
   [string[]]$habits = ($set.LOOKUPS -eq 'strict') ? ('--config', $StrictLookups) : @()
@@ -461,11 +570,9 @@ function Invoke-Loop($name) {
   }
   while ($true) {
     $how = (Test-Path -LiteralPath "$s.started") ? 'continue' : 'new'
-    if ($model -and -not (Test-ModelAvailable $set.OMP_BIN $model $extra)) {
-      Set-RunFailed $name "config: model $model $NoModel"
-      return
-    }
-    Write-Text "$s.route" "$model`t$tier`t$reason`t$model`n"
+    $chosen = Select-Model $name $set $how $extra
+    if ($chosen.Failed) { Set-RunFailed $name $chosen.Failed; return }
+    $model, $tier, $reason = $chosen.Model, $chosen.Tier, $chosen.Reason
     Add-Event $name 'start' ([ordered]@{ how = $how; model = $model ? $model : 'default'; tier = $tier; reason = $reason })
     # When omp was launched, in seconds: the watchdog doesn't count errors from before.
     Write-Text "$s.launched" "$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000)`n"
@@ -503,6 +610,12 @@ function Invoke-Loop($name) {
       }
       Add-Log $name "goal is $($goal ? "still $goal" : 'unknown (Python or omp_session.py did not answer)') after a clean exit; restarting"
     }
+    if ($code -ne 127 -and -not (Test-Path -LiteralPath "$s.started")) {
+      # The session was ended on purpose for a fresh one (T fresh): nothing to wait for.
+      $quick = 0; Add-Event $name 'fresh' @{}
+      Write-Host 'Starting a fresh session...'; Start-Sleep -Seconds 1
+      continue
+    }
     $quick = $ran -lt 60 ? $quick + 1 : 0
     if ($max -gt 0 -and $quick -ge $max) {
       Set-RunFailed $name "restarts: omp exited $quick times in a row within a minute of starting (last code $code)"
@@ -528,17 +641,15 @@ if ($at -eq 1 -or ($at -gt 1 -and $line[$at - 1] -match '^(--?|/)f(i|il|ile)?$' 
     -not ($line[1..($at - 1)] -match '^(--?|/)(c|co|com.*|cwa|noe.*)$'))) { $words = @($line | Select-Object -Skip ($at + 1)) }
 $command = $words[0]; $rest = @($words | Select-Object -Skip 1)
 
-switch ($command) {
+$RunLock = $null; $NoStateDir = $false
+try { switch ($command) {
   'start' {
     if ($rest.Count -lt 2) { Stop-WithError "usage: auto-omp.ps1 start <project-dir> <goal-text | '@goal-file'>" }
     if ($rest.Count -gt 2) { Stop-WithError 'the goal has to be one argument: put it in quotes' }
     $project = Get-Project $rest[0]; $goal = "$($rest[1])"
-    $omp = Get-Programs
     $name = Get-RunName $project; $s = Join-Path $StateDir $name
-    Assert-OwnRun $name $project
-    # The window of a run that ended stays open until somebody presses Enter in it.
-    $ended = (Test-Path -LiteralPath "$s.done") -or (Test-Path -LiteralPath "$s.failed")
-    if (-not $ended -and (Test-Live $name)) { Stop-WithError "already running: watch it with  $(Get-Hint attach $project)  (or stop it first)" }
+    Enter-Run $name  # first of all: a team's start that follows a killed one looks for this lock
+    $omp = Get-Programs
     if ($env:AUTO_OMP_MODEL -and $env:AUTO_OMP_MODEL -notmatch '^[^/]+/.+$') { Stop-WithError "AUTO_OMP_MODEL must be <provider>/<model> (see 'omp models')" }
     $config = $env:AUTO_OMP_CONFIG
     if ($config) {
@@ -568,6 +679,7 @@ switch ($command) {
       FIXED_MODEL   = $env:AUTO_OMP_MODEL
       REMIND_EVERY  = $every
       LOOKUPS       = $env:AUTO_OMP_LOOKUPS
+      ROUTER        = $env:AUTO_OMP_ROUTER ? "'$($env:AUTO_OMP_ROUTER -replace "'", "'\''")'" : ''  # as a word of bash's: the team reads it too
     }
     $file = ''
     if ($goal.StartsWith('@')) {
@@ -582,13 +694,22 @@ switch ($command) {
     Assert-GoalFits $goal $card
     if (-not (Test-Budget $agents $name)) { Stop-WithError "not starting '$name' (stop a run, or lower AUTO_OMP_AGENTS)" }
 
+    Wait-Launch $name
+    $live = Test-Live $name; $done = Test-Path -LiteralPath "$s.done"
+    # A team's agent takes the place of any team's agent of that name, as on Linux: of its own team's in any case (one that a killed
+    # start has still brought up), of another's once that has stopped: Task Scheduler does not start it any more.
+    $ofTeams = $env:AUTO_OMP_ROUTER -and (Test-Path -LiteralPath "$s.env") -and (Read-Settings "$s.env").ROUTER
+    if (-not $ofTeams -or $live -or (-not $done -and (Get-Task $name).Enabled)) { Assert-OwnRun $name $project }
+    # The window of a run that ended stays open until somebody presses Enter in it.
+    if ($live -and -not $ofTeams -and -not $done -and -not (Test-Path -LiteralPath "$s.failed")) {
+      Stop-WithError "already running: watch it with  $(Get-Hint attach $project)  (or stop it first)"
+    }
     try {
-      $null = [IO.Directory]::CreateDirectory($StateDir)
       Stop-Session $name
       Write-Text "$s.goal.md" "$goal`n"
       Write-Text "$s.dir" "$project`n"
       Write-Text "$s.env" (($settings.Keys | ForEach-Object { "$_=$($settings[$_])`n" }) -join '')
-      foreach ($x in 'started', 'done', 'failed', 'blocked', 'route', 'card.md') { [IO.File]::Delete("$s.$x") }
+      foreach ($x in 'started', 'done', 'failed', 'blocked', 'route', 'rerouted', 'card.md') { [IO.File]::Delete("$s.$x") }
       # The run's own copy: sessions it starts later must not depend on the file still being there.
       if ($card) { Write-Text "$s.card.md" $cardText }
     } catch { Stop-WithError "cannot write to ${StateDir}: $(Get-Reason $_)" }
@@ -601,7 +722,10 @@ switch ($command) {
   'resume' {
     if (-not $rest.Count) { Stop-WithError 'usage: auto-omp.ps1 resume <project-dir>' }
     $null = Get-Project $rest[0]
-    $name, $null = Get-RecordedRun $rest[0]; $s = Join-Path $StateDir $name
+    $name, $project = Get-RecordedRun $rest[0]; $s = Join-Path $StateDir $name
+    Enter-Run $name
+    Assert-OwnRun $name $project  # meanwhile another may have taken the name
+    Wait-Launch $name
     try { $set = Read-Settings "$s.env"; if (-not $set.OMP_BIN) { throw 'nothing in it' } }
     catch { Stop-WithError "cannot read this run's settings, $s.env: $(Get-Reason $_). Begin anew with start" }
     $null = Get-Programs $set.OMP_BIN
@@ -628,6 +752,8 @@ switch ($command) {
     if (-not $rest.Count) { Stop-WithError 'usage: auto-omp.ps1 stop <project-dir>' }
     Assert-Mux
     $name, $project = Get-RecordedRun $rest[0]
+    Enter-Run $name
+    Assert-OwnRun $name $project  # meanwhile another may have taken the name
     # A launch that is under way sees the disabled task and ends the session it opened.
     & schtasks /change /tn (Get-TaskName $name) /disable *> $null
     $refused = $LASTEXITCODE -ne 0
@@ -654,7 +780,7 @@ switch ($command) {
     foreach ($x in 'blocked', 'failed') {
       if (Test-Path -LiteralPath "$s.$x") {
         $reason = (Read-Text "$s.$x").Trim()
-        "$($x.ToUpperInvariant()): $reason. $(Get-Cure $reason ": $(Get-Hint resume $project)")"
+        "$($x.ToUpperInvariant()): $reason. $(Get-Cure $name $reason ": $(Get-Hint resume $project)")"
       }
     }
     if (Test-Path -LiteralPath "$s.route") {
@@ -725,5 +851,5 @@ switch ($command) {
     }
     exit 1
   }
-}
+} } finally { Exit-Run }  # called from a window this script has no process of its own that ends
 exit 0  # or a window is left with the exit code of the last program that ran here

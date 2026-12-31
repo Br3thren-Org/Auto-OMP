@@ -1,11 +1,13 @@
 """Fake omp: no network, no model. `models find <text> --json` lists those of FAKE_OMP_MODELS that contain the text, or fails
 if that is "offline". Otherwise it logs its arguments to FAKE_DIR/calls, its process ids to FAKE_DIR/pids, what psmux set for
-its pane to FAKE_DIR/pane, the reminder card it got to FAKE_DIR/cards, and what the commands in FAKE_OMP_RUN (a JSON list)
-gave to FAKE_DIR/ran. It writes a session file as omp does, logs each line typed to it to FAKE_DIR/typed, and does what
+its pane to FAKE_DIR/pane, the reminder card it got to FAKE_DIR/cards, all of that for the shared tests to FAKE_DIR/started, and
+what the commands in FAKE_OMP_RUN (a JSON list) gave to FAKE_DIR/ran. The line !<name> typed to it is an agent's command: it runs
+FAKE_DIR/<name> in bash and puts what that said, and its status, into <name>.said. It writes a session file as omp does, logs each line typed to it to FAKE_DIR/typed, and does what
 FAKE_OMP_DO says: stay (the default), refused (stay, but each call fails with a refused key), complete, quit (the goal still
-active) or crash."""
+active) or crash. As `omp __omp_worker_daemon` it is omp's daemon: it writes FAKE_DIR/daemon, and ends when that is deleted."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -22,6 +24,14 @@ if A[:1] == ["models"]:
     sys.exit()
 
 
+if A[:1] == ["__omp_worker_daemon"]:
+    with open(os.path.join(D, "daemon"), "w", encoding="utf-8") as f:
+        f.write(str(os.getppid()))
+    while os.path.exists(os.path.join(D, "daemon")):
+        time.sleep(0.2)
+    sys.exit()
+
+
 def log(name, value):
     with open(os.path.join(D, name), "a", encoding="utf-8") as f:
         f.write(json.dumps(value) + "\n")
@@ -29,12 +39,14 @@ def log(name, value):
 
 log("pids", [os.getpid(), os.getppid()])
 log("pane", {k: v for k, v in os.environ.items() if k in ("TMUX", "TMUX_PANE", "PSMUX_SESSION", "PSMUX_TARGET_SESSION")})
-card = os.environ.get("OMP_REMIND_CARD")
+card, every, text = os.environ.get("OMP_REMIND_CARD"), os.environ.get("OMP_REMIND_EVERY"), None
 if card:
     with open(card, encoding="utf-8", newline="") as f:
-        log("cards", {"every": os.environ.get("OMP_REMIND_EVERY"), "card": f.read()})
+        text = f.read()
+    log("cards", {"every": every, "card": text})
+log("started", {"dir": os.path.basename(os.getcwd()), "pid": os.getppid(), "argv": A, "every": every, "card": text})
 for command in json.loads(os.environ.get("FAKE_OMP_RUN", "[]")):
-    r = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
+    r = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
     log("ran", {"command": command, "code": r.returncode, "out": r.stdout, "err": r.stderr})
 log("calls", A)
 do = os.environ.get("FAKE_OMP_DO", "stay")
@@ -73,6 +85,13 @@ if do not in ("stay", "refused"):
     sys.exit()
 print("fake omp at work", flush=True)
 for line in sys.stdin:
+    if line.startswith("!"):
+        script = os.path.join(D, line[1:].strip())
+        r = subprocess.run([shutil.which("bash"), script], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        with open(script + ".new", "wb") as f:
+            f.write(r.stdout + f"= {r.returncode}\n".encode())
+        os.replace(script + ".new", script + ".said")
+        continue
     if line.strip() == "/goal resume":
         goal("active")
     answer(line.strip())

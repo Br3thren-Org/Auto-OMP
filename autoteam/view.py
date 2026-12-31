@@ -2,6 +2,7 @@
 and buttons do (__ui), and the updater that keeps it current (__names). It speaks to tmux in tmux's own language."""
 import importlib
 import os
+import posixpath
 import re
 import shutil
 import tempfile
@@ -13,12 +14,12 @@ from .gitrepo import Stop
 from .life import find_agent
 from .roster import TEAM_HOME, agent_dir, recorded, run_name, safe
 from .status import followed, known, state
-from .system import arguments, become, cleaning_up, end_terminal, lock, outlive_readers, processes, tell_to_end, tmux
-from .texts import SELF, q
+from .system import PROGRAM, ROOT, arguments, become, cleaning_up, end_terminal, lock, outlive_readers, processes, tell_to_end, tmux
+from .texts import CALL, SELF, q
 
 grid = importlib.import_module("team-grid")
 MOST = 32  # tiles on one page of the grid; the usage of view in cli.py says it too
-UI = os.path.join(os.path.dirname(SELF), "team-ui.py")
+UI = posixpath.join(ROOT, "team-ui.py")
 BASE = "#[bg=colour236 fg=colour250]"
 CLICKS = {"overview": "overview", "help": "help", "grid": "grid", "more": "size", "less": "size", "prev": "page", "next": "page", "close": "detach"}  # a button's action
 
@@ -62,7 +63,7 @@ def updaters(repo, v):
 
 
 def start_updater(repo, v):
-    tell(v, "run-shell", "-b", esc(words(SELF, "__names", repo, v)) + " >/dev/null 2>&1")
+    tell(v, "run-shell", "-b", esc(words(*PROGRAM, "__names", repo, v)) + " >/dev/null 2>&1")
 
 
 def tell(v, *args):
@@ -86,7 +87,7 @@ def build(repo, v, ids):
     """The view's server, with everything but its updater."""
     snapshot = f"{TEAM_HOME}/{os.path.basename(repo)}/state.json"
     drop(snapshot)  # the updater writes the first snapshot: don't show an old one or take two
-    overview = words("python3", "-B", UI, snapshot, SELF, repo, v)
+    overview = words("python3", "-B", UI, snapshot, PROGRAM[-1], repo, v)
     size = shutil.get_terminal_size()
     # Its own server without the user's tmux.conf: the settings below can't touch other sessions, and theirs (base-index,
     # key bindings) can't break the view.
@@ -95,7 +96,7 @@ def build(repo, v, ids):
     # ends, and the updater starts the program again, or builds the window again from @overview if it was closed. (Not
     # tmux's pane-died hook: tmux 3.4 can miss that its child has ended until another one does.)
     tell(v, "set", "-g", "@overview", overview, ";", "set", "-w", "-t", "view:=overview", "remain-on-exit", "on")
-    me = f"{q(SELF)} __ui {q(repo)} {v}"
+    me = f"{CALL} __ui {q(repo)} {v}"
 
     def ours(action):
         return f'run-shell "{esc(f"{me} {action}")}"'
@@ -330,7 +331,7 @@ class View:
             self.window(a.name, self.mirror(self.agents.index(a), own=True))
         elif act == "logs":
             a = find_agent(self.roster, arg)
-            self.window(f"logs-{a.name}", words(SELF, "logs", self.repo, a.id, "--follow"))
+            self.window(f"logs-{a.name}", words(*PROGRAM, "logs", self.repo, a.id, "--follow"))
         elif act == "detach":
             client = client or self.latest_client()
             if client:

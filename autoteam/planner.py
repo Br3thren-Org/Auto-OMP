@@ -1,6 +1,7 @@
 """The planner: one agent, run once, that writes the next cycle's goal and backlog. auto-plan.sh is its command: it says what
 the planner is given, and auto-claude.sh calls it too."""
 import os
+import posixpath
 import re
 import sys
 
@@ -8,10 +9,10 @@ from .board import read
 from .doctor import backlog_tool, go
 from .gitrepo import Stop, git
 from .roster import TEAM_HOME, Roster, repo_root, route
-from .system import cleaning_up, run_apart, within
-from .texts import SELF, in_order
+from .system import ROOT, cleaning_up, run_apart, within
+from .texts import in_order
 
-PLAN = os.path.join(os.path.dirname(SELF), "auto-plan.sh")
+PLAN = posixpath.join(ROOT, "auto-plan.sh")
 FORMAT = 3  # the status for a plan that is still not in the team's format after its one repair
 
 

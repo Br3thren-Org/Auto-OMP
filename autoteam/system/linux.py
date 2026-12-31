@@ -9,7 +9,34 @@ import subprocess
 import sys
 import time
 
-from ..texts import SELF
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PROGRAM = [os.path.join(ROOT, "auto-team.sh")]  # how this program is started
+TYPED = PROGRAM[0]  # what agents and the operator are told to run
+RUNNER = [os.path.join(ROOT, "auto-omp.sh")]  # what starts and stops one agent
+
+PYTHON = PYTHON3 = "python3"  # what runs the team's scripts, and as the agents' commands name it
+UTF8 = {}  # what a Python script needs in its environment to read and print UTF-8: nothing here, the locale says it
+PAGE_CHECK = True  # whether team-render.py works here
+INSTALL_PYTHON = "install one there, or link one as ~/.local/bin/python3, where the agents look first"
+
+
+def begin():
+    """What a command needs first of all: nothing here."""
+
+
+def unread(error):
+    """Whether it says that nobody reads the program's output any more: here that ends it by a signal."""
+    return False
+
+
+def patiently(do, *args):
+    """Replace, remove or read a file, whoever has it open."""
+    return do(*args)
+
+
+def emptied(directory):
+    """Whether a directory that is still there has been removed: never here, where that takes it away whoever stands in it."""
+    return False
 
 
 @contextlib.contextmanager
@@ -74,6 +101,21 @@ def terminal_alive(server, session):
         return True
 
 
+def units(name):
+    """A name in the units that auto-omp.sh counts when it makes a run's name of it: bytes, one letter each."""
+    return name.encode("utf-8", "surrogateescape").decode("latin-1")
+
+
+def runner_at_work(directory, runs, most=60):
+    """Nothing to wait for before a team's agents are started: here systemd starts and stops a run, one after the other."""
+    return ""
+
+
+def environment(**more):
+    """This program's environment and more, for a command."""
+    return {**os.environ, **more}
+
+
 def in_a_run():
     """Whether an agent is calling: each one runs in a tmux server of its own, which auto-omp.sh names after its run
     (run_name), and what it starts inherits that. The view's server has another name."""
@@ -99,6 +141,11 @@ def arguments(pid):
         return []
 
 
+def hook_of():
+    """The command line of the git whose hook this program is: the hook's shell has become it (exec)."""
+    return arguments(os.getppid())
+
+
 def working_directory(pid):
     """Where a process stands, "" if it has gone or is another user's."""
     with contextlib.suppress(OSError):
@@ -109,6 +156,15 @@ def working_directory(pid):
 def processes():
     """Every process, as {its number: (its parent, its name)}."""
     return {int(n): p for n in os.listdir("/proc") if n.isdigit() and (p := process(n))}
+
+
+def ancestors(pid):
+    """What started a process, and what started that: (its number, its name) of each, from the nearest on."""
+    p = process(pid)
+    while p and p[0] > 1:
+        pid = p[0]
+        if p := process(pid):
+            yield pid, p[1]
 
 
 def below(pid):
@@ -259,6 +315,12 @@ def output_of(argv, **options):
         raise
 
 
+def output_until_told(child):
+    """What a program that has been started prints, once it has ended. What tells this program to end meanwhile does so at once, and
+    the other goes on."""
+    return child.communicate()[0]
+
+
 def end_session(leader):
     """TERM to all of a session, then KILL to what is left of it after 10 s. By the session, not the process group:
     timeout, which T heavy runs, moves to a group of its own."""
@@ -292,13 +354,13 @@ def cleaning_up(clean):
     """Run what follows, then clean(), however that ends. On INT, TERM and HUP too: the program then ends with 128 and
     the signal's number, as a shell does, and none of them cuts clean() short. And when nobody reads what the program
     says any more (| head), which else ends it on the spot."""
-    told, unread = [], signal.getsignal(signal.SIGPIPE) is signal.SIG_DFL
+    told, pipe_ends = [], signal.getsignal(signal.SIGPIPE) is signal.SIG_DFL
 
     def end(sig, _):
         told.append(sig)
         if len(told) == 1:  # a second one has nothing to add
             raise SystemExit(128 + sig)
-    for sig in heeded() + [signal.SIGPIPE] * unread:
+    for sig in heeded() + [signal.SIGPIPE] * pipe_ends:
         signal.signal(sig, end)
     try:
         try:
@@ -307,7 +369,7 @@ def cleaning_up(clean):
             ignore_ends()
     finally:  # also if the first signal comes just now
         clean()
-        if unread:
+        if pipe_ends:
             signal.signal(signal.SIGPIPE, signal.SIG_DFL)
             if signal.SIGPIPE in told:  # now it does: what is still to be written has no reader either
                 signal.raise_signal(signal.SIGPIPE)
@@ -414,7 +476,7 @@ def cpus():
 
 def agents_path():
     """The PATH the agents' units run with. agent-budget.sh has it, for bash too."""
-    with open(os.path.join(os.path.dirname(SELF), "agent-budget.sh"), encoding="utf-8") as f:
+    with open(os.path.join(ROOT, "agent-budget.sh"), encoding="utf-8") as f:
         return re.search("^AGENT_PATH='(.*)'$", f.read(), re.M)[1].replace("%h", os.path.expanduser("~"))
 
 

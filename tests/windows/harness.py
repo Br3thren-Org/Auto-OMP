@@ -1,6 +1,8 @@
 """Isolated environment for the Windows tests: its own home, psmux data, fake omp and fake Task Scheduler. Nothing here
 reaches a real run, the real Task Scheduler, omp's own files or the network."""
 import atexit
+import contextlib
+import ctypes
 import json
 import os
 import re
@@ -9,6 +11,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
+
+from autoteam.system import windows
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -29,6 +34,133 @@ def launcher():
     return _launcher
 
 
+def only_fakes(path, tmp):
+    """Refuse a PATH on which a program would find the real omp or Task Scheduler: a test that put a folder on its PATH with a : has
+    started both, for a model that costs money. No omp at all is no danger; Windows finds schtasks without a PATH."""
+    for name in "omp", "schtasks":
+        found = shutil.which(name, path=path)
+        if not os.path.normcase(found or "").startswith(os.path.normcase(tmp) + os.sep) and (found or name == "schtasks"):
+            raise AssertionError(f"this test's PATH has {found} for {name}, not the fake one")
+
+
+def variables(h):
+    """An opened process's environment, as "NAME=value" lines. Windows has no call for it: it is in the process's own memory."""
+    def at(address, size):
+        data = ctypes.create_string_buffer(size)
+        return data.raw if windows.kernel.ReadProcessMemory(h, address, data, size, None) else b""
+    basic = (ctypes.c_void_p * 6)()
+    if windows.ntdll.NtQueryInformationProcess(windows.w.HANDLE(h), 0, basic, ctypes.sizeof(basic), None) or not basic[1]:
+        return []
+    parameters = int.from_bytes(at(basic[1] + 0x20, 8), "little")
+    text, size = (int.from_bytes(at(parameters + offset, 8), "little") for offset in (0x80, 0x3F0))
+    return at(text, size).decode("utf-16-le", "replace").split("\0")
+
+
+def started_in(top):
+    """Handles of all processes that an environment has started, whoever their parent is or was: they have its FAKE_DIR. Not a job
+    object: Windows puts a PowerShell from the Store in one of its own, and it is not in that of the process that started it."""
+    ours = lambda v: v.startswith("FAKE_DIR=") and os.path.normcase(v[9:]) == os.path.normcase(top)
+    found, bare = [], {}
+    for pid in windows.processes():
+        h = pid != os.getpid() and windows.kernel.OpenProcess(0x100411, False, pid)  # SYNCHRONIZE, QUERY_INFORMATION, VM_READ and PROCESS_TERMINATE
+        has = variables(h) if h else []
+        if any(map(ours, has)):
+            found.append(h)
+        elif len(has) > 1 and not any(v.startswith("USERPROFILE=") for v in has):
+            bare[pid] = h
+        elif h:
+            windows.kernel.CloseHandle(h)
+    if bare:  # programs that Git's bash has started: Windows sees next to nothing of their variables, but Git's /proc has them all
+        with tempfile.TemporaryFile() as f:  # not a pipe: that is waited for until all have let go of it, whatever the limit
+            with windows.Apart(windows.shell("grep -aHz -e ^FAKE_DIR= -e ^[0-9] /proc/[0-9]*/environ /proc/[0-9]*/winpid 2>/dev/null"), stdin=subprocess.DEVNULL, stdout=f) as grep:
+                if grep.wait(20) is None:
+                    raise AssertionError(f"Git's /proc does not answer, so what is left of {top} is not known, and its fakes stay")
+            f.seek(0)
+            said = f.read()
+        known = {}
+        for number, file, value in re.findall(r"/proc/(\d+)/(\w+):([^\0]*)", said.decode("utf-8", "replace")):
+            known.setdefault(number, {})[file] = value.strip()
+        for own in known.values():
+            if ours(own.get("environ", "")) and int(own.get("winpid", 0)) in bare:
+                found.append(bare.pop(int(own["winpid"])))
+    for h in bare.values():
+        windows.kernel.CloseHandle(h)
+    return found
+
+
+def end(top, fakes):
+    """End all that an environment has started, and only then remove its directory, the fakes last: what outlived them would find the
+    real Task Scheduler, and that would start a real agent."""
+    until, none = time.monotonic() + 30, 0
+    while none < 2:  # one that is just changing its environment can't be read
+        found = started_in(top)
+        for h in found:
+            windows.kernel.TerminateProcess(h, 1)
+        for h in found:  # what one has started meanwhile is found the next time
+            windows.kernel.WaitForSingleObject(h, max(0, int((until - time.monotonic()) * 1000)))
+            windows.kernel.CloseHandle(h)
+        none = 0 if found else none + 1
+        if found and time.monotonic() > until:
+            raise AssertionError(f"processes of {top} do not end, so its fakes stay")
+    delete(top, fakes)
+
+
+def delete(top, last=None):
+    """Remove a test's directory, and what is called last in it after all the rest. Windows deletes nothing that a process still uses,
+    so this also shows that none is left."""
+    until = time.monotonic() + 20
+    while os.path.exists(top):
+        for path in [os.path.join(top, name) for name in os.listdir(top) if name != last] or [top]:
+            with contextlib.suppress(OSError):  # a directory
+                os.unlink(path)
+                continue
+            for d, _, files in os.walk(path):  # git writes its objects read-only
+                for f in files:
+                    with contextlib.suppress(OSError):
+                        os.chmod(os.path.join(d, f), 0o600)
+            shutil.rmtree(path, ignore_errors=True)
+        if time.monotonic() > until:
+            raise AssertionError(f"processes that use {top} are left")
+
+
+store_powershell = unittest.skipUnless("\\WindowsApps\\" in (shutil.which("pwsh") or ""), "only a pwsh from the Store is put in a job of its own")
+
+
+class Stays:
+    """A pwsh at work in a command, with a program that it has started, and a script of bash's whose parent only Git knows."""
+    def __init__(self, there):
+        self.two, self.deep = f"{there}/two", f"{there}/deep"
+        for name, text in (("deep.sh", f"#!/bin/bash\ncat /proc/$$/winpid >{self.deep}.new; mv {self.deep}.new {self.deep}; sleep 60; true\n"),
+                           ("stays.ps1", f"$p = Start-Process -NoNewWindow -PassThru ping -ArgumentList '-n', '60', '127.0.0.1'\nSet-Content {self.two} \"$PID $($p.Id)\"\n"
+                                         f"& '{windows.bash()}' -c '{there}/deep.sh; true'\n")):
+            with open(f"{there}/{name}", "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+        self.line = f"pwsh -NoProfile -ExecutionPolicy Bypass -File {there}/stays.ps1 >/dev/null"
+        self.left = f"{self.line} & n=0; until [ -e {self.deep} ] || [ $((n += 1)) -gt 600 ]; do sleep 0.1; done"  # it goes on behind the command
+
+    def up(self):
+        return os.path.exists(self.deep)
+
+    def again(self):
+        for f in self.two, self.deep:
+            if os.path.exists(f):
+                os.remove(f)
+
+    def still(self):
+        """Which of the three still run. They are ended then."""
+        pids = []
+        for path in self.two, self.deep:
+            with open(path, encoding="utf-8") as f:
+                pids += [int(n) for n in f.read().split()]
+        found = []
+        for name, pid in zip(("pwsh", "ping", "the script"), pids, strict=True):
+            with windows.opened(pid, 0x100001) as h:  # SYNCHRONIZE and PROCESS_TERMINATE
+                if h and windows.kernel.WaitForSingleObject(h, 0):
+                    windows.kernel.TerminateProcess(h, 1)
+                    found.append(name)
+        return found
+
+
 class WinEnv:
     def __init__(self, **extra):
         exe = launcher()
@@ -41,26 +173,24 @@ class WinEnv:
             shutil.copy(exe, os.path.join(self.bin, name + ".exe"))
             shutil.copy(os.path.join(HERE, f"fake_{name}.py"), os.path.join(self.bin, name + ".py"))
         shutil.copy(os.path.join(ROOT, "omp_session.py"), self.bin)
-        keep = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AUTO_", "PI_", "TMUX", "PSMUX", "OMP_", "FAKE_"))}
+        keep = {k: v for k, v in os.environ.items() if not k.upper().startswith(("AUTO_", "PI_", "TMUX", "PSMUX", "OMP_", "FAKE_", "PYTHONUTF8"))}
         self.env = {**keep, "USERPROFILE": self.home, "PSMUX_DATA_DIR": os.path.join(self.tmp, "mux"), "PSMUX_NO_WARM": "1",
                     "FAKE_PYTHON": sys.executable, "FAKE_DIR": self.tmp, "AUTO_AGENT_BUDGET": "50",
                     "PATH": self.bin + os.pathsep + os.environ["PATH"], **extra}
         self.pwsh, self.script = shutil.which("pwsh"), os.path.join(ROOT, "auto-omp.ps1")
+        self.behind = []  # what background() has started
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
-        self.sh("psmux", "kill-server", "-a", check=False)
-        # Windows deletes nothing that a process still uses, so this also shows that none is left.
-        self.until(self._deleted, 20, f"the processes that use {self.tmp} to end")
-
-    def _deleted(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
-        return not os.path.exists(self.tmp)
+        end(self.tmp, "bin")
+        for p in self.behind:
+            p.stdout.closed or p.communicate(timeout=60)
 
     def sh(self, *argv, check=True, **env):
         env = {**self.env, **env}
+        only_fakes(env["PATH"], self.tmp)
         r = subprocess.run([shutil.which(argv[0], path=env["PATH"]) or argv[0], *argv[1:]], cwd=self.home, env=env, capture_output=True,
                            text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=120)
         if check and r.returncode:
@@ -70,6 +200,14 @@ class WinEnv:
     def omp(self, *argv, check=True, **env):
         return self.sh(self.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", self.script,
                        *argv, check=check, **env)
+
+    def background(self, *argv, **env):
+        """A command that is not waited for. It ends with this environment at the latest."""
+        env = {**self.env, **env}
+        only_fakes(env["PATH"], self.tmp)
+        p = subprocess.Popen(argv, cwd=self.home, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+        self.behind.append(p)
+        return p
 
     def mux(self, name, *argv):
         return self.sh("psmux", "-L", "auto-" + re.sub("_(?=_)", "+", name.lower()), *argv, check=False)

@@ -11,7 +11,7 @@ from .roster import RUNS_DIR
 from .system import terminal_alive
 from .texts import SELF
 
-FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "auto-omp/budget")
+FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "auto-omp/budget").replace(os.sep, "/")
 CLAUDE_DIR = os.environ.get("AUTO_CLAUDE_STATE_DIR") or os.path.join(
     os.environ.get("AUTO_CLAUDE_PROFILE") or os.path.expanduser("~/.claude-auto"), "auto-claude")
 

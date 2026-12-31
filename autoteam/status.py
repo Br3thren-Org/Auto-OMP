@@ -12,9 +12,9 @@ from . import agents
 from .board import read
 from .budget import live_runs, setting
 from .gitrepo import Stop, git, here, newest_cycle
-from .life import OMP, find_agent, is_up
+from .life import find_agent, is_up
 from .roster import RUNS_DIR, TEAM_HOME, agent_dir, recorded, repo_root, run_name
-from .system import become, pilot_state
+from .system import RUNNER, become, pilot_state
 from .texts import SELF, duration, in_order
 
 state = importlib.import_module("team-state")  # no name an import statement takes
@@ -140,7 +140,7 @@ def report(repo, hours="24"):
 
 def attach(repo, who="tester"):
     top, _, roster = known(repo)
-    become([OMP, "attach", agent_dir(top, find_agent(roster, who or "tester").id)])
+    become([*RUNNER, "attach", agent_dir(top, find_agent(roster, who or "tester").id)])
 
 
 def rate(repo, *args):

@@ -1,6 +1,6 @@
 """The operator steering a team: add, wontfix and land-commit, with the fake omp."""
-import fcntl
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -8,7 +8,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import ROSTER, Env  # noqa: E402
+from harness import ROSTER, WINDOWS, Env, fake_program, free, held, linux, real  # noqa: E402
 
 ITEMS = [f"c1-00{i} (core, S, P0): Item {i} — works" for i in range(1, 5)]
 BACKLOG = "docs/goals/cycle-1/BACKLOG.md"
@@ -30,7 +30,7 @@ class Steer(unittest.TestCase):
         return self.git(e, "worktree", "list", "--porcelain"), self.git(e, "status", "--porcelain")
 
     def agent(self, e, name, *argv, **kw):
-        return e.sh(e.scripts + "/auto-team.sh", *argv, cwd=f"{e.repo}-{name}", **kw)
+        return e.sh(e.T, *argv, cwd=f"{e.repo}-{name}", **kw)
 
     def work(self, e, branch, name, text):
         """The operator's own work: one commit on <branch>, made on main in a clone and fetched."""
@@ -46,9 +46,9 @@ class Steer(unittest.TestCase):
     def shim(self, e, script, program="python3"):
         """A PATH whose python3 (or git) runs <script> (bash; {real} is the real one) around its calls."""
         os.makedirs(os.path.join(e.tmp, "bin"), exist_ok=True)
-        real = sys.executable if program == "python3" else shutil.which(program)
-        os.chmod(e.write(f"bin/{program}", "#!/bin/bash\n" + script.replace("{real}", real)), 0o755)
-        return {"PATH": f"{e.tmp}/bin:{e.env['PATH']}"}
+        there = shlex.quote(sys.executable.replace("\\", "/")) if program == "python3" else real(program)
+        fake_program(os.path.join(e.tmp, f"bin/{program}"), "#!/bin/bash\n" + script.replace("{real}", there))
+        return {"PATH": f"{e.tmp}/bin{os.pathsep}{e.env['PATH']}"}
 
     def test_add_gives_the_next_ids_and_a_builder_sees_them(self):
         with Env(FAKE_OMP_IDLE="1") as e:
@@ -96,7 +96,9 @@ class Steer(unittest.TestCase):
             # The integrator has completed its goal and coder1 has failed: nobody reads their inboxes,
             # and an unread inbox would keep the autopilot from handing over to the next cycle.
             sessions = os.path.join(e.home, ".omp/agent/sessions/-app")
-            os.makedirs(sessions)
+            if WINDOWS:  # its name there has more to it, and the fake omp has made it already
+                sessions = e.sh(sys.executable, "-c", "import omp_session, os; print(omp_session.session_dir(os.getcwd()))", PYTHONPATH=e.scripts).stdout.strip()
+            os.makedirs(sessions, exist_ok=WINDOWS)
             with open(os.path.join(sessions, "1.jsonl"), "w") as f:
                 f.write('{"type":"mode_change","mode":"goal","data":{"goal":{"id":"g","objective":"x","status":"complete"}}}\n')
             self.assertEqual(e.omp("goal-state", e.repo).stdout.strip(), "complete")
@@ -177,9 +179,8 @@ class Steer(unittest.TestCase):
             self.start(e)
             before = self.tip(e)
             os.makedirs(e.repo + "/.git/auto-team", exist_ok=True)
-            with open(e.repo + "/.git/auto-team/.land.lock", "w") as f:
-                fcntl.flock(f, fcntl.LOCK_EX)
-                p = subprocess.Popen([e.scripts + "/auto-team.sh", "add", e.repo, "core, S, P1: Later — it waits"], cwd=e.repo,
+            with held(e.repo + "/.git/auto-team/.land.lock"):
+                p = subprocess.Popen([e.T, "add", e.repo, "core, S, P1: Later — it waits"], cwd=e.repo,
                                      env=e.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 with self.assertRaises(subprocess.TimeoutExpired):
                     p.wait(timeout=2)
@@ -216,7 +217,7 @@ class Steer(unittest.TestCase):
             # wontfix lands between claim's look at the backlog and its taking of the claim.
             once = os.path.join(e.tmp, "once")
             path = self.shim(e, f'if [[ $* == "show main:{BACKLOG}" && ! -e {once} ]]; then\n  touch {once}; {{real}} "$@"; rc=$?\n'
-                                f'  {e.scripts}/auto-team.sh wontfix {e.repo} c1-001 dropped >/dev/null || exit 9\n  exit $rc\nfi\nexec {{real}} "$@"\n', "git")
+                                f'  {e.T} wontfix {e.repo} c1-001 dropped >/dev/null || exit 9\n  exit $rc\nfi\nexec {{real}} "$@"\n', "git")
             r = self.agent(e, "coder1", "claim", "c1-001", check=False, **path)
             self.assertEqual(r.returncode, 1)
             self.assertIn("c1-001 is already DONE", r.stderr)
@@ -273,6 +274,7 @@ class Steer(unittest.TestCase):
             self.assertIn("already on main", e.team("land-commit", e.repo, "op/fix").stdout)
             self.assertEqual(self.git(e, "rev-parse", "main^1"), before)
 
+    @linux("a line of sh in a new tmux window; tests/windows has its own")
     def test_land_commit_is_refused_to_an_agent(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.start(e, ROSTER)
@@ -326,6 +328,7 @@ class Steer(unittest.TestCase):
             self.assertEqual(self.git(e, "show", "main:fix.txt"), "fixed")
             self.assertEqual(self.checkouts(e), held)
 
+    @linux("a signal only Linux has")
     def test_land_commit_stopped_by_a_signal_stops_its_gate_and_leaves_nothing_behind(self):
         # The signal reaches the script alone (kill <pid>, an SSH hang-up), not the gate.
         for sig, limit in ((signal.SIGTERM, ""), (signal.SIGTERM, "@gate-timeout 5\n"), (signal.SIGINT, ""), (signal.SIGHUP, "")):
@@ -354,11 +357,11 @@ class Steer(unittest.TestCase):
                         if e.read(f"/proc/{pid}/cmdline") == "sleep\0" + "300\0":
                             os.kill(int(pid), signal.SIGKILL)
                 self.assertNotEqual(p.returncode, 0)
-                with open(e.repo + "/.git/auto-team/.land.lock", "w") as f:  # nothing holds the landing lock
-                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertTrue(free(e.repo + "/.git/auto-team/.land.lock"))
                 self.assertEqual(self.tip(e), before)
                 self.assertEqual(self.checkouts(e), held)
 
+    @linux("a signal only Linux has")
     def test_land_commit_ends_a_gate_that_ignores_being_told_to_stop(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             pidfile = os.path.join(e.tmp, "gate.pid")

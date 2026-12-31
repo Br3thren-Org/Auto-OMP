@@ -10,9 +10,8 @@ import tempfile
 from .board import Board, clear, read
 from .gates import forget_records, gate_and_check, landing_log, pictures, tail
 from .gitrepo import Stop, backlog_ref, check_no_main_checkout, commit_backlog, git, main_now, move_main, push_main, short, valid_item
-from .life import OMP
 from .roster import RUNS_DIR, agent_dir, run_name, safe, team_of
-from .system import cleaning_up, held_back, in_a_run, lock, run_apart
+from .system import RUNNER, cleaning_up, held_back, in_a_run, lock, run_apart
 from .texts import SELF
 
 backlog = importlib.import_module("team-backlog")  # no name an import statement takes
@@ -74,7 +73,7 @@ def add(repo, *new):
 
 def warn_at_the_end(team, ids, path):
     """Say so if the cycle is ending: what was added will most likely not be built in it."""
-    if subprocess.run([OMP, "goal-state", team.repo], stdout=subprocess.PIPE).stdout.strip() != b"complete":
+    if subprocess.run([*RUNNER, "goal-state", team.repo], stdout=subprocess.PIPE).stdout.strip() != b"complete":
         return
     print(f"auto-team: warning: the integrator has completed this cycle's goal, so the cycle is ending and {ids} will most likely not be built in it.",
           file=sys.stderr)
@@ -152,7 +151,7 @@ def land_commit(repo, *args):
         with cleaning_up(drop_checkout):
             with held_back():
                 # Beside the repo like the agents' worktrees; the dot keeps it apart from any agent's name.
-                checkout = tempfile.mkdtemp(prefix=os.path.basename(team.repo) + "-land.", dir=os.path.dirname(team.repo))
+                checkout = tempfile.mkdtemp(prefix=os.path.basename(team.repo) + "-land.", dir=os.path.dirname(team.repo)).replace(os.sep, "/")
             return land_in(checkout, team, name, rev, base, log, gate)
 
 
