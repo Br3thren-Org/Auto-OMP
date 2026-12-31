@@ -24,7 +24,7 @@ WINDOWS = os.name == "nt"
 if WINDOWS:
     sys.path.insert(0, ROOT)
     from autoteam.system import bash  # noqa: E402
-    from tests.windows.harness import launcher, only_fakes  # noqa: E402
+    from tests.windows.harness import delete, end, launcher, only_fakes  # noqa: E402
     _open = builtins.open
 
     def unix_open(file, mode="r", *args, newline=None, **options):
@@ -102,16 +102,12 @@ class Env:
                         PSMUX_DATA_DIR=os.path.join(self.tmp, "t"), PSMUX_NO_WARM="1", PYTHONUTF8="1")
         self.env.setdefault("FAKE_OMP_MODELS", "fake/default fake/fast fake/balanced fake/strong fake/auth fake/flaky")  # as the other fake omp has it
 
-    def _end_windows(self):
-        subprocess.run(["psmux", "kill-server", "-a"], env=self.env, capture_output=True)
-        delete(self.tmp)
-
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
         if WINDOWS:
-            return self._end_windows()
+            return end(self.tmp, "fakes")
         socks = os.path.join(self.tmp, "t", f"tmux-{os.getuid()}")
         for s in os.listdir(socks) if os.path.isdir(socks) else []:
             subprocess.run(["tmux", "-S", os.path.join(socks, s), "kill-server"], capture_output=True)
@@ -177,19 +173,6 @@ class Env:
 
 def item(n, area, tags="", rest="works"):
     return f"c1-00{n} ({area}, S, P0){tags}: Item {n} — {rest}"
-
-
-def delete(top):
-    """Remove a test's directory on Windows. It deletes nothing that a process still uses, so this also shows that none is left."""
-    until = time.time() + 20
-    while os.path.exists(top):
-        for d, _, files in os.walk(top):  # git writes its objects read-only
-            for f in files:
-                with contextlib.suppress(OSError):
-                    os.chmod(os.path.join(d, f), 0o600)
-        shutil.rmtree(top, ignore_errors=True)
-        if time.time() > until:
-            raise AssertionError(f"processes that use {top} are left")
 
 
 @contextlib.contextmanager

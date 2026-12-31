@@ -1,4 +1,5 @@
 """auto-omp.ps1 on Windows, with a fake omp and a fake Task Scheduler. Each name says the rule."""
+import contextlib
 import json
 import os
 import msvcrt
@@ -16,6 +17,7 @@ from .harness import ROOT, WinEnv
 sys.path.insert(0, ROOT)
 import omp_session  # noqa: E402
 from autoteam import life  # noqa: E402
+from autoteam.system import windows  # noqa: E402
 
 RUN = "omp-my_app"
 NUDGE = "Continue the active goal: pick the next open item and keep working. Do not stop to report unless the goal is complete."
@@ -1135,6 +1137,17 @@ class Runner(unittest.TestCase):
             self.started(e, e.project, "Build it", AUTO_OMP_ROUTER="true", PATH=os.pathsep.join((store, os.path.join(venv, "Scripts"), e.env["PATH"])))
             python = e.ran()[0]["out"].splitlines()[0]
             self.assertTrue(os.path.samefile(python, sys._base_executable), python)
+
+    def test_a_run_ends_with_its_environment(self):
+        """What the fake Task Scheduler and psmux have started, too."""
+        with contextlib.ExitStack() as handles:
+            with WinEnv() as e:
+                self.started(e)
+                every = windows.processes()
+                pids = [pid for pid in every if e.tmp in " ".join(windows.arguments(pid))]
+                self.assertLessEqual({"psmux", "pwsh", "omp", "python"}, {every[pid][1] for pid in pids})
+                open_ones = [handles.enter_context(windows.opened(pid, 0x100000)) for pid in pids]  # SYNCHRONIZE
+            self.assertEqual({windows.kernel.WaitForSingleObject(h, 0) for h in open_ones if h}, {0})
 
     def test_a_test_that_lost_its_fakes_starts_nothing(self):
         with WinEnv() as e:

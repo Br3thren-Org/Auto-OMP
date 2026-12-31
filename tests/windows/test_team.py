@@ -16,6 +16,7 @@ import time
 import unittest
 
 from tests.harness import LEAD, ROOT, Env, TeamCase, delete, fake_program, free, item, real
+from tests.windows.harness import WinEnv
 
 if os.name == "nt":
     from autoteam import system
@@ -104,6 +105,33 @@ class Case(TeamCase, unittest.TestCase):
 
     def main(self, e, *what):
         return e.sh("git", *(what or ("rev-parse", "main"))).stdout.strip()
+
+
+class Surroundings(Case):
+    def test_nothing_outlives_the_fakes_of_an_environment(self):
+        """What a killed command leaves behind would find the real Task Scheduler, and that a real omp."""
+        for kind in Env, WinEnv:
+            with self.subTest(kind.__name__):
+                there = tempfile.mkdtemp(prefix="wit").replace("\\", "/")  # not in the environment: that must not wait for a directory in use
+                self.addCleanup(delete, there)
+                with open(f"{there}/late.py", "w") as f:
+                    f.write("import os, shutil, subprocess, time\nopen('up.new', 'w').write(str(os.getpid()))\nos.rename('up.new', 'up')\ntime.sleep(4)\n"
+                            "open('called', 'w').write(str(shutil.which('schtasks')))\nsubprocess.run(['schtasks', '/query', '/tn', 'Auto-OMP-none'])\n")
+                starts = "import subprocess, sys, time\nsubprocess.Popen([sys.executable, 'late.py'], stdin=-3, stdout=-3, stderr=-3)\ntime.sleep(60)"
+                with contextlib.ExitStack() as handles:
+                    with self.assertRaisesRegex(AssertionError, "as a test fails"), kind() as e:
+                        p = subprocess.Popen([sys.executable, "-c", starts], cwd=there, env=e.env)
+                        e.until(lambda: os.path.exists(f"{there}/up"), 20, "the command's own process")
+                        h = handles.enter_context(system.opened(int(e.read(there, "up")), 0x101000))  # SYNCHRONIZE and QUERY_LIMITED_INFORMATION
+                        p.kill()
+                        p.wait()
+                        self.assertEqual(system.kernel.WaitForSingleObject(h, 500), 0x102)  # WAIT_TIMEOUT: within the test it goes on
+                        raise AssertionError("as a test fails")
+                    self.assertEqual((system.kernel.WaitForSingleObject(h, 0), os.path.exists(e.tmp)), (0, False))
+                time.sleep(5)
+                self.assertEqual(e.read(there, "called"), "")
+                with self.assertRaises(AssertionError):
+                    subprocess.Popen([sys.executable, "-c", ""], env=e.env)
 
 
 class Start(Case):
@@ -544,8 +572,6 @@ class Killed(Case):
         reached, go = f"{e.tmp}/reached", f"{e.tmp}/go"
         # The runner has its lock and looks for Python; the run's files come later.
         fake_program(f"{e.tmp}/slow/python", f'if [ "$*" = --version ]; then : >{reached}; until [ -e {go} ]; do sleep 0.1; done; fi\nexec {real("python")} "$@"\n')
-        runner = lambda: system.runner_at_work(e.runs, ["omp-app"])
-        self.addCleanup(runner)  # one that outlives the fakes finds the real Task Scheduler
         p = self.program(e, *start, AUTO_TEAM_PREFLIGHT="0", PATH=f"{e.tmp}/slow{os.pathsep}{e.env['PATH']}")
         self.addCleanup(e.write, "go", "")
         e.until(lambda: os.path.exists(reached) or p.poll() is not None, 60, "the runner to look for Python")
@@ -557,7 +583,7 @@ class Killed(Case):
             e.until(lambda: stop.poll() is not None, 10)
         e.write("go", "")
         said = stop.communicate(timeout=90)[0]
-        self.assertEqual((runner(), stop.returncode, self.up(e)), ("", 0, []), said)
+        self.assertEqual((system.runner_at_work(e.runs, ["omp-app"]), stop.returncode, self.up(e)), ("", 0, []), said)
 
     def test_a_runner_at_work_is_named_and_one_of_another_project_holds_up_nobody(self):
         e, start = self.env()

@@ -1,6 +1,8 @@
 """Isolated environment for the Windows tests: its own home, psmux data, fake omp and fake Task Scheduler. Nothing here
 reaches a real run, the real Task Scheduler, omp's own files or the network."""
 import atexit
+import contextlib
+import ctypes
 import json
 import os
 import re
@@ -9,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from autoteam.system import windows
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -38,6 +42,67 @@ def only_fakes(path, tmp):
             raise AssertionError(f"this test's PATH has {found} for {name}, not the fake one")
 
 
+def variables(h):
+    """An opened process's environment, as "NAME=value" lines. Windows has no call for it: it is in the process's own memory."""
+    def at(address, size):
+        data = ctypes.create_string_buffer(size)
+        return data.raw if windows.kernel.ReadProcessMemory(h, address, data, size, None) else b""
+    basic = (ctypes.c_void_p * 6)()
+    if windows.ntdll.NtQueryInformationProcess(windows.w.HANDLE(h), 0, basic, ctypes.sizeof(basic), None) or not basic[1]:
+        return []
+    parameters = int.from_bytes(at(basic[1] + 0x20, 8), "little")
+    text, size = (int.from_bytes(at(parameters + offset, 8), "little") for offset in (0x80, 0x3F0))
+    return at(text, size).decode("utf-16-le", "replace").split("\0")
+
+
+def started_in(top):
+    """Handles of all processes that an environment has started, whoever their parent is or was: they have its FAKE_DIR. Not a job
+    object: Windows puts a PowerShell from the Store in one of its own, and it is not in that of the process that started it."""
+    found = []
+    for pid in windows.processes():
+        h = pid != os.getpid() and windows.kernel.OpenProcess(0x100411, False, pid)  # SYNCHRONIZE, QUERY_INFORMATION, VM_READ and PROCESS_TERMINATE
+        if h and any(v.startswith("FAKE_DIR=") and os.path.normcase(v[9:]) == os.path.normcase(top) for v in variables(h)):
+            found.append(h)
+        elif h:
+            windows.kernel.CloseHandle(h)
+    return found
+
+
+def end(top, fakes):
+    """End all that an environment has started, and only then remove its directory, the fakes last: what outlived them would find the
+    real Task Scheduler, and that would start a real agent."""
+    until, none = time.monotonic() + 30, 0
+    while none < 2:  # one that is just changing its environment can't be read
+        found = started_in(top)
+        for h in found:
+            windows.kernel.TerminateProcess(h, 1)
+        for h in found:  # what one has started meanwhile is found the next time
+            windows.kernel.WaitForSingleObject(h, max(0, int((until - time.monotonic()) * 1000)))
+            windows.kernel.CloseHandle(h)
+        none = 0 if found else none + 1
+        if found and time.monotonic() > until:
+            raise AssertionError(f"processes of {top} do not end, so its fakes stay")
+    delete(top, fakes)
+
+
+def delete(top, last=None):
+    """Remove a test's directory, and what is called last in it after all the rest. Windows deletes nothing that a process still uses,
+    so this also shows that none is left."""
+    until = time.monotonic() + 20
+    while os.path.exists(top):
+        for path in [os.path.join(top, name) for name in os.listdir(top) if name != last] or [top]:
+            with contextlib.suppress(OSError):  # a directory
+                os.unlink(path)
+                continue
+            for d, _, files in os.walk(path):  # git writes its objects read-only
+                for f in files:
+                    with contextlib.suppress(OSError):
+                        os.chmod(os.path.join(d, f), 0o600)
+            shutil.rmtree(path, ignore_errors=True)
+        if time.monotonic() > until:
+            raise AssertionError(f"processes that use {top} are left")
+
+
 class WinEnv:
     def __init__(self, **extra):
         exe = launcher()
@@ -61,17 +126,9 @@ class WinEnv:
         return self
 
     def __exit__(self, *_):
-        for p in self.behind:  # first of all: one that outlives the fakes finds the real Task Scheduler
-            if p.poll() is None:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            p.stdout.closed or p.communicate(timeout=60)
-        self.sh("psmux", "kill-server", "-a", check=False)
-        # Windows deletes nothing that a process still uses, so this also shows that none is left.
-        self.until(self._deleted, 20, f"the processes that use {self.tmp} to end")
-
-    def _deleted(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
-        return not os.path.exists(self.tmp)
+        end(self.tmp, "bin")
+        for p in self.behind:
+            p.stdout.closed or p.communicate()
 
     def sh(self, *argv, check=True, **env):
         env = {**self.env, **env}
