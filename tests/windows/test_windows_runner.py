@@ -15,7 +15,7 @@ from .harness import ROOT, WinEnv
 
 sys.path.insert(0, ROOT)
 import omp_session  # noqa: E402
-from autoteam import roster  # noqa: E402
+from autoteam import life  # noqa: E402
 
 RUN = "omp-my_app"
 NUDGE = "Continue the active goal: pick the next open item and keep working. Do not stop to report unless the goal is complete."
@@ -1008,7 +1008,7 @@ class Runner(unittest.TestCase):
                 self.started(e, AUTO_OMP_ROUTER=router)
                 self.assertEqual((values(e.calls()[0], "--model"), self.route(e)), (model, route))
                 self.assertNotIn("the model router failed", e.read(e.runs, f"{RUN}.log"))
-                self.assertEqual(roster.read_team(os.path.join(e.runs, f"{RUN}.env"))["ROUTER"], router)
+                self.assertEqual(life.asked(os.path.join(e.runs, RUN)), router)
 
     def test_a_router_without_an_answer_leaves_omps_default(self):
         with WinEnv() as e:
@@ -1126,6 +1126,15 @@ class Runner(unittest.TestCase):
             python, runas = (r["out"].splitlines()[0] for r in e.ran()[2:])
             self.assertTrue(os.path.samefile(python, sys.executable), python)
             self.assertEqual(os.path.normcase(os.path.dirname(runas)), os.path.normcase(os.path.join(ROOT, "guard", "windows")))
+
+    def test_the_python_that_a_team_s_agents_are_given_is_no_virtual_environment_s(self):
+        with WinEnv(FAKE_OMP_RUN=json.dumps([["cmd", "/c", "where", "python"]])) as e:
+            store, venv = os.path.join(e.tmp, "store"), os.path.join(e.tmp, "venv")
+            e.fake(store, "python", "sys.exit(1)")  # as the one that opens the Store: PATH has it first
+            subprocess.run([sys.executable, "-m", "venv", "--without-pip", venv], check=True)
+            self.started(e, e.project, "Build it", AUTO_OMP_ROUTER="true", PATH=os.pathsep.join((store, os.path.join(venv, "Scripts"), e.env["PATH"])))
+            python = e.ran()[0]["out"].splitlines()[0]
+            self.assertTrue(os.path.samefile(python, sys._base_executable), python)
 
     def test_a_test_that_lost_its_fakes_starts_nothing(self):
         with WinEnv() as e:

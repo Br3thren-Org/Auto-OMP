@@ -276,6 +276,21 @@ class Agents(TeamCase, unittest.TestCase):
         # The next session finds the message, and is not ended for the same model again.
         self.assertRegex(self.run_as(e, "coder1", "inbox").stdout, r"\A## from tester \(.*\)\nhello\n\n\Z")
 
+    @linux("it names its process through /proc; tests/windows has its own")
+    def test_the_number_of_a_session_that_has_ended_means_nothing_to_the_next(self):
+        e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n", [item(1, "core")])
+        e.sh("bash", "-c", 'git switch -q -c team/c1-001 main && git commit -q --allow-empty -m 1 && "$0" submit c1-001 x', e.T, cwd=f"{e.repo}-coder1")
+        session = e.write("session.py", "import os, subprocess, sys\nopen('/proc/self/comm', 'w').write('omp')\nopen(sys.argv[1], 'w').write(f'{os.getpid()}\\n')\n"
+                                        "subprocess.run(sys.argv[2:], check=True)\n")
+        run = f"{e.runs}/omp-app-keeper"
+        for running, said in ((False, "This session is ending"), (True, "you are reviewing c1-001")):  # its runner writes .started before each session
+            with self.subTest(running=running):
+                if running:
+                    open(f"{run}.started", "w").close()
+                elif os.path.exists(f"{run}.started"):
+                    os.remove(f"{run}.started")
+                self.assertIn(said, e.sh(sys.executable, session, f"{run}.ending", e.T, "review", cwd=f"{e.repo}-keeper").stdout)
+
     @linux("a signal only Linux has")
     def test_a_wait_that_is_interrupted_says_nothing(self):
         e = self.team("coder1 | builder | * | Coder\n", ["c1-001 (core, S, P0) [tester]: One — works"])

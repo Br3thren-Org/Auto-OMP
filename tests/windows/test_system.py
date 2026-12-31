@@ -748,6 +748,16 @@ while not os.path.exists("end"):
         os.kill(self.pid_in("hangs"), 9)
         self.assertLess(took, 8)
 
+    def test_what_is_recorded_from_a_virtual_environment_outlives_it(self):
+        """The Git hooks and each run's router keep the command, and a project removes its .venv when it likes."""
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", f"{self.dir}/.venv"], check=True)
+        call = subprocess.run([f"{self.dir}/.venv/Scripts/python.exe", "-B", "-X", "utf8", "-c", f"import sys; sys.path.insert(0, {ROOT!r}); from autoteam import texts; print(texts.CALL)"],
+                              check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout.strip()
+        shutil.rmtree(f"{self.dir}/.venv")
+        r = subprocess.run(system.shell(call + " help"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stdout, r"\ARun a team ")
+
     # ---- names that people have ----
     def test_an_environment_with_more_in_it_keeps_every_name_as_it_is(self):
         code = "e = system.environment(added_here='1', MIXED_here='2')\nprint(sorted((k, v) for k, v in e.items() if 'here' in k.lower()))"

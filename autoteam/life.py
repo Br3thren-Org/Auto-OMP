@@ -13,7 +13,7 @@ from .board import Board, drop, read, write
 from .budget import fits
 from .gitrepo import Stop, git, here, install_batch_guard
 from .goals import goal, watchdog
-from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of
+from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of, unquote
 from .system import (PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, environment, held_back,
                      lock_directory, patiently, runner_at_work, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
 from .texts import CALL, SELF, q
@@ -52,8 +52,10 @@ def fresh_session(delay):
 
 
 def session_ending():
-    """Whether fresh_session has already set the end of the calling session."""
-    return read(f"{run_state()}.ending").rstrip("\n") == str(session_pid())
+    """Whether fresh_session has already set the end of the calling session. .ending stays, and its number may be a later session's
+    by now: but the runner writes .started before each new one."""
+    run = run_state()
+    return not os.path.exists(f"{run}.started") and read(f"{run}.ending").rstrip("\n") == str(session_pid())
 
 
 def may_end(team):
@@ -109,8 +111,10 @@ def is_up(run):
 
 
 def asked(run):
-    """Whom a run asks for the model of each session, "" if nobody."""
-    return (read_team(f"{run}.env") or {}).get("ROUTER", "")
+    """Whom a run asks for the model of each session, "" if nobody. Of all its settings only this one is a bash word on Windows too:
+    auto-omp.ps1 writes the others, such as omp's path, as they are."""
+    router = re.search("^ROUTER=(.*)", read(f"{run}.env"), re.M)
+    return unquote(router[1]) if router else ""
 
 
 def directory_of(run):
@@ -342,7 +346,11 @@ def start_locked(top, home, project, spec):
             with held_back():  # what ends the program in here would leave a team without its autopilot, and no reason
                 drop(failed)  # every agent is started: the pilot may read this team from now on
                 begun = False
-                refused = settings["AUTOPLAN"] == "1" and start_pilot(name, CALL)
+                try:
+                    refused = settings["AUTOPLAN"] == "1" and start_pilot(name, CALL)
+                except SystemExit as e:  # this system has no autopilot
+                    sys.exit(f"{e}\nThe agents have started all the same, and work without it. '{SELF} stop {top}' stops them. To go on, start the team "
+                             "again with AUTO_TEAM_AUTOPLAN=0, which gives every agent a new session; without that 'resume' is refused too.")
             if refused:
                 sys.exit(refused)
             print(f"Team of {up} running on {top}. '{SELF} status {top}' to check on it, '{SELF} view {top}' to watch it.")
@@ -474,6 +482,10 @@ def stop(repo):
         team = team_of(repo, moved=True)  # the pilot and the agents in the worktrees still run
         stop_pilot(name)  # only now: until it ends, a start may switch it on
         dirs = checkouts(team)
+        # As in start: what a killed one was at comes up only after this, and may not even be recorded yet.
+        busy = runner_at_work(RUNS_DIR, [run_name(d) for d in dirs])
+        if busy:
+            print(f"{busy}. Stopping the agents all the same.")
         for d in dirs:
             runner("stop", d)
         for d in running(team.repo).values():

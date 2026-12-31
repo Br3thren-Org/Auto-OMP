@@ -21,7 +21,8 @@ from ctypes import wintypes as w
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE)).replace("\\", "/")
-PYTHON = sys.executable.replace("\\", "/")
+# Not a virtual environment's: Git hooks and runs keep this path, and a project removes its .venv when it likes. Outside of one it is sys.executable.
+PYTHON = sys._base_executable.replace("\\", "/")
 PROGRAM = [PYTHON, "-X", "utf8", posixpath.join(ROOT, "autoteam")]  # how this program is started
 # What agents and the operator are told to run: with quotes that bash and PowerShell both take, if there is more than letters in it.
 TYPED = "python " + (f'"{PROGRAM[-1]}"' if re.search(r"[^\w:/.~-]", ROOT) else PROGRAM[-1])

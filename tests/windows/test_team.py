@@ -5,6 +5,7 @@ import ctypes
 import json
 import os
 import re
+import shlex
 import shutil
 import string
 import subprocess
@@ -14,7 +15,7 @@ import threading
 import time
 import unittest
 
-from tests.harness import LEAD, ROOT, Env, TeamCase, delete, free, item
+from tests.harness import LEAD, ROOT, Env, TeamCase, delete, fake_program, free, item, real
 
 if os.name == "nt":
     from autoteam import system
@@ -203,6 +204,10 @@ class Start(Case):
         r = e.team(*start, check=False, AUTO_TEAM_AUTOPLAN="1")
         self.assertEqual((r.returncode, self.up(e)), (1, ["lead", "coder1", "coder2"]))
         self.assertIn("the autopilot does not run on Windows yet", r.stderr)
+        self.assertIn("The agents have started all the same", r.stderr)
+        self.assertIn("AUTO_TEAM_AUTOPLAN=0", r.stderr)
+        e.sh("bash", "-c", re.search(r"'(python .*? stop .*?)' stops them", r.stderr)[1])
+        self.assertEqual(self.up(e), [])
 
     def test_a_repository_moves_once_its_team_has_stopped(self):
         e, start = self.env()
@@ -217,6 +222,16 @@ class Start(Case):
         r = e.team("stop", e.repo, cwd=e.home)
         self.assertEqual((r.stderr, self.up(e)), ("", []))
 
+    def test_a_run_of_somebody_s_own_with_an_apostrophe_in_its_paths_holds_up_no_team(self):
+        e, start = self.env()
+        mine = f"{e.home}/O'Brien"
+        os.mkdir(mine)
+        e.omp("start", mine, "My own", AUTO_OMP_AGENTS="1", AUTO_OMP_CONFIG=e.write("h/O'Brien/omp.yml", "x: 1\n"))
+        self.addCleanup(e.omp, "stop", mine)
+        self.assertIn("Team of 3 running", e.team(*start).stdout)
+        self.assertIn("Stopping the running team first: ", e.team(*start).stdout)
+        self.assertEqual((e.team("stop", e.repo).stderr, self.up(e)), ("", []))
+        self.assertIn("in use: 1\n", e.team("budget").stdout)
 
     def test_a_stopped_run_of_somebody_s_own_is_not_replaced(self):
         e, start = self.env()
@@ -276,6 +291,19 @@ class Sessions(Case):
         # The next session finds the message and is not ended for the same model again.
         self.assertRegex(self.types(e, "coder1", f"{e.SELF} inbox")[1], r"\A## c1-001 rejected\nit does not work\n\n\Z")
 
+    def test_the_number_of_a_session_that_has_ended_means_nothing_to_the_next(self):
+        """Windows gives it to another process soon, and that may be the agent's next omp."""
+        e, start = self.env(TEAM + KEEPER)
+        e.team(*start)
+        keeper = self.all_started(e, 4)["keeper"]
+        e.sh("bash", "-c", 'git switch -q -c team/c1-001 main && echo 1 >1 && git add 1 && git commit -qm 1 && "$0" submit c1-001 x', e.T, cwd=f"{e.repo}-coder1")
+        with open(f"{e.runs}/omp-app-keeper.ending", "w") as f:
+            f.write(f"{keeper}\n")
+        self.assertIn("you are reviewing c1-001", self.types(e, "keeper", f"{e.SELF} review")[1])
+        # One that is ending itself gets none.
+        said = self.types(e, "keeper", f"{e.SELF} fresh 10; {e.SELF} review")[1]
+        self.assertIn("This session is ending, so it gets no review", said)
+
     def test_land_commit_is_refused_to_an_agent(self):
         e, start = self.env()
         e.team(*start)
@@ -315,7 +343,6 @@ class Sessions(Case):
                 with self.subTest(word):
                     r = e.sh("bash", "-c", f'"$0" {word} | true; echo ${{PIPESTATUS[0]}}', e.T)  # true has gone before there is a line
                     self.assertEqual((r.stdout, r.stderr), ("141\n", ""))
-
 
     def test_a_command_of_the_agent_s_gets_the_caller_s_environment(self):
         show = "env | grep -aE 'GIT_CONFIG|_someName|^http_proxy' | sort"
@@ -511,6 +538,27 @@ class Killed(Case):
                                  "\n".join(f"{n} {name} below {parent}: {' '.join(system.arguments(n))}" for n, (parent, name) in system.processes().items()
                                            if name in ("omp", "psmux") or self.at_work(e, n)))
 
+    def test_a_stop_while_the_runner_of_a_killed_start_is_still_at_work(self):
+        """The first start of a team: until the runner has recorded the run, there is nothing to stop."""
+        e, start = self.env()
+        reached, go = f"{e.tmp}/reached", f"{e.tmp}/go"
+        # The runner has its lock and looks for Python; the run's files come later.
+        fake_program(f"{e.tmp}/slow/python", f'if [ "$*" = --version ]; then : >{reached}; until [ -e {go} ]; do sleep 0.1; done; fi\nexec {real("python")} "$@"\n')
+        runner = lambda: system.runner_at_work(e.runs, ["omp-app"])
+        self.addCleanup(runner)  # one that outlives the fakes finds the real Task Scheduler
+        p = self.program(e, *start, AUTO_TEAM_PREFLIGHT="0", PATH=f"{e.tmp}/slow{os.pathsep}{e.env['PATH']}")
+        self.addCleanup(e.write, "go", "")
+        e.until(lambda: os.path.exists(reached) or p.poll() is not None, 60, "the runner to look for Python")
+        self.assertFalse(os.path.exists(f"{e.runs}/omp-app.dir"))
+        p.kill()
+        p.wait()
+        stop = self.program(e, "stop", e.repo)
+        with contextlib.suppress(AssertionError):
+            e.until(lambda: stop.poll() is not None, 10)
+        e.write("go", "")
+        said = stop.communicate(timeout=90)[0]
+        self.assertEqual((runner(), stop.returncode, self.up(e)), ("", 0, []), said)
+
     def test_a_runner_at_work_is_named_and_one_of_another_project_holds_up_nobody(self):
         e, start = self.env()
         web = f"{e.home}/app-web"
@@ -552,14 +600,15 @@ class Places(Case):
 
         def run(line, cwd=e.home):
             return e.sh("bash", "-c", line, cwd=cwd).stdout
-        started = run(f"{T} start '{e.repo}' @goal.md @roster")
+        repo = shlex.quote(e.repo)
+        started = run(f"{T} start {repo} @goal.md @roster")
         self.assertIn(f"Team of 4 running on {self.main(e, 'rev-parse', '--show-toplevel')}. ", started)  # of a drive that subst made git says what it stands for
         self.all_started(e, 4)
         told = re.search(r"Team tool:\s*`([^`]+)`", self.sessions(e)["coder1"]["argv"][self.sessions(e)["coder1"]["argv"].index("--goal") + 1])[1]
         self.assertEqual(told, T)
         self.assertEqual(self.sessions(e)["coder1"]["card"].strip(), "Mind the gap.")
         base = self.main(e)
-        run(f"{T} add '{e.repo}' @more")
+        run(f"{T} add {repo} @more")
         self.assertIn("claimed c1-001", self.types(e, "coder1", f"{T} claim c1-001")[1])
         said = self.types(e, "coder1", f"git switch -q -c team/c1-001 main && echo 1 >1 && git add 1 && git commit -qm 1 && {T} submit c1-001 'it is done'")[1]
         self.assertIn("submitted c1-001", said)
@@ -574,7 +623,7 @@ class Places(Case):
         self.assertEqual(sorted(lines), [f"1\t{n}\tdocs/goals/cycle-1/BACKLOG.md" for n in (0, 1, 1)])
         self.assertEqual(self.main(e, "status", "--porcelain", "--untracked-files=no"), "")
         self.assertIn("in use: 4\n", run(f"{T} budget"))
-        run(f"{T} stop '{e.repo}'")
+        run(f"{T} stop {repo}")
         self.assertEqual(self.up(e, ("lead", "coder1", "coder2", "keeper")), [])
         self.assertIn("in use: 0\n", run(f"{T} budget"))
 
@@ -583,16 +632,21 @@ class Places(Case):
         e.env.update(HOME=home, USERPROFILE=home.replace("/", "\\"))
         os.makedirs(repo)
 
-    def test_a_home_and_a_project_with_a_blank_and_an_umlaut(self):
+    def test_a_home_and_a_project_with_a_blank_an_umlaut_and_an_apostrophe(self):
         e = Env()
         self.addCleanup(e.__exit__)
-        self.settle(e, f"{e.tmp}/Jo Dö", f"{e.tmp}/Jo Dö/my app")
+        self.settle(e, f"{e.tmp}/Jo D'ö", f"{e.tmp}/Jo D'ö/my app")
         # Auto-OMP lies there too.
         e.scripts = f"{e.home}/Auto-OMP"
         shutil.copytree(ROOT, e.scripts, ignore=lambda _, names: [n for n in names if n in (".git", "tests", "docs", ".superpowers", "__pycache__")])
         e.write("fakes/T.to", f"{e.scripts}/autoteam")
         e.git_repo([item(1, "core")])
         self.whole(e, f'python "{e.scripts}/autoteam"')
+        # What the runs before have recorded is read by each of these.
+        e.env["AUTO_TEAM_PREFLIGHT"] = "0"  # its backlog has no open item any more
+        e.team("start", e.repo, "Second goal")
+        self.assertIn("Stopping the running team first: ", e.team("start", e.repo, "Third goal").stdout)
+        self.assertEqual((e.team("stop", e.repo).stderr, self.up(e, ("lead", "coder1", "coder2", "keeper"))), ("", []))
 
     def test_line_ends_of_windows_in_all_that_is_written_by_hand(self):
         for kept in False, True:  # whether git has them in the repository as well

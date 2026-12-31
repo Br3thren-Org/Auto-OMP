@@ -474,11 +474,12 @@ function Select-Model($name, $set, $how, $extra) {
   @{ Model = $model; Tier = $tier; Reason = $reason }
 }
 
-# The folder of the Python that the team's commands need as `python`, if PATH has none, or only the one that opens the Store.
+# The folder of the Python that the team's commands need as `python`, if PATH has none, or only the one that opens the Store. Not a
+# virtual environment's, which its project may remove.
 function Get-PythonFolder {
   $python = Get-Python
   if ($python -and $python -ne (Find-Program 'python')) {
-    $real = (Invoke-Captured $python @('-c', 'import sys; print(sys.executable)') 20)?.Trim()  # $python can be py.exe
+    $real = (Invoke-Captured $python @('-c', 'import sys; print(sys._base_executable)') 20)?.Trim()  # $python can be py.exe
     if ($real) { Split-Path $real }
   }
 }
