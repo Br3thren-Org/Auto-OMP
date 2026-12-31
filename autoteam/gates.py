@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 from .board import clear, drop, read, write
 from .gitrepo import Stop, git, land_from, push_error, short
-from .system import PROGRAM, limited, shell
+from .system import PROGRAM, limited, patiently, shell
 from .texts import q, some_of
 
 RENDER_AGAIN = 10  # minutes after a page check that could not run before the items waiting for it are tried again ahead of others
@@ -310,7 +310,7 @@ def leaving_nothing(log, check):
             git("switch", "-q", "--discard-changes", "--detach", at, errors=None)
         for f in set(untracked()) - had:
             try:
-                os.remove(f)  # not drop: a link to a directory is one of these files, and a repository (sub/) stays
+                patiently(os.remove, f)  # not drop: a link to a directory is one of these files, and a repository (sub/) stays
             except OSError as e:
                 print(f"auto-team: {e}", file=sys.stderr)
             if os.path.dirname(f):

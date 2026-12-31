@@ -600,7 +600,8 @@ switch ($command) {
     $project = Get-Project $rest[0]; $goal = "$($rest[1])"
     $omp = Get-Programs
     $name = Get-RunName $project; $s = Join-Path $StateDir $name
-    Assert-OwnRun $name $project
+    # An agent of a team takes the place of one that a team had elsewhere (its repository has moved) and that has stopped, as on Linux.
+    if (-not $env:AUTO_OMP_ROUTER -or (Test-Live $name) -or -not (Test-Path -LiteralPath "$s.env") -or -not (Read-Settings "$s.env").ROUTER) { Assert-OwnRun $name $project }
     # The window of a run that ended stays open until somebody presses Enter in it.
     $ended = (Test-Path -LiteralPath "$s.done") -or (Test-Path -LiteralPath "$s.failed")
     if (-not $ended -and (Test-Live $name)) { Stop-WithError "already running: watch it with  $(Get-Hint attach $project)  (or stop it first)" }

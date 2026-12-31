@@ -33,6 +33,11 @@ def patiently(do, *args):
     return do(*args)
 
 
+def emptied(directory):
+    """Whether a directory that is still there has been removed: never here, where that takes it away whoever stands in it."""
+    return False
+
+
 @contextlib.contextmanager
 def lock(path, waiting=""):
     """Hold the lock on a file, the one flock(1) takes: it ends with the process, however that ends. waiting is
@@ -95,6 +100,11 @@ def terminal_alive(server, session):
         return True
 
 
+def units(name):
+    """A name in the units that auto-omp.sh counts when it makes a run's name of it: bytes, one letter each."""
+    return name.encode("utf-8", "surrogateescape").decode("latin-1")
+
+
 def in_a_run():
     """Whether an agent is calling: each one runs in a tmux server of its own, which auto-omp.sh names after its run
     (run_name), and what it starts inherits that. The view's server has another name."""
@@ -118,6 +128,11 @@ def arguments(pid):
             return f.read().split("\0")[:-1]
     except (FileNotFoundError, ProcessLookupError):
         return []
+
+
+def hook_of():
+    """The command line of the git whose hook this program is: the hook's shell has become it (exec)."""
+    return arguments(os.getppid())
 
 
 def working_directory(pid):
@@ -287,6 +302,12 @@ def output_of(argv, **options):
                 child.kill()
                 child.wait()
         raise
+
+
+def output_until_told(child):
+    """What a program that has been started prints, once it has ended. What tells this program to end meanwhile does so at once, and
+    the other goes on."""
+    return child.communicate()[0]
 
 
 def end_session(leader):

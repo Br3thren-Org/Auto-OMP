@@ -66,6 +66,11 @@ def patiently(do, *args):
             time.sleep(0.01)
 
 
+def emptied(directory):
+    """Whether a directory that is still there has been removed: while a process stands in it, only what is in it goes, and it stays."""
+    return os.path.isdir(directory) and not os.listdir(directory)
+
+
 # ---- locks ----
 FAR = 1 << 40  # where in a file its lock is: a byte that is locked can't be read, and nobody reads that far
 
@@ -153,6 +158,11 @@ def end_terminal(server):
     """End a psmux server and all that runs in it."""
     with contextlib.suppress(FileNotFoundError):
         tmux(server, "kill-server", stderr=subprocess.DEVNULL)
+
+
+def units(name):
+    """A name in the units that auto-omp.ps1 counts when it makes a run's name of it: Windows' own, of which an emoji is two."""
+    return re.sub("[^\0-\uffff]", "__", name)
 
 
 def in_a_run():
@@ -318,6 +328,11 @@ def sessions_in(directory):
             with contextlib.suppress(OSError):  # it has gone, or is another user's
                 if os.path.samefile(working_directory(pid), directory):  # a path can be written in many ways: C:/A, c:/a, a short name, a link
                     yield pid
+
+
+def hook_of():
+    """The command line of the git whose hook this program is, [] if none is. Git's sh is between the two here, also after its exec."""
+    return next((arguments(pid) for pid, name in ancestors(os.getpid()) if name == "git"), [])
 
 
 # ---- being told to end ----
@@ -611,10 +626,16 @@ def run_apart(argv, **options):
 def output_of(argv, **options):
     """Run a command: (its status, what it printed). It ends when this program is told to end."""
     with Apart(argv, stdout=subprocess.PIPE, **options) as command:
-        while True:
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                out = command.child.communicate(timeout=0.2)[0]
-                return as_shell(command.child.returncode), out
+        out = output_until_told(command.child)
+        return as_shell(command.child.returncode), out
+
+
+def output_until_told(child):
+    """What a program that has been started prints, once it has ended. In small steps: as in Apart.wait, nothing else lets this program
+    be told to end meanwhile, and the other goes on then."""
+    while True:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            return child.communicate(timeout=0.2)[0]
 
 
 LIMIT = os.path.join(HERE, "limit.py")

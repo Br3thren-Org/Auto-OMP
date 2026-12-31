@@ -10,7 +10,7 @@ import omp_session
 from .board import Board, drop, read, write
 from .gitrepo import BATCH, batch_age, git, here
 from .roster import RUNS_DIR, run_name, team
-from .system import arguments, below, end_later, sessions_in
+from .system import below, end_later, hook_of, sessions_in
 from .texts import duration
 
 WASTED = r"(auto-team\.sh|autoteam) (heavy|land)|pytest|make |npm |npx |playwright|docker|podman|uv run"  # what a restart would throw away
@@ -27,7 +27,7 @@ def guard():
     if os.path.isfile(merging):
         heads = read(merging).split()
     else:
-        typed = arguments(os.getppid())
+        typed = hook_of()
         if "merge" not in typed[1:]:
             return guard_commit(typed)
         asked = [a for a in typed[typed.index("merge", 1) + 1:] if not a.startswith("-")]

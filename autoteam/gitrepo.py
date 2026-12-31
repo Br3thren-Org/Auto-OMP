@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from .board import drop, read, write
-from .system import as_shell, held_back, limited
+from .system import as_shell, held_back, limited, output_until_told
 from .texts import CALL
 
 
@@ -224,7 +224,7 @@ def push_main(team_dir):
         return
     # Not subprocess.run: if this program is told to end, the push goes on, and with its time limit.
     p = subprocess.Popen(limited(2, ["git", "push", "-q", "origin", "main"]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    out, status = p.communicate()[0].decode("utf-8", "surrogateescape").rstrip("\n"), as_shell(p.returncode)
+    out, status = output_until_told(p).decode("utf-8", "surrogateescape").rstrip("\n"), as_shell(p.returncode)
     if out:
         print("\n".join(out.split("\n")[-3:]))
     # git's exit status decides: origin/main need not be a branch this repository tracks.

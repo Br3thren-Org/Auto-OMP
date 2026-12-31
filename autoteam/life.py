@@ -14,8 +14,8 @@ from .budget import fits
 from .gitrepo import Stop, git, here, install_batch_guard
 from .goals import goal, watchdog
 from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of
-from .system import (RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, end_later, end_terminal, held_back, lock_directory, patiently, say_anyway,
-                     start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
+from .system import (PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, held_back,
+                     lock_directory, patiently, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
 from .texts import CALL, SELF, q
 
 OMP = RUNNER[-1]
@@ -44,8 +44,7 @@ def fresh_session(delay):
     if pid is None:
         print("(no omp process above this shell: no fresh session)")
         return False
-    with contextlib.suppress(FileNotFoundError):
-        os.remove(f"{run}.started")
+    drop(f"{run}.started")
     write(f"{run}.ending", f"{pid}\n")
     end_later(pid, delay)
     print(f"This session ends in {delay} s; a fresh one starts from your role goal (your claims, branches and inbox carry over). Start nothing new now.")
@@ -114,6 +113,11 @@ def asked(run):
     return (read_team(f"{run}.env") or {}).get("ROUTER", "")
 
 
+def directory_of(run):
+    """Where a run works, as its runner has recorded it; "" if there is no such run."""
+    return read(f"{run}.dir").rstrip("\n").replace(os.sep, "/")
+
+
 def running(repo):
     """The agents of a repository's team whose terminal is up, as {run: its directory}: for the caller, who stands in the
     repository. Not by the roster: a start that was cut short, or one by an older version, may have left agents that no
@@ -125,9 +129,9 @@ def running(repo):
              if line.startswith("worktree ")}
     found = {}
     for run in sorted(f.removesuffix(".dir") for f in glob.glob(f"{glob.escape(RUNS_DIR)}/*.dir")):
-        directory = read(f"{run}.dir").rstrip("\n")
+        directory = directory_of(run)
         asks = asked(run)
-        ours = " __route " in asks if os.path.realpath(directory) in trees else f" __route {q(repo)} " in asks and not os.path.exists(directory)
+        ours = " __route " in asks if os.path.realpath(directory) in trees else f" __route {q(repo)} " in asks and (not os.path.exists(directory) or emptied(directory))
         if ours and is_up(os.path.basename(run)):
             found[os.path.basename(run)] = directory
     return found
@@ -140,7 +144,7 @@ def check_names(top, roster, agents):
     for a in roster.agents:
         directory = agent_dir(top, a.id)
         run = run_name(directory)
-        there = read(f"{RUNS_DIR}/{run}.dir").rstrip("\n")
+        there = directory_of(f"{RUNS_DIR}/{run}")
         if not there or os.path.realpath(there) == os.path.realpath(directory) or not is_up(run):
             continue
         if os.path.exists(there) if a.id == "tester" else run not in agents:
@@ -271,7 +275,7 @@ def start_locked(top, home, project, spec):
     with cleaning_up(ended):
         try:
             # Relative paths are the caller's: they are read before the checks go to the repository.
-            command = f"{SELF} start {top} @{os.path.abspath(project[1:]) if project.startswith('@') else f'{home}/goal.md'}\n"
+            command = f"{SELF} start {top} @{os.path.abspath(project[1:]).replace(os.sep, '/') if project.startswith('@') else f'{home}/goal.md'}\n"
             if project.startswith("@"):
                 try:
                     given = contents(project[1:])
@@ -288,6 +292,8 @@ def start_locked(top, home, project, spec):
                 preflight(top, new)
             os.chdir(top)
             roster, solo, agents = Roster(new), run_name(top), running(top)
+            if roster.value("render") and not PAGE_CHECK:  # doctor says so too, but may have been left out
+                raise Stop("the roster has an @render line, and there is no page check on this system, so nothing would ever land; take the @render lines out of it")
             size = len(roster.agents)
             check_names(top, roster, agents)
             # What is stopped below doesn't count against the budget.
@@ -402,7 +408,7 @@ def launch(team, home):
     env_file = f"{team.repo}/.env"
     for a in team.agents[1:]:
         d = agent_dir(team.repo, a.id)
-        if not os.path.isdir(d):
+        if not os.path.isdir(d) or emptied(d):
             # -f: also one that was deleted and that git still has on record. What is in the way at that path is refused all the same.
             refused = git("worktree", "add", "-f", "-q", "--detach", d, "main", errors=None).returncode
             if refused:

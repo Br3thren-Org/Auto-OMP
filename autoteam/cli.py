@@ -98,7 +98,7 @@ def command(name):
 
 def usage():
     with open(os.path.join(os.path.dirname(__file__), "help.txt"), encoding="utf-8") as f:
-        print(f.read(), end="")
+        print(f.read(), end="", flush=True)
 
 
 def main():
@@ -113,7 +113,12 @@ def main():
     name, *args = [os.fsencode(a).decode("utf-8", "surrogateescape") for a in sys.argv[1:]] or [""]
     known = command(name)
     if not known:
-        usage()
+        try:
+            usage()
+        except OSError as e:
+            if unread(e):
+                os._exit(141)
+            raise
         sys.exit(name != "help")
     run, needs, how, *more = known
     if name in ("land", "land-batch", "land-commit", "add", "wontfix", "doctor", "start", "architect", "stop", "resume", "__pilot"):  # these take their time: what they say is seen at once, also in a pipe
