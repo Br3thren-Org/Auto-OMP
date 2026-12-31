@@ -27,10 +27,10 @@ def python(code, *args, **options):
 @unittest.skipUnless(os.name == "nt", "Windows only")
 class System(unittest.TestCase):
     def setUp(self):
-        d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(d.cleanup)
+        self.dir = tempfile.mkdtemp().replace("\\", "/")
+        # Windows deletes nothing that a process still uses, so this also shows that none is left.
+        self.addCleanup(self.until, lambda: shutil.rmtree(self.dir, ignore_errors=True) or not os.path.exists(self.dir), f"the processes that use {self.dir} to end")
         self.addCleanup(self.end_what_is_left)  # a test that fails must leave none either
-        self.dir = d.name.replace("\\", "/")
 
     def until(self, condition, what, most=15):
         end = time.time() + most
