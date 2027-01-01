@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from xml.sax.saxutils import escape
 
 from .harness import ROOT, WinEnv
 
@@ -799,13 +800,71 @@ class Runner(unittest.TestCase):
             self.assertEqual((r.returncode, r.stdout), (1, ""))
             self.assertRegex(r.stderr, rf"has been at work on '{RUN}' for 60 seconds.*Stop-Process -Id {first.pid}\b")
 
-    def test_a_launch_that_is_under_way_comes_first(self):
-        """As at a logon. Task Scheduler starts no second instance of a task beside the first, and says that it did."""
+    def as_before(self, e):
+        """Give the run's task what it had before conhost started it, as tasks that people have still do."""
+        path = os.path.join(e.tmp, "tasks", f"Auto-OMP_{RUN}.xml")
+        line = f'/d /s /c "pwsh -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{os.path.realpath(e.script)}" __launch {RUN} "{e.runs}""'
+        action = f"<Command>{os.environ['SystemRoot']}\\System32\\cmd.exe</Command><Arguments>{escape(line)}</Arguments>"
+        with open(path, encoding="utf-8") as f:
+            xml = f.read()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(re.sub("<Command>.*</Arguments>", lambda _: action, xml))
+
+    def test_a_task_from_before_goes_on_and_gets_the_new_form_at_the_next_start(self):
+        new = "System32\\conhost.exe</Command><Arguments>--headless pwsh "
         for command, *goal in ("start", "Another goal"), ("resume",):
             with self.subTest(command), WinEnv() as e:
                 self.started(e)
+                self.assertIn(new.lower(), e.task(RUN).lower())
+                self.as_before(e)
+                self.assertNotIn(new.lower(), e.task(RUN).lower())
+                e.mux(RUN, "kill-server")
+                e.sh("schtasks", "/run", "/tn", f"\\Auto-OMP\\{RUN}")  # a logon
+                e.until(lambda: len(e.calls()) == 2, 20, "a second session")
+                self.assertRegex(e.omp("status", e.project).stdout, r"starts at logon: +yes\s+running now: +yes")
+                self.assertRegex(e.omp("list").stdout, rf"{RUN} +running +boot:enabled ")
+                e.omp("stop", e.project)
+                self.assertFalse(e.live(RUN))
+                self.assertRegex(e.omp("list").stdout, rf"{RUN} +stopped +boot:disabled ")
+                e.omp(command, e.project, *goal)
+                self.assertIn(new.lower(), e.task(RUN).lower())
+                e.until(lambda: len(e.calls()) == 3, 20, "a third session")
+                self.one_session(e)
+
+    def test_a_launch_that_hangs_is_named_and_can_be_ended(self):
+        for before in False, True:
+            with self.subTest(before=before), WinEnv() as e:
+                self.started(e)
                 e.omp("stop", e.project)
                 e.sh("schtasks", "/change", "/tn", f"\\Auto-OMP\\{RUN}", "/enable")
+                if before:
+                    self.as_before(e)
+                e.background(os.path.join(e.bin, "schtasks.exe"), "/run", "/tn", f"\\Auto-OMP\\{RUN}", FAKE_HOLD="/query")
+                e.until(lambda: os.path.exists(os.path.join(e.tmp, "reached")), 30, "the launch to look at its task")
+                r = e.omp("resume", e.project, check=False)
+                said = re.search(r"has been launching '\S+' for 30 seconds\. If that hangs, end it: taskkill (/t /f /pid \d+)", r.stderr)
+                self.assertTrue(said, r.stderr)
+                e.sh("taskkill", *said[1].split())
+                e.until(lambda: not e.processes("__launch"), 10, "all of it to end")
+                self.assertIn("Resumed", e.omp("resume", e.project).stdout)
+                self.one_session(e)
+
+    def test_a_path_that_conhost_would_change_keeps_cmd(self):
+        with WinEnv() as e:
+            state = os.path.join(e.home, "%OS% (1)")
+            e.env["AUTO_OMP_LOG_DIR"], e.runs = state, state
+            self.started(e)
+            self.assertIn("system32\\cmd.exe</command>", e.task(RUN).lower())
+
+    def test_a_launch_that_is_under_way_comes_first(self):
+        """As at a logon. Task Scheduler starts no second instance of a task beside the first, and says that it did."""
+        for command, *goal, before in ("start", "Another goal", False), ("resume", False), ("start", "Another goal", True), ("resume", True):
+            with self.subTest(command, before=before), WinEnv() as e:
+                self.started(e)
+                e.omp("stop", e.project)
+                e.sh("schtasks", "/change", "/tn", f"\\Auto-OMP\\{RUN}", "/enable")
+                if before:
+                    self.as_before(e)
                 e.background(os.path.join(e.bin, "schtasks.exe"), "/run", "/tn", f"\\Auto-OMP\\{RUN}", FAKE_HOLD="/query")
                 e.until(lambda: os.path.exists(os.path.join(e.tmp, "reached")), 30, "the launch to look at its task")
                 p = self.background(e, command, e.project, *goal)

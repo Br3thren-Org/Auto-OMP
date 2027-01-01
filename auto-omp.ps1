@@ -327,10 +327,11 @@ function Enter-Run($name) {
 }
 
 # What Task Scheduler has started for a run and is still opening its session (after a logon, or a start that was killed) comes first:
-# beside it a task has no second instance, and schtasks /run says nothing of that. Not schtasks /end: it ends cmd alone.
+# beside it a task has no second instance, and schtasks /run says nothing of that. Not schtasks /end: it ends the task's own program alone.
 function Wait-Launch($name) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
-  while ($launch = Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction Ignore | Where-Object { "$($_.CommandLine)".Contains((Get-LaunchArguments $name)) }) {
+  $calls = (Get-Quoted $StateDir), (Get-CmdQuoted $StateDir) | ForEach-Object { "__launch $name $_" }
+  while ($launch = Get-CimInstance Win32_Process -Filter "Name='conhost.exe' or Name='cmd.exe'" -ErrorAction Ignore | Where-Object { $line = "$($_.CommandLine)"; $calls.Where({ $line.Contains($_) }) }) {
     if ($clock.Elapsed.TotalSeconds -gt 30) { Stop-WithError "Task Scheduler has been launching '$name' for 30 seconds. If that hangs, end it: taskkill /t /f /pid $(@($launch)[0].ProcessId)" }
     Start-Sleep -Milliseconds 200
   }
@@ -345,14 +346,16 @@ function Get-Quoted($path) { '"' + ($path -replace '\\$', '\\') + '"' }
 # then, because they come before a quote.
 function Get-CmdQuoted($path) { (Get-Quoted $path) -replace '(\\*)%', '$1$1"^%"' }
 
-function Get-LaunchArguments($name) { "__launch $name $(Get-CmdQuoted $StateDir)" }
-
-# cmd starts pwsh, because it looks for it at every logon: an update of PowerShell can remove the path it has today.
+# pwsh without a path: it is looked for at every logon, as an update of PowerShell can remove the path it has today. conhost gives it a
+# console that has no window; -WindowStyle Hidden alone shows one for a moment. But conhost puts a variable's value for %NAME%, also in a
+# path, and there is no way to write one that it leaves alone. So a path like that keeps cmd and the moment's window, which every task
+# of an older version has.
 function Get-TaskXml($name) {
   $e = { param($t) [Security.SecurityElement]::Escape($t) }
   $me = & $e ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
-  $command = & $e (Join-Path ([Environment]::SystemDirectory) 'cmd.exe')
-  $arguments = & $e "/d /s /c `"pwsh -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $(Get-CmdQuoted $PSCommandPath) $(Get-LaunchArguments $name)`""
+  $line = { param($quote) "pwsh -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $(& $quote $PSCommandPath) __launch $name $(& $quote $StateDir)" }
+  $program, $arguments = "$PSCommandPath $StateDir" -match '%.+%' ? ('cmd.exe', "/d /s /c `"$(& $line Get-CmdQuoted)`"") : ('conhost.exe', "--headless $(& $line Get-Quoted)")
+  $command = & $e (Join-Path ([Environment]::SystemDirectory) $program); $arguments = & $e $arguments
   @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
