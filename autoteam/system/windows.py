@@ -1316,10 +1316,18 @@ def alone(path):
 def enter(server, session):
     """End as psmux, showing that session in this terminal. From inside another psmux too: these say which one this window belongs to. Not
     PSMUX_SESSION, by which psmux knows that its terminal is a psmux: else it asks that for its colours, and types what comes too late into the session."""
-    for name in "TMUX", "TMUX_PANE", "PSMUX_TARGET_SESSION", "PSMUX_ACTIVE":
+    for name in "TMUX", "TMUX_PANE", "PSMUX_TARGET_SESSION":
         os.environ.pop(name, None)
-    os.environ["PSMUX_ALLOW_NESTING"] = "1"
+    os.environ["PSMUX_ALLOW_NESTING"] = os.environ["PSMUX_NO_WARM"] = "1"
     become([*mux(server), "attach", "-t", session])
+
+
+def show_run(directory, run, recorded):
+    """End as what shows a run's terminal. Not as auto-omp.ps1 if it is up: a PowerShell from the Store is kept out of become()'s job, and would stay
+    with its psmux if only this program is ended. Why a run can't be shown, auto-omp.ps1 says; recorded is the folder that it is for."""
+    if os.path.normcase(recorded) == os.path.normcase(directory) and terminal_alive("auto-" + run, run):
+        enter("auto-" + run, session_name(run))
+    become([*RUNNER, "attach", directory])
 
 
 def mux(server):
@@ -1380,6 +1388,8 @@ IGNORES_SIZE = False  # whether a client can be one that has no say in its sessi
 def tile_says(tile, name, text, colour):
     """The command that puts an agent's state into its tile's title."""
     return ("select-pane", "-t", tile, "-T", f"{name}  {text}"),
+
+
 # ---- what is printed once ----
 NAMED = TYPED  # there is no short name that works in PowerShell and in Git's bash
 

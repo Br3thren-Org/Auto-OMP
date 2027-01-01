@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import string
 import subprocess
 import sys
@@ -972,6 +973,35 @@ class Watch(Case):
                 types("", "d")
                 e.until(lambda: re.search(r"PS [^\n]*>\s*\Z", screen()), 15, "the prompt")
         self.assertEqual(self.up(e, ("lead", "coder1")), ["lead", "coder1"])
+
+    def test_attach_leaves_nothing_if_only_the_program_is_ended(self):
+        """Not its window, which ends all that is in it. A PowerShell from the Store would stay, and its psmux."""
+        e = self.running()
+        e.tmux("window", "new-session", "-d", "-s", "window", "-x", "150", "-y", "40", "--", *system.PROGRAM, "attach", e.repo, "coder1")
+        e.until(lambda: "fake omp at work" in e.tmux("window", "capture-pane", "-p", "-t", "window", check=False).stdout, 30, "the agent's screen")
+        shows = lambda: {pid: argv for pid in system.processes() for argv in [system.arguments(pid)] if "attach" in argv and "new-session" not in argv and "server" not in argv}
+        ours = [pid for pid, argv in shows().items() if system.PROGRAM[-1] in argv]
+        self.assertEqual(len(ours), 1, shows())
+        os.kill(ours[0], signal.SIGTERM)  # ends it at once
+        e.until(lambda: not shows(), 10, "the end of what it had started")
+        self.assertEqual(self.up(e, ("lead", "coder1")), ["lead", "coder1"])
+
+    def test_attach_says_why_it_shows_nothing(self):
+        e = self.running()
+        e.team("cancel", e.repo, "coder1")
+        r = e.team("attach", e.repo, "coder1", check=False)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertRegex(r.stderr, r"\Aauto-omp: 'omp-app-coder1' is not running\. Start it again with  & '[^']+auto-omp\.ps1' resume '[^']+app-coder1'\n\Z")
+        # Another folder's run of that name is not the team's.
+        with open(f"{e.runs}/omp-app-coder2.dir", encoding="utf-8") as f:
+            was = f.read()
+        with open(f"{e.runs}/omp-app-coder2.dir", "w", encoding="utf-8") as f:
+            f.write(was.replace("app-coder2", "other\\app-coder2"))
+        r = e.team("attach", e.repo, "coder2", check=False)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("auto-omp: the run 'omp-app-coder2' belongs to another project: ", r.stderr)
+        with open(f"{e.runs}/omp-app-coder2.dir", "w", encoding="utf-8") as f:
+            f.write(was)
 
     def test_other_letters_arrive_in_a_window_and_in_a_pipeline(self):
         """Nobody who types a command has PYTHONUTF8, and the window has the code page of old."""

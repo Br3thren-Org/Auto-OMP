@@ -759,6 +759,11 @@ def enter(server, session):
     become(["tmux", "-L", server, "attach", "-t", session])
 
 
+def show_run(directory, run, recorded):
+    """End as what shows a run's terminal, which says so if it is not up."""
+    become([*RUNNER, "attach", directory])
+
+
 def mux(server):
     """How a tmux server is asked."""
     return ["tmux", "-L", server]
@@ -785,6 +790,8 @@ IGNORES_SIZE = True  # whether a client can be one that has no say in its sessio
 def tile_says(tile, name, text, colour):
     """The commands that put an agent's state into its tile's title."""
     return ("set", "-p", "-t", tile, "@doing", text), ("set", "-p", "-t", tile, "@col", colour)
+
+
 # ---- what is printed once ----
 NAMED = ["auto-team.sh"]  # what the team's problem line calls this program: its own name is enough
 shared = None  # open()'s opener for a file that others remove meanwhile: nothing here keeps them from it
