@@ -1134,6 +1134,7 @@ SILENT = "pause-after=0"  # what a client that only asks tells psmux: nothing of
 WINDOWS_BY_CONTROL = False  # a control client's new-window takes no program with its arguments
 BUTTONS = {name: 10 + n for n, name in enumerate(("overview", "help", "grid", "more", "less", "prev", "next", "close"))}  # the places of their windows
 HINT = "Click a tile to enlarge it"
+MIRROR = posixpath.join(ROOT, "autoteam/system/mirror.py")
 
 
 def lacks_curses():
@@ -1174,7 +1175,7 @@ def in_window(argv):
 
 def mirror(server, session, name, own):
     """The same for a program that attaches to an agent's terminal again and again."""
-    return in_window([PYTHON, "-I", "-S", posixpath.join(ROOT, "autoteam/system/mirror.py"), psmux(), label(server), session_name(session), name])
+    return in_window([PYTHON, "-I", "-S", MIRROR, psmux(), label(server), session_name(session), name])
 
 
 def started(argv):
@@ -1193,18 +1194,8 @@ def nested(text):
 
 
 def start_behind(server, argv, tell):
-    """Have the view's server start a program that has no window and ends by itself. Not with psmux' own command: a program that a psmux server starts
-    gets the connections that are open just then, and that command waits for the end of its own: here for days."""
-    with connection(server) as s:
-        s.sendall(f"run-shell -b {nested(started(argv).replace('#', '##'))}\n".encode())
-        s.shutdown(socket.SHUT_WR)
-        s.settimeout(1)
-        said = b""
-        with contextlib.suppress(TimeoutError):  # it runs, and has the connection
-            while more := s.recv(4096):
-                said += more
-    if said.strip() != b"OK":  # that is for the key
-        raise OSError(f"psmux did not start the view's updater: {said.decode('utf-8', 'replace').strip()}")
+    """Have the view's server start a program that has no window and ends by itself."""
+    tell("run-shell", "-b", started(argv).replace("#", "##"))
 
 
 def asks(us, action):
@@ -1281,9 +1272,9 @@ def before_tiles(window):
 def tiles_done(window, tiles):
     """The words that follow the last tile of a grid: the hint, which is an empty pane first, as its program is done before psmux hears that it is to stay,
     and the client's size, which psmux takes only if told."""
-    return ["split-window", "-E", "-t", window, ";", "set", "-p", "remain-on-exit", "on", ";", "respawn-pane", "-k", "--", "cmd", "/d", "/c", "echo", *HINT.split(),
-            ";", "set", "-g", "@hint", str(tiles), ";", "set", "-gF", "@page", "|" + "".join("p#{e|+:#{@first},%d}|" % i for i in range(tiles)),
-            ";", "resize-window", "-A", "-t", window]
+    return ["split-window", "-E", "-t", window, ";", "select-pane", "-T", HINT, ";", "set", "-p", "remain-on-exit", "on", ";", "respawn-pane", "-k",
+            *in_window([PYTHON, "-I", "-S", MIRROR, HINT]), ";", "set", "-g", "@hint", str(tiles), ";",
+            "set", "-gF", "@page", "|" + "".join("p#{e|+:#{@first},%d}|" % i for i in range(tiles)), ";", "resize-window", "-A", "-t", window]
 
 
 def laid(width, height):
@@ -1291,9 +1282,19 @@ def laid(width, height):
     return f" ; set -g @laid {width}x{height}"
 
 
+def let_go():
+    """Close the connections that are not this program's. What a psmux server starts gets all that it has open just then, and whoever has asked something
+    through one waits for its end: with an updater that holds it, for days. Not from a program between the two that ends at once: Windows soon gives its
+    number to another, psmux takes that for the updater's parent, and ends the updater with it."""
+    for handle in range(4, 1 << 14, 4):
+        with contextlib.suppress(OSError):  # it is none, or no connection
+            socket.socket(fileno=handle).close()
+
+
 @contextlib.contextmanager
 def alone(path):
     """Whether this is the view's only updater. One that has just been told to end gets the time to."""
+    let_go()
     until, f = time.monotonic() + 10, try_lock(path)
     while not f and time.monotonic() < until:
         time.sleep(0.1)
@@ -1306,9 +1307,11 @@ def alone(path):
 
 
 def enter(server, session):
-    """End as psmux, showing that session in this terminal. From inside another psmux too: these say which one this window belongs to."""
-    for name in "TMUX", "TMUX_PANE", "PSMUX_SESSION", "PSMUX_TARGET_SESSION", "PSMUX_ACTIVE":
+    """End as psmux, showing that session in this terminal. From inside another psmux too: these say which one this window belongs to. Not
+    PSMUX_SESSION, by which psmux knows that its terminal is a psmux: else it asks that for its colours, and types what comes too late into the session."""
+    for name in "TMUX", "TMUX_PANE", "PSMUX_TARGET_SESSION", "PSMUX_ACTIVE":
         os.environ.pop(name, None)
+    os.environ["PSMUX_ALLOW_NESTING"] = "1"
     become([*mux(server), "attach", "-t", session])
 
 
@@ -1362,16 +1365,7 @@ def escaped(text):
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
-MIRROR = "#{pane_id}"  # a format: how has_say knows a mirror by its pane
-SAY_LASTS = True  # whether has_say need not be asked again. Asked again and again it would take the say from a terminal that somebody has attached elsewhere
-
-
-def has_say(ask, server, mirror, says):
-    """Give the mirror in a pane the say in its agent's screen size. psmux has no client without one: the one that was used last has it, and a terminal
-    that gets the focus counts as used. So the mirror is told that it has. Whether it was there to take it: one that attaches has the say anyway."""
-    if says:
-        ask(None, "send-keys", "-t", mirror, "-l", "\x1b[I")
-    return True
+IGNORES_SIZE = False  # whether a client can be one that has no say in its session's size
 
 
 def tile_says(tile, name, text, colour):

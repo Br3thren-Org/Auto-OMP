@@ -776,13 +776,7 @@ def escaped(text):
     return text.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
 
 
-MIRROR = "#{pane_tty}"  # a format: how has_say knows a mirror by its pane
-SAY_LASTS = False  # whether has_say need not be asked again: a mirror that attached again has its first setting back
-
-
-def has_say(ask, server, mirror, says):
-    """Give the mirror in a pane the say in its agent's screen size, or take it. Whether it was there to take it. ask: how a server is asked."""
-    return not ask(server, "refresh-client", "-t", mirror, "-f", "!ignore-size" if says else "ignore-size").returncode
+IGNORES_SIZE = True  # whether a client can be one that has no say in its session's size
 
 
 def tile_says(tile, name, text, colour):

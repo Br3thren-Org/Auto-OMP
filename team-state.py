@@ -26,7 +26,7 @@ import omp_session as omp  # noqa: E402
 import importlib  # noqa: E402
 
 from autoteam.roster import safe  # noqa: E402
-from autoteam.system import (ANSWER, ASKS_RATES, AT, FIRST, HINTS, MIRROR, SAY_LASTS, SILENT, SLICE, WINDOWS_BY_CONTROL, control_client, escaped, has_say,  # noqa: E402
+from autoteam.system import (ANSWER, ASKS_RATES, AT, FIRST, HINTS, IGNORES_SIZE, SILENT, SLICE, WINDOWS_BY_CONTROL, control_client, escaped,  # noqa: E402
                              lock_held, mux, patiently, server_alive as alive, session_name, terminal_alive, tile_says)
 from autoteam.texts import start_again, typed  # noqa: E402
 
@@ -529,6 +529,7 @@ class Control:
     def __init__(self, server):
         self.server, self.proc, self.dead, self.buf = server, None, False, b""
         self.moved = False  # the operator went to another window since wait() last returned
+        self.seen, self.tries = None, 0  # settle's
 
     def readline(self, timeout):
         """The next line, "" on EOF, or None when the server doesn't answer in time."""
@@ -731,8 +732,10 @@ def keep_overview(control, lines):
             elif control.cmd(*new) is None and not control.dead:
                 control.cmd("new-window", "-d", "-t", "view:", "-n", "overview", ui[0])  # window 0 is taken
             control.cmd("set", "-w", "-t", AT + "overview", "remain-on-exit", "on")
-    if any(l.startswith("do-") and l.split(" ")[-2] == "1" for l in lines):
-        control.cmd("select-window", "-t", AT + "overview")  # the last window was closed, and left a button (system/windows.py)
+    if any(l.startswith("do-") and l.split(" ")[-2] == "1" for l in lines):  # a button (system/windows.py): it was clicked just now, or the last window was closed
+        time.sleep(0.5)
+        if (control.cmd("display-message", "-p", "#{window_name}") or [""])[0].startswith("do-"):
+            control.cmd("select-window", "-t", AT + "overview")
 
 
 def look(control, team, lines, looked):
@@ -752,9 +755,11 @@ def look(control, team, lines, looked):
                 first = int(wid.partition(".")[2] or 0)
             except ValueError:
                 first = 0
-    if viewed is None and looked is None or viewed == looked and SAY_LASTS:
-        return viewed, True
-    panes = control.cmd("list-panes", "-s", "-t", "view", "-F", f"#{{window_name}} #{{pane_index}} {MIRROR}")
+    if not IGNORES_SIZE:
+        return viewed, settle(control, team, viewed, first)
+    if viewed is None and looked is None:
+        return None, True
+    panes = control.cmd("list-panes", "-s", "-t", "view", "-F", "#{window_name} #{pane_index} #{pane_tty}")
     if panes is None:
         return looked, True  # the next pass tries again
     tty = {tuple(p.split(" ")[:2]): p.split(" ")[2] for p in panes if p.count(" ") == 2}
@@ -766,9 +771,35 @@ def look(control, team, lines, looked):
         # A mirror that attached again has its first setting back, so the one in front is set on every pass.
         for client, says in ((tty.get((ag["name"], "0")), own), (tty.get(("grid", str(i - first))), not own)):
             if client and alive("auto-" + ag["run"]):
-                r = has_say(lambda server, *args: tmux(server, *args) if server else control.cmd(*args), "auto-" + ag["run"], client, says)
-                taken = taken and (r or not (own and says))
+                r = tmux("auto-" + ag["run"], "refresh-client", "-t", client, "-f", "!ignore-size" if says else "ignore-size")
+                taken = taken and not (own and says and r.returncode)
     return viewed, taken
+
+
+def settle(control, team, viewed, first):
+    """The same where every client has a say (psmux): the one that was used last has it, also if it has only been given another size, as a window in
+    the background is too. So whenever a window or a size has changed, each agent's size is compared with the mirror in front, and that one is told that
+    it has the focus, which counts as used. Not again and again after that: it would take the say from a terminal that somebody attached elsewhere.
+    Returns whether all are right, or have been told often enough."""
+    panes = control.cmd("list-panes", "-s", "-t", "view", "-F", "#{window_name} #{pane_index} #{pane_id} #{pane_width}")
+    if panes is None:
+        return True
+    if (viewed, panes) != control.seen:
+        control.seen, control.tries = (viewed, panes), 20
+    if not control.tries:
+        return True
+    control.tries -= 1
+    at, right = {tuple(p.split(" ")[:2]): p.split(" ")[2:] for p in panes}, True
+    for i, ag in enumerate(team.agents):
+        pane, width = at.get((ag["name"], "0") if ag["name"] == viewed else ("grid", str(i - first)), ("", ""))
+        if pane and alive("auto-" + ag["run"]):
+            has = tmux("auto-" + ag["run"], "display-message", "-p", "-t", session_name(ag["run"]), "#{window_width}")
+            if not has.returncode and has.stdout.strip() != width:
+                control.cmd("send-keys", "-t", pane, "-l", "\x1b[I")
+                right = False
+    if right:
+        control.tries = 0
+    return right
 
 
 def watch(team, view, out):

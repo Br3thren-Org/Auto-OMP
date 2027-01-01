@@ -108,7 +108,9 @@ class ViewCase(unittest.TestCase):
         e.git_repo([item(n, "core") for n in range(1, 5)])
         e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + cls.ROSTER))
         cls.names = ["lead", *re.findall(r"(?m)^\w+", cls.ROSTER)]
+        up = lambda run: "fake omp at work" in e.tmux("auto-" + run, "capture-pane", "-p", "-t", run.lower(), check=False).stdout
         cls.runs = {n: run_name(e.repo + ("" if n == "lead" else "-" + n)) for n in cls.names}
+        e.until(lambda: all(map(up, cls.runs.values())), 30, "every agent's screen")
 
     def tearDown(self):
         for server in V, "terminal":
@@ -181,6 +183,215 @@ class Four(ViewCase):
                 self.until(lambda: "lead" in t.screen() and ("quit" in t.screen() or "detach" in t.screen()), "the overview at that size")
             time.sleep(3)
         self.assertEqual(seen.new, {})
+
+
+    def test_an_agents_own_window(self):
+        t, _ = self.overview()
+        t.type("j", "Enter")
+        self.until(lambda: self.at() == "coder1 0 0" and "fake omp at work" in t.screen(), "coder1's window")
+        self.until(lambda: self.agent_size("coder1").startswith("150x"), "its size")
+        t.type("C-a", "o")
+        self.until(lambda: self.at() == "overview 0 0", "the overview again")
+        t.type("g")
+        self.until(lambda: self.at() == "grid 0 4" and self.tiles() == self.names, "the grid")
+        self.until(lambda: self.agent_size("coder1").startswith("75x"), "the tile's size")
+        t.type("C-a", "o")
+        self.until(lambda: self.at() == "overview 0 0", "the overview again")
+        t.type("Enter")  # it is open, and its mirror has been there all the time
+        self.until(lambda: self.at() == "coder1 0 0" and self.agent_size("coder1").startswith("150x"), "the whole window again")
+        t.type("C-a", "g")
+        self.until(lambda: self.at() == "grid 0 4" and self.agent_size("coder1").startswith("75x"), "the tile's size again")
+        self.assertEqual(self.windows(), ["overview", "coder1", "grid"])
+        # Neither these keys nor the end of a window lead to a button.
+        t.type("C-a", "o")
+        self.until(lambda: self.at() == "overview 0 0", "the overview")
+        for key, to in ("n", "coder1"), ("n", "grid"), ("p", "grid"):
+            t.type("C-a", key)
+            self.until(lambda: self.at().startswith(to), f"{to} after {key}")
+        self.v("kill-window", "-t", "view:grid")
+        self.until(lambda: self.at().split(" ")[0] in ("coder1", "overview"), "another window")
+
+    def test_logs(self):
+        t, _ = self.overview()
+        t.type("l")
+        self.until(lambda: self.at() == "logs-lead 0 0" and "--- session ---" in t.screen(), "the integrator's log")
+        t.type("C-c")
+        self.until(lambda: self.at() == "overview 0 0" and self.windows() == ["overview"], "the overview after the log")
+
+    def test_the_grid(self):
+        t = self.open("--grid")
+        self.until(lambda: self.at() == "grid 0 4" and t.screen().count("fake omp at work") == 4, "four live tiles")
+        self.assertEqual(self.tiles(), self.names)
+        self.assertRegex(t.screen().split("\n")[1], r"^ +lead +coder1 +coder2 +keeper *$")
+        self.until(lambda: HINT in t.screen(), "the line below the tiles")
+        sizes = [tuple(map(int, l.split())) for l in self.v("list-panes", "-t", "view:grid", "-F", "#{pane_width} #{pane_height}").split("\n")]
+        for n in 0, 1:
+            self.assertLessEqual(max(s[n] for s in sizes[:4]) - min(s[n] for s in sizes[:4]), 2, sizes)
+        # A click enlarges a tile, also the one that was enlarged last, and what is typed then goes to its agent.
+        for _ in range(2):
+            t.press(20, 10)
+            self.until(lambda: self.at() == "grid 1 0" and t.screen().count("fake omp at work") == 1, "the lead's tile, enlarged")
+            t.click("All agents")
+            self.until(lambda: self.at() == "grid 0 4" and t.screen().count("fake omp at work") == 4, "every tile")
+        t.press(120, 30)
+        self.until(lambda: self.at() == "grid 1 3", "the keeper's tile, enlarged")
+        t.type("hello keeper", "Enter")
+        self.until(lambda: "hello keeper" in self.e.read(self.e.tmp, "typed"), "the keeper's input")
+        t.click(" coder1 ")  # the button in the second row
+        self.until(lambda: self.at() == "grid 1 1", "coder1's tile instead")
+        t.click(" coder1 ")
+        time.sleep(0.7)
+        self.assertEqual(self.at(), "grid 1 1")
+        # The other buttons.
+        t.click("? Help")
+        self.until(lambda: self.at() == "overview 0 0" and "press any key" in t.screen(), "the help")
+        t.type("x")
+        t.click("Grid")
+        self.until(lambda: self.at().startswith("grid"), "the grid")
+        t.click("Overview")
+        self.until(lambda: self.at() == "overview 0 0" and "fake omp" not in t.screen() and " keeper " not in t.screen().split("\n")[1], "the overview")
+        server = self.v("display", "-p", "#{pid}")
+        t.click("Close view")
+        self.until(t.ended, "the end of the terminal's program")
+        # Opened again it is the same view.
+        t = self.open()
+        self.until(lambda: "select" in t.screen(), "the overview")
+        self.assertEqual((self.v("display", "-p", "#{pid}"), len(self.updaters()), self.windows()), (server, 1, ["overview", "grid"]))
+
+    def test_pages(self):
+        t = self.open("--grid", "2")
+        self.until(lambda: self.at() == "grid 0 2" and self.tiles() == ["lead", "coder1"] and "1/2" in t.screen(), "the first page")
+        t.click("▶")
+        self.until(lambda: self.tiles() == ["coder2", "keeper"] and "2/2" in t.screen(), "the second page")
+        t.click(" lead ")
+        self.until(lambda: self.at() == "grid 1 0" and self.tiles() == ["lead", "coder1"], "the lead, from the other page")
+        t.type("C-a", "g")
+        t.click("All agents")
+        self.until(lambda: self.at() == "grid 0 2", "the page")
+        t.type("C-a", "n")
+        self.until(lambda: self.tiles() == ["coder2", "keeper"], "the second page by its key")
+        t.type("C-a", "+")
+        self.until(lambda: self.tiles() == ["lead", "coder1", "coder2"], "three tiles, with the one that was first")
+        t.type("C-a", "t")
+        self.until(lambda: "Tiles per page (1-32)" in t.screen(), "the question")
+        t.type("1", "Enter")
+        self.until(lambda: len(self.tiles()) == 1, "one tile")
+        t.click("+")
+        self.until(lambda: len(self.tiles()) == 2, "two tiles")
+
+    def test_the_overview_comes_back(self):
+        t, _ = self.overview()
+        first = self.v("list-panes", "-t", "view:overview", "-F", "#{pane_pid}")
+        self.e.sh("taskkill", "/F", "/PID", first)
+        self.until(lambda: self.v("list-panes", "-t", "view:overview", "-F", "#{pane_dead} #{pane_pid}") not in ("", f"1 {first}", f"0 {first}") and "select" in t.screen(),
+                   "the overview's program again")
+        self.v("kill-window", "-t", "view:overview")
+        self.until(lambda: self.at() == "overview 0 0" and "select" in t.screen(), "the overview's window again")
+        for pid in self.updaters():
+            windows.tell_to_end(pid)
+        self.until(lambda: not self.updaters(), "the updater's end", 5)
+        t.type("q")
+        self.until(t.ended, "the detach")
+        again = [Terminal(self.e, 150, 40, self.e.T, "view", self.e.repo, name=name) for name in ("terminal", "second")]  # both find that there is none
+        self.t = again[0]
+        self.until(lambda: all("select" in t.screen() for t in again), "both terminals")
+        time.sleep(12)
+        self.assertEqual(len(self.updaters()), 1)
+        again[1].mux("kill-server")
+
+    def test_nothing_is_left(self):
+        # Its terminal is closed: the view stays, as on Linux, and what showed it there does not.
+        t = self.open("--grid")
+        self.until(lambda: t.screen().count("fake omp at work") == 4, "the grid")
+        shown = self.processes("attach", "view")
+        self.assertEqual(len(shown), 1)
+        t.mux("kill-server")
+        self.until(lambda: not any(p.runs() for p in shown), "the end of psmux' client")
+        self.assertEqual(len(self.updaters()), 1)
+        # Only the program is ended, and not its terminal.
+        t = self.open()
+        self.until(lambda: self.at().startswith("grid") and self.processes("attach", "view"), "the grid again")
+        for p in self.processes("view", self.e.repo):
+            windows.kernel.TerminateProcess(windows.kernel.OpenProcess(1, False, p), 1)
+        self.until(lambda: not self.processes("attach", "view"), "the end of psmux' client")
+        # The view's server is killed, and can say nothing to anybody.
+        server = self.v("display", "-p", "#{pid}")
+        self.e.sh("taskkill", "/F", "/PID", server)
+        self.gone()
+        # The team is stopped, which ends its view.
+        self.overview()
+        self.e.team("stop", self.e.repo)
+        self.gone()
+        self.assertNotEqual(self.e.tmux(V, "has-session", "-t", "view", check=False).returncode, 0)
+        self.e.team("resume", self.e.repo)
+
+    def test_an_agent_that_is_stopped_and_started(self):
+        t = self.open("--grid")
+        self.until(lambda: t.screen().count("fake omp at work") == 4, "the grid")
+        self.e.team("cancel", self.e.repo, "coder2")
+        self.until(lambda: "coder2 is not running" in t.screen() and "coder2  stopped" in t.screen(), "its tile without it", 20)
+        self.e.team("retry", self.e.repo, "coder2")
+        self.until(lambda: t.screen().count("fake omp at work") == 4, "its screen again", 30)
+
+    def test_what_the_open_grid_costs(self):
+        t = self.open("--grid")
+        self.until(lambda: t.screen().count("fake omp at work") == 4, "the grid")
+        time.sleep(5)
+
+        def used():
+            total = {}
+            for pid, (_, name) in windows.processes().items():
+                argv = windows.arguments(pid)
+                what = "psmux, the view's" if label(V) in argv and "server" in argv else "the updater" if "__names" in argv else "the overview" if any("team-ui" in a for a in argv) else \
+                    "mirrors" if any("mirror.py" in a for a in argv) or "attach" in argv and any(a.startswith("auto-omp-app") for a in argv) else None
+                with windows.opened(pid, 0x1000) as h:
+                    times = [windows.w.FILETIME() for _ in range(4)]
+                    if what and h and windows.kernel.GetProcessTimes(h, *map(ctypes.byref, times)):
+                        total[what] = total.get(what, 0) + sum(f.dwHighDateTime << 32 | f.dwLowDateTime for f in times[2:]) / 1e7
+            return total
+        before, at = used(), time.time()
+        time.sleep(30)
+        after, took = used(), time.time() - at
+        print("\n[percent of one core, the open grid of 4: " + ", ".join(f"{k} {(after[k] - before[k]) / took * 100:.1f}" for k in sorted(before)) + "]")
+        self.assertLess(sum(after.values()) - sum(before.values()), 0.6 * took)
+
+
+class Twelve(ViewCase):
+    ROSTER = TWELVE
+
+    def test_a_grid_of_twelve(self):
+        t = self.open("--grid", size=(200, 60))
+        self.until(lambda: self.tiles() == self.names and t.screen().count("fake omp at work") == 12, "twelve live tiles", 40)
+        sizes = [tuple(map(int, l.split())) for l in self.v("list-panes", "-t", "view:grid", "-F", "#{pane_width} #{pane_height}").split("\n")][:12]
+        for n in 0, 1:
+            self.assertLessEqual(max(s[n] for s in sizes) - min(s[n] for s in sizes), 3, sizes)
+        t.size(100, 30)
+        self.until(lambda: self.v("show", "-gv", "status") == "3", "two rows of buttons on a narrow terminal")
+        t.click(" coder9 ")
+        self.until(lambda: self.at() == "grid 1 9", "coder9's tile")
+        t.click("All agents")
+        self.until(lambda: self.at() == "grid 0 12", "every tile")
+        t.type("C-a", "t")
+        self.until(lambda: "Tiles per page" in t.screen(), "the question")
+        t.type("5", "Enter")
+        self.until(lambda: self.tiles() == self.names[:5] and "1/3" in t.screen(), "five a page")
+        t.click("◀", 0)
+        self.until(lambda: "3/3" in t.screen() and self.tiles() == self.names[10:], "the last page, from the first one backwards")
+        self.assertEqual(len(self.updaters()), 1)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows only")
+class WithoutCurses(unittest.TestCase):
+    def test_view_says_what_to_install_and_starts_nothing(self):
+        with Env() as e:
+            e.git_repo([item(1, "core")])
+            e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + FOUR))
+            e.write("curses.py", "raise ImportError\n")
+            r = e.team("view", e.repo, check=False, PYTHONPATH=e.tmp)
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertRegex(r.stderr, r"^auto-team: the view needs the Python package windows-curses: run  .*python.* -m pip install windows-curses  and then this again\n$")
+            self.assertNotEqual(e.tmux(V, "has-session", "-t", "view", check=False).returncode, 0)
+            self.assertIn("lead", e.team("status", e.repo, PYTHONPATH=e.tmp).stdout)
 
 
 if __name__ == "__main__":
