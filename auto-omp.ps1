@@ -746,11 +746,10 @@ try { switch ($command) {
     Assert-Mux
     $name, $project = Get-RecordedRun $rest[0]
     if (-not (Test-Live $name)) { Stop-WithError "'$name' is not running. Start it again with  $(Get-Hint resume $project)" }
-    # From inside another psmux session too: these say which one this window belongs to.
-    $outer = @{}
-    foreach ($x in 'TMUX', 'TMUX_PANE', 'PSMUX_SESSION', 'PSMUX_TARGET_SESSION') {
-      $outer[$x] = [Environment]::GetEnvironmentVariable($x); [Environment]::SetEnvironmentVariable($x, $null)
-    }
+    # From inside another psmux session too: these say which one this window belongs to. PSMUX_SESSION stays, as psmux knows by it that its
+    # terminal is a psmux: else it asks that for its colours, and types the answers that come too late into the run.
+    $outer = @{}; $inner = @{ TMUX = $null; TMUX_PANE = $null; PSMUX_TARGET_SESSION = $null; PSMUX_ALLOW_NESTING = '1' }
+    foreach ($x in $inner.Keys) { $outer[$x] = [Environment]::GetEnvironmentVariable($x); [Environment]::SetEnvironmentVariable($x, $inner[$x]) }
     try { Invoke-Mux $name attach -t (Get-SessionName $name) } finally { foreach ($x in $outer.Keys) { [Environment]::SetEnvironmentVariable($x, $outer[$x]) } }
     exit $LASTEXITCODE
   }
