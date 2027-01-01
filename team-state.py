@@ -294,7 +294,7 @@ class Team:
         if time.time() - self.seen_up.get(run, 0) > ASK_AGAIN:
             try:
                 up = terminal_alive("auto-" + run, run)
-            except FileNotFoundError:  # no tmux (or psmux) on PATH, as cron may have it: that is no reason to say nothing of the team
+            except OSError:  # no tmux (or psmux) on PATH, as cron may have it: that is no reason to say nothing of the team
                 up = False
             if not up:
                 self.seen_up.pop(run, None)

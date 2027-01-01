@@ -87,12 +87,18 @@ class Status(unittest.TestCase):
             self.assertEqual((server_alive("auto-x"), terminal_alive("auto-x", "x")), (False, False))
 
     def test_without_a_tmux_status_still_answers(self):
-        """As for cron, whose PATH may lack it."""
+        """As for cron, whose PATH may lack it, or have a folder in it that the user may not read: then the error is another one."""
         e = self.env()
         self.a_team(e)
-        r = e.team("status", e.repo, "--json", PATH=f"{TESTS}/fakes:{Case.path_without(self, 'tmux')}", check=False)
-        self.assertEqual((r.returncode, r.stderr), (0, ""))
-        self.assertEqual({a["id"]: a["state"] for a in json.loads(r.stdout)["agents"]}, dict.fromkeys(("tester", "coder1", "coder2", "keeper"), "off"))
+        closed = e.tmp + "/closed"
+        os.mkdir(closed, 0)
+        self.addCleanup(os.rmdir, closed)  # else the environment can't be removed
+        path = f"{TESTS}/fakes:{Case.path_without(self, 'tmux')}"
+        for more in "", ":" + closed:
+            with self.subTest(more):
+                r = e.team("status", e.repo, "--json", PATH=path + more, check=False)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual({a["id"]: a["state"] for a in json.loads(r.stdout)["agents"]}, dict.fromkeys(("tester", "coder1", "coder2", "keeper"), "off"))
 
     def test_without_a_tmux_no_start_takes_the_place_of_a_team_that_runs(self):
         """Who can't ask whether an agent runs must not take it for stopped."""
