@@ -1,0 +1,5 @@
+#!/bin/sh
+# Test stand-in for docker: `docker info` answers, whatever this machine has. Nothing else of it is used.
+[ "$1" = info ] && exec echo "Server: fake docker"
+echo "fake docker: only 'docker info', not: $*" >&2
+exit 1
