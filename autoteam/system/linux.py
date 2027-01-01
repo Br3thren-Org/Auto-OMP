@@ -572,9 +572,9 @@ IN_THE_WAY = "podman, user namespaces, SELinux, permissions"
 BE_ADMIN = "use sudo"
 
 
-def which(name):
-    """Where a program of that name is on this program's PATH, None if it isn't."""
-    return shutil.which(name)
+def which(name, path=None):
+    """Where a program of that name is on this program's PATH, or on another, None if it isn't."""
+    return shutil.which(name, path=path)
 
 
 def opens_store(program):

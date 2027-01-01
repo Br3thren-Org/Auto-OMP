@@ -417,11 +417,11 @@ class Sessions(Case):
                     self.assertEqual((r.stdout, r.stderr), ("141\n", ""))
 
     def test_a_command_of_the_agent_s_gets_the_caller_s_environment(self):
-        show = "env | grep -aE 'GIT_CONFIG|_someName|^http_proxy' | sort"
+        show = "env | grep -aiE 'GIT_CONFIG|_someName|^http_proxy|^NoDefault' | sort"
         e = self.team(f"coder1 | builder | * | Coder\n@fast-gate {show} >$HOME/gate\n", [item(1, "core")])
         cased = {"ORG_GRADLE_PROJECT_someName": "1", "http_proxy": "x"}  # Windows takes HTTP_PROXY for the same, a shell does not
         own = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.safecrlf", "GIT_CONFIG_VALUE_0": "false"}
-        for given in {}, own, {"GIT_CONFIG_COUNT": "0"}, cased:
+        for given in {}, own, {"GIT_CONFIG_COUNT": "0"}, cased, {"NoDefaultCurrentDirectoryInExePath": "1"}:
             with self.subTest(given):
                 self.assertEqual(self.run_as(e, "coder1", "heavy", "sh", "-c", show, **given).stdout, "".join(f"{k}={v}\n" for k, v in given.items()))
         e.sh("bash", "-c", "git switch -q -c op main && git commit -q --allow-empty -m op && git switch -q team/batch")

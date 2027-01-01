@@ -31,8 +31,22 @@ ROOT = os.path.dirname(os.path.dirname(HERE)).replace("\\", "/")
 PYTHON = re.sub(r"pythonw(?=[^/]*$)", "python", sys._base_executable.replace("\\", "/"))
 PROGRAM = [PYTHON, "-X", "utf8", posixpath.join(ROOT, "autoteam")]  # how this program is started
 TYPED = ["python", PROGRAM[-1]]  # what agents and the operator are told to run
+
+
+def on_path(name, path=None):
+    """Where a program of that name is on PATH, None if it isn't. Not in the directory where this program stands, which may be a repository with a
+    git.exe or python.bat of its own: shutil.which looks there first, before Python 3.12 also if NOWHERE_ELSE is set."""
+    found = shutil.which(name, path=path)
+    if not found or os.path.isabs(found) or os.path.dirname(name):
+        return found
+    endings = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").upper().split(";") if e]
+    endings = [""] if name.upper().endswith(tuple(endings)) else endings
+    places = (os.environ.get("PATH", "") if path is None else path).split(os.pathsep)
+    return next((f for d in places if os.path.isabs(d) for ending in endings if os.path.isfile(f := os.path.join(d, name + ending))), None)
+
+
 # What starts and stops one agent.
-RUNNER = [shutil.which("pwsh") or "pwsh", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", posixpath.join(ROOT, "auto-omp.ps1")]
+RUNNER = [on_path("pwsh") or "pwsh", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", posixpath.join(ROOT, "auto-omp.ps1")]
 PYTHON3 = "python"  # as the agents' commands name it
 UTF8 = {"PYTHONIOENCODING": "utf-8"}  # what a Python script needs in its environment to read and print UTF-8: else it takes the account's code page
 PAGE_CHECK = False  # whether team-render.py works here
@@ -159,7 +173,7 @@ ANSWER = 3  # seconds a psmux server has to answer
 @functools.cache
 def psmux():
     """Over ssh the folder that winget puts it in is not on PATH."""
-    return shutil.which("psmux") or os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links\psmux.exe")
+    return on_path("psmux") or os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links\psmux.exe")
 
 
 def label(server):
@@ -449,9 +463,19 @@ def environment(**more):
     return {name: value for name, value in own.items() if name.upper() not in changed} | more
 
 
+NOWHERE_ELSE = "NoDefaultCurrentDirectoryInExePath"  # while it is set, Windows looks for a program without a path on PATH, and not first where its caller stands
+
+
+def only_on_path():
+    """From here on this program starts nothing that lies in the directory where it stands. Its value says that the caller has not set it."""
+    os.environ.setdefault(NOWHERE_ELSE, "auto-team")
+
+
 def as_the_caller_s():
-    """Take out of this program's environment what begin() has added for its own gits: a test or a build gets what the caller has. In
+    """Take out of this program's environment what begin() has added for its own programs: a test or a build gets what the caller has. In
     place, or its names would all be in capitals (environment)."""
+    if os.environ.get(NOWHERE_ELSE) == "auto-team":
+        del os.environ[NOWHERE_ELSE]
     count = os.environ.pop(CALLERS, None)
     if count:
         n = 0 if count == "none" else int(count)
@@ -464,7 +488,9 @@ def as_the_caller_s():
 
 
 def begin():
-    """What a command needs first of all: its lines end as on Linux, because agents read them in a bash, and it can be told to end."""
+    """What a command needs first of all: it starts no program of the repository it stands in, its lines end as on Linux, because agents
+    read them in a bash, and it can be told to end."""
+    only_on_path()
     for name in "stdout", "stderr":
         if getattr(sys, name) is None:  # it was started without (>&-)
             setattr(sys, name, open(os.devnull, "w"))
@@ -644,14 +670,13 @@ def as_shell(status):
 
 def program(argv):
     """What Windows can start itself (an .exe, npm.cmd) it does; the rest (a script, a word of bash's) goes through bash. So does
-    what Windows would take for something else than a shell does: make for a make.bat where this program stands, bash for WSL's,
-    timeout, find and sort for its own programs of that name, and an argument with a | or a % for one of cmd's own words, if npm.cmd
-    has a script for bash beside it."""
-    found = shutil.which(argv[0]) or ""
+    what Windows would take for something else than a shell does: bash for WSL's, timeout, find and sort for its own programs of that
+    name, and an argument with a | or a % for one of cmd's own words, if npm.cmd has a script for bash beside it."""
+    found = on_path(argv[0]) or ""
     stem, ending = os.path.splitext(found)
     ending, bare = ending.lower(), not os.path.dirname(argv[0])
     windows = os.path.normcase(found).startswith(os.path.normcase(os.environ["SystemRoot"]) + "\\")
-    if (ending not in (".exe", ".com", ".cmd", ".bat") or bare and not os.path.isabs(found) or argv[0] in ("bash", "sh")
+    if (ending not in (".exe", ".com", ".cmd", ".bat") or argv[0] in ("bash", "sh")
             or bare and windows and os.path.isfile(git_s(os.path.basename(stem)))
             or ending in (".cmd", ".bat") and os.path.isfile(stem) and re.search(r"[|&<>^%\n]", " ".join(argv[1:]))):
         return shell(" ".join(map(shlex.quote, argv)))
@@ -824,7 +849,9 @@ def within(seconds, argv):
 
 def run_limited(seconds, *argv):
     """What limit.py does."""
-    with Apart(program(argv)) as command:
+    argv = program(argv)  # first: then the program itself gets the caller's environment, as the planner's agent has commands of its own to run
+    as_the_caller_s()
+    with Apart(argv) as command:
         status = command.wait(float(seconds))
     return 124 if status is None else status
 
@@ -858,7 +885,7 @@ def bash():
         while top != (top := os.path.dirname(top)):  # git may be in cmd, bin or mingw64\bin, and in a hook in mingw64\libexec\git-core
             if os.path.isfile(rf"{top}\bin\bash.exe"):
                 return rf"{top}\bin\bash.exe"
-    git = shutil.which("git")
+    git = on_path("git")
     found = above(git or r"C:\Program Files\Git\cmd\git.exe")
     if git and not found:  # it only calls the real one, as Scoop's does
         found = above(os.path.normpath(os.fsdecode(subprocess.run([git, "--exec-path"], stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW).stdout.strip())))
@@ -894,7 +921,7 @@ def agents_path():
         with contextlib.suppress(OSError), winreg.OpenKey(root, key) as k:
             parts.append(os.path.expandvars(winreg.QueryValueEx(k, "Path")[0]).strip(";"))
     path = ";".join(p for p in parts if p)
-    python = shutil.which(PYTHON3, path=path)
+    python = on_path(PYTHON3, path)
     if not python or opens_store(python):
         path = f"{os.path.dirname(PYTHON)};{path}".replace("/", "\\")
     return path
@@ -931,9 +958,9 @@ def opens_store(program):
         [program, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW).returncode != 0
 
 
-def which(name):
-    """Where a program of that name is on this program's PATH, None if it isn't."""
-    found = shutil.which(name)
+def which(name, path=None):
+    """Where a program of that name is on this program's PATH, or on another, None if it isn't."""
+    found = on_path(name, path)
     return None if found and opens_store(found) else found
 
 
@@ -985,7 +1012,7 @@ def pilot_event(name):
 
 def schtasks(*args, quiet=False):
     """Ask Task Scheduler. Returns its status. By its path: Windows looks in System32 before PATH, and a test would get the real one."""
-    r = subprocess.run([shutil.which("schtasks") or "schtasks", *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    r = subprocess.run([on_path("schtasks") or "schtasks", *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                        encoding="oem", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)  # keep.py has no console: it would open one
     if r.returncode and not quiet:
         print(r.stderr.strip(), file=sys.stderr)

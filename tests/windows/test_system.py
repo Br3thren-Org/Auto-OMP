@@ -266,6 +266,34 @@ with system.cleaning_up(lambda: print('cleaned', flush=True)):
         self.assertEqual(self.heavy("make", cwd=f"{self.dir}/here"), (0, "the right one\n"))
         self.assertEqual(self.heavy("./make.bat", cwd=f"{self.dir}/here"), (0, "the wrong one\n"))
 
+    def test_where_a_program_is_looked_for(self):
+        """Never where the caller stands, which may be a repository with a git.exe of its own. Python looks there first, before 3.12 in any case."""
+        os.mkdir(f"{self.dir}/repo")
+        for name in "git.exe", "pwsh.exe":
+            shutil.copy(launcher(), f"{self.dir}/repo/{name}")
+        for name in "python", "psmux", "tool":
+            self.write(f"repo/{name}.bat", "")
+        self.write("theirs/tool.cmd", "")
+        theirs = f"{self.dir}/theirs".replace("/", "\\")
+        code = ("from autoteam.system import windows\nprint(system.RUNNER[0])\nfor name, *path in ('git',), ('git.exe',), ('python',), ('tool',), ('tool', sys.argv[1]), ('tool.cmd', sys.argv[1]), ('.\\\\tool.bat',):\n"
+                "    print(windows.on_path(name, *path))\nprint(system.which('tool'), windows.psmux(), system.bash())")
+        for more in {}, {"NoDefaultCurrentDirectoryInExePath": "1"}:
+            with self.subTest(more):
+                env = {k: v for k, v in os.environ.items() if k.upper() != "NODEFAULTCURRENTDIRECTORYINEXEPATH"}
+                said = python(code, theirs, cwd=f"{self.dir}/repo", env={**env, **more}).communicate(timeout=20)[0].splitlines()
+                git, real = shutil.which("git"), [shutil.which("pwsh"), shutil.which("psmux")]
+                self.assertEqual([line.lower() for line in said],
+                                 [str(line).lower() for line in (real[0], git, git, shutil.which("python"), None, f"{theirs}\\tool.cmd", f"{theirs}\\tool.cmd", ".\\tool.bat", f"None {real[1]} {windows.bash()}")])
+
+    def test_a_command_of_the_caller_s_finds_what_is_where_it_stands(self):
+        """Only the program itself looks nowhere but on PATH: a gate may be `cmd /c build`, and the planner's agent types what it likes."""
+        self.write("mine.bat", "@echo mine\r\n")
+        for run in "system.run_through({})", "print(system.output_of(system.within(20, {}))[1].decode(), end='')", "print(system.output_of(system.gently({}))[1].decode(), end='')":
+            for own in {}, {"NoDefaultCurrentDirectoryInExePath": "1"}:  # unless the caller's own says so
+                with self.subTest(run, own=own):
+                    p = python(f"system.begin()\n{run.format(['cmd', '/d', '/c', 'mine'])}", cwd=self.dir, env={**os.environ, **own})
+                    self.assertEqual(p.communicate(timeout=20)[0].endswith("mine\n"), not own)
+
     def test_a_name_that_git_and_windows_have_is_git_s(self):
         """As in a shell: Windows' timeout only waits, its find looks into files and its sort knows no -r."""
         self.write("a/x", "1\n2\n")
@@ -289,7 +317,7 @@ with system.cleaning_up(lambda: print('cleaned', flush=True)):
     def test_bash_is_found_when_git_on_path_only_calls_git(self):
         """As Scoop has it: the git on PATH lies in a folder of its own."""
         git = self.fake("git", f"import subprocess, sys\nsys.exit(subprocess.run([{shutil.which('git')!r}, *sys.argv[1:]]).returncode)")
-        with mock.patch.object(shutil, "which", lambda _: git):
+        with mock.patch.object(shutil, "which", lambda *_, **__: git):
             found = windows.bash.__wrapped__()
         self.assertTrue(os.path.samefile(found, windows.bash()))
 
@@ -319,7 +347,7 @@ with open(sys.argv[2], 'wb') as f:
         self.assertEqual(self.heavy("bash", "-c", 'echo "$0"', 'a "b"'), (0, 'a "b"\n'))
         top = os.path.dirname(os.path.dirname(shutil.which("git")))
         for place in "cmd", "bin", r"ucrt64\bin", r"mingw64\libexec\git-core":  # the last is first on PATH in a git hook
-            with self.subTest(place), mock.patch.object(shutil, "which", lambda _: rf"{top}\{place}\git.exe"):
+            with self.subTest(place), mock.patch.object(shutil, "which", lambda *_, **__: rf"{top}\{place}\git.exe"):
                 self.assertEqual(windows.bash.__wrapped__(), rf"{top}\bin\bash.exe")
 
     def test_a_command_arrives_in_bash_as_it_was_written(self):
@@ -659,7 +687,7 @@ from autoteam.system import windows as w
 real = w.git_s
 w.git_s = lambda name: {ps!r} if name == "ps" else real(name)
 w.git_parents([int(sys.argv[1])])
-shutil.which = lambda _: {git!r}
+shutil.which = lambda *_, **__: {git!r}
 w.bash.__wrapped__()
 """
         p = python(code, str(self.of_git_without_a_parent()), creationflags=subprocess.DETACHED_PROCESS)

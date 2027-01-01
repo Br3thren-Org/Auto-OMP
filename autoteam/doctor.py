@@ -229,7 +229,7 @@ def check_python(report):
     """The Python that the agents' team commands run with (autoteam/): the one on their PATH, not the caller's."""
     path = agents_path()
     fix = f"the team's commands need 3.10 or later; {INSTALL_PYTHON}"
-    own = shutil.which(PYTHON3, path=path)
+    own = which(PYTHON3, path)
     if not own:
         report.say("FAIL", f"python: there is no {PYTHON3} on the agents' PATH ({path}), and {fix}")
         return
@@ -268,7 +268,7 @@ def check_push(report):
 
 
 def check_scope(report):
-    if not shutil.which("gh"):
+    if not which("gh"):
         report.say("warn", "workflow scope: main has workflow files and git pushes with gh's token, but gh is not on PATH, so the token's scopes were not checked")
         return
     out = printed(within(15, ["gh", "auth", "status", "--hostname", "github.com"]), stderr=subprocess.STDOUT)[1]

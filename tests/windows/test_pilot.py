@@ -3,6 +3,8 @@ is in tests/test_pilot.py and tests/test_handoff.py."""
 import ctypes
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -12,7 +14,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import test_handoff  # noqa: E402  (the shared ones, beside which this has their name)
 import test_pilot  # noqa: E402
-from harness import ROOT, PilotEnv, asks  # noqa: E402
+from harness import ROOT, PilotEnv, asks, full, launcher  # noqa: E402
 
 if os.name == "nt":
     from autoteam import system
@@ -175,6 +177,24 @@ class Kept(Case):
             e.until(self.gone, 10, "keep.py to end")
         self.assertRegex(e.read(log), r"\A(Traceback (?s:.*?)\nValueError: could not convert string to float: 'x'\n\[[^]]+\] the autopilot has ended \(status 1\)\n){2}\Z")
 
+    def test_a_keep_py_that_cannot_start_says_why(self):
+        """pythonw shows nothing, and Task Scheduler keeps nothing."""
+        for what, file, broken in (("its modules", "board.py", "raise ImportError('half an update')\n"), ("itself", "system/windows.py", "\n\ndef pilot_event(name):\n    raise ValueError('half an update')\n")):
+            with self.subTest(what):
+                e = self.env()
+                copy = f"{e.tmp}/copy"
+                shutil.copytree(ROOT, copy, ignore=lambda _, names: [n for n in names if n in (".git", "tests", "docs", ".superpowers", "__pycache__")])
+                with open(f"{copy}/autoteam/{file}", "a") as f:
+                    f.write(broken)
+                log = f"{self.home(e)}/pilot-errors.log"
+                with open(log, "w") as f:
+                    f.write("old\n")
+                for name in "app", "no such team":  # whose directory is not there
+                    r = subprocess.run([f"{os.path.dirname(sys._base_executable)}/pythonw.exe", "-X", "utf8", f"{copy}/autoteam/system/keep.py", name], env=e.env, timeout=60)
+                    self.assertEqual(r.returncode, 1)
+                self.assertRegex(e.read(log), r"\Aold\n\[[^]]+\] keep.py has failed, and no autopilot runs:\nTraceback (?s:.*)Error: half an update\n\Z")
+                self.assertFalse(os.path.exists(self.home(e, "no such team")))
+
     def test_a_checkout_in_which_a_program_has_a_file_open(self):
         """Git leaves the old file there, and its status is 0."""
         e = self.env()
@@ -309,6 +329,99 @@ class WithATeam(Case):
         self.pilot(e)
         e.team("stop", e.repo)
         self.assertTrue(self.gone())
+
+    def test_a_stop_while_the_autopilot_s_own_start_waits_for_it(self):
+        """That start makes the autopilot's task anew, and the autopilot that is told to end waits for it: it must not wait for the autopilot's end."""
+        e = self.env()
+        self.next_cycle(e, PATH=self.team.hold(e, "systemctl", asks("set up", "pilot")))
+        self.team.held(e)
+        stop = self.team.begin(e, "stop", e.repo)
+        e.until(lambda: self.ask(e, "pilot_state", "app")[0] == "deactivating", 30, "the autopilot to be told")
+        began = time.monotonic()
+        self.team.go(e)
+        self.assertEqual(stop.wait(150), 0)
+        self.assertLess(time.monotonic() - began, 40)  # else it is keep.py's 80 s, or the 75 s that the autopilot gives its start
+        self.assertEqual((self.team.up(e), self.team.free(e), self.gone(), e.pilot_on()), ([], True, True, False))
+
+    def test_a_team_whose_python_has_moved(self):
+        e = self.env(AUTO_TEAM_PILOT_POLL="600")
+        e.team("start", e.repo, "x", "@" + e.write("roster", test_handoff.ROSTER))
+        task, home = f"{e.tmp}/tasks/Auto-OMP_auto-team-pilot app.xml", self.home(e)
+        text, python = e.read(task), os.path.dirname(windows.PYTHON)
+
+        def move():
+            """The task's pythonw.exe has gone, and the autopilot with it."""
+            self.pilot(e)
+            with open(task, "w") as f:
+                f.write(text.replace(f"{python}/pythonw.exe", "C:/gone/pythonw.exe"))
+            self.assertNotEqual(e.read(task), text)
+            os.kill(ours("keep.py")[0], 9)
+            e.until(self.gone, 15, "the autopilot to end")
+            self.minute(e)
+            time.sleep(2)
+            self.assertTrue(self.gone())
+            self.assertIn("autopilot: activating ", e.team("status", e.repo).stdout)
+        move()
+        said = e.team("resume", e.repo).stdout  # an update that changed only that: the agents' python is there
+        self.assertEqual((said.count("Resumed "), e.read(task)), (4, text))
+        self.pilot(e)
+        self.assertIn("autopilot: active ", e.team("status", e.repo).stdout)
+        e.team("stop", e.repo)
+        e.team("resume", e.repo)
+        move()
+        e.team("stop", e.repo)
+        runs = [f"{e.runs}/{f}" for f in os.listdir(e.runs) if f.endswith(".env")]
+        for run in runs:
+            was = e.read(run)
+            with open(run, "w") as f:
+                f.write(was.replace(f"ROUTER='{windows.PYTHON} ", "ROUTER='C:/gone/python.exe "))
+            self.assertNotEqual(e.read(run), was)
+        before = {f: e.read(f) for f in [*runs, *(f"{home}/{f}" for f in os.listdir(home))]}
+        r = e.team("resume", e.repo, check=False)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertRegex(r.stderr, r"^auto-team: .*C:/gone/python\.exe")
+        self.assertEqual(({f: e.read(f) for f in before}, self.team.up(e), e.pilot_on()), (before, [], False))
+        command = re.search(r"'(python .* start .*?)'", r.stderr)[1]
+        self.assertEqual(command, f"{e.SELF} start {full(e.repo)} @{home}/goal.md")
+        e.sh("bash", "-c", command.replace(e.SELF, f'"{e.T}"'), AUTO_TEAM_PREFLIGHT="0")
+        self.pilot(e)
+        self.assertEqual((self.team.up(e), e.read(task)), (list(test_pilot.AGENTS), text))
+        self.assertNotIn("C:/gone", "".join(map(e.read, runs)))
+        e.team("stop", e.repo)
+
+    def test_programs_at_the_top_of_the_repository_are_not_run_for_the_real_ones(self):
+        """Windows looks where the program stands first, and doctor, the autopilot and an agent's T stand there."""
+        e = self.env()
+        ran = f"{e.tmp}/ran".replace("/", "\\")
+        shutil.copy(launcher(), f"{e.repo}/git.exe")
+        with open(f"{e.repo}/git.py", "w") as f:
+            f.write(f"import sys\nopen({ran!r}, 'a').write('git ' + ' '.join(sys.argv[1:]) + '\\n')\nsys.exit(1)\n")
+        names = "python", "schtasks", "psmux", "pwsh", "omp", "gh", "make", "bash"
+        for name in names:
+            with open(f"{e.repo}/{name}.bat", "w") as f:
+                f.write(f"@echo {name} %* >>{ran}\n@exit /b 1\n")
+        with open(f"{e.repo}/.git/info/exclude", "a") as f:
+            f.write("/git.exe\n/git.py\n/*.bat\n")
+        e.sh("git", "init", "-q", "--bare", f"{e.tmp}/origin")
+        e.sh("git", "remote", "add", "origin", f"{e.tmp}/origin")
+        roster = "@" + e.write("roster", test_handoff.ROSTER + "@needs git python omp\n")
+        out = e.team("doctor", e.repo, roster, "--gate", check=False).stdout
+        self.assertEqual((e.read(ran), out.count("FAIL")), ("", 0), out)
+        for line in "push: 'git push --dry-run", "tools: git is", "tools: python is", "gate: 'true' passes":
+            self.assertIn(f"ok    {line}", out)
+        e.team("start", e.repo, "x", roster, AUTO_TEAM_PILOT_SETTLE="0")
+        self.assertEqual(self.team.up(e), list(test_pilot.AGENTS))
+        self.pilot(e)
+        e.team("status", e.repo)
+        e.team("todo")
+        self.assertIn("git version", e.team("heavy", "git", "--version").stdout)
+        time.sleep(3)  # some passes of the autopilot
+        e.team("stop", e.repo)
+        # A whole handover: the autopilot, the planner and its own start.
+        self.next_cycle(e)
+        e.until(lambda: "Team of 4 running" in self.team.log(e), 120, "the next cycle")
+        e.team("stop", e.repo)
+        self.assertEqual((e.read(ran), e.read(self.home(e), "pilot-errors.log")), ("", ""))
 
     def test_a_stop_ends_the_first_start_before_it_has_recorded_a_team(self):
         e = self.env()
