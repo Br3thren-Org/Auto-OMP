@@ -1,0 +1,22 @@
+"""The program, with what a test puts in the place of this machine's. FAKE_AGENTS_PATH: the agents' PATH after the .local/bin of the home, where the
+shared tests put what only the agents have; or "the account's", for the real one, which comes from the account's settings, and no test may touch those.
+A python that a test has put before the real one runs what the program has a Python do: on Linux it finds that on PATH, here it knows its own by the
+full path."""
+import os
+import shutil
+import sys
+
+ROOT = os.path.abspath(__file__ + "/../../../..").replace("\\", "/")
+sys.path[0] = ROOT
+from autoteam import system, texts  # noqa: E402, F401  (texts before the change: what hooks and routers are told to run stays)
+
+theirs = os.environ.get("FAKE_AGENTS_PATH")
+if theirs:  # before the other modules take it
+    path = os.path.join(os.environ["USERPROFILE"], ".local", "bin") + os.pathsep + (system.agents_path() if theirs == "the account's" else theirs)
+    system.agents_path = system.windows.agents_path = lambda: path
+python = (shutil.which("python") or "").replace("\\", "/")
+if python.startswith(os.environ["FAKE_DIR"]):
+    system.PYTHON = system.PROGRAM[0] = python
+from autoteam.cli import main  # noqa: E402
+
+main()

@@ -1,5 +1,4 @@
 """What status, list and rate say of a team when something is odd, and a resume that is told to end."""
-import importlib
 import json
 import os
 import shutil
@@ -14,7 +13,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import ROOT, ROSTER, Env  # noqa: E402
 sys.path.insert(0, ROOT)
-from autoteam.system import pilot_state, terminal_alive  # noqa: E402
+from autoteam.system import pilot_state, server_alive, terminal_alive  # noqa: E402
 
 VIEW = "auto-team-view-app"
 ITEM = "c1-001 (core, S, P0): Only — works"
@@ -69,7 +68,6 @@ class Status(unittest.TestCase):
         e.until(lambda: json.loads(snapshot())["written"] > json.loads(first)["written"], 30, "the next one")
 
     def test_a_terminal_server_that_never_answers_still_counts(self):
-        state = importlib.import_module("team-state")
         e = Env()
         self.addCleanup(e.__exit__)
         at = f"{e.tmp}/t/tmux-{os.getuid()}"
@@ -79,13 +77,13 @@ class Status(unittest.TestCase):
         server.bind(at + "/auto-x")
         server.listen(0)
         with mock.patch.dict(os.environ, TMUX_TMPDIR=e.tmp + "/t"):
-            for ask in (terminal_alive, state.has_session) * 2:  # those before fill its queue: at the end one can't even connect
-                with self.subTest(ask.__name__):
+            for n in range(4):  # those before fill its queue: at the end one can't even connect
+                with self.subTest(n):
                     began = time.monotonic()
-                    self.assertTrue(ask("auto-x", "x"))
+                    self.assertTrue(server_alive("auto-x") and terminal_alive("auto-x", "x"))
                     self.assertLess(time.monotonic() - began, 10)
             server.close()
-            self.assertEqual((terminal_alive("auto-x", "x"), state.has_session("auto-x", "x")), (False, False))
+            self.assertEqual((server_alive("auto-x"), terminal_alive("auto-x", "x")), (False, False))
 
     def test_rate_counts_the_agents_of_a_project_outside_the_home_directory(self):
         e = self.env("work/app")

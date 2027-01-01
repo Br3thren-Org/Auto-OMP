@@ -6,6 +6,7 @@ import contextlib
 import ctypes
 import errno
 import functools
+import glob
 import msvcrt
 import os
 import posixpath
@@ -128,8 +129,22 @@ def lock_directory(path):
             f.close()
 
 
+def lock_held(path):
+    """Whether somebody holds the lock on a file or directory. A byte that is locked can't be read, and reading takes no lock itself, so
+    looking can't get in the way."""
+    try:
+        with open(os.path.join(path, ".lock") if os.path.isdir(path) else path, "rb", buffering=0) as f:
+            f.seek(FAR)
+            f.read(1)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 # ---- terminal sessions ----
-ANSWER = 3  # seconds a psmux server has to answer (team-state.py has the same)
+ANSWER = 3  # seconds a psmux server has to answer
 
 
 @functools.cache
@@ -147,6 +162,13 @@ def tmux(server, *args, **options):
     """Have a psmux server do something, or say something: subprocess.run's answer, as text."""
     return subprocess.run([psmux(), "-L", label(server), *args], encoding="utf-8", errors="surrogateescape",
                           env=environment(PSMUX_NO_WARM="1"), **{"stdout": subprocess.PIPE, **options})
+
+
+def server_alive(server):
+    """Whether a psmux server of that name has been started and has not ended: no process. One that was killed has left its file, which only the
+    next question to it takes away (terminal_alive)."""
+    at = os.environ.get("PSMUX_DATA_DIR") or os.path.expanduser(r"~\.psmux")
+    return bool(glob.glob(f"{glob.escape(os.path.join(at, label(server)))}__*.port"))
 
 
 def terminal_alive(server, session):

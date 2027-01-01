@@ -15,13 +15,15 @@ import json, os, re, select, subprocess, sys, time, uuid
 
 A = sys.argv[1:]
 MODELS = os.environ.get("FAKE_OMP_MODELS", "fake/default fake/fast fake/balanced fake/strong fake/auth fake/flaky").split()
+BASH = os.environ.get("FAKE_BASH", "bash")  # on Windows a bare one can be WSL's
 THINK = float(os.environ.get("FAKE_OMP_THINK", "0.2"))
 if A[:1] == ["models"]:
     print(json.dumps({"models": [{"selector": m, "provider": m.split("/")[0], "id": m.split("/", 1)[1]} for m in MODELS]}))
     sys.exit()
 if "-p" in A:  # one shot, as auto-plan.sh runs the planner: a scripted plan
-    sys.exit(subprocess.run(["bash", "-c", os.environ.get("FAKE_OMP_PLAN", "true")], env={**os.environ, "FAKE_OMP_PROMPT": A[-1]}).returncode)
-open("/proc/self/comm", "w").write("omp")  # fresh_session looks for a process called omp
+    sys.exit(subprocess.run([BASH, "-c", os.environ.get("FAKE_OMP_PLAN", "true")], env={**os.environ, "FAKE_OMP_PROMPT": A[-1]}).returncode)
+if os.name != "nt":  # there it is called omp.exe
+    open("/proc/self/comm", "w").write("omp")  # fresh_session looks for a process called omp
 opt = lambda k, d=None: A[A.index(k) + 1] if k in A else d
 cwd, home = os.getcwd(), os.environ["HOME"]
 model = opt("--model", "fake/default")
@@ -30,7 +32,11 @@ if model not in MODELS:  # what omp's TUI does: it stays open without a model
 if os.environ.get("FAKE_OMP_IDLE"):  # a live screen that makes no calls (the ui benchmark)
     print("\u238b Running tests", flush=True); time.sleep(1e6)
 rel = cwd[len(home):] if cwd.startswith(home + "/") else cwd
-sdir = os.path.join(home, ".omp/agent/sessions", rel.replace("/", "-")); os.makedirs(sdir, exist_ok=True)
+sdir = os.path.join(home, ".omp/agent/sessions", rel.replace("/", "-"))
+if os.name == "nt":
+    import omp_session  # copied beside this file
+    sdir = omp_session.session_dir(cwd)
+os.makedirs(sdir, exist_ok=True)
 old = sorted((os.path.join(sdir, f) for f in os.listdir(sdir)), key=os.path.getmtime)
 cont = "--continue" in A and old
 path = old[-1] if cont else os.path.join(sdir, f"{time.time_ns()}_{uuid.uuid4()}.jsonl")
@@ -72,7 +78,7 @@ def call(intent, cmd=None):
     rec(type="message", message=msg)
     if err or not cmd:
         return None
-    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    r = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     rec(type="message", message={"role": "toolResult", "toolName": "bash", "content": [{"type": "text", "text": (r.stdout + r.stderr)[-4000:]}]})
     print("⎋ " + intent, flush=True)
     return r.stdout + r.stderr

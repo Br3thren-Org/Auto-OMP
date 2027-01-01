@@ -79,7 +79,30 @@ def lock_directory(path):
         os.close(fd)
 
 
-ANSWER = 3  # seconds a tmux server has to answer (team-state.py has the same)
+def lock_held(path):
+    """Whether somebody holds the lock on a file or directory. Read from /proc/locks, so looking can't get in the way."""
+    try:
+        ino = os.stat(path).st_ino
+        with open("/proc/locks") as f:
+            return any(re.search(rf"FLOCK .*:{ino} ", l) for l in f if "->" not in l)
+    except OSError:
+        return False
+
+
+ANSWER = 3  # seconds a tmux server has to answer: one that hangs must not hold up status or the view for good
+
+
+def server_alive(server):
+    """Whether a tmux server of that name listens: one connect, no process. It may have outlived its sessions (terminal_alive)."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(1)
+        try:
+            s.connect(os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", server))
+            return True
+        except (TimeoutError, BlockingIOError):  # it hangs, and so many have asked it that it takes no more
+            return True
+        except OSError:
+            return False
 
 
 def terminal_alive(server, session):

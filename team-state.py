@@ -16,7 +16,6 @@ import os
 import hashlib
 import re
 import select
-import socket
 import statistics
 import subprocess
 import sys
@@ -25,6 +24,9 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import omp_session as omp  # noqa: E402
 import importlib  # noqa: E402
+
+from autoteam.roster import safe  # noqa: E402
+from autoteam.system import ANSWER, lock_held, server_alive as alive, terminal_alive  # noqa: E402
 
 route = importlib.import_module("team-route")
 backlog = route.backlog
@@ -51,45 +53,11 @@ def mtime(*parts):
 
 
 def git(repo, *args):
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, errors="replace")
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, encoding="utf-8", errors="replace")
     return r.stdout if r.returncode == 0 else ""
 
 
-def safe(name):  # autoteam/roster.py's safe()
-    return re.sub(rb"[^A-Za-z0-9_-]", b"_", os.fsencode(name)).decode().rstrip("_")  # bytes, like tr
-
-
-def alive(server):
-    """Is a tmux server listening? One connect, no process."""
-    path = os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", server)
-    with socket.socket(socket.AF_UNIX) as s:
-        s.settimeout(1)
-        try:
-            s.connect(path)
-            return True
-        except (TimeoutError, BlockingIOError):  # it hangs, and so many have asked it that it takes no more
-            return True
-        except OSError:
-            return False
-
-
 ASK_AGAIN = 30  # seconds for which a server that had its session is taken to have it still
-
-
-def has_session(server, session):
-    """Whether a tmux server has that session: one can outlive its last session, for days, and the view's mirrors start one
-    for a moment when they look for an agent that is down. One that hangs has not said no, and its agent may still be at work."""
-    return alive(server) and tmux(server, "has-session", "-t", session).returncode in (0, NO_ANSWER)
-
-
-def lock_held(path):
-    """Does somebody hold the flock on a file or directory? Read from /proc/locks, so looking can't get in the way."""
-    try:
-        ino = os.stat(path).st_ino
-        with open("/proc/locks") as f:
-            return any(re.search(rf"FLOCK .*:{ino} ", l) for l in f if "->" not in l)
-    except OSError:
-        return False
 
 
 class Session:
@@ -324,7 +292,7 @@ class Team:
             self.seen_up.pop(run, None)
             return False
         if time.time() - self.seen_up.get(run, 0) > ASK_AGAIN:
-            if not has_session("auto-" + run, run):
+            if not terminal_alive("auto-" + run, run):
                 self.seen_up.pop(run, None)
                 return False
             self.seen_up[run] = time.time()
@@ -527,14 +495,13 @@ def label(a):
     return omp.clean(" · ".join(p for p in parts if p), 70).replace("#", "♯")
 
 
-ANSWER = 3  # seconds an agent's tmux server has to answer, as in autoteam/system/linux.py: one that hangs must not hold up status or the view for good
-NO_ANSWER = 124  # then this is the status, as timeout has it
+NO_ANSWER = 124  # the status of a tmux server that has not answered in time, as timeout has it
 
 
 def tmux(server, *args):
     argv = ["tmux", "-L", server, *args]
     try:
-        return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=ANSWER)
+        return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", timeout=ANSWER)
     except OSError as ex:
         return subprocess.CompletedProcess(argv, 127, "", str(ex))
     except subprocess.TimeoutExpired:
