@@ -1,16 +1,19 @@
 """What starting and stopping a team does that no other test covers."""
 import contextlib
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import LEAD, ROOT, WINDOWS, Env, TeamCase, asks, free, full, held, item, linux, real, tell, until_there  # noqa: E402
 sys.path.insert(0, ROOT)
+from autoteam import texts  # noqa: E402
 from autoteam.roster import route  # noqa: E402
 
 TEAM = "coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n"
@@ -209,6 +212,57 @@ class Life(TeamCase, unittest.TestCase):
         self.assertEqual([e.read(e.runs, f"omp-app{a}.dir").replace(os.sep, "/") for a in self.up(e)], [f"{full(e.repo)}{a}\n" for a in ("", "-coder1", "-coder2")])
         self.assertEqual({self.goal_of(e, a) for a in self.up(e)}, {"second"})
         e.team("stop", e.repo)
+
+    def test_a_resume_after_auto_omp_has_moved_is_refused(self):
+        """The agents' goals and what asks for their models have the old path. Only start writes them anew."""
+        there = full(tempfile.mkdtemp(prefix="wit"))
+        self.addCleanup(shutil.rmtree, there, ignore_errors=True)
+        shutil.copytree(ROOT, f"{there}/one", ignore=lambda _, names: [n for n in names if n in (".git", "docs", "tests", ".superpowers", "__pycache__")])
+        e = Env(scripts=f"{there}/one", FAKE_OMP_IDLE="1", AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PREFLIGHT="0")
+        self.addCleanup(e.__exit__)
+        e.git_repo([item(1, "core")])
+        home, agents = f"{e.home}/.omp/auto-team/app", ["", "-coder1", "-coder2"]
+
+        def files():
+            return {f: e.read(d, f) for d in (home, e.runs) for f in os.listdir(d) if not f.endswith((".log", ".jsonl"))}
+
+        def routers():
+            return [re.search("(?m)^ROUTER=.*", e.read(e.runs, f"omp-app{a}.env"))[0] for a in agents]
+
+        def version(scripts):
+            e.scripts = scripts
+            if WINDOWS:
+                with open(f"{e.tmp}/fakes/T.to", "w") as f:
+                    f.write(f"{scripts}/autoteam".replace("\\", "/"))
+        e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM))
+        e.team("stop", e.repo)
+        version(ROOT)
+        e.team("resume", e.repo)  # what another version has started, and it is still there
+        self.assertEqual((self.up(e), ["/one/" in r for r in routers()]), (agents, [True] * 3))
+        e.team("stop", e.repo)
+        os.rename(f"{there}/one", f"{there}/two")
+        before = files()
+        r = e.team("resume", e.repo, check=False)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        gone, command = f"{there}/one/{'autoteam' if WINDOWS else 'auto-team.sh'}", f"{e.SELF} start {full(e.repo)} @{home}/goal.md"
+        self.assertRegex(r.stderr, rf"^auto-team: .*{re.escape(gone)} .*'{re.escape(command)}'")
+        self.assertEqual((files(), self.up(e), e.pilot_on()), (before, [], False))
+        r = e.sh("bash", "-c", command)
+        self.assertIn("Team of 3 running", r.stdout)
+        self.assertEqual((self.up(e), [there in r for r in routers()]), (agents, [False] * 3))
+        self.assertNotIn(there, e.read(home, "coder1.md"))
+        e.team("stop", e.repo)
+        self.assertEqual(e.team("resume", e.repo).stdout.count("Resumed "), 3)
+        e.team("stop", e.repo)
+
+    def test_a_path_in_a_command_is_one_word_of_a_shell(self):
+        for plain in "/home/me/my-app_1.2~x", "@C:/code/app/docs/goals/cycle-1/GOAL.md", "/home/jürgen/app", "@/a+b=c%d:e":
+            self.assertEqual(texts.typed(plain), plain)
+        for odd in "/my app", "@C:/my code/GOAL.md", "/it's", "/a&b;c", "/a(1)", '/say "hi"', "/$HOME/`x`", "/back\\slash n", "/*", "/a,b", "#x":
+            with self.subTest(odd):
+                word = texts.typed(odd)
+                self.assertEqual(word[0] + word[-1], '""')
+                self.assertEqual(subprocess.run([shutil.which("bash"), "-c", f" printf %s {word}"], stdout=subprocess.PIPE).stdout.decode(), odd)
 
     @linux("links need a right on Windows that few have")
     def test_a_repository_with_an_odd_name_behind_a_link(self):

@@ -74,7 +74,7 @@ class Gate(Case):
             r = e.team("start", e.repo, "Build it", spec, check=False)
             self.assertEqual(r.returncode, 1)
             if spec == "2":
-                lines = re.search(r"(?m)^FAIL  gate: a team from a number of coders .* give @<file> instead of the number:\n((?:      .*\n)+)", r.stderr)[1]
+                lines = re.search(r'(?m)^FAIL  gate: a team from a number of coders .* give "@<file>" instead of the number:\n((?:      .*\n)+)', r.stderr)[1]
             else:
                 self.assertRegex(r.stderr, r"(?m)^FAIL  gate: cannot start: there is no program make .*a roster without a @fast-gate line.*@fast-gate python -m unittest$")
             self.assertFalse(os.path.exists(e.runs))

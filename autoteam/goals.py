@@ -5,7 +5,7 @@ import re
 from .board import read
 from .roster import agent_dir
 from .system import AS_ADMIN, BE_ADMIN, IN_THE_WAY, NO_CHANGES, PROGRAM, agents_path
-from .texts import SELF
+from .texts import SELF, typed
 
 # The wording holds what was learnt from real runs, and every request of an agent carries all of it: change a line only
 # for a reason, and keep it short.
@@ -476,7 +476,7 @@ The team:
 When your goal is complete these checks run, and the team starts only if none of them fails. If one
 fails you are sent back with its output. So run them yourself before you finish:
 
-    {SELF} doctor {team.repo} --handoff
+    {SELF} doctor {typed(team.repo)} --handoff
 
 It prints one line per check. Do what each FAIL line says, and each warn line where you can, commit,
 and run it again until no line is FAIL. Then stop: your goal is complete. If a FAIL is about
@@ -519,7 +519,7 @@ repair {attempt} of {of}. You are running unattended: never ask questions.
 Fix the cause of every FAIL below, not the check: never weaken a test or a gate to make it pass, and
 never edit the handoff check's own file. If a failure is outside this repository (a remote that
 does not answer, Docker not running, a missing program), write it in `docs/goals/BLOCKERS.md`,
-commit, and stop: you cannot fix it. Run `{SELF} doctor {team.repo} --handoff` yourself until it passes,
+commit, and stop: you cannot fix it. Run `{SELF} doctor {typed(team.repo)} --handoff` yourself until it passes,
 commit with explicit paths, push if there is a remote, and stop.
 
 ## What failed

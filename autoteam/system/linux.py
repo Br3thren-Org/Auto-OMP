@@ -12,7 +12,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PROGRAM = [os.path.join(ROOT, "auto-team.sh")]  # how this program is started
-TYPED = PROGRAM[0]  # what agents and the operator are told to run
+TYPED = PROGRAM  # what agents and the operator are told to run
 RUNNER = [os.path.join(ROOT, "auto-omp.sh")]  # what starts and stops one agent
 
 PYTHON = PYTHON3 = "python3"  # what runs the team's scripts, and as the agents' commands name it
@@ -552,7 +552,7 @@ def shell(command):
 
 # ---- the checks, the planner, and what agents are told ----
 PLANNER = [os.path.join(ROOT, "auto-plan.sh")]  # how the planner is started
-PLAN_TYPED, PLAN_NAME = PLANNER[0], "auto-plan.sh"  # what the operator types for it, and what it is called
+PLAN_TYPED, PLAN_NAME = PLANNER, "auto-plan.sh"  # what the operator types for it, and what it is called
 FILE_MODES = True  # whether a script must be marked as one that may be run
 OTHER_GATE = ""  # the line for a roster whose gate can't be started here: "", as only a landing or --gate finds that out
 NO_WINDOW = {}  # what keeps git from asking for a password in a window: nothing here needs it

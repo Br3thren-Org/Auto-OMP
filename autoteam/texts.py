@@ -5,7 +5,6 @@ import re
 
 from .system import PROGRAM, TYPED
 
-SELF = TYPED  # what they are told to run
 ODD = r"[\x00-\x1f\x7f\udc80-\udcff]"  # what bash only writes as $'...'
 
 
@@ -21,6 +20,15 @@ def q(s):
 
 
 CALL = " ".join(map(q, PROGRAM))  # the program in a command line that a shell runs
+
+
+def typed(word):
+    """A whole word of a command that somebody is to type, mostly a path or its @: in double quotes if a shell would read it otherwise. Both bash and
+    PowerShell take these; only a $ or ` in them has to be written for one of the two, and is for bash."""
+    return '"' + re.sub(r'([$`"\\])', r"\\\1", word) + '"' if re.search(r"[^\w@%+=:./~-]", word) else word
+
+
+SELF = " ".join(map(typed, TYPED))  # what they are told to run
 
 
 def quoted(s):

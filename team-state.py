@@ -27,6 +27,7 @@ import importlib  # noqa: E402
 
 from autoteam.roster import safe  # noqa: E402
 from autoteam.system import ANSWER, lock_held, server_alive as alive, terminal_alive  # noqa: E402
+from autoteam.texts import typed  # noqa: E402
 
 route = importlib.import_module("team-route")
 backlog = route.backlog
@@ -430,7 +431,7 @@ class Team:
             what = f" for {render[3]}" if len(render) > 3 else ""
             alert = self.joined({"agent": "page check", "name": "page check", "at": int(render[0]) if render[0].isdigit() else None,
                                  "text": omp.clean(f"could not run{what}: " + (render[2] if len(render) > 2 else "see the landing's log"), 400),
-                                 "action": f"fix the @render command (auto-team.sh doctor {self.repo} --gate runs it); until it runs, "
+                                 "action": f"fix the @render command (auto-team.sh doctor {typed(self.repo)} --gate runs it); until it runs, "
                                            f"nothing that touches {paths['render-paths'] or 'the repository'} lands"}, alert)
         # A line of the roster that git does not take (autoteam/gates.py line_refused: since when, the paths,
         # git's reason). It is over once the roster has another line there.
@@ -440,7 +441,7 @@ class Team:
             if len(refused) > 1 and refused[1] == paths[setting] and (wanted or setting == "protect"):
                 alert = self.joined({"agent": "roster", "name": "roster", "at": int(refused[0]) if refused[0].isdigit() else None,
                                      "text": omp.clean(f"git does not take the @{setting} line ({refused[1]}): {' '.join(refused[2:])}", 400),
-                                     "action": f"correct that line in {self.roster_path} (auto-team.sh doctor {self.repo} says which path it is); until then {until}"}, alert)
+                                     "action": f"correct that line in {self.roster_path} (auto-team.sh doctor {typed(self.repo)} says which path it is); until then {until}"}, alert)
         plan = route.read(self.home, self.name, "plan-failed").splitlines()
         if plan:
             n = re.search(r"cycle-(\d+)", plan[0])
@@ -461,11 +462,11 @@ class Team:
         if arch == "held":
             n = route.read(self.home, self.name, "handoff-cycle").strip() or cycle or "N"
             alert = {"agent": "architect", "name": "architect", "at": None, "text": "the architect's work passes the checks and waits for you",
-                     "action": f"read it, then: auto-team.sh start {self.repo} @{self.repo}/docs/goals/cycle-{n}/GOAL.md"}
+                     "action": f"read it, then: auto-team.sh start {typed(self.repo)} {typed(f'@{self.repo}/docs/goals/cycle-{n}/GOAL.md')}"}
         elif arch.startswith("failed: "):
             alert = {"agent": "architect", "name": "architect", "at": None, "text": omp.clean("the handoff gave up: " + arch[8:]),
-                     "action": f"fix it ({self.home}/{self.name}/pilot.log has what the checks printed), then: auto-team.sh architect {self.repo} --resume"
-                               f" (auto-team.sh doctor {self.repo} --handoff runs the checks)"}
+                     "action": f"fix it ({self.home}/{self.name}/pilot.log has what the checks printed), then: auto-team.sh architect {typed(self.repo)} --resume"
+                               f" (auto-team.sh doctor {typed(self.repo)} --handoff runs the checks)"}
         # A roster line about the agents' tool habits that the team's start had to leave out (autoteam/life.py
         # habits_or_without). The team works without it, so it comes after whatever else is wrong.
         off = route.read(self.home, self.name, "habits-off").strip()

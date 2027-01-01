@@ -13,11 +13,11 @@ from .board import clear, drop, names, now, read, write
 from .doctor import lint_main
 from .gitrepo import Failed, Stop, git, here, install_batch_guard
 from .goals import repair_goal
-from .life import UNDER_WAY, runner, running
+from .life import UNDER_WAY, runner, running, start_command
 from .planner import FORMAT
 from .roster import TEAM_HOME, agent_dir, load_team, read_team, settings_of, team_file
 from .system import PILOT_ERRORS, PLANNER, PROGRAM, environment, lock_directory, output_of, patiently, stop_pilot
-from .texts import SELF, duration, q
+from .texts import SELF, duration, q, typed
 
 RETRY = 1200  # seconds after a planning that failed
 HELD_UP = "holds the autopilot up"
@@ -112,7 +112,7 @@ class Pilot:
             with self.if_alone() as ours:
                 command = read(failed).rstrip("\n")
                 if ours and "\n" not in command:
-                    self.replace(failed, f"{command or f'{SELF} start {self.team.repo} @{self.home}/goal.md'}\nthis start was killed before every agent was running\n")
+                    self.replace(failed, f"{command or start_command(self.team.repo, f'{self.home}/goal.md')}\nthis start was killed before every agent was running\n")
 
     def recorded(self):
         return read_team(team_file(self.name)) or {}
@@ -201,7 +201,7 @@ class Pilot:
         operator: 'start' writes it for the time it runs and leaves it when it ends early, and here it gets the command and
         start's last lines as the reason, also when 'start' refused before it wrote anything."""
         repo = self.team.repo
-        command = f"{SELF} start {repo} @{goal}"
+        command = start_command(repo, goal)
         while True:
             status, out = output_of([*PROGRAM, "start", repo, f"@{goal}", f"@{self.team.roster.path}"], stderr=subprocess.STDOUT,
                                     env=environment(AUTO_TEAM_PREFLIGHT="0"))
@@ -341,7 +341,7 @@ class Pilot:
             if not passes:
                 self.replace(f"{self.home}/plan-failed", self.refused_plan(goal, lines))
                 self.note(f"after one repair the team's tools would still misread the backlog beside {goal}; the team starts when the backlog on main passes "
-                          f"('{SELF} doctor {repo}' shows the lines to fix)")
+                          f"('{SELF} doctor {typed(repo)}' shows the lines to fix)")
                 return
             if status == FORMAT:
                 loose = next((re.sub(r"\): the team reads.*", ")", l.removeprefix("warn backlog format: ")) for l in lines if "not in the planner's format" in l),
@@ -442,7 +442,7 @@ class Pilot:
 
     # ---- the architect's part ----
     def again(self):
-        return f"'{SELF} architect {self.team.repo} --resume'"
+        return f"'{SELF} architect {typed(self.team.repo)} --resume'"
 
     def architect(self):
         """Once the architect's goal is complete, run the handoff's checks and act on what they say. Each outcome is logged with
@@ -463,7 +463,7 @@ class Pilot:
             if not ours or (self.state("architect"), self.state("handoff-since")) != (was, since):
                 return  # a start or a new architect by hand: that goal is not its own
             write(at, "checking\n")
-            self.note(f"the architect's goal is complete; running the checks ('{SELF} doctor {repo} --handoff')")
+            self.note(f"the architect's goal is complete; running the checks ('{SELF} doctor {typed(repo)} --handoff')")
         status, out = output_of([*PROGRAM, "doctor", repo, f"@{self.team.roster.path}", "--handoff"], stderr=subprocess.STDOUT)
         said = out.decode("utf-8", "surrogateescape").rstrip("\n")
         with self.alone():
@@ -481,7 +481,7 @@ class Pilot:
             goal = f"{repo}/docs/goals/cycle-{self.state('handoff-cycle')}/GOAL.md"
             if self.team.settings.get("HOLD") == "1":
                 write(at, "held\n")
-                self.note(f"the checks pass (above); the team waits for you, as --hold asked: '{SELF} start {repo} @{goal}' starts it")
+                self.note(f"the checks pass (above); the team waits for you, as --hold asked: '{start_command(repo, goal)}' starts it")
                 return
         if self.start_team(goal):
             self.note(f"the checks pass; started the team on {goal}")

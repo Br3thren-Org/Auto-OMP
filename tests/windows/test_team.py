@@ -233,8 +233,11 @@ class Start(Case):
                 self.assertEqual((r.returncode, self.up(e)), (1, []), r.stderr)
                 recorded = e.read(home, "start-failed").splitlines()[0]
                 self.assertNotIn("\\", recorded)  # a bash would take them away
-                command, _, goal = recorded.partition(" @")
-                self.assertEqual((command, full(goal)), (f"{e.SELF} start {full(e.repo)}", full(f"{e.tmp}/my goal.md")))
+                command, _, goal = recorded.partition(' "@')
+                self.assertEqual((command, full(goal.removesuffix('"'))), (f"{e.SELF} start {full(e.repo)}", full(f"{e.tmp}/my goal.md")))
+                for shell in (system.bash(), "-c"), (shutil.which("pwsh"), "-NoProfile", "-Command"):  # as it is
+                    r = e.sh(*shell, recorded, check=False, AUTO_OMP_MODEL="x")
+                    self.assertIn("AUTO_OMP_MODEL must be", r.stderr)  # as far as the first agent
         r = e.team("start", e.repo, f"@{e.tmp}/nothing", check=False)
         self.assertEqual((r.returncode, r.stderr), (1, f"auto-team: cannot read {e.tmp}/nothing\n"))
 

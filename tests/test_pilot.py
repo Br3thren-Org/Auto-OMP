@@ -206,6 +206,29 @@ class Pilot(test_handoff.Case):
             self.assertIn(p.wait(30), (143, -signal.SIGTERM))
             e.until(lambda: not alive(e.read(e.home, "planner").strip()), 15, "the planner to end")
 
+    def test_the_pilot_knows_its_own_start_in_a_path_with_blanks(self):
+        """What start records and what the pilot has run are compared. The command can be run as it stands there."""
+        with Env(**self.ON) as e:
+            e.repo = f"{e.home}/my app"
+            os.mkdir(e.repo)
+            e.repo = full(e.repo)
+            home = f"{e.home}/.omp/auto-team/my app"
+            with mock.patch.object(self, "home", lambda e, *name: "/".join((home, *name))):
+                self.a_team(e)
+                self.finish(e)
+                p = e.begin("__pilot", "my app", env={"AUTO_TEAM_PILOT_SETTLE": "600", "AUTO_OMP_MODEL": "x"}, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                e.pilots.append(p)
+                e.until(lambda: "nothing more is planned or started" in e.read(home, "pilot.log"), 120, "its start to fail")
+                end(p)
+            self.assertNotIn("by hand", e.read(home, "pilot.log"))
+            command, *why = e.read(home, "start-failed").splitlines()
+            self.assertEqual(command, f'{e.SELF} start "{e.repo}" "@{e.repo}/docs/goals/cycle-2/GOAL.md"')
+            self.assertRegex("\n".join(why), r"(?s)AUTO_OMP_MODEL must be.*\(all that this start printed is in ")
+            self.assertIn(f"'{command}' starts the team", e.team("resume", e.repo).stdout)
+            self.assertIn("Team of 4 running", e.sh("bash", "-c", command, cwd=e.home, AUTO_TEAM_PREFLIGHT="0").stdout)
+            self.assertFalse(os.path.exists(f"{home}/start-failed"))
+            e.team("stop", e.repo)
+
     def test_an_architect_and_a_start_wait_for_each_other(self):
         with Env(FAKE_OMP_IDLE="1") as e:
             self.a_team(e)

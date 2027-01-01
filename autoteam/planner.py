@@ -9,7 +9,7 @@ from .doctor import backlog_tool, go
 from .gitrepo import Stop, git
 from .roster import TEAM_HOME, Roster, repo_root, route
 from .system import PLAN_TYPED, cleaning_up, run_given, within
-from .texts import in_order
+from .texts import in_order, typed
 
 FORMAT = 3  # the status for a plan that is still not in the team's format after its one repair
 
@@ -20,7 +20,7 @@ def planner(*args):
     with cleaning_up(lambda: None):
         try:
             if len(args) < 2:
-                raise Stop(f"usage: {PLAN_TYPED} <repo> <omp|claude> [previous-goal-file]")
+                raise Stop(f"usage: {' '.join(map(typed, PLAN_TYPED))} <repo> <omp|claude> [previous-goal-file]")
             return plan(*args[:3])
         except (Stop, OSError) as e:
             sys.exit(f"auto-plan: {e}")
@@ -77,7 +77,7 @@ def plan(repo, harness, previous=""):
         run(repair(n, rel, fails))
         if not written():
             raise Stop(f"the planner removed {rel}/GOAL.md or BACKLOG.md while repairing the backlog; get them back from the last commit "
-                       f"that has them (git -C {top} log --oneline -- {rel})")
+                       f"that has them (git -C {typed(top)} log --oneline -- {rel})")
         if git("status", "--porcelain", "--", goal, backlog).stdout:
             commit(f"plan: repair cycle {n} backlog")
         passes, lines = lint()

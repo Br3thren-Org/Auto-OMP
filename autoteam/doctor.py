@@ -374,7 +374,7 @@ def no_gate(roster, why):
     if is_generated(roster.path) and not roster.value("fast-gate"):
         lines = "".join(f"\n      {line}" for line in [*read(roster.path).split("\n")[1:-1], OTHER_GATE])
         return ("a team from a number of coders has the gate 'make test', and there is no make on the agents' PATH, so nothing would ever land. Save these "
-                f"lines as a file, with the command that runs this project's tests in the last one, and give @<file> instead of the number:{lines}")
+                f"lines as a file, with the command that runs this project's tests in the last one, and give \"@<file>\" instead of the number:{lines}")
     without = "" if roster.value("fast-gate") else " (what a roster without a @fast-gate line has)"
     return (f"cannot start: {why}. The roster's gate is '{roster.value('fast-gate', 'make test')}'{without}, and nothing would ever land. Write the line that runs this "
             f"project's tests into the roster, for example: {OTHER_GATE}")

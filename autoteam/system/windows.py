@@ -30,8 +30,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE)).replace("\\", "/")
 # Nor the pythonw that keep.py runs in: that has no console, and each program it starts would open a window.
 PYTHON = re.sub(r"pythonw(?=[^/]*$)", "python", sys._base_executable.replace("\\", "/"))
 PROGRAM = [PYTHON, "-X", "utf8", posixpath.join(ROOT, "autoteam")]  # how this program is started
-# What agents and the operator are told to run: with quotes that bash and PowerShell both take, if there is more than letters in it.
-TYPED = "python " + (f'"{PROGRAM[-1]}"' if re.search(r"[^\w:/.~-]", ROOT) else PROGRAM[-1])
+TYPED = ["python", PROGRAM[-1]]  # what agents and the operator are told to run
 # What starts and stops one agent.
 RUNNER = [shutil.which("pwsh") or "pwsh", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", posixpath.join(ROOT, "auto-omp.ps1")]
 PYTHON3 = "python"  # as the agents' commands name it
@@ -903,7 +902,7 @@ def agents_path():
 
 # ---- the checks, the planner, and what agents are told ----
 PLANNER = [*PROGRAM, "__plan"]  # how the planner is started
-PLAN_TYPED, PLAN_NAME = f"{TYPED} __plan", "autoteam __plan"  # what the operator types for it, and what it is called
+PLAN_TYPED, PLAN_NAME = [*TYPED, "__plan"], "autoteam __plan"  # what the operator types for it, and what it is called
 FILE_MODES = False  # whether a script must be marked as one that may be run: Git's bash runs each that is there
 OTHER_GATE = "@fast-gate python -m unittest"  # the line for a roster whose gate can't be started here: Windows has no make, the usual one
 NO_WINDOW = {"GCM_INTERACTIVE": "never"}  # what keeps git from asking for a password in a window: its credential manager heeds no GIT_TERMINAL_PROMPT

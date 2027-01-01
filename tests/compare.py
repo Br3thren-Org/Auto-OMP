@@ -339,6 +339,7 @@ MEANT = {
     "T land  c1-001": "without a recorded team nobody knows the gate: it says so, where bash stopped with an unbound variable",
 }
 OWN_GATE = "the agents are told to run the team's own gate, not `make test`, which it does not have"
+ONE_WORD = "a path with a blank is one word of the commands that the program prints"
 REPO_NAMES = {"roster-forms": "my app's ü", "goals-of-a-small-team": "my app's #ü"}  # the others are called app
 
 
@@ -417,8 +418,15 @@ def play(scripts, name):
     return out
 
 
-def why(name, step):
+def without_quotes(text):
+    """The text with each of those paths as it was printed before."""
+    return re.sub(rf'"(@?<tmp>/h/(?:{"|".join(map(re.escape, REPO_NAMES.values()))})[^"\n]*)"', r"\1", text)
+
+
+def why(name, step, old, new):
     """Why the difference in this step of a scenario is meant, or None."""
+    if without_quotes(new) == old:
+        return ONE_WORD
     if name == "goals-of-another-gate":
         return OWN_GATE
     typed = step.partition(": ")[2]
@@ -439,13 +447,14 @@ def main():
             print("\n".join(f"### {name}: {what}\n{said}" for what, said in old))
             continue
         differ = [(what, x, y) for (what, x), (_, y) in zip(old, play(a.new, name)) if x != y]
-        meant = [d for d in differ if why(name, d[0])]
-        differ = [d for d in differ if not why(name, d[0])]
+        meant = [d for d in differ if why(name, *d)]
+        differ = [d for d in differ if not why(name, *d)]
         steps += len(old)
         bad += len(differ)
         print(f"{'ok  ' if not differ else 'DIFF'} {name}: {len(old)} steps" + (f", {len(differ)} differ" if differ else ""), flush=True)
         for what, x, y in meant + differ[:3]:  # the later ones usually follow from the first
-            print(f"  meant, {why(name, what)}: {what}" if why(name, what) else f"  at: {what}")
+            reason = why(name, what, x, y)
+            print(f"  meant, {reason}: {what}" if reason else f"  at: {what}")
             print("".join("    " + l + "\n" for l in difflib.unified_diff(x.splitlines(), y.splitlines(), "old", "new", lineterm="", n=1)), end="")
     if not a.list:
         print(f"{steps} steps, {bad} differ")
