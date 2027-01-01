@@ -11,19 +11,32 @@ from autoteam.board import now  # noqa: E402
 from autoteam.roster import TEAM_HOME  # noqa: E402
 from autoteam.system.windows import PROGRAM, WITHIN, Apart, environment, kernel, pilot_event, pilot_task, schtasks, tell_to_end, w  # noqa: E402
 
-MOST = 100_000  # bytes: a longer log begins anew with the next autopilot. One that fails each minute writes that much in some hours
+MOST = 100_000  # bytes: a longer log begins anew at the autopilot's next start. One that fails each minute writes that much in some hours
+
+
+def errors_log(name):
+    """The log, opened to add to it. One that can't be opened or cut, as somebody has locked it, keeps no autopilot from running."""
+    path = f"{TEAM_HOME}/{name}/pilot-errors.log"
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > MOST:
+            os.truncate(path, 0)
+        return open(path, "ab")
+    except OSError:
+        return open(os.devnull, "ab")
 
 
 def keep(name):
     event = kernel.CreateEventW(None, True, False, pilot_event(name))
-    if ctypes.get_last_error() == 183:  # ALREADY_EXISTS: another one keeps it
+    error = ctypes.get_last_error()
+    if error == 183:  # ALREADY_EXISTS: another one keeps it
+        return
+    if not event:  # no stop could end this autopilot
+        with errors_log(name) as log:
+            log.write(f"[{now()}] the autopilot cannot start: {ctypes.FormatError(error).strip()} (CreateEvent, error {error})\n".encode())
         return
     if schtasks("/query", "/tn", pilot_task(name), quiet=True):  # a stop has deleted the task before there was an event for it to set
         return
-    path = f"{TEAM_HOME}/{name}/pilot-errors.log"
-    if os.path.exists(path) and os.path.getsize(path) > MOST:
-        os.truncate(path, 0)
-    with open(path, "ab") as log:
+    with errors_log(name) as log:
         with Apart([*PROGRAM, "__pilot", name], stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW,
                    env=environment(**{WITHIN: name})) as pilot:
             kernel.WaitForMultipleObjects(2, (w.HANDLE * 2)(event, int(pilot.child._handle)), False, 0xFFFFFFFF)

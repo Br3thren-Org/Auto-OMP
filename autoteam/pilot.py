@@ -393,25 +393,48 @@ class Pilot:
             os.makedirs(f"{t}/{d}", exist_ok=True)
 
     def back_to_main(self, dirs):
-        def changed(d, errors=None):
-            return git("-C", d, "status", "--porcelain", "--untracked-files=no", errors=errors).stdout
         for d in dirs:
-            if not changed(d):
-                with self.for_a_program() as log:
-                    git("-C", d, "switch", "-q", *([] if d == dirs[0] else ["--detach"]), "main", errors=log)
-                    # Windows replaces no file that somebody has open. Git says so and goes on, with status 0, and the old file would look
-                    # like a change of the next agent's, who may commit it.
-                    for _ in range(5):
-                        if not changed(d, errors=subprocess.DEVNULL):  # where there is no checkout git has said so
-                            break
-                        time.sleep(1)
-                        git("-C", d, "checkout", "-q", "-f", errors=log)
-                    else:
-                        self.note(f"a program that still runs has files in {d} open, so they are not main's (above): end it, then 'git -C {q(d)} checkout -f'")
+            if not git("-C", d, "status", "--porcelain", "--untracked-files=no", errors=None).stdout:
+                gone = paths(d, "diff", "--name-only", "--no-renames", "--diff-filter=D", "HEAD", "main", "--")
+                if self.git_complains(d, "switch", "-q", *([] if d == dirs[0] else ["--detach"]), "main"):
+                    self.replace_the_rest(d, set(gone))
             elif d == dirs[0]:
                 self.note("main checkout has uncommitted changes; the next integrator will pick them up")
             else:
                 self.note(f"{d} has uncommitted changes; left as is")
+
+    def git_complains(self, d, *args, **options):
+        """Run git. Whether it has said something, which is in the log then. Its status is 0 also if it could not replace a file."""
+        with self.for_a_program() as log:
+            before = os.fstat(log.fileno()).st_size
+            git("-C", d, *args, errors=log, **options)
+            return os.fstat(log.fileno()).st_size > before
+
+    def replace_the_rest(self, d, gone):
+        """After git has complained at the switch to main: what it could not replace or remove, as Windows lets it do neither with a file that somebody
+        has open. An old file would look like a change of the next agent's, who may commit it. Only these files are touched, and each only until it
+        is done: somebody may be writing others. gone: those that main no longer has."""
+        def changed():
+            return paths(d, "diff", "--name-only", "--no-renames", "--ignore-submodules", "HEAD", "--")
+        old = changed()
+        # Not each that is there: main may have it in other capitals, or a directory of its name.
+        left = [f for f in paths(d, "ls-files", "--others") if f in gone] if any(os.path.lexists(f"{d}/{f}") for f in gone) else []
+        for _ in range(5):
+            if not old and not left:
+                return
+            time.sleep(1)
+            left = [f for f in left if not removed(f"{d}/{f}")]
+            # Without the project's hooks: what they say is no complaint of git's. If it has none, all are main's, however they look (line ends).
+            if old and self.git_complains(d, "-c", "core.hooksPath=/dev/null", "--literal-pathspecs", "checkout", "-q", "HEAD", "--pathspec-from-file=-",
+                                          "--pathspec-file-nul", input="\0".join(old).encode("utf-8", "surrogateescape")):
+                still = changed()
+                old = [f for f in old if f in still]
+            else:
+                old = []
+        if old or left:
+            todo = [f"'git -C {q(d)} --literal-pathspecs checkout HEAD -- {some(old)}'"] * bool(old) + [f"remove {some(left)}, which main no longer has"] * bool(left)
+            self.note(f"git could not replace or remove files in {d} (its own words are above), so the next agent there finds old ones: end the program that has "
+                      f"them open, or see whose their directory is, then {' and '.join(todo)}")
 
     # ---- the architect's part ----
     def again(self):
@@ -488,6 +511,24 @@ class Pilot:
             self.log(why)
             write(at, f"failed: could not start the architect again: {why.rpartition(chr(10))[2]}\n")
             self.note(f"the checks did not pass and the architect did not start again (above); nothing is running. Fix that, then {self.again()} sends it back")
+
+
+def paths(d, *args):
+    """The paths that git names in a checkout, when it is asked with -z as well."""
+    at = args.index("--") if "--" in args else len(args)
+    return git("-C", d, *args[:at], "-z", *args[at:]).stdout.split("\0")[:-1]
+
+
+def some(files):
+    """The first of them, for a shell."""
+    return " ".join(map(q, files[:5])) + f" (and {len(files) - 5} more)" * (len(files) > 5)
+
+
+def removed(file):
+    """Remove it, if that goes at once. Whether it is gone."""
+    with contextlib.suppress(OSError):
+        os.remove(file)
+    return not os.path.lexists(file)
 
 
 def goal_state(directory, *since, stderr=None):

@@ -13,7 +13,7 @@ from .gitrepo import Stop, git, newest_cycle
 from .goals import architect_goal
 from .life import LEFT, OMP, choose_roster, contents, create, habits_or_without, kept_settings, only_one, run_settings, runner
 from .roster import TEAM_HOME, Roster, agent_dir, check_roster, read_team, repo_root, run_name, save_team, team_file, team_of
-from .system import cleaning_up, restart_pilot, stop_pilot
+from .system import cleaning_up, patiently, restart_pilot, stop_pilot
 from .texts import CALL, SELF
 
 USAGE = f"architect <repo> <brief | @brief-file> [coders | @roster-file] [--hold]   |   {SELF} architect <repo> --resume"
@@ -103,8 +103,8 @@ def begin(top, home, brief, spec, hold):
             raise Stop(f"AUTO_OMP_AGENTS takes a whole number of agents, not '{own}'")
         if not fits(int(own)):
             raise Stop(f"not enough agent budget for the architect, a solo run that counts as {own} agents (see '{SELF} budget', or set AUTO_OMP_AGENTS lower)")
-        os.replace(new, f"{home}/roster")
-        os.replace(new_brief, f"{home}/brief.md")
+        patiently(os.replace, new, f"{home}/roster")
+        patiently(os.replace, new_brief, f"{home}/brief.md")
         save_team(top, f"{home}/roster", {**settings, "PHASE": "architect", "HOLD": str(int(hold))})
         for f in (*LEFT, "repair.md", "plan-failed", "plan-failed.new", "start-failed"):
             drop(f"{home}/{f}")

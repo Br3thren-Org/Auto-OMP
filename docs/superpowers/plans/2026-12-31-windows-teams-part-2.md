@@ -87,7 +87,7 @@ Each could have gone another way. The cost is what happens if it was wrong.
 | What | Linux | Windows |
 | --- | --- | --- |
 | The autopilot | a systemd user service, back 60 s after it has ended | a task that Windows starts each minute while the user is logged in |
-| What its programs say of their own (git's errors) | the service's journal | `pilot-errors.log`, begun anew at 100 kB |
+| What its programs say of their own (git's errors) | the service's journal | `pilot-errors.log`, begun anew at the autopilot's next start once it is longer than 100 kB |
 | A gate that can't start, or needs a `make` that isn't there | seen by `--gate` or the first landing | `doctor`, `start` and `architect` refuse it and name the line to write |
 | The host rule that agents get | sudo, SELinux, `/etc` | administrator, registry, Defender, `C:/Windows` |
 | A script that isn't marked as executable | can't be a command | can: Git's bash runs it |
@@ -1909,7 +1909,7 @@ What a reviewer should look at hardest: `start_pilot`, `stop_pilot` and `keep.py
 +
 +Three kinds of files are only there: `~/.omp/auto-team/<repo>/.lock`, which `start`, `architect`, `resume` and `stop` hold while they work on that team,
 +and which stays, `~/.omp/auto-team/<repo>/pilot-errors.log`, which has what the autopilot's programs say of their own (git's errors, a traceback) and begins
-+anew once it is longer than 100 kB, and `~/.omp/auto-omp/<run>.lock`, which is there while `auto-omp.ps1` starts, resumes or stops that run, and has the number of its process in it.
++anew at its next start once it is longer than 100 kB, and `~/.omp/auto-omp/<run>.lock`, which is there while `auto-omp.ps1` starts, resumes or stops that run, and has the number of its process in it.
  
  What is different on purpose:
  

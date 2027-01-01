@@ -8,15 +8,101 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_handoff  # noqa: E402  (not its classes by name: their tests would run here too)
 from harness import ROOT, WINDOWS, Pipe, alive, asks, free, full, held, in_bash, linux, suspend, tell  # noqa: E402
 sys.path.insert(0, ROOT)
+from autoteam import pilot as program  # noqa: E402
 from autoteam.system import KILL  # noqa: E402
+from autoteam.texts import q  # noqa: E402
 from test_handoff import GOOD, PLAN, ROSTER, WRITE, Env, end  # noqa: E402
 
 AGENTS = "", "-coder1", "-coder2", "-keeper"
+
+
+@contextlib.contextmanager
+def stuck(*paths):
+    """Files of one directory that git can neither replace nor remove: on Windows a program has them open, on Linux the directory is not ours to
+    change. Yields what lets them go."""
+    there = os.path.dirname(paths[0])
+    held = [open(p) for p in paths] if WINDOWS else os.chmod(there, 0o555)
+
+    def let_go():
+        if WINDOWS:
+            for f in held:
+                f.close()
+        else:
+            os.chmod(there, 0o755)
+    try:
+        yield let_go
+    finally:
+        let_go()
+
+
+class BackToMain(unittest.TestCase):
+    """What becomes of a checkout when its team's cycle is over: the next agent there begins with main's files."""
+
+    def checkouts(self, e, old, new):
+        """An agent's checkout at main as <old> has made it, and main as <new> has: (the autopilot, the checkout)."""
+        d = f"{e.repo}-coder1"
+        e.git_repo()
+        e.sh("bash", "-ec", f'git switch -q main; {old}; git commit -qm old; git worktree add -q -b team/x "{d}" main; {new}; git commit -qm new; git switch -q -f team/batch')
+        pilot = program.Pilot("app")
+        pilot.home = e.tmp
+        return pilot, d
+
+    def back(self, pilot, e, d, slept=lambda n: None):
+        """(how often it waited, what it has asked of git)."""
+        waits, asked, git = [], [], program.git
+
+        def sleep(_):
+            waits.append(1)
+            slept(len(waits))
+        with mock.patch.object(program.time, "sleep", sleep), mock.patch.object(program, "git", lambda *a, **k: asked.append(a) or git(*a, **k)):
+            pilot.back_to_main([e.repo, d])
+        self.assertEqual(e.sh("git", "rev-parse", "HEAD", cwd=d).stdout, e.sh("git", "rev-parse", "main").stdout)
+        return len(waits), asked
+
+    def test_a_checkout_that_only_looks_changed_is_left_alone(self):
+        sub = "git -C {} -c user.name=t -c user.email=t@e commit -q --allow-empty -m x; git update-index --add --cacheinfo 160000,$(git -C {} rev-parse HEAD),sub"
+        for what, old, new in (("a file with CRLF that is to have LF", "git config core.autocrlf false; echo 1 >a; git add a", r"printf 'x\r\n' >f; git add f; git commit -qm f; echo '* text' >.gitattributes; git add .gitattributes"),
+                               ("a submodule", f"git init -q sub; {sub.format('sub', 'sub')}", sub.format("sub", "sub"))):
+            with self.subTest(what), Env() as e:
+                pilot, d = self.checkouts(e, old, new)
+                if what == "a submodule":
+                    e.sh("bash", "-ec", f'rmdir "{d}/sub"; git clone -q sub "{d}/sub"; git -C "{d}/sub" reset -q --hard HEAD~')
+                self.assertEqual(e.sh("git", "status", "--porcelain", cwd=d).stdout, "")
+                waits, asked = self.back(pilot, e, d)
+                self.assertRegex(e.sh("git", "status", "--porcelain", cwd=d).stdout, r"^ M (f|sub)\n$")
+                self.assertEqual((waits, [a for a in asked if "checkout" in a], e.read(e.tmp, "pilot.log")), (0, [], ""))
+
+    def test_files_that_git_could_not_replace_or_remove(self):
+        """It tries again with these alone: what somebody writes elsewhere meanwhile stays, and so does a file that main never had."""
+        for free in 3, 5, None:  # the last try, and none
+            with self.subTest(free), Env() as e:
+                pilot, d = self.checkouts(e, 'mkdir s; for f in f "[ab]" gone a; do echo 1 >"s/$f"; done; echo 1 >other; git add .',
+                                          'echo 2 >s/f; echo 2 >"s/[ab]"; echo 2 >other; git rm -q s/gone; git add .')
+                e.sh("bash", "-ec", "echo mine >s/own", cwd=d)
+                with stuck(*(f"{d}/s/{f}" for f in ("f", "[ab]", "gone"))) as let_go:
+                    def slept(n):
+                        if n == 1:
+                            for f in "s/a", "other":
+                                with open(f"{d}/{f}", "w") as out:
+                                    out.write("mine\n")
+                        if n == free:
+                            let_go()
+                    waits, _ = self.back(pilot, e, d, slept)
+                self.assertEqual(waits, free or 5)
+                self.assertEqual([e.read(d, f) for f in ("s/a", "other", "s/own")], ["mine\n"] * 3)
+                self.assertEqual([e.read(d, f) for f in ("s/f", "s/[ab]", "s/gone")], ["2\n", "2\n", ""] if free else ["1\n"] * 3)
+                said = e.read(e.tmp, "pilot.log")
+                self.assertIn("unable to unlink", said)  # git's own words
+                if free:
+                    self.assertNotIn("could not", said)
+                else:
+                    self.assertRegex(said.splitlines()[-1], rf"git could not replace or remove files in {re.escape(d)} \(.* above\).* -- {re.escape(q('s/[ab]'))} s/f' and remove s/gone, ")
 
 
 class Pilot(test_handoff.Case):

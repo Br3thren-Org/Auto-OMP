@@ -97,6 +97,47 @@ class Kept(Case):
             self.assertEqual(self.ask(e, "start_pilot", "app", ""), (0, ""))
         self.pilot(e)
 
+    def test_a_second_instance_ends_and_leaves_the_first_alone(self):
+        """A task that has been deleted and made anew is another one for Windows, which starts it beside what is left of the first."""
+        e = self.env()
+        self.ask(e, "start_pilot", "app", "")
+        first = self.pilot(e), ours("keep.py")
+        e.sh("schtasks", "/delete", "/tn", "\\Auto-OMP\\auto-team-pilot app", "/f")
+        self.ask(e, "write_pilot_task", "app")
+        self.minute(e)
+        time.sleep(5)
+        self.assertEqual((ours("__pilot"), ours("keep.py")), ([first[0]], first[1]))
+
+    def test_a_log_that_cannot_be_opened_or_cut_keeps_no_autopilot_from_starting(self):
+        for what in "locked", "read-only":
+            with self.subTest(what):
+                e = self.env()
+                log = f"{self.home(e)}/pilot-errors.log"
+                with open(log, "w") as f:
+                    f.write("old\n" * 30_000)
+                if what == "locked":
+                    h = windows.kernel.CreateFileW(log, 0x80000000, 0, None, 3, 0, None)  # GENERIC_READ, shared with nobody, OPEN_EXISTING
+                    self.addCleanup(windows.kernel.CloseHandle, h)
+                else:
+                    os.chmod(log, 0o444)
+                    self.addCleanup(os.chmod, log, 0o666)
+                self.assertEqual(self.ask(e, "start_pilot", "app", ""), (0, ""))
+                self.pilot(e)
+                self.ask(e, "stop_pilot", "app")
+
+    def test_no_event_no_autopilot(self):
+        """Nobody could end it. Here the event's name is taken by something else."""
+        e = self.env()
+        windows.kernel.CreateMutexW.restype = windows.w.HANDLE
+        h = windows.kernel.CreateMutexW(None, False, self.ask(e, "pilot_event", "app")[0])
+        self.assertTrue(h)
+        self.addCleanup(windows.kernel.CloseHandle, windows.w.HANDLE(h))
+        self.ask(e, "write_pilot_task", "app")
+        self.minute(e)
+        e.until(lambda: e.read(self.home(e), "pilot-errors.log").endswith("\n"), 20, "the reason")
+        self.assertRegex(e.read(self.home(e), "pilot-errors.log"), r"\A\[[^]]+\] the autopilot cannot start: .*CreateEvent.*\n\Z")
+        e.until(self.gone, 10, "keep.py to end")
+
     def test_a_stop_before_the_task_has_got_going(self):
         e = self.env()
         for n in range(6):
@@ -139,19 +180,20 @@ class Kept(Case):
         e = self.env()
         e.git_repo()
         d = f"{e.repo}-coder1"
-        e.sh("bash", "-ec", f'echo 1 >f; git add f; git commit -qm 1; git branch -f main; git worktree add -q -b team/x "{d}" main; cd "{d}"; echo 2 >f; git commit -qam 2')
+        e.sh("bash", "-ec", f'echo 1 >f; git add f; git commit -qm 1; git branch -f main; git worktree add -q -b team/x "{d}" main; cd "{d}"; echo 2 >f; echo 2 >new; git add .; git commit -qm 2')
         pilot = Pilot("app")
         pilot.home = self.home(e)
         for most, text in ((2, "1\n"), (60, "2\n")):
             with self.subTest(most):
                 e.sh("git", "switch", "-q", "-f", "team/x", cwd=d)
-                p = subprocess.Popen([sys.executable, "-c", "import sys, time; f = open(sys.argv[1]); print(1, flush=True); time.sleep(int(sys.argv[2]))", f"{d}/f", str(most)], stdout=subprocess.PIPE)
+                p = subprocess.Popen([sys.executable, "-c", "import sys, time; f = [open(a) for a in sys.argv[2:]]; print(1, flush=True); time.sleep(int(sys.argv[1]))", str(most), f"{d}/f", f"{d}/new"], stdout=subprocess.PIPE)
                 self.addCleanup(p.communicate)
                 self.addCleanup(p.kill)
                 p.stdout.readline()
                 pilot.back_to_main([e.repo, d])
                 self.assertEqual((e.read(d, "f"), e.sh("git", "rev-parse", "HEAD", cwd=d).stdout), (text, e.sh("git", "rev-parse", "main").stdout))
-                self.assertEqual(f"has files in {d} open" in e.read(pilot.home, "pilot.log").replace("\\", "/"), most == 60)
+                self.assertEqual(os.path.exists(f"{d}/new"), most == 60)  # main has none: an old one would look like the next agent's
+                self.assertEqual(f"could not replace or remove files in {d} " in e.read(pilot.home, "pilot.log").replace("\\", "/"), most == 60)
 
     def test_a_task_from_before_auto_omp_or_python_moved(self):
         """Nothing runs, and the state says so. The next start or resume writes the task anew."""
@@ -209,28 +251,33 @@ class WithATeam(Case):
 
     def test_its_start_of_the_next_cycle_outlives_it_and_opens_no_window(self):
         e, seen, over = self.env(), [], threading.Event()
-        user = ctypes.windll.user32
+        user, name = ctypes.windll.user32, ctypes.create_unicode_buffer(256)
 
         def look():
             def one(h, _):
                 pid = windows.w.DWORD()
-                if user.IsWindowVisible(h):
+                if user.IsWindowVisible(h) and h not in known:
+                    known.add(h)
                     user.GetWindowThreadProcessId(h, ctypes.byref(pid))
-                    if pid.value not in known:
-                        known.add(pid.value)
-                        if watching.is_set() and any("keep.py" in " ".join(system.arguments(p)) for p, _ in system.ancestors(pid.value)):
-                            seen.append(system.arguments(pid.value))
+                    user.GetClassNameW(h, name, len(name))
+                    # A console's, or Windows Terminal's, whoever has it: Terminal shows a program's, and is not its child. Of the others only ours:
+                    # Windows opens some of its own.
+                    if watching.is_set() and (name.value in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS")
+                                              or any("keep.py" in " ".join(system.arguments(p)) for p, _ in system.ancestors(pid.value))):
+                        seen.append((name.value, system.arguments(pid.value)))
                 return True
             each = ctypes.WINFUNCTYPE(windows.w.BOOL, windows.w.HWND, windows.w.LPARAM)(one)
             while not over.is_set():
                 user.EnumWindows(each, 0)
+                if not watching.is_set():  # from here on a window is a new one
+                    watching.set()
                 time.sleep(0.01)
         known, watching = set(), threading.Event()
         watcher = threading.Thread(target=look)
         watcher.start()
         self.addCleanup(watcher.join)
         self.addCleanup(over.set)
-        watching.set()
+        watching.wait(20)
         self.next_cycle(e)
         e.until(lambda: "Team of 4 running" in self.team.log(e), 120, "the next cycle")
         self.assertEqual(seen, [])
@@ -281,6 +328,31 @@ class WithATeam(Case):
         e.team("stop", e.repo)
         self.assertLess(time.monotonic() - began, 30)
         self.assertEqual((self.gone(), system.process(int(e.read(e.home, "planner")))), (True, None))
+
+    def test_an_architect_while_a_program_reads_the_old_roster_and_brief(self):
+        """Windows replaces no open file. A virus scanner has one open for a moment, and then again."""
+        e, over = self.env(FAKE_OMP_IDLE="1", AUTO_TEAM_PILOT_POLL="600"), threading.Event()
+        os.makedirs(self.home(e))
+        files = [f"{self.home(e)}/{f}" for f in ("roster", "brief.md")]
+        for f in files:
+            with open(f, "w") as out:
+                out.write("old\n")
+
+        def scan():
+            while not over.is_set():
+                held = [open(f) for f in files if os.path.exists(f)]
+                time.sleep(0.5)
+                for f in held:
+                    f.close()
+                time.sleep(0.1)
+        scanner = threading.Thread(target=scan)
+        scanner.start()
+        self.addCleanup(scanner.join)
+        self.addCleanup(over.set)
+        e.team("architect", e.repo, "Prepare it", "@" + e.write("mine", test_handoff.ROSTER))
+        self.assertEqual(e.read(files[1]), "Prepare it\n")
+        over.set()
+        e.team("stop", e.repo)
 
     def test_the_architect_s_autopilot_and_its_end(self):
         """'architect' starts it anew, and with the autopilot off it ends itself, for good, once a start by hand has taken over."""
