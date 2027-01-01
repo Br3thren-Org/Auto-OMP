@@ -803,7 +803,11 @@ def tile_says(tile, name, text, colour):
 
 # ---- what is printed once ----
 NAMED = ["auto-team.sh"]  # what the team's problem line calls this program: its own name is enough
-shared = None  # open()'s opener for a file that others remove meanwhile: nothing here keeps them from it
+
+
+def shared(path, flags):
+    """open()'s opener for reading a file that others remove meanwhile: nothing here keeps them from it."""
+    return os.open(path, flags)
 
 
 def clear_screen():
