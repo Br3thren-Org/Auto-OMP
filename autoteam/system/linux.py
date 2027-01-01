@@ -8,6 +8,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -488,7 +489,7 @@ def pilot_state(name, quiet=False):
 
 def tmux(server, *args, **options):
     """Have a tmux server do something, or say something: subprocess.run's answer, as text."""
-    return subprocess.run(["tmux", "-L", server, *args], stdout=subprocess.PIPE, encoding="utf-8", errors="surrogateescape", **options)
+    return subprocess.run(["tmux", "-L", server, *args], encoding="utf-8", errors="surrogateescape", **{"stdout": subprocess.PIPE, **options})
 
 
 def become(argv):
@@ -595,3 +596,195 @@ def as_agents(*without):
 def run_given(argv, text, **options):
     """run_apart for a command that takes a long text, here as its last argument."""
     return run_apart([*argv, text], **options)
+
+
+# ---- the live view ----
+AT = "view:="  # before a window's name: that window of the view and no other
+TERMINAL = "#{client_tty}"  # a format: the terminal of a client, "" if it is the updater's
+TILE_TITLE = " #[bold]#{pane_title}#[nobold] #[fg=#{?#{@col},#{@col},colour250}]#{@doing}#[default] "
+OTHER_WINDOWS = {"next": "next-window", "prev": "previous-window"}  # the commands that go to them, where every window is one to go to
+ASKS_RATES = "status-format["  # how an option begins that has @rate in it if the status bar shows the rates
+HINTS = 0  # panes of the grid that are no tile
+HEARD = True  # whether tmux shows what its keys' programs print
+FIRST = 0  # the overview's place among the windows
+CURSES_RESIZES = True  # whether curses itself takes the terminal's new size
+SLICE = float("inf")  # seconds after which a wait for tmux has to look whether this program is told to end: a signal needs no look
+SILENT = "no-output,ignore-size"  # the flags of a client that only asks
+WINDOWS_BY_CONTROL = True  # whether a control client can open a window with a program
+
+
+def lacks_curses():
+    """What to install before the overview can run."""
+    return ""
+
+
+def has(window):
+    """A format that is true if the view has that window."""
+    return "#{W:#{?#{==:#{window_name},%s},1,}}" % window
+
+
+def at_least(a, b):
+    """A format that is true if the one number is not below the other."""
+    return "#{e|>=:%s,%s}" % (a, b)
+
+
+def area(name):
+    """The style that makes a button of what follows."""
+    return f"range=user|{name}"
+
+
+def quoted(argv):
+    """A command line for tmux, which gives it to a shell."""
+    from ..texts import q  # that module needs this one
+    return " ".join(map(q, argv))
+
+
+def in_window(argv):
+    """The words with which tmux starts a program in a window."""
+    return [quoted(argv) + " "]
+
+
+def mirror(server, session, name, own):
+    """The same for a program that attaches to an agent's terminal again and again. The one in the agent's own window attaches without
+    a say in its size."""
+    return [f"while :; do env -u TMUX tmux -L {quoted([server])} attach{' -f ignore-size' if own else ''} -t {quoted([session])} 2>/dev/null || "
+            f'{{ clear; echo "{name} is not running. Ctrl-a o: overview"; sleep 5; }}; done']
+
+
+def start_behind(server, argv, tell):
+    """Have the view's server start a program that has no window and ends by itself."""
+    tell("run-shell", "-b", (quoted(argv) + " ").replace("#", "##") + " >/dev/null 2>&1")
+
+
+def asks(us, action):
+    """The words with which a key starts us (__ui) for an action."""
+    return ["run-shell", f"{quoted(us)} {action}".replace("#", "##")]
+
+
+def remembered(server, us):
+    """The words that keep in the view what its hooks start."""
+    return ["set", "-g", "@layout", f"{quoted(us)} layout"]
+
+
+def finish_view(server, us, tell):
+    """What the view does on a click, and when it shows another window or gets another size."""
+    from ..gitrepo import Stop
+    # Click a tile in the grid: enlarge it. Anywhere else the click goes to the program in the pane.
+    tell("bind", "-n", "MouseDown1Pane", "if", "-F", "#{||:#{==:#{window_panes},1},#{||:#{window_zoomed_flag},#{!=:#{window_name},grid}}}",
+         "select-pane -t = ; send-keys -M", "select-pane -t = ; resize-pane -Z")
+    # A press within 0.3 s of the last one is not a MouseDown to tmux but a SecondClick, and the one after that a
+    # TripleClick, wherever they land: unbound, every other quick click was lost.
+    for press in "MouseDown1Status", "SecondClick1Status", "TripleClick1Status":
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(f"bind -n {press} {{\n{click(quoted(us))}}}\n")
+            f.flush()
+            r = tmux(server, "source-file", f.name, stderr=subprocess.STDOUT)
+        # A tmux that doesn't know the later presses by these names still gets the first.
+        if r.returncode and press == "MouseDown1Status":
+            raise Stop(f"tmux did not take the view's buttons: {r.stdout.partition(chr(10))[0]}")
+    # The grid's agent buttons need more status rows. A window change sets the rows at once, as fit last laid them out
+    # (@grid_rows), so nothing moves afterwards and no other window starts us. The grid then has its tiles evened for the
+    # terminal as it is now, as a resize or an attach does.
+    tell("set-hook", "-g", "session-window-changed",
+         "if -F '#{==:#{window_name},grid}' 'set -gF status \"#{?@grid_rows,#{@grid_rows},on}\" ; run-shell \"#{@layout}\"' 'set -g status on'")
+    for hook in "client-resized", "client-attached":
+        tell("set-hook", "-g", hook, 'run-shell "#{@layout}"')
+
+
+def click(me):
+    """What a click on a button does. As with the keys, what needs nothing built is tmux's own work: the overview, the help,
+    closing, the grid when it is open, and an agent on the grid's page (its tile is pane <agent> - @first). Starting us for
+    those held every click up. tmux reads the binding from a file, because only there can its commands nest, and they must:
+    the button under the pointer is looked up when a command runs, and by then an earlier one may have redrawn the bar. So
+    one button is settled on before anything is done."""
+    at = "#{mouse_status_range}"
+    agent = "#{s/^p//:mouse_status_range}"
+    tile = "#{e|-:%s,#{@first}}" % agent
+    command = f"{me} click".replace("#", "##") + f' "{at}" "#{{client_name}}"'
+    us = "run-shell '" + command.replace("'", "'\"'\"'") + "'"
+    return f"""\
+  if -F '#{{==:{at},overview}}' {{ if -F '{has("overview")}' {{ select-window -t view:=overview }} {{ {us} }} }} {{
+  if -F '#{{==:{at},help}}' {{ if -F '{has("overview")}' {{ select-window -t view:=overview ; send-keys -t view:=overview ? }} {{ {us} }} }} {{
+  if -F '#{{==:{at},close}}' {{ detach-client }} {{
+  if -F '#{{==:{at},grid}}' {{
+    if -F '#{{==:#{{window_name}}#{{window_zoomed_flag}},grid1}}' {{ resize-pane -Z -t view:=grid ; run-shell "#{{@layout}}" }} {{
+      if -F '{has("grid")}' {{ select-window -t view:=grid }} {{ {us} }}
+    }}
+  }} {{
+  if -F '#{{m/r:^p[0-9]+$,{at}}}' {{
+    if -F '#{{&&:#{{==:#{{window_name}},grid}},#{{&&:#{{e|>=:{tile},0}},#{{e|<:{tile},#{{window_panes}}}}}}}}' {{
+      set -gF @grid_anchor '{agent}' ; run-shell -C 'select-pane -t view:=grid.{tile}' ; if -F '#{{!=:#{{window_zoomed_flag}},1}}' {{ resize-pane -Z }}
+    }} {{ {us} }}
+  }} {{
+  if -F '#{{m/r:^(more|less|prev|next)$,{at}}}' {{ {us} }}
+  }} }} }} }} }}
+"""
+
+
+def ready_for_grid(ask, tell, agents):
+    """What the grid needs besides its window: nothing here."""
+
+
+def tiles_there():
+    """The words that ask which tiles the grid has now, if it is there."""
+    return "show", "-wqv", "-t", AT + "grid", "@tiles"
+
+
+def before_tiles(window):
+    """The words that give a window room for every split. Setting window-size back gives it the client's size again."""
+    return ["resize-window", "-t", window, "-x", "400", "-y", "120"]
+
+
+def tiles_done(window, tiles):
+    """The words that follow the last tile of a grid."""
+    return ["select-pane", "-t", window + ".0"]
+
+
+def laid(width, height):
+    """What follows the command that lays the grid out for that size."""
+    return ""
+
+
+def alone(path):
+    """Whether this is the view's only updater: whoever starts one ends those before it."""
+    return contextlib.nullcontext(True)
+
+
+def enter(server, session):
+    """End as tmux, showing that session in this terminal."""
+    os.environ.pop("TMUX", None)
+    become(["tmux", "-L", server, "attach", "-t", session])
+
+
+def mux(server):
+    """How a tmux server is asked."""
+    return ["tmux", "-L", server]
+
+
+def session_name(run):
+    """The session of a run's terminal."""
+    return run
+
+
+def control_client(server):
+    """A process through whose input and output a tmux server takes commands and says what happens in it."""
+    return subprocess.Popen([*mux(server), "-C", "attach-session", "-t", "view"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+
+
+def escaped(text):
+    """A text for the double quotes of a tmux command line."""
+    return text.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+
+
+MIRROR = "#{pane_tty}"  # a format: how has_say knows a mirror by its pane
+SAY_LASTS = False  # whether has_say need not be asked again: a mirror that attached again has its first setting back
+
+
+def has_say(ask, server, mirror, says):
+    """Give the mirror in a pane the say in its agent's screen size, or take it. Whether it was there to take it. ask: how a server is asked."""
+    return not ask(server, "refresh-client", "-t", mirror, "-f", "!ignore-size" if says else "ignore-size").returncode
+
+
+def tile_says(tile, name, text, colour):
+    """The commands that put an agent's state into its tile's title."""
+    return ("set", "-p", "-t", tile, "@doing", text), ("set", "-p", "-t", tile, "@col", colour)
