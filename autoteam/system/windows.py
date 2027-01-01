@@ -1175,7 +1175,7 @@ def in_window(argv):
 
 def mirror(server, session, name, own):
     """The same for a program that attaches to an agent's terminal again and again."""
-    return in_window([PYTHON, "-I", "-S", MIRROR, psmux(), label(server), session_name(session), name])
+    return in_window([PYTHON, "-I", "-S", MIRROR, psmux(), label(server), session_name(session), name, "0" if own else "0.7"])
 
 
 def started(argv):
