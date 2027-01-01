@@ -16,6 +16,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -906,11 +907,16 @@ def shell(command):
 
 
 def become(argv):
-    """End as another program ends, which has the terminal until then."""
+    """End as another program ends, which has the terminal until then. It ends with this one, also if only this one is killed. Not as Apart: that
+    looks five times a second, and this may last for days."""
     sys.stdout.flush()
     sys.stderr.flush()
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    os._exit(as_shell(subprocess.call(argv)))
+    job, limits = must(kernel.CreateJobObjectW(None, None), "CreateJobObject"), Limits(flags=0x2000)  # KILL_ON_JOB_CLOSE
+    must(kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)), "SetInformationJobObject")
+    child = subprocess.Popen(argv)
+    kernel.AssignProcessToJobObject(job, int(child._handle))  # refused if it has ended already
+    os._exit(as_shell(child.wait()))
 
 
 def agents_path():
@@ -1109,3 +1115,270 @@ def stop_pilot(name):
 def pilot_state(name, quiet=False):
     """The state of a team's autopilot in systemd's words: active, deactivating, inactive, or activating if Windows starts it within a minute."""
     return kept(name) or ("inactive" if schtasks("/query", "/tn", pilot_task(name), quiet=True) else "activating")
+
+
+# ---- the live view ----
+# psmux knows the mouse only as far as it goes to the window whose name in the status rows is clicked. So each button is a window: an empty one called
+# do-<button>, with no process. Going there is the click: the hook on a window change goes back and does what the button says (finish_view).
+AT = "view:"  # before a window's name. psmux has no := for an exact name, and takes none but the exact one
+TERMINAL = "#{?#{m:*control-mode*,#{client_flags}},,#{client_tty}}"  # a format: the terminal of a client, "" if it is the updater's, which has one in name
+TILE_TITLE = " #{pane_title} "  # psmux puts in nothing else, and no colours
+OTHER_WINDOWS = {}  # next-window and previous-window would go to a button
+ASKS_RATES = "@rate"  # how the option begins that is there if the status bar shows the rates: psmux does not tell of its status-format
+SHOW_HELP = f"send-keys -t {AT}overview ? ; select-window -t {AT}overview"  # in this order: the overview gets another size, and PDCurses then forgets keys
+AFTER_ERROR = "set", "-g", "@redrawn", "1"  # a command that follows one that was refused: psmux writes why over the buttons, until it draws them again
+HINTS = 1  # the line below the grid's tiles. It is the selected pane while no tile is enlarged: a click on the one that is selected already would say nothing
+HEARD = False  # what a button's program prints is lost, and what a key's does comes in a box over the window
+OVERVIEW = "@overview_program"  # the option that keeps what starts the overview. Not @overview: psmux reads the word overview in a comparison as the option of that name
+FIRST = 1000  # the overview's place among the windows: behind the buttons, so that closing a window leads to one of the others
+CURSES_RESIZES = False  # PDCurses has to be told that the terminal has another size
+SLICE = 0.2  # seconds after which a wait for psmux has to look whether this program is told to end
+SILENT = "pause-after=0"  # what a client that only asks tells psmux: nothing of what the panes show
+WINDOWS_BY_CONTROL = False  # a control client's new-window takes no program with its arguments
+BUTTONS = {name: 10 + n for n, name in enumerate(("overview", "help", "grid", "more", "less", "prev", "next", "close"))}  # the places of their windows
+HINT = "Click a tile to enlarge it"
+MIRROR = posixpath.join(ROOT, "autoteam/system/mirror.py")
+
+
+def lacks_curses():
+    """What to install before the overview can run. Asked of the Python that will run it."""
+    if not subprocess.run([PYTHON, "-c", "import curses"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        return ""
+    python = on_path(PYTHON3)
+    python = PYTHON3 if python and os.path.normcase(python) == os.path.normcase(PYTHON.replace("/", "\\")) else f"& '{PYTHON}'"
+    return f"the view needs the Python package windows-curses: run  {python} -m pip install windows-curses  and then this again"
+
+
+def has(window):
+    """A format that is true if the view has that window. Twice the same: with one format psmux puts blanks between the windows, which are true as well."""
+    return "#{W:%s,%s}" % (("#{?#{==:#{window_name},%s},1,}" % window,) * 2)
+
+
+def at_least(a, b):
+    """A format that is true if the one number is not below the other. psmux compares as texts only, so both get the same width."""
+    return "#{>=:#{p-6:%s},#{p-6:%s}}" % (a, b)
+
+
+def place(button):
+    return BUTTONS.get(button) or 20 + int(button[1:])  # p<n>, an agent's
+
+
+def area(name):
+    """The style that makes a button of what follows."""
+    return f"range=window|{place(name)}"
+
+
+def in_window(argv):
+    """The words with which psmux starts a program in a window. It starts one itself, unless there is a sign in them that a shell could mean: then all
+    of it goes to PowerShell, and has to be a line of its language."""
+    if re.search("[&|<>;`$()%]", " ".join(argv)):
+        return ["& " + " ".join("'" + a.replace("'", "''") + "'" for a in argv)]
+    return ["--", *argv]
+
+
+def mirror(server, session, name, own):
+    """The same for a program that attaches to an agent's terminal again and again."""
+    return in_window([PYTHON, "-I", "-S", MIRROR, psmux(), label(server), session_name(session), name, "0" if own else "0.7"])
+
+
+def started(argv):
+    """A command line for psmux' run-shell. psmux gives it to a PowerShell, which takes 0.4 s, unless it begins with the path of a program that has
+    a blank in it: that one it starts itself, with no window. So the path makes a detour through a folder with one, which need not exist."""
+    path, *rest = argv
+    path = path.replace("\\", "/")
+    if " " not in path:
+        path = re.sub("^([A-Za-z]:|//[^/]+/[^/]+)/", r"\1/a detour/../", path)
+    return " ".join([path, *(nested(a) if not a or re.search(r"""[\s"';]""", a) else a for a in rest)])
+
+
+def nested(text):
+    """A text in double quotes, as psmux reads them, at whatever depth."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def start_behind(server, argv, tell):
+    """Start a program that has no window and ends by itself as a child of the view's server: whoever ends what belongs to this terminal does not end it, as
+    psmux does for its panes. Not with run-shell -b: that fails for good once psmux has passed a click on to a program."""
+    class Startup(ctypes.Structure):  # STARTUPINFOEX
+        _fields_ = [("size", w.DWORD), ("unused", ctypes.c_byte * 100), ("attributes", ctypes.c_void_p)]
+    size, started, line = ctypes.c_size_t(), (ctypes.c_void_p * 3)(), ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
+    kernel.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+    attributes = ctypes.create_string_buffer(size.value)
+    must(kernel.InitializeProcThreadAttributeList(attributes, 1, 0, ctypes.byref(size)), "InitializeProcThreadAttributeList")
+    with opened(int(tell("display", "-p", "#{pid}")), 0x80) as h:  # PROCESS_CREATE_PROCESS
+        parent = w.HANDLE(must(h, "OpenProcess"))
+        must(kernel.UpdateProcThreadAttribute(attributes, 0, ctypes.c_size_t(0x20000), ctypes.byref(parent), ctypes.c_size_t(ctypes.sizeof(parent)), None, None),
+             "UpdateProcThreadAttribute")  # PARENT_PROCESS
+        startup = Startup(size=ctypes.sizeof(Startup), attributes=ctypes.addressof(attributes))
+        must(kernel.CreateProcessW(None, line, None, None, False, 0x08080000, None, os.path.expanduser("~"), ctypes.byref(startup), ctypes.byref(started)),
+             "CreateProcess")  # CREATE_NO_WINDOW and EXTENDED_STARTUPINFO_PRESENT
+    for handle in started[:2]:
+        kernel.CloseHandle(w.HANDLE(handle))
+
+
+def asks(us, action):
+    """The words with which a key starts us (__ui) for an action."""
+    return ["run-shell", "#{@us} " + action]
+
+
+def remembered(server, us):
+    """The words that keep in the view what its keys, buttons and hooks start: us, and psmux for what has a number in it to be worked out."""
+    return ["set", "-g", "@us", started(us), ";", "set", "-g", "@mux", started(mux(server))]
+
+
+def finish_view(server, us, tell):
+    """What the view does on a click, and when it shows another window or gets another size."""
+    def case(condition, then, else_=""):
+        return f"if -F {nested(condition)} {nested(then)}" + (f" {nested(else_)}" if else_ else "")
+
+    def button(name):
+        return "#{==:#{@act},%s}" % name
+
+    def both(a, b):
+        return "#{&&:%s,%s}" % (a, b)
+    grid, small, tile = "#{==:#{window_name},grid}", "#{!=:#{window_zoomed_flag},1}", "#{m:p*,#{@act}}"
+    ours, overview = 'run-shell "#{@us} click #{@act} #{client_tty}"', f"select-window -t {AT}overview"
+    # As on Linux, what needs nothing built is done without starting us: see click() in linux.py. An agent on the grid's page has its tile there.
+    here = both(grid, "#{m:*|#{@act}|*,#{@page}}")
+    click = " ; ".join((
+        'set -gF @act "#{s/^do-//:window_name}"', "last-window",
+        case(button("overview"), overview), case(button("help"), SHOW_HELP),
+        case(button("close"), 'run-shell "#{@mux} detach-client -t #{client_tty}"'),
+        case(button("grid"), case(both(grid, "#{window_zoomed_flag}"), f"resize-pane -Z -t {AT}grid", case(has("grid"), f"select-window -t {AT}grid", ours))),
+        case(tile, case(here, 'set -gF @grid_anchor "#{s/^p//:@act}" ; run-shell "#{@mux} select-pane -t view:grid.#{e|-:#{@grid_anchor},#{@first}}"', ours)),
+        case("#{m/r:^(more|less|prev|next)$,#{@act}}", ours)))
+    # The grid has its agent buttons, and titles over its tiles: both are the whole view's in psmux. Worked out when it is set, as the window may have
+    # changed again by then. Its tiles are evened if the terminal has another size than when they last were.
+    loose, hint = both(grid, both(small, "#{!=:#{pane_index},#{@hint}}")), 'run-shell "#{@mux} select-pane -t view:grid.#{@hint}"'
+    built = "#{m/r:^grid(-next)?$,#{window_name}}"
+    dress = " ; ".join((
+        'set -gF status "#{?%s,#{?@grid_rows,#{@grid_rows},on},on}"' % built, 'set -gF pane-border-status "#{?%s,top,off}"' % built,
+        case(loose, hint),  # what the updater asked of a tile while the grid was not in front has selected that
+        case(both(grid, both(small, "#{!=:#{window_width}x#{window_height},#{@laid}}")), 'run-shell "#{@us} layout"')))
+    tell("set", "-g", "base-index", str(FIRST), ";", "set", "-g", "display-time", "1")  # else what the updater asks of a tile that is just gone covers the buttons
+    tell(*buttons(BUTTONS))
+    for key in "l", "w", "'", ".":  # psmux' own, that lead to any window or move one
+        tell("unbind", key)
+    tell("set-hook", "-g", "after-select-window", case("#{m:do-*,#{window_name}}", click, dress))
+    for hook in "client-resized", "client-attached":
+        tell("set-hook", "-g", hook, case("1", dress))
+    # A tile that is clicked, or gone to with a key, is enlarged; once none is, the hint is selected.
+    tell("set-hook", "-g", "after-select-pane", case(loose, "resize-pane -Z"))
+    tell("set-hook", "-g", "after-resize-pane", case(loose, hint))
+
+
+def buttons(names):
+    """The words that make windows of buttons."""
+    return [word for name in names for word in (";", "new-window", "-d", "-E", "-t", f"view:{place(name)}", "-n", f"do-{name}")][1:]
+
+
+def ready_for_grid(ask, tell, agents):
+    """What the grid needs besides its window: a button for each agent."""
+    if "do-p0" not in ask("list-windows", "-t", "view", "-F", "#{window_name}").split("\n"):
+        tell(*buttons(f"p{i}" for i in range(agents)))
+
+
+def tiles_there():
+    """The words that ask which tiles the grid has now, if it is there."""
+    return "display", "-p", "-t", AT + "grid", "#{@tiles}"
+
+
+def before_tiles(window):
+    """The words that give a window room for every split."""
+    return ["resize-window", "-t", window, "-x", "400", "-y", "120"]
+
+
+def tiles_done(window, tiles):
+    """The words that follow the last tile of a grid: the hint, which is an empty pane first, as its program is done before psmux hears that it is to stay,
+    and the client's size, which psmux takes only if told."""
+    return ["split-window", "-E", "-t", window, ";", "select-pane", "-T", HINT, ";", "set", "-p", "remain-on-exit", "on", ";", "respawn-pane", "-k",
+            *in_window([PYTHON, "-I", "-S", MIRROR, HINT]), ";", "set", "-g", "@hint", str(tiles), ";",
+            "set", "-gF", "@page", "|" + "".join("p#{e|+:#{@first},%d}|" % i for i in range(tiles)), ";", "resize-window", "-A", "-t", window]
+
+
+def laid(width, height):
+    """What follows the command that lays the grid out for that size."""
+    return f" ; set -g @laid {width}x{height}"
+
+
+@contextlib.contextmanager
+def alone(path):
+    """Whether this is the view's only updater. One that has just been told to end gets the time to."""
+    until, f = time.monotonic() + 10, try_lock(path)
+    while not f and time.monotonic() < until:
+        time.sleep(0.1)
+        f = try_lock(path)
+    try:
+        yield bool(f)
+    finally:
+        if f:
+            f.close()
+
+
+def enter(server, session):
+    """End as psmux, showing that session in this terminal. From inside another psmux too: these say which one this window belongs to. Not
+    PSMUX_SESSION, by which psmux knows that its terminal is a psmux: else it asks that for its colours, and types what comes too late into the session."""
+    for name in "TMUX", "TMUX_PANE", "PSMUX_TARGET_SESSION", "PSMUX_ACTIVE":
+        os.environ.pop(name, None)
+    os.environ["PSMUX_ALLOW_NESTING"] = "1"
+    become([*mux(server), "attach", "-t", session])
+
+
+def mux(server):
+    """How a psmux server is asked."""
+    return [psmux(), "-L", label(server)]
+
+
+def session_name(run):
+    """The session of a run's terminal, as auto-omp.ps1 calls it."""
+    return run.lower()
+
+
+def connection(server):
+    """A connection to the psmux server of a view, which listens on a port of this machine for whoever knows its key."""
+    at = os.path.join(os.environ.get("PSMUX_DATA_DIR") or os.path.expanduser(r"~\.psmux"), f"{label(server)}__view")
+    try:
+        with open(at + ".port", encoding="ascii") as port, open(at + ".key", encoding="ascii") as key:
+            s = socket.create_connection(("127.0.0.1", int(port.read())), timeout=ANSWER)
+            s.sendall(f"AUTH {key.read().strip()}\n".encode())
+            return s
+    except (OSError, ValueError) as e:
+        terminal_alive(server, "view")  # a server that was killed has left its files, and this question takes them away
+        raise OSError(f"no psmux server {label(server)}: {e}") from None
+
+
+class Control:
+    """Stands for the process of a control client, which is not needed: what is no process can't be left behind. Nor could a wait for its output have an
+    end, as Windows has no select for pipes."""
+    def __init__(self, server):
+        with connection(server) as s:
+            s.sendall(b"CONTROL\n")
+            said = b""
+            while not said.endswith(b"OK\n\n"):
+                more = s.recv(1)
+                if not more:
+                    raise OSError(f"psmux refused the view's updater: {said.decode('utf-8', 'replace')}")
+                said += more
+            s.settimeout(None)
+            self.stdin = self.stdout = s.makefile("rwb", buffering=0)  # it is open until this is closed
+
+    def wait(self, timeout=None):
+        """It ends with its streams."""
+
+
+def control_client(server):
+    """What takes commands for a psmux server and says what happens in it."""
+    return Control(server)
+
+
+def escaped(text):
+    """A text for the double quotes of a psmux command line."""
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+IGNORES_SIZE = False  # whether a client can be one that has no say in its session's size
+
+
+def tile_says(tile, name, text, colour):
+    """The command that puts an agent's state into its tile's title."""
+    return ("select-pane", "-t", tile, "-T", f"{name}  {text}"),

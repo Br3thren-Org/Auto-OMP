@@ -1,5 +1,4 @@
 """Tests for team-ui.py (render, sanitizing, --once, and a real pty run)."""
-import fcntl
 import importlib.util
 import json
 import os
@@ -10,9 +9,14 @@ import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 import unittest
+
+from tests.harness import WINDOWS, linux
+
+if not WINDOWS:
+    import fcntl
+    import termios
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -20,6 +24,7 @@ UI_PATH = os.path.join(ROOT, "team-ui.py")
 spec = importlib.util.spec_from_file_location("team_ui", UI_PATH)
 ui = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ui)
+curses = unittest.skipUnless(ui.curses, "the keys need the package windows-curses")
 
 NOW = 1_000_000.0
 EVIL = "\x1b[2J\u202e\n\t漢字漢字漢字😀😀 zero\u200bwidth " * 6
@@ -340,6 +345,7 @@ class SystemPanelTests(unittest.TestCase):
                             for bad in ("\x1b", "\u202e", "\n", "\t", "\u200b", "\x7f"):
                                 self.assertNotIn(bad, line)
 
+    @linux("Windows has no system panel; tests/windows/test_view.py sees that nothing offers it")
     def test_help_and_footer_name_the_keys(self):
         out = text(ui.render(snap(), 80, 30, "a0", NOW, "", "help"))
         self.assertIn("system panel on/off", out)
@@ -356,6 +362,7 @@ class FakeSampler:
         return sysinfo(n=self.calls)
 
 
+@curses
 class SystemKeyTests(unittest.TestCase):
     def ui(self):
         u = ui.UI("/nowhere", "/no/auto-team", "/no/repo", "srv")
@@ -478,6 +485,7 @@ class TimeSigTests(unittest.TestCase):
             u.refresh()
             self.assertEqual(u.gen, gen + 1)
 
+    @curses
     def test_terminal_loss_stops_the_view_but_a_resize_does_not(self):
         u = ui.UI("/nowhere", "/no/auto-team", "/no/repo", "srv")
 
@@ -505,22 +513,23 @@ class OnceTests(unittest.TestCase):
             p = os.path.join(d, "s.json")
             with open(p, "w") as f:
                 json.dump(snap(5, written=time.time()), f)
-            r = subprocess.run([sys.executable, UI_PATH, "--once", "--width", "60", "--height", "20", p],
+            r = subprocess.run([sys.executable, "-X", "utf8", UI_PATH, "--once", "--width", "60", "--height", "20", p],
                                capture_output=True, text=True, timeout=20)
             self.assertEqual(r.returncode, 0, r.stderr)
             lines = r.stdout.splitlines()
             self.assertLessEqual(len(lines), 20)
             self.assertTrue(all(width_of(x) <= 60 for x in lines))
             self.assertIn("BLOCKED", r.stdout)
-            r = subprocess.run([sys.executable, UI_PATH, "--once", os.path.join(d, "none.json")],
+            r = subprocess.run([sys.executable, "-X", "utf8", UI_PATH, "--once", os.path.join(d, "none.json")],
                                capture_output=True, text=True, timeout=20)
             self.assertIn("waiting for the first update", r.stdout)
             with open(p, "w") as f:
                 f.write("{corrupt")
-            r = subprocess.run([sys.executable, UI_PATH, "--once", p], capture_output=True, text=True, timeout=20)
+            r = subprocess.run([sys.executable, "-X", "utf8", UI_PATH, "--once", p], capture_output=True, text=True, timeout=20)
             self.assertIn("waiting for the first update", r.stdout)
 
 
+@linux("a terminal made with pty; tests/windows/test_view.py has the program in one of psmux'")
 class PtyTests(unittest.TestCase):
     def pump(self, fd, secs):
         end = time.time() + secs

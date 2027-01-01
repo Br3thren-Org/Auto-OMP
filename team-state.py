@@ -26,7 +26,8 @@ import omp_session as omp  # noqa: E402
 import importlib  # noqa: E402
 
 from autoteam.roster import safe  # noqa: E402
-from autoteam.system import ANSWER, lock_held, server_alive as alive, terminal_alive  # noqa: E402
+from autoteam.system import (AFTER_ERROR, ANSWER, ASKS_RATES, AT, FIRST, HINTS, IGNORES_SIZE, OVERVIEW, SILENT, SLICE, WINDOWS_BY_CONTROL, control_client, escaped,  # noqa: E402
+                             lock_held, mux, patiently, server_alive as alive, session_name, terminal_alive, tile_says)
 from autoteam.texts import start_again, typed  # noqa: E402
 
 route = importlib.import_module("team-route")
@@ -504,7 +505,7 @@ NO_ANSWER = 124  # the status of a tmux server that has not answered in time, as
 
 
 def tmux(server, *args):
-    argv = ["tmux", "-L", server, *args]
+    argv = [*mux(server), *args]
     try:
         return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", timeout=ANSWER)
     except OSError as ex:
@@ -516,7 +517,7 @@ def tmux(server, *args):
 def quote(s):
     if s and all(c.isalnum() or c in "_-./:@%+=," for c in s):
         return s
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") + '"'
+    return '"' + escaped(s) + '"'
 
 
 class Control:
@@ -528,6 +529,7 @@ class Control:
     def __init__(self, server):
         self.server, self.proc, self.dead, self.buf = server, None, False, b""
         self.moved = False  # the operator went to another window since wait() last returned
+        self.seen, self.tries = None, 0  # settle's
 
     def readline(self, timeout):
         """The next line, "" on EOF, or None when the server doesn't answer in time."""
@@ -542,13 +544,13 @@ class Control:
             if left <= 0:
                 return None
             try:
-                ready, _, _ = select.select([fd], [], [], left)
+                ready, _, _ = select.select([fd], [], [], min(left, SLICE))
             except (OSError, ValueError):
                 return ""
             if not ready:
                 continue
             try:
-                data = os.read(fd, 65536)
+                data = self.proc.stdout.read(65536)
             except OSError:
                 return ""
             if not data:
@@ -557,9 +559,7 @@ class Control:
 
     def start(self):
         try:
-            self.proc = subprocess.Popen(
-                ["tmux", "-L", self.server, "-C", "attach-session", "-t", "view"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            self.proc = control_client(self.server)
         except OSError:
             self.dead = True
             return False
@@ -584,7 +584,7 @@ class Control:
                 self.dead = True
                 return False
             if got:
-                return self.cmd("refresh-client", "-f", "no-output,ignore-size") is not None
+                return self.cmd("refresh-client", "-f", SILENT) is not None
         self.close()
         self.dead = True
         return False
@@ -640,6 +640,9 @@ class Control:
                 # Hooks and key bindings run commands whose blocks arrive here too; tmux flags ours 1.
                 started, content = line.split()[-1] == "1", []
             elif line.startswith(("%end ", "%error ")):     # a failed command's block ends in %error
+                if started and line.startswith("%error ") and AFTER_ERROR and args != AFTER_ERROR:
+                    time.sleep(0.01)  # the message is to be over by then (display-time)
+                    self.cmd(*AFTER_ERROR)
                 if started:
                     return None if line.startswith("%error ") else content
             elif line.startswith("%"):
@@ -695,7 +698,7 @@ def write_json(path, data):
     try:
         with open(tmp, "w") as f:
             json.dump(data, f)
-        os.replace(tmp, path)
+        patiently(os.replace, tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -722,13 +725,20 @@ def keep_overview(control, lines):
     ended (its window stays: remain-on-exit), and build the window again if it has been closed."""
     panes = {l.split(" ")[0]: l.split(" ")[-1] for l in lines}
     if panes.get("overview") == "1":
-        control.cmd("respawn-pane", "-t", "view:=overview")
+        control.cmd("respawn-pane", "-t", AT + "overview")
     elif "overview" not in panes:
-        ui = control.cmd("show", "-gqv", "@overview")
+        ui = control.cmd("show", "-gqv", OVERVIEW)
         if ui and ui[0].strip():
-            if control.cmd("new-window", "-d", "-t", "view:0", "-n", "overview", ui[0]) is None and not control.dead:
+            new = "new-window", "-d", "-t", f"view:{FIRST}", "-n", "overview", *ui[0].split("\t")
+            if not WINDOWS_BY_CONTROL:
+                tmux(control.server, *new)
+            elif control.cmd(*new) is None and not control.dead:
                 control.cmd("new-window", "-d", "-t", "view:", "-n", "overview", ui[0])  # window 0 is taken
-            control.cmd("set", "-w", "-t", "view:=overview", "remain-on-exit", "on")
+            control.cmd("set", "-w", "-t", AT + "overview", "remain-on-exit", "on")
+    if any(l.startswith("do-") and l.split(" ")[-2] == "1" for l in lines):  # a button (system/windows.py): it was clicked just now, or the last window was closed
+        time.sleep(0.5)
+        if (control.cmd("display-message", "-p", "#{window_name}") or [""])[0].startswith("do-"):
+            control.cmd("select-window", "-t", AT + "overview")
 
 
 def look(control, team, lines, looked):
@@ -748,6 +758,8 @@ def look(control, team, lines, looked):
                 first = int(wid.partition(".")[2] or 0)
             except ValueError:
                 first = 0
+    if not IGNORES_SIZE:
+        return viewed, settle(control, team, viewed, first)
     if viewed is None and looked is None:
         return None, True
     panes = control.cmd("list-panes", "-s", "-t", "view", "-F", "#{window_name} #{pane_index} #{pane_tty}")
@@ -765,6 +777,32 @@ def look(control, team, lines, looked):
                 r = tmux("auto-" + ag["run"], "refresh-client", "-t", client, "-f", "!ignore-size" if says else "ignore-size")
                 taken = taken and not (own and says and r.returncode)
     return viewed, taken
+
+
+def settle(control, team, viewed, first):
+    """The same where every client has a say (psmux): the one that was used last has it, also if it has only been given another size, as a window in
+    the background is too. So whenever a window or a size has changed, each agent's size is compared with the mirror in front, and that one is told that
+    it has the focus, which counts as used. Not again and again after that: it would take the say from a terminal that somebody attached elsewhere.
+    Returns whether all are right, or have been told often enough."""
+    panes = control.cmd("list-panes", "-s", "-t", "view", "-F", "#{window_name} #{pane_index} #{pane_id} #{pane_width}")
+    if panes is None:
+        return True
+    if (viewed, panes) != control.seen:
+        control.seen, control.tries = (viewed, panes), 20
+    if not control.tries:
+        return True
+    control.tries -= 1
+    at, right = {tuple(p.split(" ")[:2]): p.split(" ")[2:] for p in panes}, True
+    for i, ag in enumerate(team.agents):
+        pane, width = at.get((ag["name"], "0") if ag["name"] == viewed else ("grid", str(i - first)), ("", ""))
+        if pane and alive("auto-" + ag["run"]):
+            has = tmux("auto-" + ag["run"], "display-message", "-p", "-t", session_name(ag["run"]), "#{window_width}")
+            if not has.returncode and has.stdout.strip() != width:
+                control.cmd("send-keys", "-t", pane, "-l", "\x1b[I")
+                right = False
+    if right:
+        control.tries = 0
+    return right
 
 
 def watch(team, view, out):
@@ -803,7 +841,7 @@ def watch(team, view, out):
                 if control.dead:
                     continue
                 if opts is not None:
-                    rates_on = any(l.startswith("status-format[") and "@rate" in l for l in opts)
+                    rates_on = any(l.startswith(ASKS_RATES) and "@rate" in l for l in opts)
             now = time.time()
             if rates_on and now - rate_at >= RATE_EVERY:
                 rate_at = now
@@ -858,7 +896,7 @@ def watch(team, view, out):
                         count = int(tiles or 0)
                     except ValueError:
                         count = 0
-                    on_page = range(first, first + count)
+                    on_page = range(first, first + count - HINTS)
                     grid_ok = True
             try:
                 snap = team.snapshot()
@@ -883,16 +921,14 @@ def watch(team, view, out):
                         break
                     if i in on_page:
                         tile = f"{win}.{i - first}"
-                        if control.cmd("set", "-p", "-t", tile, "@doing", text) is None and control.dead:
-                            break
-                        if control.cmd("set", "-p", "-t", tile, "@col", c) is None and control.dead:
+                        if any(control.cmd(*says) is None and control.dead for says in tile_says(tile, a["name"], text, c)):
                             break
                 if a["state"] not in ("off",):
                     title = f"{a['name']}: {text[:40]}" if text else a["name"]
                     if titles.get(ag["run"]) != title and now - renamed.get(ag["run"], 0) >= RENAME_EVERY:
                         renamed[ag["run"]] = now
                         if alive("auto-" + ag["run"]):
-                            if tmux("auto-" + ag["run"], "rename-window", "-t", ag["run"], title).returncode == 0:
+                            if tmux("auto-" + ag["run"], "rename-window", "-t", session_name(ag["run"]), title).returncode == 0:
                                 titles[ag["run"]] = title
             if control.dead:
                 continue
