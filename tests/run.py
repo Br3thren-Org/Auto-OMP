@@ -8,6 +8,7 @@ import glob
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -26,7 +27,7 @@ LONG = [f"tests.test_{m}" for m in ("team.Team.test_full_run_with_a_rejection_he
 WHOLE = "tests.test_render"  # its tests share a home directory, and some count on what those before them have left there
 SLOTS = os.environ.get("AO_TESTS_SLOTS") or str(max(4, os.cpu_count() * 3 // 4))  # how many parts of all runs together are at work at once
 LIMIT = 600  # seconds for a part
-# What a part gets of the caller's environment: a service has none of it, and the tests are to run alike with and without one.
+# What a part gets of the caller's environment: a service has the user manager's instead, and the tests are to run alike with and without one.
 KEPT = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "OLD_TEAM", "AUTO_TEAM_CHROME")
 
 
@@ -88,6 +89,7 @@ class Run:
         self.services, self.running = services, {}  # {its process: (its number, its name, when it began)}
         self.tmp = tempfile.mkdtemp(prefix="ao")  # also what tells this run's services from another's
         self.units = f"ao-tests-{os.path.basename(self.tmp)}-"
+        self.gone = os.pipe()  # nothing is ever written: its reader sees when this process has ended, however that was
         self.tests = self.skipped = self.failed = 0
 
     def start(self, slot, n, name):
@@ -95,11 +97,13 @@ class Run:
         env = {**{k: os.environ[k] for k in KEPT if k in os.environ}, "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": f"{self.tmp}/{n}"}
         argv = [sys.executable, "-B", "-m", "unittest", name]
         if self.services:
-            # KILL: what a test leaves behind may heed nothing else, and is waited for.
-            argv = ["systemd-run", "--user", "--quiet", "--collect", "--pipe", "--wait", "--same-dir", f"--unit={self.units}{n}", "--property=KillSignal=SIGKILL",
-                    f"--property=RuntimeMaxSec={LIMIT}", *(f"--setenv={k}={v}" for k, v in env.items()), *argv]
+            # The part ends itself when the run is gone. No $ in this: systemd would read it.
+            argv = ["sh", "-c", f"exec 3<&0 </dev/null; {{ read x <&3; kill -KILL 0; }} & exec {shlex.join(argv)} 3<&-"]
+            # The slice and nice: below T heavy a part has the cap and the low priority of T heavy. KILL: what a test leaves behind may heed nothing else, and is waited for.
+            argv = ["systemd-run", "--user", "--quiet", "--collect", "--pipe", "--wait", "--same-dir", "--slice-inherit", f"--nice={os.nice(0)}", f"--unit={self.units}{n}",
+                    "--property=KillSignal=SIGKILL", f"--property=RuntimeMaxSec={LIMIT}", *(f"--setenv={k}={v}" for k, v in env.items()), *argv]
         with open(f"{self.tmp}/{n}.log", "wb") as log:  # a session of its own: a Ctrl-C is for this program only, which then ends them all
-            p = subprocess.Popen(argv, cwd=ROOT, env=None if self.services else env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            p = subprocess.Popen(argv, cwd=ROOT, env=None if self.services else env, stdin=self.gone[0] if self.services else subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                                  pass_fds=[slot.fileno()])
         slot.close()  # from here on it is the part's alone
         self.running[p] = n, name, time.monotonic()
@@ -140,7 +144,10 @@ class Run:
     def end(self):
         """End what still runs, and leave nothing behind."""
         if self.services:
-            while any(p.poll() is None for p in self.running):  # again, as one may only now be starting
+            os.close(self.gone[1])
+            on = True
+            while on:  # again, as one may only now be starting. And once more without a client: it may have been ended, and its service not
+                on = any(p.poll() is None for p in self.running)
                 subprocess.run(["systemctl", "--user", "stop", self.units + "*"], stderr=subprocess.DEVNULL)
         else:
             while left := self.left():
@@ -178,7 +185,7 @@ def main(names):
     os.chdir(ROOT)
     names = names or sorted(f"tests.{os.path.basename(f)[:-3]}" for f in glob.glob("tests/test_*.py"))
     waiting = [*enumerate(sorted(dict.fromkeys(part for name in names for part in parts(name)), key=place))]
-    run, slots, count = Run(services), Slots(), len(waiting)
+    slots, run, count = Slots(), Run(services), len(waiting)
     try:
         while (waiting or run.running) and not told:
             while waiting and not told and (slot := slots.take()):

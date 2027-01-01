@@ -306,6 +306,16 @@ class Agents(TeamCase, unittest.TestCase):
         # The next session finds the reason.
         self.assertEqual(self.run_as(e, "coder1", "inbox").stdout, "## c1-001 rejected\nit does not work\n\n")
 
+    def test_mine_looks_at_the_inbox_after_the_claims(self):
+        """The other way round, a rejection that comes between the two would show its item as in progress and not its message."""
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        reject = self.rejected(e)
+        code = ("import subprocess, sys\nsys.path.insert(0, sys.argv[1])\nfrom autoteam import agents\nclaims = agents.Board.claims\n"
+                "def first(board):\n    subprocess.run(sys.argv[3:], cwd=sys.argv[2], check=True, stdout=subprocess.DEVNULL)\n    return claims(board)\n"
+                "agents.Board.claims = first\nagents.mine()\n")
+        said = e.sh(sys.executable, "-B", "-X", "utf8", "-c", code, e.scripts, e.repo, *reject, cwd=f"{e.repo}-coder1").stdout
+        self.assertEqual(said, "c1-001       IN PROGRESS: finish it on branch team/c1-001\nyou have unread messages: T inbox first\n")
+
     def test_mine_names_unread_messages_and_leaves_them(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
         reject, mine = self.rejected(e), "c1-001       IN PROGRESS: finish it on branch team/c1-001\n"

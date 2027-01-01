@@ -28,7 +28,7 @@
 | `strict-lookups.yml` | The omp config overlay behind strict lookups |
 | `omp_session.py` | Helper: reads omp's session files (goal state, failing calls) |
 | `guard/` | Stand-ins for `sudo`, `su` and the like that refuse, first on every agent's `PATH` |
-| `tests/run.py` | Runs the tests side by side, each part in a service of its own: what `make test` calls |
+| `tests/run.py` | Runs the tests side by side, each part in a service of its own: what `make test` calls. Its own tests are in `tests/test_run.py` |
 | `tests/compare.py` | Runs the same team commands with two checkouts and shows where they behave differently |
 
 ## The Windows version
@@ -137,8 +137,8 @@ module that takes long (the list is in `tests/run.py`). It prints the parts that
 takes more than 10 minutes or has no test in it has failed too. The exit status is 0 only if nothing failed. Ctrl-C ends everything that it started.
 Several runs at once, from several worktrees, don't disturb each other. All runs of one user together have at most as many parts at work as three quarters of
 the cores (at least 4; `AO_TESTS_SLOTS=<n>` sets another number, and then belongs to every run), and take turns: a run that has to wait for others says so once. On 32 cores six runs at
-once take 9 minutes, and fourteen 22. A part's 10 minutes
-begin when it starts. The tests get `PATH`, `OLD_TEAM` and `AUTO_TEAM_CHROME` of your environment and not the
+once take 9 minutes, and fourteen 22, so a command of an agent's has to be allowed that long. If the run is killed all the same, its parts end, and only its directory `/tmp/ao...`
+stays. Below `T heavy` the parts have its cap and its low priority. A part's 10 minutes begin when it starts. The tests get `PATH`, `OLD_TEAM` and `AUTO_TEAM_CHROME` of your environment and not the
 rest. Without a systemd user manager, as in a container, it says so and runs the tests without services.
 
 **Below an agent, run the tests only with `make test`.** Some team commands (`fresh`, `claim`, `submit` ...) end the topmost omp above the shell that
