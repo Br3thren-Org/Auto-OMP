@@ -1,10 +1,11 @@
 """Fake omp: no network, no model. `models find <text> --json` lists those of FAKE_OMP_MODELS that contain the text, or fails
-if that is "offline". Otherwise it logs its arguments to FAKE_DIR/calls, its process ids to FAKE_DIR/pids, what psmux set for
+if that is "offline". Otherwise it logs its arguments to FAKE_DIR/calls, its processes to FAKE_DIR/pids (each as its number and when it began), what psmux set for
 its pane to FAKE_DIR/pane, the reminder card it got to FAKE_DIR/cards, all of that for the shared tests to FAKE_DIR/started, and
 what the commands in FAKE_OMP_RUN (a JSON list) gave to FAKE_DIR/ran. The line !<name> typed to it is an agent's command: it runs
 FAKE_DIR/<name> in bash and puts what that said, and its status, into <name>.said. It writes a session file as omp does, logs each line typed to it to FAKE_DIR/typed, and does what
 FAKE_OMP_DO says: stay (the default), refused (stay, but each call fails with a refused key), complete, quit (the goal still
 active) or crash. As `omp __omp_worker_daemon` it is omp's daemon: it writes FAKE_DIR/daemon, and ends when that is deleted."""
+import ctypes
 import json
 import os
 import shutil
@@ -37,14 +38,24 @@ def log(name, value):
         f.write(json.dumps(value) + "\n")
 
 
-log("pids", [os.getpid(), os.getppid()])
+def process(pid):
+    """A process's number and when it began, as autoteam/system/windows.py's created() has it."""
+    kernel, times = ctypes.WinDLL("kernel32"), (ctypes.c_uint64 * 4)()
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    h = ctypes.c_void_p(kernel.OpenProcess(0x1000, False, pid))  # QUERY_LIMITED_INFORMATION
+    kernel.GetProcessTimes(h, *(ctypes.byref(times, 8 * n) for n in range(4)))
+    kernel.CloseHandle(h)
+    return pid, times[0]
+
+
+log("pids", [process(os.getpid()), process(os.getppid())])
 log("pane", {k: v for k, v in os.environ.items() if k in ("TMUX", "TMUX_PANE", "PSMUX_SESSION", "PSMUX_TARGET_SESSION")})
 card, every, text = os.environ.get("OMP_REMIND_CARD"), os.environ.get("OMP_REMIND_EVERY"), None
 if card:
     with open(card, encoding="utf-8", newline="") as f:
         text = f.read()
     log("cards", {"every": every, "card": text})
-log("started", {"dir": os.path.basename(os.getcwd()), "pid": os.getppid(), "argv": A, "every": every, "card": text})
+log("started", {"dir": os.path.basename(os.getcwd()), "pid": process(os.getppid()), "argv": A, "every": every, "card": text})
 for command in json.loads(os.environ.get("FAKE_OMP_RUN", "[]")):
     r = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
     log("ran", {"command": command, "code": r.returncode, "out": r.stdout, "err": r.stderr})

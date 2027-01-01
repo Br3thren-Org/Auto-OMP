@@ -16,7 +16,7 @@ import time
 import unittest
 
 from tests.harness import LEAD, ROOT, Env, TeamCase, delete, fake_program, free, full, item, real, until_there
-from tests.windows.harness import Stays, WinEnv, store_powershell
+from tests.windows.harness import Process, Stays, WinEnv, store_powershell
 
 if os.name == "nt":
     from autoteam import system
@@ -44,10 +44,14 @@ class Case(TeamCase, unittest.TestCase):
         runs = {a: run_name(self.checkout(e, a)) for a in agents}
         return [a for a, run in runs.items() if not e.tmux("auto-" + run, "has-session", "-t", run.lower(), check=False).returncode]
 
+    def every_session(self, e):
+        """All sessions, as the fake omp recorded them."""
+        return [{**s, "pid": Process(*s["pid"])} for s in map(json.loads, e.read(e.tmp, "started").splitlines())]
+
     def sessions(self, e):
-        """Every agent's newest session, as the fake omp recorded it."""
+        """Every agent's newest session."""
         names = {os.path.basename(self.checkout(e, a)): a for a in ("lead", "coder1", "coder2", "keeper", "eyes")}
-        return {names[s["dir"]]: s for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if s["dir"] in names}
+        return {names[s["dir"]]: s for s in self.every_session(e) if s["dir"] in names}
 
     def all_started(self, e, n=3):
         e.until(lambda: len(self.sessions(e)) == n, 30, f"{n} sessions")
@@ -86,12 +90,19 @@ class Case(TeamCase, unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             p.wait(1)
 
-    def at_work(self, e, pid):
-        """Whether a session of this test's still runs: its number alone may be another process's by now."""
-        return e.tmp in " ".join(system.arguments(pid)).replace("\\", "/")
+    def who_runs(self, e):
+        """For a test that fails: what has each session's number now, and every process of this environment."""
+        every = system.processes()
+
+        def shown(pid):
+            args = " ".join(system.arguments(pid))
+            return f"{pid} {every[pid][1]} below {every[pid][0]}, {(system.now() - system.created(pid)) / 1e7:.1f} s old: {args[:300]}"
+        return "\n".join([f"the session in {s['dir']} was {s['pid']}, begun {(system.now() - s['pid'].born) / 1e7:.1f} s ago, and {'runs' if s['pid'].runs() else 'has ended'}; now "
+                          + (shown(s["pid"]) if s["pid"] in every else "nobody has that number") for s in self.every_session(e)]
+                         + [shown(n) for n in every if e.tmp in " ".join(system.arguments(n)).replace("\\", "/")])
 
     def ended(self, e, pid):
-        e.until(lambda: not self.at_work(e, pid), 15, f"the session of process {pid} to end")
+        e.until(lambda: not pid.runs(), 15, f"the session of process {pid} to end")
 
     def gone(self, e, pid, most=15):
         e.until(lambda: pid not in system.processes(), most, f"process {pid} to end")
@@ -327,7 +338,7 @@ class Sessions(Case):
             e.until(lambda: self.sessions(e)[who]["pid"] != before[who], 60, f"a new session of {who}")
             self.ended(e, before[who])
             self.assertEqual({a: s["pid"] for a, s in self.sessions(e).items() if a in others}, {a: before[a] for a in others})
-            self.assertTrue(all(self.at_work(e, before[a]) for a in others))
+            self.assertTrue(all(before[a].runs() for a in others))
         run = f"{e.runs}/omp-app-coder1"
         status, said = self.types(e, "coder1", f"{e.SELF} fresh 3")
         self.assertEqual((status, said), (0, "This session ends in 3 s; a fresh one starts from your role goal (your claims, branches and inbox carry over). "
@@ -359,7 +370,7 @@ class Sessions(Case):
         now = self.sessions(e)
         self.assertEqual(now["coder1"]["argv"][now["coder1"]["argv"].index("--model") + 1], "fake/strong")
         self.assertEqual({a: s["pid"] for a, s in now.items() if a != "coder1"}, {a: pid for a, pid in before.items() if a != "coder1"})
-        self.assertTrue(all(self.at_work(e, pid) for a, pid in before.items() if a != "coder1"))
+        self.assertTrue(all(pid.runs() for a, pid in before.items() if a != "coder1"))
         # The next session finds the message and is not ended for the same model again.
         self.assertRegex(self.types(e, "coder1", f"{e.SELF} inbox")[1], r"\A## c1-001 rejected\nit does not work\n\n\Z")
 
@@ -650,13 +661,11 @@ class Killed(Case):
                 self.assertEqual((second.wait(10), self.up(e)), (0, [*names]), said)
                 self.assertNotIn("did not start", said)
                 self.assertIn(f"Team of {len(names)} running", said)
-                goals = lambda: [os.path.basename(s["dir"]) for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if self.at_work(e, s["pid"])
+                goals = lambda: [os.path.basename(s["dir"]) for s in self.every_session(e) if s["pid"].runs()
                                  and "Second goal" in s["argv"][s["argv"].index("--goal") + 1]]
                 e.until(lambda: len(goals()) >= len(names), 30, "every agent's session")
-                everyone = [s["dir"] for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if self.at_work(e, s["pid"])]
-                self.assertEqual((sorted(goals()), sorted(everyone)), ([os.path.basename(self.checkout(e, a)) for a in names],) * 2,
-                                 "\n".join(f"{n} {name} below {parent}: {' '.join(system.arguments(n))}" for n, (parent, name) in system.processes().items()
-                                           if name in ("omp", "psmux") or self.at_work(e, n)))
+                everyone = [s["dir"] for s in self.every_session(e) if s["pid"].runs()]
+                self.assertEqual((sorted(goals()), sorted(everyone)), ([os.path.basename(self.checkout(e, a)) for a in names],) * 2, self.who_runs(e))
 
     def test_a_stop_while_the_runner_of_a_killed_start_is_still_at_work(self):
         """The first start of a team: until the runner has recorded the run, there is nothing to stop."""

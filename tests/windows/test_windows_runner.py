@@ -757,7 +757,7 @@ class Runner(unittest.TestCase):
         return p, lambda: e.write("go", "")
 
     def one_session(self, e):
-        e.until(lambda: sum(e.alive(pid) for pid, _ in e.pids()) == 1, 30, "one omp, and no more")
+        e.until(lambda: sum(pid.runs() for pid, _ in e.pids()) == 1, 30, "one omp, and no more")
 
     def test_two_commands_for_one_run_go_one_after_the_other(self):
         for second, says in ((("start", "Another goal"), "already running"), (("resume",), "Resumed"), (("stop",), "stopped")):
