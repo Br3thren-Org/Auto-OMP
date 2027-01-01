@@ -1119,7 +1119,7 @@ def pilot_state(name, quiet=False):
 # psmux knows the mouse only as far as it goes to the window whose name in the status rows is clicked. So each button is a window: an empty one called
 # do-<button>, with no process. Going there is the click: the hook on a window change goes back and does what the button says (finish_view).
 AT = "view:"  # before a window's name. psmux has no := for an exact name, and takes none but the exact one
-TERMINAL = "#{?#{m:*control-mode*,#{client_flags}},,#{client_tty}}"  # a format: the terminal of a client, "" if it is the updater's, which has one in name
+TERMINAL = "#{?client_control_mode,,#{client_tty}}"  # a format: the terminal of a client, "" if it is the updater's, which has one in name
 TILE_TITLE = " #{pane_title} "  # psmux puts in nothing else, and no colours
 OTHER_WINDOWS = {}  # next-window and previous-window would go to a button
 ASKS_RATES = "@rate"  # how the option begins that is there if the status bar shows the rates: psmux does not tell of its status-format

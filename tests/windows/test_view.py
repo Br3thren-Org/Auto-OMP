@@ -326,6 +326,13 @@ class Four(ViewCase):
                         self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "auto-team: this shows a terminal, so it needs one: type it in a window, and send its output nowhere else\n"))
         self.assertNotEqual(e.tmux(self.V, "has-session", "-t", "view", check=False).returncode, 0)
 
+    def test_the_updater_is_not_taken_for_a_terminal(self):
+        """Else q sometimes ends the updater's connection, if both did something in the same second, and the view stays."""
+        self.overview()
+        clients = lambda: [line.split(" ") for line in self.v("list-clients", "-F", "#{client_control_mode} " + windows.TERMINAL).split("\n")]
+        self.until(lambda: len(clients()) == 2, "the terminal and the updater")
+        self.assertEqual(sorted((control, bool(terminal)) for control, terminal in clients()), [("0", True), ("1", False)])
+
     def test_it_says_if_it_was_not_tried_with_this_psmux_and_goes_on(self):
         e = self.e
         real, path = shutil.which("psmux"), e.env["PATH"]
