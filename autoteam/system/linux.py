@@ -621,6 +621,11 @@ def lacks_curses():
     return ""
 
 
+def other_version():
+    """What to say if the view was not tried with the tmux that is here: nothing, as it asks tmux for no more than tmux documents."""
+    return ""
+
+
 def has(window):
     """A format that is true if the view has that window."""
     return "#{W:#{?#{==:#{window_name},%s},1,}}" % window

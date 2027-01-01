@@ -1134,6 +1134,7 @@ SLICE = 0.2  # seconds after which a wait for psmux has to look whether this pro
 SILENT = "pause-after=0"  # what a client that only asks tells psmux: nothing of what the panes show
 WINDOWS_BY_CONTROL = False  # a control client's new-window takes no program with its arguments
 BUTTONS = {name: 10 + n for n, name in enumerate(("overview", "help", "grid", "more", "less", "prev", "next", "close"))}  # the places of their windows
+TRIED = "3.4.0"  # the psmux that the view was tried with. Control relies on more than psmux documents: its files, its port and what it says there
 HINT = "Click a tile to enlarge it"
 MIRROR = posixpath.join(ROOT, "autoteam/system/mirror.py")
 
@@ -1145,6 +1146,14 @@ def lacks_curses():
     python = on_path(PYTHON3)
     python = PYTHON3 if python and os.path.normcase(python) == os.path.normcase(PYTHON.replace("/", "\\")) else f"& '{PYTHON}'"
     return f"the view needs the Python package windows-curses: run  {python} -m pip install windows-curses  and then this again"
+
+
+def other_version():
+    """What to say if the view was not tried with the psmux that is here."""
+    here = re.search(r"(?m)^psmux (\S+)", tmux("view", "-V").stdout)
+    if here and here[1] == TRIED:
+        return ""
+    return f"(the view was tried with psmux {TRIED}, and this is {here[1] if here else 'another one'}: if something is wrong with it, install that version)"
 
 
 def has(window):

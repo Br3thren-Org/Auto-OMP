@@ -14,7 +14,7 @@ from .life import find_agent
 from .roster import TEAM_HOME, agent_dir, recorded, run_name, safe
 from .status import followed, known, state
 from .system import (AT, HEARD, HINTS, OTHER_WINDOWS, OVERVIEW, PROGRAM, PYTHON, ROOT, SHOW_HELP, TERMINAL, TILE_TITLE, alone, area, arguments, asks, at_least, before_tiles,
-                     cleaning_up, end_terminal, enter, finish_view, has, in_window, laid, lacks_curses, lock, mirror, needs_terminal, outlive_readers, processes, ready_for_grid, remembered, start_behind,
+                     cleaning_up, end_terminal, enter, finish_view, has, in_window, laid, lacks_curses, lock, mirror, needs_terminal, other_version, outlive_readers, processes, ready_for_grid, remembered, start_behind,
                      tell_to_end, tiles_done, tiles_there, tmux)
 from .texts import SELF, typed
 
@@ -40,6 +40,8 @@ def view(repo, how="", per=""):
     if new and (missing := lacks_curses()):
         raise Stop(missing)
     needs_terminal()
+    if other := other_version():
+        print(other, flush=True)
     if new:
         end_terminal(v)
         # An updater from before (it may be an older version) would take the new view for its own.

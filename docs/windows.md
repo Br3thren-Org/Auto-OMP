@@ -376,6 +376,9 @@ A line that begins with `problem:` in `status` says what is wrong and what to en
 
 [Watching the team](view.md) has the rest. The system panel described there is not on Windows.
 
+The view was tried with psmux 3.4.0. With another version it says so in one line and starts all the same. If something is wrong with it then, install
+that one with `winget install marlocarlo.psmux --version 3.4.0`. The agents need no particular version.
+
 ### How work gets to main
 
 1. A builder claims a task, builds it on a branch of its own and hands it in.

@@ -114,6 +114,8 @@ The view runs in psmux and is used as above. It needs one package, as Python for
 python -m pip install windows-curses
 ```
 
+It was tried with psmux 3.4.0, and says so in one line if another version is installed.
+
 What is different:
 
 - There is no system panel, and so no keys `s` and `m`.

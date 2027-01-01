@@ -5,14 +5,16 @@ import ctypes
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import unittest
+import unittest.mock
 
 from tests.harness import LEAD, Env, item
-from tests.windows.harness import Process, started_in
+from tests.windows.harness import Process, launcher, started_in
 
 if os.name == "nt":
     from autoteam.system import HINT, label, windows
@@ -323,6 +325,25 @@ class Four(ViewCase):
                         r = subprocess.run([sys.executable, f"{e.scripts}/autoteam", *command], env=e.env, stdin=stdin, capture_output=True, text=True, timeout=30)
                         self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "auto-team: this shows a terminal, so it needs one: type it in a window, and send its output nowhere else\n"))
         self.assertNotEqual(e.tmux(self.V, "has-session", "-t", "view", check=False).returncode, 0)
+
+    def test_it_says_if_it_was_not_tried_with_this_psmux_and_goes_on(self):
+        e = self.e
+        real, path = shutil.which("psmux"), e.env["PATH"]
+        os.makedirs(f"{e.tmp}/other", exist_ok=True)
+        shutil.copy(launcher(), f"{e.tmp}/other/psmux.exe")
+        e.write("other/psmux.py", "import subprocess, sys\nif sys.argv[-1] == '-V': sys.exit(print('tmux 3.9.1\\npsmux 3.9.1 (0123456 2027-01-01)'))\n"
+                                  f"sys.exit(subprocess.run([{real!r}, *sys.argv[1:]]).returncode)\n")
+        line = "(the view was tried with psmux 3.4.0, and this is 3.9.1: if something is wrong with it, install that version)"
+        for path, says in (f"{e.tmp}/other{os.pathsep}{path}", 1), (path, 0):
+            with self.subTest(path):
+                with unittest.mock.patch.dict(e.env, PATH=path):
+                    self.t = t = Terminal(e, 180, 40, shutil.which("pwsh"), "-NoProfile", "-NoExit", "-Command", f"& '{sys.executable}' '{e.scripts}/autoteam' view '{e.repo}'")
+                    self.until(lambda: "select" in t.screen() and "keeper" in t.screen(), "the overview", 40)
+                t.type("q")
+                self.until(lambda: re.search(r"PS [^\n]*>\s*\Z", t.screen()), "the prompt")
+                self.assertEqual(t.screen().count(line), says, t.screen())
+                for server in self.V, "terminal":
+                    e.tmux(server, "kill-server", check=False)
 
     def test_nothing_is_left(self):
         # Its terminal is closed: the view stays, as on Linux, and what showed it there does not.
