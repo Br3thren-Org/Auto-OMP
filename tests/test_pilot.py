@@ -53,15 +53,19 @@ class BackToMain(unittest.TestCase):
         pilot.home = e.tmp
         return pilot, d
 
-    def back(self, pilot, e, d, slept=lambda n: None, looked=lambda: None, at="main"):
-        """(how often it waited, what it has asked of git). looked: what happens between the look at the checkout and its switch, which ends at <at>."""
+    def back(self, pilot, e, d, slept=lambda n: None, looked=lambda: None, switched=lambda: None, at="main"):
+        """(how often it waited, what it has asked of git). looked: what happens between the look at the checkout and its switch, which ends at <at>;
+        switched: what happens right after."""
         waits, asked, git = [], [], program.git
 
         def ask(*args, **options):
             asked.append(args)
-            if args[1:3] == (d, "switch"):
-                looked()
-            return git(*args, **options)
+            if args[1:3] != (d, "switch"):
+                return git(*args, **options)
+            looked()
+            r = git(*args, **options)
+            switched()
+            return r
 
         def sleep(_):
             waits.append(1)
@@ -137,6 +141,20 @@ class BackToMain(unittest.TestCase):
                 with stuck(f"{d}/s/f") as let_go:
                     waits, _ = self.back(pilot, e, d, lambda n: let_go(), lambda: self.save(f"{d}/other"))
                 self.assertEqual((waits, e.read(d, "s/f"), e.read(d, "other")), (1, "2\n", "mine\n"))
+
+    def test_a_switch_that_went_through_is_no_refusal_whatever_main_is_called_or_does(self):
+        """A tag of that name, which git takes for main wherever it can; and a main that moves just before the switch, or just after."""
+        for what in "a tag", "before", "after":
+            with self.subTest(what), Env() as e:
+                pilot, d = self.checkouts(e, "mkdir s; echo 1 >s/f; echo 1 >s/g; git add .", "echo 2 >s/f; git add .")
+                e.sh("bash", "-ec", "git switch -q -c next main; echo 3 >s/g; git commit -qam next; git switch -q team/batch; " + "git tag main team/x" * (what == "a tag"))
+
+                def moves():
+                    e.sh("git", "update-ref", "refs/heads/main", "next")
+                with stuck(f"{d}/s/f", f"{d}/s/g") as let_go:
+                    waits, _ = self.back(pilot, e, d, lambda n: let_go(), at="main~" if what == "after" else "refs/heads/main",
+                                         **{"before": {"looked": moves}, "after": {"switched": moves}}.get(what, {}))
+                self.assertEqual((waits, e.read(d, "s/f"), e.read(d, "s/g")), (1, "2\n", "3\n" if what == "before" else "1\n"))
 
     def test_the_command_for_more_files_than_it_names_can_be_run(self):
         with Env() as e:

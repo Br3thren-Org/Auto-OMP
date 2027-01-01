@@ -395,10 +395,13 @@ class Pilot:
     def back_to_main(self, dirs):
         for d in dirs:
             if not git("-C", d, "status", "--porcelain", "--untracked-files=no", errors=None).stdout:
-                named = paths(d, "diff", "--name-status", "--no-renames", "HEAD", "main", "--")
-                # Refused, as somebody has just saved a file that main changes too? Then all stays as it is. Its status doesn't tell: a hook's takes its place.
-                if (self.git_complains(d, "switch", "-q", *([] if d == dirs[0] else ["--detach"]), "main")
-                        and len(set(git("-C", d, "rev-parse", "HEAD", "main").stdout.split())) == 1):
+                def head():
+                    return git("-C", d, "rev-parse", "HEAD").stdout.strip()
+                before = head()
+                # Refused, as somebody has just saved a file that main changes too? Then all stays as it is. Its status doesn't tell: a hook's takes its
+                # place. Nor does `main`, which may be a tag as well, or have moved since.
+                if self.git_complains(d, "switch", "-q", *([] if d == dirs[0] else ["--detach"]), "main") and head() != before:
+                    named = paths(d, "diff", "--name-status", "--no-renames", before, "HEAD", "--")
                     self.replace_the_rest(d, dict(zip(named[1::2], named[::2])))
             elif d == dirs[0]:
                 self.note("main checkout has uncommitted changes; the next integrator will pick them up")
@@ -415,7 +418,7 @@ class Pilot:
     def replace_the_rest(self, d, switched):
         """After git has complained at the switch to main: what it could not replace or remove, as Windows lets it do neither with a file that somebody
         has open. An old file would look like a change of the next agent's, who may commit it. Only these files are touched, and each only until it
-        is done: somebody may be writing others. switched: the files that the switch was to change, each with git's letter for how: D if main no longer has it."""
+        is done: somebody may be writing others. switched: the files that the switch has changed, or should have, each with git's letter for how: D if main no longer has it."""
         def changed():
             return paths(d, "diff", "--name-only", "--no-renames", "--ignore-submodules", "HEAD", "--")
         old = [f for f in changed() if f in switched]
