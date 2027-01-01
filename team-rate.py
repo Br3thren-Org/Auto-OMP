@@ -17,6 +17,8 @@ import sys
 import time
 from datetime import datetime
 
+from autoteam.system import clear_screen, shared
+
 TAIL = 4 << 20  # read at most the last 4 MiB of a session file
 KEEP = 24 * 3600  # most usage records an on-disk cache entry keeps (for one-shot calls)
 MEM_KEEP = 3600  # minimum seconds an in-memory updater retains (never less than its window * 2)
@@ -86,7 +88,7 @@ def _midline(f, start):
 def usage(path, since):
     """Yield (time, output, uncached input, cache read, cache write, provider) for messages after `since`."""
     try:
-        with open(path, "rb") as f:
+        with open(path, "rb", opener=shared) as f:
             size = f.seek(0, os.SEEK_END)
             if os.path.getmtime(path) < since:
                 return
@@ -186,7 +188,7 @@ def _advance(c, path, fst, now, keep=KEEP, max_rows=0, since=None):
     rows, offset, rest, sig = ([], 0, b"", "") if fresh else (st["rows"], st["offset"], st["rest"], st["sig"])
     read = b""
     try:
-        with open(path, "rb") as f:
+        with open(path, "rb", opener=shared) as f:
             if not fresh and _sig(f, offset) != sig:
                 fresh = True
                 rows, offset, rest, sig = [], 0, b"", ""
@@ -468,7 +470,7 @@ def main(args):
         cache = {}
         while True:
             if sys.stdout.isatty():
-                print("\033[H\033[2J", end="", flush=True)
+                clear_screen()
             now = time.time()
             keep = mem_keep(window)
             w, adv, agents, active = gather(

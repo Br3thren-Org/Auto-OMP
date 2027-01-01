@@ -30,7 +30,7 @@ from .gitrepo import Stop  # noqa: E402
 from .heavy import heavy  # noqa: E402
 from .pilot import pilot  # noqa: E402
 from .planner import planner  # noqa: E402
-from .system import begin, unread  # noqa: E402
+from .system import begin, help_text, unread  # noqa: E402
 from .texts import SELF  # noqa: E402
 
 COMMANDS = {  # name: (function, how many arguments it needs, its usage, and how many more it may be given, if any)
@@ -98,7 +98,7 @@ def command(name):
 
 def usage():
     with open(os.path.join(os.path.dirname(__file__), "help.txt"), encoding="utf-8") as f:
-        print(f.read(), end="", flush=True)
+        print(help_text(f.read()), end="", flush=True)
 
 
 def main():

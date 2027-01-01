@@ -240,11 +240,9 @@ def runner_at_work(directory, runs, most=60):
 
 def read_beside(path):
     """What is in a file that its holder will delete: Python's own open does not allow him that, and is refused."""
-    h = kernel.CreateFileW(path, 0x80000000, 7, None, 3, 0, None)  # GENERIC_READ, shared for all, OPEN_EXISTING
-    if h == ctypes.c_void_p(-1).value:
-        return ""
-    with open(msvcrt.open_osfhandle(h, os.O_RDONLY), encoding="utf-8") as f:
+    with contextlib.suppress(OSError), open(path, encoding="utf-8", opener=shared) as f:
         return f.read()
+    return ""
 
 
 def in_a_run():
@@ -1382,3 +1380,38 @@ IGNORES_SIZE = False  # whether a client can be one that has no say in its sessi
 def tile_says(tile, name, text, colour):
     """The command that puts an agent's state into its tile's title."""
     return ("select-pane", "-t", tile, "-T", f"{name}  {text}"),
+# ---- what is printed once ----
+NAMED = TYPED  # there is no short name that works in PowerShell and in Git's bash
+
+
+def shared(path, flags):
+    """open()'s opener for reading a file that others remove meanwhile, as auto-omp.ps1 does a run's at each start: while Python's own
+    has it open, Windows refuses them that. Replacing it is refused all the same (patiently)."""
+    h = kernel.CreateFileW(path, 0x80000000, 7, None, 3, 0, None)  # GENERIC_READ, shared for all, OPEN_EXISTING
+    return msvcrt.open_osfhandle(must(h != ctypes.c_void_p(-1).value and h, path), flags)
+
+
+def clear_screen():
+    """A window that cmd has opened shows such a sequence as text until a program says that it means one."""
+    window, mode = w.HANDLE(msvcrt.get_osfhandle(sys.stdout.fileno())), w.DWORD()
+    if kernel.GetConsoleMode(window, ctypes.byref(mode)):
+        kernel.SetConsoleMode(window, mode.value | 4)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    print("\033[H\033[2J", end="", flush=True)
+
+
+def help_text(text):
+    """help.txt as it holds here, for a person in PowerShell: what the scripts are called, a file in quotes, and what Windows lacks."""
+    for name in "auto-team", "auto-omp", "agent-budget":
+        text = text.replace(name + ".sh", name + ".ps1")
+    text = re.sub(r"@((goal|roster|brief)-file|file)\b", r"'@\1'", text.replace("has auto-plan.sh write", "has a planner write"))
+    text = re.sub("(?m)^( {46})#", r"\1 #", text)  # below the others: the name is a letter longer
+    return text.replace("\nRoster file:", f"""
+On Windows:
+  Quote a file, as in '@goal.md': PowerShell takes @goal for something of its own.
+  In Git's bash, and for the agents, this program is: {" ".join(TYPED)}
+  Windows has no make, the usual gate. So a roster needs a line like "{OTHER_GATE}", and a
+  plain number instead of a roster is refused.
+  There is no page check: a roster with an "@render" line is refused.
+  docs/windows.md leads from a clean Windows to a running team.
+
+Roster file:""", 1)

@@ -785,3 +785,15 @@ IGNORES_SIZE = True  # whether a client can be one that has no say in its sessio
 def tile_says(tile, name, text, colour):
     """The commands that put an agent's state into its tile's title."""
     return ("set", "-p", "-t", tile, "@doing", text), ("set", "-p", "-t", tile, "@col", colour)
+# ---- what is printed once ----
+NAMED = ["auto-team.sh"]  # what the team's problem line calls this program: its own name is enough
+shared = None  # open()'s opener for a file that others remove meanwhile: nothing here keeps them from it
+
+
+def clear_screen():
+    print("\033[H\033[2J", end="", flush=True)
+
+
+def help_text(text):
+    """help.txt as it holds here: it is written for this system."""
+    return text

@@ -4,7 +4,7 @@ import locale
 import os
 import re
 
-from .system import PROGRAM, TYPED
+from .system import NAMED, PROGRAM, TYPED
 
 ODD = r"[\x00-\x1f\x7f\udc80-\udcff]"  # what bash only writes as $'...'
 
@@ -30,6 +30,7 @@ def typed(word):
 
 
 SELF = " ".join(map(typed, TYPED))  # what they are told to run
+NAME = " ".join(map(typed, NAMED))  # the same, where it is only named
 
 
 def start_command(repo, goal):
