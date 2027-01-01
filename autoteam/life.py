@@ -13,10 +13,10 @@ from .board import Board, drop, read, write
 from .budget import fits
 from .gitrepo import Stop, git, here, install_batch_guard
 from .goals import goal, watchdog
-from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of, unquote
-from .system import (PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, environment, held_back,
-                     lock_directory, patiently, runner_at_work, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
-from .texts import CALL, SELF, q
+from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of, text_of, unquote
+from .system import (KILL, PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, environment, held_back,
+                     lock_directory, mode_for_a_copy, patiently, runner_at_work, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
+from .texts import CALL, SELF, q, start_again, start_command, typed
 
 OMP = RUNNER[-1]
 UNDER_WAY = "another start of this team is under way; try again when it has finished"
@@ -115,6 +115,35 @@ def asked(run):
     auto-omp.ps1 writes the others, such as omp's path, as they are."""
     router = re.search("^ROUTER=(.*)", read(f"{run}.env"), re.M)
     return unquote(router[1]) if router else ""
+
+
+def gone_program(directories):
+    """Of the programs by which the agents there were told to call this one (Python, autoteam), one that is not there any more, "" if all are."""
+    for d in directories:
+        call = asked(f"{RUNS_DIR}/{run_name(d)}").partition(" __route ")[0]
+        for word in re.findall(r"(?:\$'(?:\\.|[^'\\])*'|\\.|[^\s\\])+", call):  # as q has written them
+            program = unquote(word)
+            if os.path.isabs(program) and not os.path.exists(program):
+                return program
+    return ""
+
+
+def check_moved(team, directories):
+    """Stop before agents go on whose goals, and what asks for their models, name a program that has gone: Auto-OMP or Python has moved."""
+    gone = gone_program(directories)
+    if not gone:
+        return
+    install_batch_guard()  # git's hooks name it too, and refuse every commit in the repository
+    home, why = f"{TEAM_HOME}/{os.path.basename(team.repo)}", f"{gone} is no longer there, and"
+    if team.settings.get("PHASE") != "architect":
+        raise Stop(f"{why} this team was started with it, so its agents could run none of their commands. Nothing was started: "
+                   f"'{start_command(team.repo, f'{home}/goal.md')}' sets the team up anew (the agents' claims, branches and worktrees stay)")
+    # Once its goal is complete ("checking"), the autopilot does the rest with this program, and writes a repair's goal anew.
+    if read(f"{home}/architect").rstrip("\n") != "checking":
+        hold = " --hold" * (team.settings.get("HOLD") == "1")
+        raise Stop(f"{why} the architect was started with it, so it could run none of its commands. Nothing was started: "
+                   f"'{SELF} architect {typed(team.repo)} {typed(f'@{home}/brief.md')}{hold}' begins anew on the same brief. What the first one has committed stays; "
+                   "if a docs/goals/cycle-N is among it, the new one writes the cycle after that")
 
 
 def directory_of(run):
@@ -221,11 +250,11 @@ def no_start(top, home):
             if ours or late:
                 if not ours:
                     if told and is_start(told, name):
-                        print(f"process {told} is still there after {most} s and may go on launching agents when it wakes up: end it with 'kill -9 {told}', "
-                              f"then run '{SELF} stop {top}' again. Stopping the agents all the same.")
+                        print(f"process {told} is still there after {most} s and may go on launching agents when it wakes up: end it with '{KILL} {told}', "
+                              f"then run '{SELF} stop {typed(top)}' again. Stopping the agents all the same.")
                     else:
                         print(f"Another command (start, resume, architect or stop) has been working on this team for {most} s. If it is a start, it may go on launching "
-                              f"agents: '{SELF} status {top}' shows those that are up. Stopping the agents all the same.")
+                              f"agents: '{SELF} status {typed(top)}' shows those that are up. Stopping the agents all the same.")
                 yield
                 return
         if began is None:
@@ -279,7 +308,7 @@ def start_locked(top, home, project, spec):
     with cleaning_up(ended):
         try:
             # Relative paths are the caller's: they are read before the checks go to the repository.
-            command = f"{SELF} start {top} @{os.path.abspath(project[1:]).replace(os.sep, '/') if project.startswith('@') else f'{home}/goal.md'}\n"
+            command = start_command(top, os.path.abspath(project[1:]).replace(os.sep, "/") if project.startswith("@") else f"{home}/goal.md") + "\n"
             if project.startswith("@"):
                 try:
                     given = contents(project[1:])
@@ -346,14 +375,10 @@ def start_locked(top, home, project, spec):
             with held_back():  # what ends the program in here would leave a team without its autopilot, and no reason
                 drop(failed)  # every agent is started: the pilot may read this team from now on
                 begun = False
-                try:
-                    refused = settings["AUTOPLAN"] == "1" and start_pilot(name, CALL)
-                except SystemExit as e:  # this system has no autopilot
-                    sys.exit(f"{e}\nThe agents have started all the same, and work without it. '{SELF} stop {top}' stops them. To go on, start the team "
-                             "again with AUTO_TEAM_AUTOPLAN=0, which gives every agent a new session; without that 'resume' is refused too.")
+                refused = settings["AUTOPLAN"] == "1" and start_pilot(name, CALL)
             if refused:
                 sys.exit(refused)
-            print(f"Team of {up} running on {top}. '{SELF} status {top}' to check on it, '{SELF} view {top}' to watch it.")
+            print(f"Team of {up} running on {top}. '{SELF} status {typed(top)}' to check on it, '{SELF} view {typed(top)}' to watch it.")
             if settings["AUTOPLAN"] == "1":
                 print("Autopilot on: when the team finishes, it plans the next cycle and restarts the team.")
         except (Stop, OSError) as e:
@@ -367,7 +392,7 @@ def start_locked(top, home, project, spec):
 def contents(path):
     """What is in a file, or comes through a pipe, and the file's mode."""
     with open(path, "rb") as f:
-        return f.read(), os.fstat(f.fileno()).st_mode & 0o777
+        return f.read(), mode_for_a_copy(f)
 
 
 def create(path, text, mode):
@@ -403,7 +428,7 @@ def preflight(repo, roster):
     doctor.checks(repo, roster, "none", report)
     if report.fails:
         print("\n".join(report.lines), file=sys.stderr)
-        raise Stop(f"not starting the team: fix each FAIL above ('{SELF} doctor {repo}' runs the checks again), or set AUTO_TEAM_PREFLIGHT=0 to start anyway")
+        raise Stop(f"not starting the team: fix each FAIL above ('{SELF} doctor {typed(repo)}' runs the checks again), or set AUTO_TEAM_PREFLIGHT=0 to start anyway")
     for line in report.lines:
         if line.startswith("warn"):
             say_anyway(line)
@@ -502,6 +527,7 @@ def resume(repo):
     if why:
         print(f"Nothing to resume: {why}")
         return
+    check_moved(team, checkouts(team))
     with only_one(home), cleaning_up(lambda: None):  # told to end, it still finishes with the agent it is at (runner)
         resume_locked(team, name, home, architect)
 
@@ -534,25 +560,26 @@ def checkouts(team):
 
 def no_run_to_continue(team, home):
     """Why there is nothing to resume, and what to do instead; "" if there is a run to continue."""
+    repo = typed(team.repo)
     if team.settings.get("PHASE") == "architect":
         # Not started, held or given up: the next step is another command.
         at = read(f"{home}/architect").rstrip("\n")
         if not at:
-            return f"the architect did not start. Run '{SELF} architect {team.repo} <brief | @brief-file>' again."
+            return f"the architect did not start. Run '{SELF} architect {repo} <brief | @brief-file>' again."
         if at == "held":
             cycle = read(f"{home}/handoff-cycle").rstrip("\n")
             return ("the architect's work passed the checks and the team waits for you. "
-                    f"'{SELF} start {team.repo} @{team.repo}/docs/goals/cycle-{cycle}/GOAL.md' starts it.")
+                    f"'{start_command(team.repo, f'{team.repo}/docs/goals/cycle-{cycle}/GOAL.md')}' starts it.")
         if at.startswith("failed:"):
-            return (f"the handoff gave up ('{SELF} status {team.repo}' shows why). Fix that, then "
-                    f"'{SELF} architect {team.repo} --resume' has the checks run again.")
+            return (f"the handoff gave up ('{SELF} status {repo}' shows why). Fix that, then "
+                    f"'{SELF} architect {repo} --resume' has the checks run again.")
     # A team whose start is under way or ended early has no run of its cycle to continue: what its checkouts have on
     # record is the run before (an architect's, the last cycle's), and resuming that would give the pilot a finished
     # team to plan over. The way on is the start, so the wait stays.
     elif os.path.exists(f"{home}/start-failed"):
-        command = read(f"{home}/start-failed").partition("\n")[0]
+        command = start_again(read(f"{home}/start-failed").partition("\n")[0], team.repo)
         return ("a start of this team is under way or ended before every agent was running, so there is no run of this cycle to continue. "
-                f"'{command}' starts the team ('{SELF} status {team.repo}' shows what stopped the last start).")
+                f"'{command}' starts the team ('{SELF} status {repo}' shows what stopped the last start).")
     return ""
 
 
@@ -578,7 +605,7 @@ def cancel(repo, who):
         if runner("stop", d, stdout=subprocess.DEVNULL).returncode:
             raise Stop(f"could not stop {a.name}")
     Board(team.dir).log(f"operator cancelled {a.name}")
-    print(f"stopped {a.name}; its claims, branch and worktree are kept ('{SELF} retry {team.repo} {a.name}' starts it again)")
+    print(f"stopped {a.name}; its claims, branch and worktree are kept ('{SELF} retry {typed(team.repo)} {a.name}' starts it again)")
 
 
 def retry(repo, who):
@@ -592,6 +619,7 @@ def retry(repo, who):
         raise Stop(f"{a.name} has finished its goal")
     if not os.path.exists(f"{run}.dir"):
         raise Stop(f"{a.name} was never started: {SELF} start")
+    check_moved(team, [d])
     if runner("resume", d, stdout=subprocess.DEVNULL).returncode:
         raise Stop(f"could not start {a.name}")
     Board(team.dir).log(f"operator retried {a.name}")
@@ -620,7 +648,7 @@ def show_route(repo, *change):
         who, to = change
         a, f = find_agent(team, who), overrides(team)
         if to in route.TIERS:
-            if not any(re.match(rf"\s*@model\s+{to}\s", line, re.A) for line in read(team.roster.path).split("\n")):
+            if not any(re.match(rf"\s*@model\s+{to}\s", line, re.A) for line in text_of(team.roster.path).split("\n")):
                 raise Stop(f"the roster has no '@model {to} <provider/model>' line")
         elif to != "auto" and not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._:/@+-]+", to):
             raise Stop(f"'{to}' is neither a tier nor a <provider/model>")
@@ -660,5 +688,6 @@ def advisors(repo):
     team = team_of(repo)
     write_advisors(team, f"{TEAM_HOME}/{os.path.basename(team.repo)}")
     default = "the omp 'advisor' role"
+    repo = typed(team.repo)
     print(f"Advisor configs written for {len(team.agents)} agents (builder advisor model: {team.roster.advisor('builder') or default}).\n"
-          f"Running agents pick them up when they restart ('{SELF} stop {team.repo}' then '{SELF} resume {team.repo}').")
+          f"Running agents pick them up when they restart ('{SELF} stop {repo}' then '{SELF} resume {repo}').")

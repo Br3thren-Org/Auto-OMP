@@ -9,7 +9,7 @@ from typing import NamedTuple
 from .board import read, write
 from .gitrepo import Stop, git, here
 from .system import units
-from .texts import q
+from .texts import q, quoted
 
 route = importlib.import_module("team-route")  # no name an import statement takes
 TEAM_HOME = os.environ.get("AUTO_TEAM_HOME") or os.path.expanduser("~/.omp/auto-team").replace(os.sep, "/")
@@ -53,7 +53,7 @@ def last_field(text):
 class Roster:
     def __init__(self, path):
         self.path, self.agents, self.values, self.numbers, self.advisors = path, [], {}, {}, {}
-        with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        with open(path, encoding="utf-8-sig", errors="surrogateescape", newline="\n") as f:
             for line in f.read().split("\n"):
                 self._setting(line)
                 self._agent(line.split("#")[0])
@@ -130,12 +130,17 @@ class Habits(NamedTuple):
 KINDS = ("integrator", "builder", "reviewer", "auditor", "gatekeeper")
 
 
+def text_of(path):
+    """A roster's text, without the mark that some programs on Windows put before one."""
+    return read(path).removeprefix("\ufeff")
+
+
 def check_roster(path):
     """Stop unless a team can start on the roster."""
     if not os.path.isfile(path):
         raise Stop(f"no roster file: {path}")
     seen, leads = set(), 0
-    for line in read(path).split("\n"):
+    for line in text_of(path).split("\n"):
         line = line.split("#")[0].strip(SPACE)
         if not line or line.startswith("@"):
             continue
@@ -183,6 +188,22 @@ class Team(NamedTuple):
     gate_retries: int = 1
     gate_timeout: int = 0  # minutes, 0 for no limit
     land_max: int = 6
+
+    @property
+    def tests(self):
+        """What agents are told to run on an item, as they type it: `make test` if the fast gate has that in it, as the rest of such a
+        gate (isolation tests, builds, a browser's) is too much for every item; else all of the gate. Whole, also behind `T heavy`,
+        which takes a program and its arguments."""
+        gate = self.fast_gate
+        if has_make_test(gate):
+            return "make test"
+        own = r"(time|source|exec|eval|command|\.) "  # the shell's own words: there is no such program, or not everywhere
+        return gate if re.fullmatch(rf"(?!\w+=|{own})[\w@%+.,:/=-]+( +[\w@%+.,:/=-]+)*", gate) else f"bash -c {quoted(gate)}"
+
+
+def has_make_test(gate):
+    """Whether a gate has `make test` as a command of its own: not as a part of `make test-isolation`."""
+    return bool(re.search(r"(?<![\w./-])make[ \t]+test(?![\w./:-])", gate))
 
 
 def team_file(repo):
@@ -260,9 +281,17 @@ def team_of(repo, moved=False):
     return load_team(top)
 
 
+GENERATED = "# generated:"
+
+
+def is_generated(path):
+    """Whether a roster is as gen_roster writes it, from a number of coders."""
+    return read(path).startswith(GENERATED)
+
+
 def gen_roster(coders, path):
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(f"# generated: an integrator plus {coders} coders\ntester | integrator | * | Tester and integrator\n")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"{GENERATED} an integrator plus {coders} coders\ntester | integrator | * | Tester and integrator\n")
         f.writelines(f"coder{n} | builder | * | Coder\n" for n in range(1, coders + 1))
 
 

@@ -3,6 +3,7 @@ import contextlib
 import fcntl
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -11,12 +12,13 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PROGRAM = [os.path.join(ROOT, "auto-team.sh")]  # how this program is started
-TYPED = PROGRAM[0]  # what agents and the operator are told to run
+TYPED = PROGRAM  # what agents and the operator are told to run
 RUNNER = [os.path.join(ROOT, "auto-omp.sh")]  # what starts and stops one agent
 
 PYTHON = PYTHON3 = "python3"  # what runs the team's scripts, and as the agents' commands name it
 UTF8 = {}  # what a Python script needs in its environment to read and print UTF-8: nothing here, the locale says it
 PAGE_CHECK = True  # whether team-render.py works here
+KILL = "kill -9"  # what ends a process that heeds nothing
 INSTALL_PYTHON = "install one there, or link one as ~/.local/bin/python3, where the agents look first"
 
 
@@ -32,6 +34,11 @@ def unread(error):
 def patiently(do, *args):
     """Replace, remove or read a file, whoever has it open."""
     return do(*args)
+
+
+def mode_for_a_copy(f):
+    """The mode that a copy of an open file is to have."""
+    return os.fstat(f.fileno()).st_mode & 0o777
 
 
 def emptied(directory):
@@ -79,7 +86,30 @@ def lock_directory(path):
         os.close(fd)
 
 
-ANSWER = 3  # seconds a tmux server has to answer (team-state.py has the same)
+def lock_held(path):
+    """Whether somebody holds the lock on a file or directory. Read from /proc/locks, so looking can't get in the way."""
+    try:
+        ino = os.stat(path).st_ino
+        with open("/proc/locks") as f:
+            return any(re.search(rf"FLOCK .*:{ino} ", l) for l in f if "->" not in l)
+    except OSError:
+        return False
+
+
+ANSWER = 3  # seconds a tmux server has to answer: one that hangs must not hold up status or the view for good
+
+
+def server_alive(server):
+    """Whether a tmux server of that name listens: one connect, no process. It may have outlived its sessions (terminal_alive)."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(1)
+        try:
+            s.connect(os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", server))
+            return True
+        except (TimeoutError, BlockingIOError):  # it hangs, and so many have asked it that it takes no more
+            return True
+        except OSError:
+            return False
 
 
 def terminal_alive(server, session):
@@ -407,6 +437,9 @@ def cap_heavy_commands():
     write_unit(HEAVY_SLICE, f"[Unit]\nDescription=Auto-OMP team: tests and builds (T heavy)\n\n[Slice]\nCPUQuota={most}%\nCPUWeight=40\nIOWeight=40\n", quiet=True)
 
 
+PILOT_ERRORS = "the log of the autopilot's service"  # where systemd puts what the autopilot's programs say of their own
+
+
 def pilot_unit(name):
     return f"auto-team-pilot@{name}.service"
 
@@ -515,3 +548,50 @@ def timed_out(status):
 def shell(command):
     """What runs a roster's command line."""
     return ["bash", "-c", command]
+
+
+# ---- the checks, the planner, and what agents are told ----
+PLANNER = [os.path.join(ROOT, "auto-plan.sh")]  # how the planner is started
+PLAN_TYPED, PLAN_NAME = PLANNER, "auto-plan.sh"  # what the operator types for it, and what it is called
+FILE_MODES = True  # whether a script must be marked as one that may be run
+OTHER_GATE = ""  # the line for a roster whose gate can't be started here: "", as only a landing or --gate finds that out
+NO_WINDOW = {}  # what keeps git from asking for a password in a window: nothing here needs it
+
+
+def login_hint(said):
+    """What to do about a push that git says needs a login: nothing here that its own words don't say."""
+    return ""
+
+
+# The words of the agents' rule on the host (goals.py) that are this system's own.
+AS_ADMIN = "sudo, su, pkexec or any other way to act as root"
+NO_CHANGES = """\
+setenforce or SELinux changes, no chmod/chown outside the repo, no packages, no system services or
+  files under /etc or /usr"""
+IN_THE_WAY = "podman, user namespaces, SELinux, permissions"
+BE_ADMIN = "use sudo"
+
+
+def which(name, path=None):
+    """Where a program of that name is on this program's PATH, or on another, None if it isn't."""
+    return shutil.which(name, path=path)
+
+
+def opens_store(program):
+    """Whether it is only the stand-in for a program that isn't installed: there is none here."""
+    return False
+
+
+def removable(path):
+    """Take away what alone keeps a file from being removed. Whether to try again: never here, where that is its directory's matter."""
+    return False
+
+
+def as_agents(*without):
+    """What runs a command as an agent's session would, whoever runs this: with the agents' PATH, and without the variables named."""
+    return ["env", *(word for name in without for word in ("-u", name)), f"PATH={agents_path()}"]
+
+
+def run_given(argv, text, **options):
+    """run_apart for a command that takes a long text, here as its last argument."""
+    return run_apart([*argv, text], **options)

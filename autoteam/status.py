@@ -15,7 +15,7 @@ from .gitrepo import Stop, git, here, newest_cycle
 from .life import find_agent, is_up
 from .roster import RUNS_DIR, TEAM_HOME, agent_dir, recorded, repo_root, run_name
 from .system import RUNNER, become, pilot_state
-from .texts import SELF, duration, in_order
+from .texts import SELF, duration, in_order, typed
 
 state = importlib.import_module("team-state")  # no name an import statement takes
 throughput = importlib.import_module("team-rate")
@@ -86,7 +86,7 @@ def describe(top, s, roster, snap):
     for a, member in zip(snap["agents"], roster.agents):
         print(f"  {a['name']:<12} {a['kind']:<10} {UP.get(a['state'], 'running'):<8} {goal_state(agent_dir(top, member.id)):<7} "
               f"{state.omp.clean(a['model']) or '-':<28} {state.label(a)}")
-    print(f"  (details: {SELF} logs {top} <agent>; runner logs: {RUNS_DIR}/)")
+    print(f"  (details: {SELF} logs {typed(top)} <agent>; runner logs: {RUNS_DIR}/)")
     if planned(s) or architect:  # else nobody writes that log any more
         print("".join(f"  pilot: {line}" for line in last_lines(f"{home}/pilot.log", 3)), end="")
     if git("-C", top, "rev-parse", "--git-dir").returncode:

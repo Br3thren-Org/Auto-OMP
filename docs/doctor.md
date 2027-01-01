@@ -78,7 +78,8 @@ All that they printed is kept in `~/.omp/auto-team/<repo>/`: the gate's output i
 the page check's in `handoff-render.log` and the handoff check's in `handoff-check.log`.
 
 Without a roster file it uses the roster of the team recorded for the repo; with neither, it skips the
-lane and `@needs` checks and says so. It also works while the team runs.
+lane and `@needs` checks and says so. On Windows it then looks for `make`, the gate of a team that
+you start with a number of coders. It also works while the team runs.
 
 `start` runs the same checks (without the gate and the page check) before it records or launches
 anything. On a `FAIL` it prints the lines and starts nothing (a team that is already running keeps

@@ -16,7 +16,7 @@ import time
 import unittest
 
 from tests.harness import LEAD, ROOT, Env, TeamCase, delete, fake_program, free, full, item, real, until_there
-from tests.windows.harness import Stays, WinEnv, store_powershell
+from tests.windows.harness import Process, Stays, WinEnv, store_powershell
 
 if os.name == "nt":
     from autoteam import system
@@ -44,10 +44,14 @@ class Case(TeamCase, unittest.TestCase):
         runs = {a: run_name(self.checkout(e, a)) for a in agents}
         return [a for a, run in runs.items() if not e.tmux("auto-" + run, "has-session", "-t", run.lower(), check=False).returncode]
 
+    def every_session(self, e):
+        """All sessions, as the fake omp recorded them."""
+        return [{**s, "pid": Process(*s["pid"])} for s in map(json.loads, e.read(e.tmp, "started").splitlines())]
+
     def sessions(self, e):
-        """Every agent's newest session, as the fake omp recorded it."""
+        """Every agent's newest session."""
         names = {os.path.basename(self.checkout(e, a)): a for a in ("lead", "coder1", "coder2", "keeper", "eyes")}
-        return {names[s["dir"]]: s for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if s["dir"] in names}
+        return {names[s["dir"]]: s for s in self.every_session(e) if s["dir"] in names}
 
     def all_started(self, e, n=3):
         e.until(lambda: len(self.sessions(e)) == n, 30, f"{n} sessions")
@@ -86,12 +90,19 @@ class Case(TeamCase, unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             p.wait(1)
 
-    def at_work(self, e, pid):
-        """Whether a session of this test's still runs: its number alone may be another process's by now."""
-        return e.tmp in " ".join(system.arguments(pid)).replace("\\", "/")
+    def who_runs(self, e):
+        """For a test that fails: what has each session's number now, and every process of this environment."""
+        every = system.processes()
+
+        def shown(pid):
+            args = " ".join(system.arguments(pid))
+            return f"{pid} {every[pid][1]} below {every[pid][0]}, {(system.now() - system.created(pid)) / 1e7:.1f} s old: {args[:300]}"
+        return "\n".join([f"the session in {s['dir']} was {s['pid']}, begun {(system.now() - s['pid'].born) / 1e7:.1f} s ago, and {'runs' if s['pid'].runs() else 'has ended'}; now "
+                          + (shown(s["pid"]) if s["pid"] in every else "nobody has that number") for s in self.every_session(e)]
+                         + [shown(n) for n in every if e.tmp in " ".join(system.arguments(n)).replace("\\", "/")])
 
     def ended(self, e, pid):
-        e.until(lambda: not self.at_work(e, pid), 15, f"the session of process {pid} to end")
+        e.until(lambda: not pid.runs(), 15, f"the session of process {pid} to end")
 
     def gone(self, e, pid, most=15):
         e.until(lambda: pid not in system.processes(), most, f"process {pid} to end")
@@ -145,6 +156,21 @@ class Start(Case):
         e.until(lambda: not set(before.values()) & {s["pid"] for s in self.sessions(e).values()}, 30, "three new sessions")
         for pid in before.values():
             self.ended(e, pid)
+        self.assertEqual(self.up(e), ["lead", "coder1", "coder2"])
+
+    def test_without_psmux_no_start_takes_the_place_of_a_team_that_runs(self):
+        """Who can't ask whether an agent runs must not take it for stopped."""
+        e, start = self.env()
+        e.team(*start)
+        kept = lambda: [e.read(f"{e.home}/.omp/auto-team/app", f) for f in ("roster", "goal.md")]
+        before = kept()
+        none = dict(LOCALAPPDATA=f"{e.tmp}/none", PATH=os.pathsep.join(d for d in e.env["PATH"].split(os.pathsep) if not shutil.which("psmux", path=d)))
+        r = e.team("start", e.repo, "Another goal", "@" + e.write("other", LEAD + TEAM.replace("coder2", "coder3")), check=False, **none)
+        self.assertEqual((r.returncode, kept()), (1, before), r.stderr)
+        self.assertRegex(r.stderr, r"(?m)^auto-team: .*No such file or directory: 'psmux'$")
+        r = e.team("status", e.repo, "--json", check=False, **none)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual([a["state"] for a in json.loads(r.stdout)["agents"]], ["off"] * 3)
         self.assertEqual(self.up(e), ["lead", "coder1", "coder2"])
 
     def test_a_stop_ends_a_start_that_is_under_way(self):
@@ -218,8 +244,11 @@ class Start(Case):
                 self.assertEqual((r.returncode, self.up(e)), (1, []), r.stderr)
                 recorded = e.read(home, "start-failed").splitlines()[0]
                 self.assertNotIn("\\", recorded)  # a bash would take them away
-                command, _, goal = recorded.partition(" @")
-                self.assertEqual((command, full(goal)), (f"{e.SELF} start {full(e.repo)}", full(f"{e.tmp}/my goal.md")))
+                command, _, goal = recorded.partition(' "@')
+                self.assertEqual((command, full(goal.removesuffix('"'))), (f"{e.SELF} start {full(e.repo)}", full(f"{e.tmp}/my goal.md")))
+                for shell in (system.bash(), "-c"), (shutil.which("pwsh"), "-NoProfile", "-Command"):  # as it is
+                    r = e.sh(*shell, recorded, check=False, AUTO_OMP_MODEL="x")
+                    self.assertIn("AUTO_OMP_MODEL must be", r.stderr)  # as far as the first agent
         r = e.team("start", e.repo, f"@{e.tmp}/nothing", check=False)
         self.assertEqual((r.returncode, r.stderr), (1, f"auto-team: cannot read {e.tmp}/nothing\n"))
 
@@ -232,15 +261,14 @@ class Start(Case):
                 self.assertIn("there is no page check on this system" if checks == "0" else "FAIL  page check: there is none on this system", r.stderr)
         self.assertEqual([f for f in os.listdir(f"{e.home}/.omp/auto-team/app") if f != ".lock"], [])
 
-    def test_with_the_autopilot_all_agents_start_and_then_it_says_that_there_is_none(self):
-        e, start = self.env()
-        r = e.team(*start, check=False, AUTO_TEAM_AUTOPLAN="1")
-        self.assertEqual((r.returncode, self.up(e)), (1, ["lead", "coder1", "coder2"]))
-        self.assertIn("the autopilot does not run on Windows yet", r.stderr)
-        self.assertIn("The agents have started all the same", r.stderr)
-        self.assertIn("AUTO_TEAM_AUTOPLAN=0", r.stderr)
-        e.sh("bash", "-c", re.search(r"'(python .*? stop .*?)' stops them", r.stderr)[1])
-        self.assertEqual(self.up(e), [])
+    def test_a_goal_and_a_roster_that_are_read_only(self):
+        e, _ = self.env()
+        start = "start", e.repo, "@" + e.write("h/goal", "Build it\n"), "@" + e.write("h/roster", LEAD + TEAM)
+        for f in "h/goal", "h/roster":
+            os.chmod(f"{e.tmp}/{f}", 0o444)
+        for _ in range(2):  # the second replaces what the first has recorded
+            r = e.team(*start, check=False, AUTO_OMP_MODEL="x")
+            self.assertIn("AUTO_OMP_MODEL must be", r.stderr)  # as far as the first agent: all is recorded by then
 
     def test_the_checks_read_a_backlog_as_utf_8(self):
         """Python on Windows reads and prints in the account's code page. Whoever types the command has not told it otherwise."""
@@ -310,7 +338,7 @@ class Sessions(Case):
             e.until(lambda: self.sessions(e)[who]["pid"] != before[who], 60, f"a new session of {who}")
             self.ended(e, before[who])
             self.assertEqual({a: s["pid"] for a, s in self.sessions(e).items() if a in others}, {a: before[a] for a in others})
-            self.assertTrue(all(self.at_work(e, before[a]) for a in others))
+            self.assertTrue(all(before[a].runs() for a in others))
         run = f"{e.runs}/omp-app-coder1"
         status, said = self.types(e, "coder1", f"{e.SELF} fresh 3")
         self.assertEqual((status, said), (0, "This session ends in 3 s; a fresh one starts from your role goal (your claims, branches and inbox carry over). "
@@ -342,7 +370,7 @@ class Sessions(Case):
         now = self.sessions(e)
         self.assertEqual(now["coder1"]["argv"][now["coder1"]["argv"].index("--model") + 1], "fake/strong")
         self.assertEqual({a: s["pid"] for a, s in now.items() if a != "coder1"}, {a: pid for a, pid in before.items() if a != "coder1"})
-        self.assertTrue(all(self.at_work(e, pid) for a, pid in before.items() if a != "coder1"))
+        self.assertTrue(all(pid.runs() for a, pid in before.items() if a != "coder1"))
         # The next session finds the message and is not ended for the same model again.
         self.assertRegex(self.types(e, "coder1", f"{e.SELF} inbox")[1], r"\A## c1-001 rejected\nit does not work\n\n\Z")
 
@@ -400,11 +428,11 @@ class Sessions(Case):
                     self.assertEqual((r.stdout, r.stderr), ("141\n", ""))
 
     def test_a_command_of_the_agent_s_gets_the_caller_s_environment(self):
-        show = "env | grep -aE 'GIT_CONFIG|_someName|^http_proxy' | sort"
+        show = "env | grep -aiE 'GIT_CONFIG|_someName|^http_proxy|^NoDefault' | sort"
         e = self.team(f"coder1 | builder | * | Coder\n@fast-gate {show} >$HOME/gate\n", [item(1, "core")])
         cased = {"ORG_GRADLE_PROJECT_someName": "1", "http_proxy": "x"}  # Windows takes HTTP_PROXY for the same, a shell does not
         own = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.safecrlf", "GIT_CONFIG_VALUE_0": "false"}
-        for given in {}, own, {"GIT_CONFIG_COUNT": "0"}, cased:
+        for given in {}, own, {"GIT_CONFIG_COUNT": "0"}, cased, {"NoDefaultCurrentDirectoryInExePath": "1"}:
             with self.subTest(given):
                 self.assertEqual(self.run_as(e, "coder1", "heavy", "sh", "-c", show, **given).stdout, "".join(f"{k}={v}\n" for k, v in given.items()))
         e.sh("bash", "-c", "git switch -q -c op main && git commit -q --allow-empty -m op && git switch -q team/batch")
@@ -539,6 +567,20 @@ class Land(Case):
         e.write("go", "")  # the push goes on without it
         e.until(lambda: e.sh("git", "rev-parse", "main", cwd=origin, check=False).stdout.strip() == self.main(e), 20, "main at origin")
 
+    def test_a_landing_s_push_asks_for_no_login_in_a_window_and_says_how_to_get_one(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        e.sh("git", "remote", "add", "origin", "https://example.invalid/app.git")
+        said = "fatal: Cannot prompt because user interactivity has been disabled."
+        fake_program(f"{e.tmp}/mine/git", f"""#!/bin/bash
+[[ $1 != push ]] || {{ echo "$GCM_INTERACTIVE" >{e.tmp}/asks; echo "{said}"; exit 128; }}
+exec {real("git")} "$@"
+""")
+        r = e.team("wontfix", e.repo, "c1-001", "no", PATH=f"{e.tmp}/mine{os.pathsep}{e.env['PATH']}")
+        self.assertIn("auto-team: pushing main failed;", r.stdout)
+        self.assertEqual(e.read(e.tmp, "asks"), "never\n")
+        self.assertEqual(e.read(e.repo, ".git/auto-team/push-failed").splitlines()[2],
+                         f"{said} (no login is saved: run 'git push --dry-run origin main' once by hand in this repository, and sign in)")
+
     def test_the_batch_guard_knows_what_git_is_doing(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
         git = lambda line, **env: e.sh("bash", "-c", line, check=False, **env)
@@ -619,13 +661,11 @@ class Killed(Case):
                 self.assertEqual((second.wait(10), self.up(e)), (0, [*names]), said)
                 self.assertNotIn("did not start", said)
                 self.assertIn(f"Team of {len(names)} running", said)
-                goals = lambda: [os.path.basename(s["dir"]) for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if self.at_work(e, s["pid"])
+                goals = lambda: [os.path.basename(s["dir"]) for s in self.every_session(e) if s["pid"].runs()
                                  and "Second goal" in s["argv"][s["argv"].index("--goal") + 1]]
                 e.until(lambda: len(goals()) >= len(names), 30, "every agent's session")
-                everyone = [s["dir"] for s in map(json.loads, e.read(e.tmp, "started").splitlines()) if self.at_work(e, s["pid"])]
-                self.assertEqual((sorted(goals()), sorted(everyone)), ([os.path.basename(self.checkout(e, a)) for a in names],) * 2,
-                                 "\n".join(f"{n} {name} below {parent}: {' '.join(system.arguments(n))}" for n, (parent, name) in system.processes().items()
-                                           if name in ("omp", "psmux") or self.at_work(e, n)))
+                everyone = [s["dir"] for s in self.every_session(e) if s["pid"].runs()]
+                self.assertEqual((sorted(goals()), sorted(everyone)), ([os.path.basename(self.checkout(e, a)) for a in names],) * 2, self.who_runs(e))
 
     def test_a_stop_while_the_runner_of_a_killed_start_is_still_at_work(self):
         """The first start of a team: until the runner has recorded the run, there is nothing to stop."""

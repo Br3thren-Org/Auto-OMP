@@ -320,7 +320,7 @@ def review():
 --- you are reviewing {e.item} ---{again}
 1. Commit or stash anything in your worktree, then: git switch -c review/{e.item} {e.branch} && git rebase main
    (resolve any conflicts so the item still does what its note says).
-2. {SELF} heavy make test must be green. Check the change against {e.item}'s acceptance criterion in the
+2. {SELF} heavy {team(h).tests} must be green. Check the change against {e.item}'s acceptance criterion in the
    backlog, and fix small problems with extra commits on review/{e.item} (never a leaked key: reject it,
    as your leaked key rule says).
 3. Then: {SELF} reviewed {e.item} "<what you checked or fixed, what the integrator must still verify live>"

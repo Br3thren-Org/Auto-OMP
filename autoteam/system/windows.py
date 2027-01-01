@@ -6,6 +6,9 @@ import contextlib
 import ctypes
 import errno
 import functools
+import glob
+import hashlib
+import html
 import msvcrt
 import os
 import posixpath
@@ -15,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import winreg
@@ -23,21 +27,36 @@ from ctypes import wintypes as w
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE)).replace("\\", "/")
 # Not a virtual environment's: Git hooks and runs keep this path, and a project removes its .venv when it likes. Outside of one it is sys.executable.
-PYTHON = sys._base_executable.replace("\\", "/")
+# Nor the pythonw that keep.py runs in: that has no console, and each program it starts would open a window.
+PYTHON = re.sub(r"pythonw(?=[^/]*$)", "python", sys._base_executable.replace("\\", "/"))
 PROGRAM = [PYTHON, "-X", "utf8", posixpath.join(ROOT, "autoteam")]  # how this program is started
-# What agents and the operator are told to run: with quotes that bash and PowerShell both take, if there is more than letters in it.
-TYPED = "python " + (f'"{PROGRAM[-1]}"' if re.search(r"[^\w:/.~-]", ROOT) else PROGRAM[-1])
+TYPED = ["python", PROGRAM[-1]]  # what agents and the operator are told to run
+
+
+def on_path(name, path=None):
+    """Where a program of that name is on PATH, None if it isn't. Not in the directory where this program stands, which may be a repository with a
+    git.exe or python.bat of its own: shutil.which looks there first, before Python 3.12 also if NOWHERE_ELSE is set."""
+    found = shutil.which(name, path=path)
+    if not found or os.path.isabs(found) or os.path.dirname(name):
+        return found
+    endings = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").upper().split(";") if e]
+    endings = [""] if name.upper().endswith(tuple(endings)) else endings
+    places = (os.environ.get("PATH", "") if path is None else path).split(os.pathsep)
+    return next((f for d in places if os.path.isabs(d) for ending in endings if os.path.isfile(f := os.path.join(d, name + ending))), None)
+
+
 # What starts and stops one agent.
-RUNNER = [shutil.which("pwsh") or "pwsh", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", posixpath.join(ROOT, "auto-omp.ps1")]
+RUNNER = [on_path("pwsh") or "pwsh", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", posixpath.join(ROOT, "auto-omp.ps1")]
 PYTHON3 = "python"  # as the agents' commands name it
 UTF8 = {"PYTHONIOENCODING": "utf-8"}  # what a Python script needs in its environment to read and print UTF-8: else it takes the account's code page
 PAGE_CHECK = False  # whether team-render.py works here
-INSTALL_PYTHON = "winget install Python.Python.3.12"
+KILL = "Stop-Process -Force -Id"  # what ends a process that heeds nothing: PowerShell's, as Git's kill knows only its own numbers
+INSTALL_PYTHON = "install it, then open a new window: winget install Python.Python.3.12"
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 ntdll = ctypes.WinDLL("ntdll")
 for name, result, *takes in (
         ("CreateEventW", w.HANDLE, w.LPVOID, w.BOOL, w.BOOL, w.LPCWSTR), ("OpenEventW", w.HANDLE, w.DWORD, w.BOOL, w.LPCWSTR), ("SetEvent", w.BOOL, w.HANDLE),
-        ("WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD), ("CloseHandle", w.BOOL, w.HANDLE), ("OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD),
+        ("WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD), ("WaitForMultipleObjects", w.DWORD, w.DWORD, ctypes.POINTER(w.HANDLE), w.BOOL, w.DWORD), ("CloseHandle", w.BOOL, w.HANDLE), ("OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD),
         ("TerminateProcess", w.BOOL, w.HANDLE, w.UINT), ("CreateToolhelp32Snapshot", w.HANDLE, w.DWORD, w.DWORD),
         ("ReadProcessMemory", w.BOOL, w.HANDLE, w.LPCVOID, w.LPVOID, ctypes.c_size_t, w.LPVOID),
         ("CreateJobObjectW", w.HANDLE, w.LPVOID, w.LPCWSTR), ("SetInformationJobObject", w.BOOL, w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD),
@@ -69,6 +88,11 @@ def patiently(do, *args):
             if time.monotonic() > until:
                 raise
             time.sleep(0.01)
+
+
+def mode_for_a_copy(f):
+    """Not the file's own: a read-only one can be neither replaced nor removed here, and the next start does both with its copy."""
+    return 0o666
 
 
 def emptied(directory):
@@ -128,14 +152,28 @@ def lock_directory(path):
             f.close()
 
 
+def lock_held(path):
+    """Whether somebody holds the lock on a file or directory. A byte that is locked can't be read, and reading takes no lock itself, so
+    looking can't get in the way."""
+    try:
+        with open(os.path.join(path, ".lock") if os.path.isdir(path) else path, "rb", buffering=0) as f:
+            f.seek(FAR)
+            f.read(1)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 # ---- terminal sessions ----
-ANSWER = 3  # seconds a psmux server has to answer (team-state.py has the same)
+ANSWER = 3  # seconds a psmux server has to answer
 
 
 @functools.cache
 def psmux():
     """Over ssh the folder that winget puts it in is not on PATH."""
-    return shutil.which("psmux") or os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links\psmux.exe")
+    return on_path("psmux") or os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Links\psmux.exe")
 
 
 def label(server):
@@ -149,13 +187,22 @@ def tmux(server, *args, **options):
                           env=environment(PSMUX_NO_WARM="1"), **{"stdout": subprocess.PIPE, **options})
 
 
+def server_alive(server):
+    """Whether a psmux server of that name has been started and has not ended: no process. One that was killed has left its file, which only the
+    next question to it takes away (terminal_alive)."""
+    at = os.environ.get("PSMUX_DATA_DIR") or os.path.expanduser(r"~\.psmux")
+    return bool(glob.glob(f"{glob.escape(os.path.join(at, label(server)))}__*.port"))
+
+
 def terminal_alive(server, session):
     """Whether a psmux server of that name has that session. One that hangs counts as running: it has not said no."""
     try:  # without a pipe: what a server that hangs has started may hold it open, and that has no time limit
         return not tmux(server, "has-session", "-t", session.lower(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=ANSWER).returncode
     except subprocess.TimeoutExpired:
         return True
-    except FileNotFoundError:
+    except FileNotFoundError:  # no psmux: who can't ask must not take a team at work for stopped. Windows' own error doesn't say what is missing
+        if server_alive(server):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), "psmux") from None
         return False
 
 
@@ -385,12 +432,18 @@ def tell_to_end(pid):
 def told_to_end(h):
     """tell_to_end for an opened process. Whether it could be told: then it ends the commands that it runs (Apart) itself, and then
     itself, also if it has nothing to clean up (end_open)."""
+    ours = told(h)
+    if not ours:
+        kernel.TerminateProcess(h, 143)
+    return ours
+
+
+def told(h):
+    """Tell an opened process to end, if it is a program of ours. Whether it is."""
     event = kernel.OpenEventW(2, False, ending(kernel.GetProcessId(h), began(h)))  # EVENT_MODIFY_STATE
     if event:
         kernel.SetEvent(event)
         kernel.CloseHandle(event)
-    else:
-        kernel.TerminateProcess(h, 143)
     return bool(event)
 
 
@@ -410,9 +463,19 @@ def environment(**more):
     return {name: value for name, value in own.items() if name.upper() not in changed} | more
 
 
+NOWHERE_ELSE = "NoDefaultCurrentDirectoryInExePath"  # while it is set, Windows looks for a program without a path on PATH, and not first where its caller stands
+
+
+def only_on_path():
+    """From here on this program starts nothing that lies in the directory where it stands. Its value says that the caller has not set it."""
+    os.environ.setdefault(NOWHERE_ELSE, "auto-team")
+
+
 def as_the_caller_s():
-    """Take out of this program's environment what begin() has added for its own gits: a test or a build gets what the caller has. In
+    """Take out of this program's environment what begin() has added for its own programs: a test or a build gets what the caller has. In
     place, or its names would all be in capitals (environment)."""
+    if os.environ.get(NOWHERE_ELSE) == "auto-team":
+        del os.environ[NOWHERE_ELSE]
     count = os.environ.pop(CALLERS, None)
     if count:
         n = 0 if count == "none" else int(count)
@@ -425,7 +488,9 @@ def as_the_caller_s():
 
 
 def begin():
-    """What a command needs first of all: its lines end as on Linux, because agents read them in a bash, and it can be told to end."""
+    """What a command needs first of all: it starts no program of the repository it stands in, its lines end as on Linux, because agents
+    read them in a bash, and it can be told to end."""
+    only_on_path()
     for name in "stdout", "stderr":
         if getattr(sys, name) is None:  # it was started without (>&-)
             setattr(sys, name, open(os.devnull, "w"))
@@ -605,30 +670,33 @@ def as_shell(status):
 
 def program(argv):
     """What Windows can start itself (an .exe, npm.cmd) it does; the rest (a script, a word of bash's) goes through bash. So does
-    what Windows would take for something else than a shell does: make for a make.bat where this program stands, bash for WSL's,
-    timeout, find and sort for its own programs of that name, and an argument with a | or a % for one of cmd's own words, if npm.cmd
-    has a script for bash beside it."""
-    found = shutil.which(argv[0]) or ""
+    what Windows would take for something else than a shell does: bash for WSL's, timeout, find and sort for its own programs of that
+    name, and an argument with a | or a % for one of cmd's own words, if npm.cmd has a script for bash beside it."""
+    found = on_path(argv[0]) or ""
     stem, ending = os.path.splitext(found)
     ending, bare = ending.lower(), not os.path.dirname(argv[0])
     windows = os.path.normcase(found).startswith(os.path.normcase(os.environ["SystemRoot"]) + "\\")
-    if (ending not in (".exe", ".com", ".cmd", ".bat") or bare and not os.path.isabs(found) or argv[0] in ("bash", "sh")
+    if (ending not in (".exe", ".com", ".cmd", ".bat") or argv[0] in ("bash", "sh")
             or bare and windows and os.path.isfile(git_s(os.path.basename(stem)))
             or ending in (".cmd", ".bat") and os.path.isfile(stem) and re.search(r"[|&<>^%\n]", " ".join(argv[1:]))):
         return shell(" ".join(map(shlex.quote, argv)))
     return [found, *argv[1:]]
 
 
+ENOUGH = 75  # seconds that a program of ours has to end by itself, once told: less than keep.py gives the autopilot
 OPEN = []  # the commands that run just now, each started while those before it ran
 
 
 def end_open(*_):
     """What being told to end does while a command runs, if it would else end this program on the spot: the commands end first, and then
-    the program on the spot all the same, with nothing else of it run. Not as cleaning_up does it: a landing would go on from its gate."""
+    the program on the spot all the same, with nothing else of it run. Not as cleaning_up does it: a landing would go on from its gate.
+    A program of ours is told as well: the autopilot's start of a team finishes with the agent it is at, and records that it was cut short."""
     ignore_ends()  # a second word has nothing to add
     try:
         for command in OPEN[::-1]:
             with contextlib.suppress(OSError):  # the others end all the same
+                if command.child and told(int(command.child._handle)):
+                    command.wait(ENOUGH)
                 command.__exit__()
     finally:
         os._exit(143)
@@ -781,7 +849,9 @@ def within(seconds, argv):
 
 def run_limited(seconds, *argv):
     """What limit.py does."""
-    with Apart(program(argv)) as command:
+    argv = program(argv)  # first: then the program itself gets the caller's environment, as the planner's agent has commands of its own to run
+    as_the_caller_s()
+    with Apart(argv) as command:
         status = command.wait(float(seconds))
     return 124 if status is None else status
 
@@ -815,7 +885,7 @@ def bash():
         while top != (top := os.path.dirname(top)):  # git may be in cmd, bin or mingw64\bin, and in a hook in mingw64\libexec\git-core
             if os.path.isfile(rf"{top}\bin\bash.exe"):
                 return rf"{top}\bin\bash.exe"
-    git = shutil.which("git")
+    git = on_path("git")
     found = above(git or r"C:\Program Files\Git\cmd\git.exe")
     if git and not found:  # it only calls the real one, as Scoop's does
         found = above(os.path.normpath(os.fsdecode(subprocess.run([git, "--exec-path"], stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW).stdout.strip())))
@@ -844,29 +914,198 @@ def become(argv):
 
 
 def agents_path():
-    """The PATH that the agents' tasks run with: the account's."""
+    """The PATH that the agents' tasks run with: the account's, and before it the folder of the Python that runs this, if the account's
+    has no `python`, or only the one that opens the Store (auto-omp.ps1 does the same)."""
     parts = []
     for root, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"), (winreg.HKEY_CURRENT_USER, "Environment")):
         with contextlib.suppress(OSError), winreg.OpenKey(root, key) as k:
             parts.append(os.path.expandvars(winreg.QueryValueEx(k, "Path")[0]).strip(";"))
-    return ";".join(p for p in parts if p)
+    path = ";".join(p for p in parts if p)
+    python = on_path(PYTHON3, path)
+    if not python or opens_store(python):
+        path = f"{os.path.dirname(PYTHON)};{path}".replace("/", "\\")
+    return path
+
+
+# ---- the checks, the planner, and what agents are told ----
+PLANNER = [*PROGRAM, "__plan"]  # how the planner is started
+PLAN_TYPED, PLAN_NAME = [*TYPED, "__plan"], "autoteam __plan"  # what the operator types for it, and what it is called
+FILE_MODES = False  # whether a script must be marked as one that may be run: Git's bash runs each that is there
+OTHER_GATE = "@fast-gate python -m unittest"  # the line for a roster whose gate can't be started here: Windows has no make, the usual one
+NO_WINDOW = {"GCM_INTERACTIVE": "never"}  # what keeps git from asking for a password in a window: its credential manager heeds no GIT_TERMINAL_PROMPT
+
+
+def login_hint(said):
+    """What to do about a push that git says needs a login, if these are the words of Windows' credential manager when it may not ask (NO_WINDOW)."""
+    return " (no login is saved: run 'git push --dry-run origin main' once by hand in this repository, and sign in)" if "user interactivity has been disabled" in said else ""
+
+
+# The words of the agents' rule on the host (goals.py) that are this system's own.
+AS_ADMIN = "runas, sudo, gsudo, Start-Process -Verb RunAs or any other way to act as administrator"
+NO_CHANGES = """\
+registry, firewall, Defender or execution policy changes, no icacls/takeown outside the repo, no
+  installing of programs (winget, choco, scoop, an .msi), no services or scheduled tasks, no files under
+  C:/Windows or C:/Program Files"""
+IN_THE_WAY = "permissions, Defender, Docker Desktop, virtualisation"
+BE_ADMIN = "act as administrator"
+
+
+def opens_store(program):
+    """Whether it is the python.exe or python3.exe that Windows has where none is installed, which only names the Store. program: its path
+    as Windows has it, or as Git's bash does (/c/..., without the .exe)."""
+    program = re.sub("^/([A-Za-z])/", r"\1:/", program).replace("/", "\\")
+    return bool(re.search(r"\\WindowsApps\\python3?(\.exe)?$", program, re.I)) and subprocess.run(
+        [program, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW).returncode != 0
+
+
+def which(name, path=None):
+    """Where a program of that name is on this program's PATH, or on another, None if it isn't."""
+    found = on_path(name, path)
+    return None if found and opens_store(found) else found
+
+
+def removable(path):
+    """Take away what alone keeps a file from being removed, here that it is read-only. Whether to try again."""
+    os.chmod(path, 0o600)
+    return True
+
+
+def as_agents(*without):
+    """What runs a command as an agent's session would, whoever runs this: with the agents' PATH and the PYTHONUTF8 that auto-omp.ps1
+    gives them, and without the variables named. Not `PATH=... command` in Git's bash: that takes the ; and : of a Windows PATH for its own."""
+    return [sys.executable, "-S", LIMIT, "agents", agents_path(), ",".join(without)]
+
+
+def run_as_agents(path, without, *argv):
+    """What limit.py does for it."""
+    for name in without.split(","):
+        os.environ.pop(name, None)
+    os.environ.update(PATH=path, PYTHONUTF8="1")
+    return run_through(argv)
+
+
+def run_given(argv, text, **options):
+    """run_apart for a command that takes a long text, here as its input: a command line has at most 32,767 characters, and what a
+    planner is told grows with the project's roadmap. From a file: a pipe would have to be written while the command is waited for."""
+    with tempfile.TemporaryFile() as f:
+        f.write(text.encode("utf-8", "surrogateescape"))
+        f.seek(0)
+        with Apart(argv, stdin=f, **options) as command:
+            return command.wait()
 
 
 # ---- the autopilot ----
+PILOT_ERRORS = "pilot-errors.log, beside this log"  # where keep.py puts what the autopilot's programs say of their own
+WITHIN = "AUTO_TEAM_PILOT"  # in the environment of an autopilot and all it starts: whose it is
+
+
+def pilot_task(name):
+    return f"\\Auto-OMP\\auto-team-pilot {name}"
+
+
+def pilot_event(name):
+    """What is there while a team's autopilot runs, and set to end it. Each user has autopilots of his own, and Windows takes no
+    backslash in such a name, and no more than 260 letters."""
+    whose = f"{os.path.expanduser('~')}/{name}".replace("\\", "/").lower()
+    return "Global\\auto-team-pilot-" + hashlib.sha256(whose.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def schtasks(*args, quiet=False):
+    """Ask Task Scheduler. Returns its status. By its path: Windows looks in System32 before PATH, and a test would get the real one."""
+    r = subprocess.run([on_path("schtasks") or "schtasks", *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                       encoding="oem", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)  # keep.py has no console: it would open one
+    if r.returncode and not quiet:
+        print(r.stderr.strip(), file=sys.stderr)
+    return r.returncode
+
+
+def write_pilot_task(name):
+    """A task that Windows starts each minute, and that has no second instance: so an autopilot that has ended, however it did, or has been
+    ended with its keep.py, runs again within a minute, as systemd has it, and after a logon too. It runs while the user is logged in."""
+    x = html.escape
+    # pythonw has no window, and every Python for Windows has it beside python.exe: python.org's, the Store's, uv's, NuGet's.
+    command, *arguments = posixpath.join(posixpath.dirname(PYTHON), "pythonw.exe"), "-X", "utf8", posixpath.join(ROOT, "autoteam/system/keep.py"), name
+    xml = f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Auto-Team autopilot ({x(name)})</Description></RegistrationInfo>
+  <Triggers><TimeTrigger><Repetition><Interval>PT1M</Interval></Repetition><StartBoundary>2020-01-01T00:00:00</StartBoundary></TimeTrigger></Triggers>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions><Exec><Command>{x(command)}</Command><Arguments>{x(subprocess.list2cmdline(arguments))}</Arguments></Exec></Actions>
+</Task>
+"""
+    fd, path = tempfile.mkstemp(suffix=".xml")
+    try:
+        with open(fd, "w", encoding="utf-16") as f:
+            f.write(xml)
+        return schtasks("/create", "/tn", pilot_task(name), "/xml", path, "/f")
+    finally:
+        os.remove(path)
+
+
+def kept(name):
+    """What a team's keep.py is at: "active", "deactivating" once it has been told to end, "" if there is none."""
+    event = kernel.OpenEventW(0x100000, False, pilot_event(name))  # SYNCHRONIZE
+    if not event:
+        return ""
+    told = kernel.WaitForSingleObject(event, 0) == 0
+    kernel.CloseHandle(event)
+    return "deactivating" if told else "active"
+
+
+def until_kept(name, states, most):
+    """Whether kept() says one of these within so many seconds."""
+    until = time.monotonic() + most
+    while kept(name) not in states:
+        if time.monotonic() > until:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def start_pilot(name, program):
-    """Part 2 has it."""
-    sys.exit("auto-team: the autopilot does not run on Windows yet: start the team with $env:AUTO_TEAM_AUTOPLAN = 0")
+    """Have a team's autopilot run from now on, also after the next logon. One that is running already stays as it is. Returns a
+    status, 0 once it runs."""
+    status = write_pilot_task(name)
+    if status or kept(name) == "deactivating" and os.environ.get(WITHIN) == name:  # that one waits for this very start, which ends with it
+        return status
+    until_kept(name, ("active", ""), 90)
+    # Not one /run: beside an instance that is just ending it starts nothing, and its status is 0 all the same.
+    for _ in range(10):
+        if kept(name) == "active":
+            return 0
+        status = schtasks("/run", "/tn", pilot_task(name))
+        if status:
+            return status
+        until_kept(name, ("active",), 2)
+    print(f"auto-team: the autopilot is set up but did not start: Windows starts it only while {os.environ.get('USERNAME')} is logged in at this machine (a Remote "
+          f"Desktop session counts, SSH does not). It starts within a minute of the next logon. If you are logged in there, see the task {pilot_task(name)} in Task "
+          "Scheduler", file=sys.stderr)
+    return 1
 
 
 def restart_pilot(name, program):
-    """Part 2 has it."""
-    start_pilot(name, program)
+    """The same, but one that is running starts anew: an older one may not know what this program records for it."""
+    stop_pilot(name)
+    return start_pilot(name, program)
 
 
 def stop_pilot(name):
-    """None can be running."""
+    """End a team's autopilot, for good. It is waited for, as systemd does: a start of its own finishes with the agent it is at. An
+    autopilot that calls this for itself ends in here."""
+    if schtasks("/delete", "/tn", pilot_task(name), "/f", quiet=True) and not schtasks("/query", "/tn", pilot_task(name), quiet=True):
+        print(f"auto-team: Windows did not delete the task {pilot_task(name)}, which starts the autopilot again within a minute: delete it in Task Scheduler", file=sys.stderr)
+    event = kernel.OpenEventW(2, False, pilot_event(name))  # EVENT_MODIFY_STATE
+    if event:
+        kernel.SetEvent(event)
+        kernel.CloseHandle(event)
+        until_kept(name, ("",), 90)
 
 
 def pilot_state(name, quiet=False):
-    """Nobody has an answer."""
-    return ""
+    """The state of a team's autopilot in systemd's words: active, deactivating, inactive, or activating if Windows starts it within a minute."""
+    return kept(name) or ("inactive" if schtasks("/query", "/tn", pilot_task(name), quiet=True) else "activating")

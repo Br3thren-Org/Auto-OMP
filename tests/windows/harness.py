@@ -43,6 +43,25 @@ def only_fakes(path, tmp):
             raise AssertionError(f"this test's PATH has {found} for {name}, not the fake one")
 
 
+class Process(int):
+    """A process's number that knows when it began: Windows soon gives the number of one that has ended to another, which may be this test's too."""
+    def __new__(cls, pid, born):
+        self = super().__new__(cls, pid)
+        self.born = born
+        return self
+
+    def __eq__(self, other):
+        return int(self) == other and self.born == getattr(other, "born", self.born)
+
+    def __ne__(self, other):
+        return not self == other
+
+    __hash__ = int.__hash__
+
+    def runs(self):
+        return windows.process(self) is not None and windows.created(self) == self.born
+
+
 def variables(h):
     """An opened process's environment, as "NAME=value" lines. Windows has no call for it: it is in the process's own memory."""
     def at(address, size):
@@ -276,7 +295,7 @@ class WinEnv:
 
     def pids(self):
         """Every fake omp's process ids: the .py's own, then its omp.exe's."""
-        return self._lines(self.tmp, "pids")
+        return [[Process(*p) for p in both] for both in self._lines(self.tmp, "pids")]
 
     def panes(self):
         """What psmux set in the environment of every fake omp's pane."""
@@ -304,6 +323,8 @@ class WinEnv:
         self.sh("taskkill", "/F", "/PID", str(self.pids()[-1][0]))
 
     def alive(self, pid):
+        if isinstance(pid, Process):
+            return pid.runs()
         return f'"{pid}"' in self.sh("tasklist", "/NH", "/FO", "CSV", "/FI", f"PID eq {pid}").stdout
 
     def processes(self, command):

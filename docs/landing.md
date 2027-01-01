@@ -28,6 +28,9 @@ the integrator.
 A failed gate is rerun once, so a timing flake under load doesn't reject a good batch (`@gate-retries N`,
 default 1; a real fault fails every run). `T land --only <item>...` lands exactly the named items.
 
+A gate that runs something git ignores (`.venv/bin/pytest`, `node_modules/.bin/jest`) passes here, in a checkout
+that keeps what was once installed in it, and fails in `land-commit` and `doctor --gate`, which use a fresh one.
+
 A roster `gatekeeper` does this full time; without one, the integrator does it before each batch.
 
 ### When a group fails the gate
@@ -54,8 +57,8 @@ for the whole team:
 
 1. `git switch -C team/batch main`, then merge up to about 12 queued items, oldest first. When more than
    20 are queued it takes up to about 25, reviewed ones first, so one gate run covers more work.
-   Reviewed items get a skim and the rest a full review. It runs `make test` along the way and rejects
-   any item that breaks it.
+   Reviewed items get a skim and the rest a full review. It runs the team's tests (`make test`, or
+   the whole fast gate if that has none) along the way and rejects any item that breaks them.
 2. Run the full live gates once on `team/batch`.
 3. If they pass: record the evidence in the progress file on `team/batch`, then
    `T land-batch <item>...`. It merges any newer main (fast-lane landings) into the batch, moves main

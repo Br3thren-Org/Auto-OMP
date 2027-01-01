@@ -8,12 +8,13 @@ import time
 
 from .board import drop, read, write
 from .budget import fits, live_runs
+from .doctor import lacks_make
 from .gitrepo import Stop, git, newest_cycle
 from .goals import architect_goal
 from .life import LEFT, OMP, choose_roster, contents, create, habits_or_without, kept_settings, only_one, run_settings, runner
 from .roster import TEAM_HOME, Roster, agent_dir, check_roster, read_team, repo_root, run_name, save_team, team_file, team_of
-from .system import cleaning_up, restart_pilot, stop_pilot
-from .texts import CALL, SELF
+from .system import cleaning_up, patiently, restart_pilot, stop_pilot
+from .texts import CALL, SELF, start_command, typed
 
 USAGE = f"architect <repo> <brief | @brief-file> [coders | @roster-file] [--hold]   |   {SELF} architect <repo> --resume"
 
@@ -39,9 +40,9 @@ def send_back(top, home):
     """After the handoff gave up."""
     team = team_of(top)
     if team.settings.get("PHASE") != "architect":
-        raise Stop(f"no architect is recorded for {top} ('{SELF} status {top}' shows its team)")
+        raise Stop(f"no architect is recorded for {top} ('{SELF} status {typed(top)}' shows its team)")
     if not read(f"{home}/architect").startswith("failed:"):
-        raise Stop(f"the architect has not given up ('{SELF} status {top}' says where it is)")
+        raise Stop(f"the architect has not given up ('{SELF} status {typed(top)}' says where it is)")
     # One more repair than the roster allows, however many it has had. The pilot takes it from here: the goal it reads is
     # still complete, so it runs the checks first.
     most = team.roster.number("handoff-repairs", 2)
@@ -49,7 +50,7 @@ def send_back(top, home):
     write(f"{home}/architect", "working\n")
     status = restart_pilot(os.path.basename(top), CALL)
     if not status:
-        print(f"The checks run again within two minutes ('{SELF} status {top}' shows how they went). If they fail, the architect is sent back once more.")
+        print(f"The checks run again within two minutes ('{SELF} status {typed(top)}' shows how they went). If they fail, the architect is sent back once more.")
     return status
 
 
@@ -85,7 +86,7 @@ def begin(top, home, brief, spec, hold):
             os.environ["AUTO_OMP_CONFIG"] = os.path.realpath(overlay)
         os.chdir(top)
         roster = Roster(new)
-        wrong, size = roster.habits(top).why, len(roster.agents)
+        wrong, size = roster.habits(top).why or lacks_make(roster), len(roster.agents)
         if wrong:
             raise Stop(f"roster: {wrong}")
         # Nothing may be running on this repository: the architect works in the main checkout.
@@ -93,7 +94,7 @@ def begin(top, home, brief, spec, hold):
         for a in roster.agents:
             run = run_name(agent_dir(top, a.id))
             if f"omp:{run}" in live:
-                raise Stop(f"'{run}' is running on this repository: stop it first ('{SELF} stop {top}', or '{OMP} stop {top}' for a solo run)")
+                raise Stop(f"'{run}' is running on this repository: stop it first ('{SELF} stop {typed(top)}', or '{OMP} stop {typed(top)}' for a solo run)")
         # The budget has to hold the team that follows, and the architect's own run now.
         if not fits(size):
             raise Stop(f"not enough agent budget for the team of {size} that follows the architect (see '{SELF} budget')")
@@ -102,8 +103,8 @@ def begin(top, home, brief, spec, hold):
             raise Stop(f"AUTO_OMP_AGENTS takes a whole number of agents, not '{own}'")
         if not fits(int(own)):
             raise Stop(f"not enough agent budget for the architect, a solo run that counts as {own} agents (see '{SELF} budget', or set AUTO_OMP_AGENTS lower)")
-        os.replace(new, f"{home}/roster")
-        os.replace(new_brief, f"{home}/brief.md")
+        patiently(os.replace, new, f"{home}/roster")
+        patiently(os.replace, new_brief, f"{home}/brief.md")
         save_team(top, f"{home}/roster", {**settings, "PHASE": "architect", "HOLD": str(int(hold))})
         for f in (*LEFT, "repair.md", "plan-failed", "plan-failed.new", "start-failed"):
             drop(f"{home}/{f}")
@@ -131,9 +132,9 @@ def begin(top, home, brief, spec, hold):
                   f"Fix that and run '{SELF} architect' again", file=sys.stderr)
             return status
         unwatched = False
-        print(f"Architect running on {top} ('{SELF} attach {top}' to watch it, '{SELF} status {top}' to check on it).")
-        when = f"When its work passes the checks ('{SELF} doctor {top} --handoff'), the team"
-        print(f"{when} waits for you: '{SELF} start {top} @{top}/docs/goals/cycle-{cycle}/GOAL.md'." if hold else f"{when} of {size} starts by itself.")
+        print(f"Architect running on {top} ('{SELF} attach {typed(top)}' to watch it, '{SELF} status {typed(top)}' to check on it).")
+        when = f"When its work passes the checks ('{SELF} doctor {typed(top)} --handoff'), the team"
+        print(f"{when} waits for you: '{start_command(top, f'{top}/docs/goals/cycle-{cycle}/GOAL.md')}'." if hold else f"{when} of {size} starts by itself.")
 
 
 def copy(path, to):

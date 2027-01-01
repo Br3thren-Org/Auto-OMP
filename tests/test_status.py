@@ -1,5 +1,4 @@
 """What status, list and rate say of a team when something is odd, and a resume that is told to end."""
-import importlib
 import json
 import os
 import shutil
@@ -12,9 +11,10 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import ROOT, ROSTER, Env  # noqa: E402
+from harness import ROOT, ROSTER, TESTS, Env  # noqa: E402
+from test_doctor import Case  # noqa: E402
 sys.path.insert(0, ROOT)
-from autoteam.system import pilot_state, terminal_alive  # noqa: E402
+from autoteam.system import pilot_state, server_alive, terminal_alive  # noqa: E402
 
 VIEW = "auto-team-view-app"
 ITEM = "c1-001 (core, S, P0): Only — works"
@@ -69,7 +69,6 @@ class Status(unittest.TestCase):
         e.until(lambda: json.loads(snapshot())["written"] > json.loads(first)["written"], 30, "the next one")
 
     def test_a_terminal_server_that_never_answers_still_counts(self):
-        state = importlib.import_module("team-state")
         e = Env()
         self.addCleanup(e.__exit__)
         at = f"{e.tmp}/t/tmux-{os.getuid()}"
@@ -79,13 +78,40 @@ class Status(unittest.TestCase):
         server.bind(at + "/auto-x")
         server.listen(0)
         with mock.patch.dict(os.environ, TMUX_TMPDIR=e.tmp + "/t"):
-            for ask in (terminal_alive, state.has_session) * 2:  # those before fill its queue: at the end one can't even connect
-                with self.subTest(ask.__name__):
+            for n in range(4):  # those before fill its queue: at the end one can't even connect
+                with self.subTest(n):
                     began = time.monotonic()
-                    self.assertTrue(ask("auto-x", "x"))
+                    self.assertTrue(server_alive("auto-x") and terminal_alive("auto-x", "x"))
                     self.assertLess(time.monotonic() - began, 10)
             server.close()
-            self.assertEqual((terminal_alive("auto-x", "x"), state.has_session("auto-x", "x")), (False, False))
+            self.assertEqual((server_alive("auto-x"), terminal_alive("auto-x", "x")), (False, False))
+
+    def test_without_a_tmux_status_still_answers(self):
+        """As for cron, whose PATH may lack it, or have a folder in it that the user may not read: then the error is another one."""
+        e = self.env()
+        self.a_team(e)
+        closed = e.tmp + "/closed"
+        os.mkdir(closed, 0)
+        self.addCleanup(os.rmdir, closed)  # else the environment can't be removed
+        path = f"{TESTS}/fakes:{Case.path_without(self, 'tmux')}"
+        for more in "", ":" + closed:
+            with self.subTest(more):
+                r = e.team("status", e.repo, "--json", PATH=path + more, check=False)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual({a["id"]: a["state"] for a in json.loads(r.stdout)["agents"]}, dict.fromkeys(("tester", "coder1", "coder2", "keeper"), "off"))
+
+    def test_without_a_tmux_no_start_takes_the_place_of_a_team_that_runs(self):
+        """Who can't ask whether an agent runs must not take it for stopped."""
+        e = self.env()
+        self.a_team(e)
+        home = f"{e.home}/.omp/auto-team/app"
+        kept = lambda: [e.read(home, f) for f in ("roster", "goal.md")]
+        before = kept()
+        r = e.team("start", e.repo, "Another goal", "@" + e.write("other", ROSTER.replace("coder2", "coder3")),
+                   PATH=f"{TESTS}/fakes:{Case.path_without(self, 'tmux')}", check=False)
+        self.assertEqual((r.returncode, kept()), (1, before), r.stderr)
+        self.assertRegex(r.stderr, r"(?m)^auto-team: .*No such file or directory: 'tmux'$")
+        self.assertEqual(self.shown(e)["coder2"], "running")
 
     def test_rate_counts_the_agents_of_a_project_outside_the_home_directory(self):
         e = self.env("work/app")

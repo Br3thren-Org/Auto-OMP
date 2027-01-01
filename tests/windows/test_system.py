@@ -74,6 +74,21 @@ class System(unittest.TestCase):
         with system.lock(path):
             pass
 
+    def test_whether_a_lock_is_held_can_be_asked_and_is_in_nobody_s_way(self):
+        file, directory = f"{self.dir}/lock", f"{self.dir}/team"
+        os.mkdir(directory)
+        for path, name, how in (file, file, system.lock), (directory, f"{directory}/.lock", system.lock_directory):
+            with self.subTest(how.__name__):
+                self.assertFalse(system.lock_held(path))  # there is no such file yet
+                with how(path):
+                    self.assertTrue(system.lock_held(path))
+                self.assertFalse(system.lock_held(path))
+                with open(name, "rb") as f:  # as lock_held has it open at that moment
+                    p = python(f"with system.{how.__name__}(sys.argv[1]) as ours:\n    print(bool(ours))", path)
+                    self.addCleanup(p.kill)
+                    self.assertEqual(p.communicate(timeout=10)[0], "True\n")
+                    self.assertEqual(f.read(), b"")
+
     def test_who_waits_for_a_lock_says_so_and_gets_it(self):
         path = f"{self.dir}/lock"
         with system.lock(path):
@@ -246,10 +261,39 @@ with system.cleaning_up(lambda: print('cleaned', flush=True)):
         self.assertEqual(self.heavy("said", "a|b", "%PATH%", "c&d", "^e", "f g"), (0, "[a|b][%PATH%][c&d][^e][f g]"))
 
     def test_a_program_is_not_looked_for_where_one_stands(self):
-        self.write("here/make.bat", "@echo the wrong one\r\n")
-        self.write("make", "#!/bin/sh\necho the right one\n")
-        self.assertEqual(self.heavy("make", cwd=f"{self.dir}/here"), (0, "the right one\n"))
-        self.assertEqual(self.heavy("./make.bat", cwd=f"{self.dir}/here"), (0, "the wrong one\n"))
+        # A name that no machine has: a make.exe further on PATH would be taken before this script, which has no ending.
+        self.write("here/ao-build.bat", "@echo the wrong one\r\n")
+        self.write("ao-build", "#!/bin/sh\necho the right one\n")
+        self.assertEqual(self.heavy("ao-build", cwd=f"{self.dir}/here"), (0, "the right one\n"))
+        self.assertEqual(self.heavy("./ao-build.bat", cwd=f"{self.dir}/here"), (0, "the wrong one\n"))
+
+    def test_where_a_program_is_looked_for(self):
+        """Never where the caller stands, which may be a repository with a git.exe of its own. Python looks there first, before 3.12 in any case."""
+        os.mkdir(f"{self.dir}/repo")
+        for name in "git.exe", "pwsh.exe":
+            shutil.copy(launcher(), f"{self.dir}/repo/{name}")
+        for name in "python", "psmux", "ao-tool":
+            self.write(f"repo/{name}.bat", "")
+        self.write("theirs/ao-tool.cmd", "")
+        theirs = f"{self.dir}/theirs".replace("/", "\\")
+        code = ("from autoteam.system import windows\nprint(system.RUNNER[0])\nfor name, *path in ('git',), ('git.exe',), ('python',), ('ao-tool',), ('ao-tool', sys.argv[1]), ('ao-tool.cmd', sys.argv[1]), ('.\\\\ao-tool.bat',):\n"
+                "    print(windows.on_path(name, *path))\nprint(system.which('ao-tool'), windows.psmux(), system.bash())")
+        for more in {}, {"NoDefaultCurrentDirectoryInExePath": "1"}:
+            with self.subTest(more):
+                env = {k: v for k, v in os.environ.items() if k.upper() != "NODEFAULTCURRENTDIRECTORYINEXEPATH"}
+                said = python(code, theirs, cwd=f"{self.dir}/repo", env={**env, **more}).communicate(timeout=20)[0].splitlines()
+                git, real = shutil.which("git"), [shutil.which("pwsh"), shutil.which("psmux")]
+                self.assertEqual([line.lower() for line in said],
+                                 [str(line).lower() for line in (real[0], git, git, shutil.which("python"), None, f"{theirs}\\ao-tool.cmd", f"{theirs}\\ao-tool.cmd", ".\\ao-tool.bat", f"None {real[1]} {windows.bash()}")])
+
+    def test_a_command_of_the_caller_s_finds_what_is_where_it_stands(self):
+        """Only the program itself looks nowhere but on PATH: a gate may be `cmd /c build`, and the planner's agent types what it likes."""
+        self.write("ao-mine.bat", "@echo mine\r\n")
+        for run in "system.run_through({})", "print(system.output_of(system.within(20, {}))[1].decode(), end='')", "print(system.output_of(system.gently({}))[1].decode(), end='')":
+            for own in {}, {"NoDefaultCurrentDirectoryInExePath": "1"}:  # unless the caller's own says so
+                with self.subTest(run, own=own):
+                    p = python(f"system.begin()\n{run.format(['cmd', '/d', '/c', 'ao-mine'])}", cwd=self.dir, env={**os.environ, **own})
+                    self.assertEqual(p.communicate(timeout=20)[0].endswith("mine\n"), not own)
 
     def test_a_name_that_git_and_windows_have_is_git_s(self):
         """As in a shell: Windows' timeout only waits, its find looks into files and its sort knows no -r."""
@@ -274,7 +318,7 @@ with system.cleaning_up(lambda: print('cleaned', flush=True)):
     def test_bash_is_found_when_git_on_path_only_calls_git(self):
         """As Scoop has it: the git on PATH lies in a folder of its own."""
         git = self.fake("git", f"import subprocess, sys\nsys.exit(subprocess.run([{shutil.which('git')!r}, *sys.argv[1:]]).returncode)")
-        with mock.patch.object(shutil, "which", lambda _: git):
+        with mock.patch.object(shutil, "which", lambda *_, **__: git):
             found = windows.bash.__wrapped__()
         self.assertTrue(os.path.samefile(found, windows.bash()))
 
@@ -304,7 +348,7 @@ with open(sys.argv[2], 'wb') as f:
         self.assertEqual(self.heavy("bash", "-c", 'echo "$0"', 'a "b"'), (0, 'a "b"\n'))
         top = os.path.dirname(os.path.dirname(shutil.which("git")))
         for place in "cmd", "bin", r"ucrt64\bin", r"mingw64\libexec\git-core":  # the last is first on PATH in a git hook
-            with self.subTest(place), mock.patch.object(shutil, "which", lambda _: rf"{top}\{place}\git.exe"):
+            with self.subTest(place), mock.patch.object(shutil, "which", lambda *_, **__: rf"{top}\{place}\git.exe"):
                 self.assertEqual(windows.bash.__wrapped__(), rf"{top}\bin\bash.exe")
 
     def test_a_command_arrives_in_bash_as_it_was_written(self):
@@ -644,7 +688,7 @@ from autoteam.system import windows as w
 real = w.git_s
 w.git_s = lambda name: {ps!r} if name == "ps" else real(name)
 w.git_parents([int(sys.argv[1])])
-shutil.which = lambda _: {git!r}
+shutil.which = lambda *_, **__: {git!r}
 w.bash.__wrapped__()
 """
         p = python(code, str(self.of_git_without_a_parent()), creationflags=subprocess.DETACHED_PROCESS)
@@ -806,16 +850,24 @@ for _ in range(1200):
         psmux = mock.patch.dict(os.environ, PSMUX_DATA_DIR=f"{self.dir}/mux")  # not among the user's own
         psmux.start()
         self.addCleanup(psmux.stop)
-        self.assertFalse(system.terminal_alive(server, "Omp-x"))
+        self.assertFalse(system.server_alive(server) or system.terminal_alive(server, "Omp-x"))
         self.addCleanup(system.end_terminal, server)
         self.assertEqual(system.tmux(server, "new-session", "-d", "-s", "omp-x", "--", sys.executable, "-B", "-c", code, f"{self.dir}/inside").returncode, 0)
         self.until(lambda: self.read(f"{self.dir}/inside"), "the session to say something")
         self.assertEqual(self.read(f"{self.dir}/inside"), "True")
-        self.assertTrue(system.terminal_alive(server, "Omp-x"))
+        self.assertTrue(system.server_alive(server) and system.terminal_alive(server, "Omp-x"))
         self.assertFalse(system.terminal_alive(server, "other"))
-        self.assertFalse(system.terminal_alive(server + "2", "omp-x"))
+        self.assertFalse(system.server_alive(server + "2") or system.terminal_alive(server + "2", "omp-x"))
         system.end_terminal(server)
-        self.assertFalse(system.terminal_alive(server, "omp-x"))
+        self.assertFalse(system.server_alive(server) or system.terminal_alive(server, "omp-x"))
+
+    def test_without_psmux_only_what_was_never_started_is_not_running(self):
+        os.mkdir(f"{self.dir}/mux")
+        with mock.patch.object(windows, "psmux", lambda: f"{self.dir}/none.exe"), mock.patch.dict(os.environ, PSMUX_DATA_DIR=f"{self.dir}/mux"):
+            self.assertFalse(system.terminal_alive("auto-x", "x"))
+            self.write("mux/auto-x__x.port", "1")
+            with self.assertRaisesRegex(FileNotFoundError, "psmux"):
+                system.terminal_alive("auto-x", "x")
 
     def test_a_terminal_that_hangs_holds_nobody_up(self):
         # What it has started has its output too, and goes on.

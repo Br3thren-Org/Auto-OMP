@@ -1,10 +1,11 @@
 """What an agent is told when it starts: its role, with the rules it needs, and what its advisors watch for."""
+import os
 import re
 
 from .board import read
 from .roster import agent_dir
-from .system import agents_path
-from .texts import SELF
+from .system import AS_ADMIN, BE_ADMIN, IN_THE_WAY, NO_CHANGES, PROGRAM, agents_path
+from .texts import SELF, typed
 
 # The wording holds what was learnt from real runs, and every request of an agent carries all of it: change a line only
 # for a reason, and keep it short.
@@ -80,10 +81,9 @@ branch that does, `T land` leaves such an item out (PROTECTED: run the `T reject
 the top of the blockers file."""
 
 
-HOST_RULE = """\
-- NEVER use sudo, su, pkexec or any other way to act as root, and never change the host: no
-  setenforce or SELinux changes, no chmod/chown outside the repo, no packages, no system services or
-  files under /etc or /usr. If the host blocks you (podman, user namespaces, SELinux, permissions),
+HOST_RULE = f"""\
+- NEVER use {AS_ADMIN}, and never change the host: no
+  {NO_CHANGES}. If the host blocks you ({IN_THE_WAY}),
   stop debugging it: record the exact error as a blocker and work on something else. The machine's
   owner fixes the host."""
 
@@ -167,11 +167,11 @@ Every time you finish a step, work in this order:
       branches `git branch --merged team/batch` lists. Otherwise `git switch -C team/batch main`.
       For each queued item, oldest first: review it
       (`git log/diff main...<branch>` and its note), `git merge --no-ff <branch>`, where <branch> is the
-      entry's `branch:` line (resolve conflicts yourself), and run `make test`. If the item is wrong or
-      `make test` fails, undo that merge (`git reset --hard ORIG_HEAD`) and `T reject <item> "<reason>"`.
+      entry's `branch:` line (resolve conflicts yourself), and run `{team.tests}`. If the item is wrong or
+      `{team.tests}` fails, undo that merge (`git reset --hard ORIG_HEAD`) and `T reject <item> "<reason>"`.
       Entries marked `reviewed-by:` were already rebased onto main, conflict-resolved, tested with
-      `make test` and reviewed by another agent on a `review/<item>` branch: prefer them, just skim
-      them, and run `make test` once after merging them rather than after each one.
+      `{team.tests}` and reviewed by another agent on a `review/<item>` branch: prefer them, just skim
+      them, and run `{team.tests}` once after merging them rather than after each one.
    b. Run the full live gates ONCE on team/batch: build, stack, integration, isolation, and every browser
       or live check the batch's notes ask for.
    c. If they pass: record each item's evidence in the progress file on team/batch and commit, then
@@ -223,9 +223,9 @@ Rules:
 - NEVER run containers or anything that starts them: no docker/podman/compose, and no `make` targets
   that build images or start/stop the stack (dev, up, build, down, reset, clean, wait, restart, health,
   test-integration, test-isolation, e2e, sim-day, *-image and the like). They would clash with the
-  integrator's stack. Allowed: editing, `make test` (lint, typecheck, unit), frontend install/typecheck/
+  integrator's stack. Allowed: editing, `{team.tests}` (lint, typecheck, unit), frontend install/typecheck/
   build, and other checks that need no containers.
-- Run heavy commands through `T heavy` (e.g. `T heavy make test`): it waits for one of a few shared CPU
+- Run heavy commands through `T heavy` (e.g. `T heavy {team.tests}`): it waits for one of a few shared CPU
   slots, so {len(team.agents) - 1} agents don't overload the machine at once.
 - CI (GitHub Actions) items are claimable by anyone: read failed runs with `gh run list` / `gh run view <id> --log-failed`,
   fix the workflow or code, reproduce what you can without containers, then prove it on GitHub: push
@@ -242,7 +242,7 @@ Rules:
 - Subagents are disabled. Never stop to ask questions."""
 
 
-def claim_steps(a):
+def claim_steps(team, a):
     """For builders and reviewers: the claim-and-build steps, numbered from a."""
     return f"""\
 {a}. `T todo` lists the items you can claim now: open, unclaimed, every `needs:` item DONE on main, and
@@ -254,18 +254,18 @@ def claim_steps(a):
    Items tagged [stack] are yours too: write the code, unit tests and any live/integration/e2e tests
    without running containers (run the ones that need no stack yourself), and in the submit note give the integrator the exact live commands to run
    and what they must show. The integrator runs them in its batch gate.
-{a + 1}. `git switch -c team/<item> main`, write the tests first, implement the item, get `T heavy make test`
+{a + 1}. `git switch -c team/<item> main`, write the tests first, implement the item, get `T heavy {team.tests}`
    green, commit (`feat(<item>): ...`), then `git rebase main`.
 {a + 2}. `T submit <item> "<what changed, how it was tested, what the integrator must check live>"`, then go
    straight back to step 1. Don't wait for the review."""
 
 
-def review_step(a):
+def review_step(team, a):
     """For builders, reviewers and auditors: reviewing a queued item, as step a."""
     return f"""\
 {a}. `T review` hands you the oldest queued item that isn't yours and isn't being reviewed. Follow its
    instructions: rebase it onto main on a `review/<item>` branch, resolve conflicts, get
-   `T heavy make test` green, check it against the item's acceptance criterion and fix small problems.
+   `T heavy {team.tests}` green, check it against the item's acceptance criterion and fix small problems.
    Then `T reviewed <item> "<notes>"`, or, if it needs real rework, `T reject <item> "<specific reason>"`
    (it goes back to its author). Then go back to step 1."""
 
@@ -305,15 +305,15 @@ Loop:
 """
     if agent.kind == "builder":
         return head + f"""\
-{claim_steps(2)}
-{review_step(5)}
+{claim_steps(team, 2)}
+{review_step(team, 5)}
 6. If there is nothing to claim, nothing to review and your inbox is empty, run `T wait` (it returns as
    soon as something turns up, or after 5 minutes) and go back to step 1.
 Stop only when `T todo` says the backlog is finished, `T review` finds nothing and your inbox is empty."""
     if agent.kind == "reviewer":
         return head + f"""\
-{review_step(2)}
-{claim_steps(3)}
+{review_step(team, 2)}
+{claim_steps(team, 3)}
 6. If there is nothing to review, nothing to claim and your inbox is empty, run `T wait` (it returns as
    soon as something turns up, or after 5 minutes) and go back to step 1.
 Reviewing comes first: other agents' work waits on you. Never review your own items.
@@ -339,14 +339,14 @@ review fix. Stop only when `T todo` says the backlog is finished and the queue h
     # auditor
     return head + f"""\
 2. `T audit` shows the commits gated onto main since your last audit. Check them in your worktree
-   (`git switch --detach main`): run `T heavy make test`; compare each DONE item with its acceptance
+   (`git switch --detach main`): run `T heavy {team.tests}`; compare each DONE item with its acceptance
    criterion and the spec; look for spec drift (changes not recorded in the decisions file), progress
    claims without a passing test, tests that assert nothing, regressions, and security or tenant-safety
    gaps. Then `T audited`.
 3. Report each real finding, with evidence, to the integrator: `T tell {team.agents[0].name} "<item or commit: what is
    wrong, the evidence, the fix you suggest>"`. Don't fix it yourself and don't edit the backlog files;
    the integrator turns findings into backlog items.
-{review_step(4)}
+{review_step(team, 4)}
 5. With nothing to audit or review, claim an item in your lanes as in a builder's loop (`T todo`,
    `T claim`, branch, tests, `T submit`).
 6. Otherwise run `T wait` and go back to step 1.
@@ -418,7 +418,7 @@ def watchdog(team, kind, goal_file):
 You advise one agent of an autonomous team that builds this repo without a human watching.
 Its full role, rules and the project goal are in {goal_file}; read it when you need to check something.
 Only flag what matters: quote the evidence and give the concrete next step in a sentence or two.
-Never tell it to stop, to wait for a human, or to use sudo. Don't repeat a note it has acted on.
+Never tell it to stop, to wait for a human, or to {BE_ADMIN}. Don't repeat a note it has acted on.
 """
     stopped = focus + """\
 It has just stopped. If its goal isn't finished, or the last piece of work is untested,
@@ -427,7 +427,7 @@ unsubmitted or off-scope, raise a concern with the exact next step (often: T wai
     working = focus + "Review its recent turns while it works. Stay quiet when it's on track.\n"
     says = "    enabled: false\n" if model == "off" else f'    model: "{model}"\n' if model else ""
     out = f"""\
-# Written by auto-team.sh from the roster; rewritten on every start.
+# Written by {os.path.basename(PROGRAM[-1])} from the roster; rewritten on every start.
 instructions: |
 {indented(shared, 2)}advisors:
   - name: steerer
@@ -476,7 +476,7 @@ The team:
 When your goal is complete these checks run, and the team starts only if none of them fails. If one
 fails you are sent back with its output. So run them yourself before you finish:
 
-    {SELF} doctor {team.repo} --handoff
+    {SELF} doctor {typed(team.repo)} --handoff
 
 It prints one line per check. Do what each FAIL line says, and each warn line where you can, commit,
 and run it again until no line is FAIL. Then stop: your goal is complete. If a FAIL is about
@@ -519,7 +519,7 @@ repair {attempt} of {of}. You are running unattended: never ask questions.
 Fix the cause of every FAIL below, not the check: never weaken a test or a gate to make it pass, and
 never edit the handoff check's own file. If a failure is outside this repository (a remote that
 does not answer, Docker not running, a missing program), write it in `docs/goals/BLOCKERS.md`,
-commit, and stop: you cannot fix it. Run `{SELF} doctor {team.repo} --handoff` yourself until it passes,
+commit, and stop: you cannot fix it. Run `{SELF} doctor {typed(team.repo)} --handoff` yourself until it passes,
 commit with explicit paths, push if there is a remote, and stop.
 
 ## What failed

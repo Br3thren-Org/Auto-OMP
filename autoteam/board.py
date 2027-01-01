@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 from typing import NamedTuple
 
-from .system import lock, patiently
+from .system import lock, patiently, removable
 
 
 class Entry(NamedTuple):
@@ -61,8 +61,12 @@ def clear(directory):
     a line for each thing that stays for a reason of its own, not for those it lies in."""
     stay = {}
 
-    def failed(_, path, e):
+    def failed(do, path, e):
         e = e[1] if isinstance(e, tuple) else e  # onerror's
+        if isinstance(e, PermissionError):
+            with contextlib.suppress(OSError):
+                if removable(path):
+                    return do(path)
         inside = e.errno == errno.ENOTEMPTY and any(p.startswith(path + os.sep) for p in stay)
         if not inside and not isinstance(e, FileNotFoundError):  # something still running may remove its files itself
             stay[path] = f"auto-team: cannot remove {path}: {e.strerror or e}"

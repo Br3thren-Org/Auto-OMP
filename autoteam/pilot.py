@@ -14,10 +14,10 @@ from .doctor import lint_main
 from .gitrepo import Failed, Stop, git, here, install_batch_guard
 from .goals import repair_goal
 from .life import UNDER_WAY, runner, running
-from .planner import FORMAT, PLAN
+from .planner import FORMAT
 from .roster import TEAM_HOME, agent_dir, load_team, read_team, settings_of, team_file
-from .system import PROGRAM, lock_directory, output_of, stop_pilot
-from .texts import SELF, duration
+from .system import PILOT_ERRORS, PLANNER, PROGRAM, environment, lock_directory, output_of, patiently, stop_pilot
+from .texts import SELF, duration, start_command, typed
 
 RETRY = 1200  # seconds after a planning that failed
 HELD_UP = "holds the autopilot up"
@@ -44,7 +44,7 @@ def reason(error):
     if isinstance(error, (Stop, OSError)):
         return str(error)
     if isinstance(error, Failed):
-        return f"{error} (git's own error is in the log of the autopilot's service)"
+        return f"{error} (git's own error is in {PILOT_ERRORS})"
     return f"{type(error).__name__}: {error}"
 
 
@@ -112,7 +112,7 @@ class Pilot:
             with self.if_alone() as ours:
                 command = read(failed).rstrip("\n")
                 if ours and "\n" not in command:
-                    self.replace(failed, f"{command or f'{SELF} start {self.team.repo} @{self.home}/goal.md'}\nthis start was killed before every agent was running\n")
+                    self.replace(failed, f"{command or start_command(self.team.repo, f'{self.home}/goal.md')}\nthis start was killed before every agent was running\n")
 
     def recorded(self):
         return read_team(team_file(self.name)) or {}
@@ -122,6 +122,11 @@ class Pilot:
 
     def log(self, text):
         write(f"{self.home}/pilot.log", text + "\n", "a")
+
+    def for_a_program(self):
+        """The log, opened for a program that adds to it. For each one anew: on Windows a program writes from the end that the file had
+        when it was opened, over all that has been noted since."""
+        return open(f"{self.home}/pilot.log", "ab")
 
     def note(self, text):
         self.log(f"[{now()}] {text}")
@@ -138,7 +143,7 @@ class Pilot:
 
     def replace(self, path, text):
         write(f"{path}.new", text)
-        os.replace(f"{path}.new", path)
+        patiently(os.replace, f"{path}.new", path)
 
     def architects_part(self):
         """Whether this pass is about an architect's work, and not about a team."""
@@ -196,10 +201,10 @@ class Pilot:
         operator: 'start' writes it for the time it runs and leaves it when it ends early, and here it gets the command and
         start's last lines as the reason, also when 'start' refused before it wrote anything."""
         repo = self.team.repo
-        command = f"{SELF} start {repo} @{goal}"
+        command = start_command(repo, goal)
         while True:
             status, out = output_of([*PROGRAM, "start", repo, f"@{goal}", f"@{self.team.roster.path}"], stderr=subprocess.STDOUT,
-                                    env={**os.environ, "AUTO_TEAM_PREFLIGHT": "0"})
+                                    env=environment(AUTO_TEAM_PREFLIGHT="0"))
             said = out.decode("utf-8", "surrogateescape").rstrip("\n")
             self.log(said)
             if not status:
@@ -307,18 +312,19 @@ class Pilot:
     def next_cycle(self, busy):
         repo, n = self.team.repo, self.cycle() + 1
         dirs = [agent_dir(repo, a.id) for a in self.team.agents]
-        with open(f"{self.home}/pilot.log", "ab") as log:
-            with self.if_alone() as ours:
-                if not ours or self.by_hand():  # the finished team was the one before
-                    return
-                self.idle = 0
-                self.name_active(busy)
-                self.note(f"team finished its goal; stopping it and planning cycle {n}")
-                for d in [*dirs, *(d for d in running(repo).values() if d not in dirs)]:
+        with self.if_alone() as ours:
+            if not ours or self.by_hand():  # the finished team was the one before
+                return
+            self.idle = 0
+            self.name_active(busy)
+            self.note(f"team finished its goal; stopping it and planning cycle {n}")
+            for d in [*dirs, *(d for d in running(repo).values() if d not in dirs)]:
+                with self.for_a_program() as log:
                     runner("stop", d, stdout=log, stderr=log)
-                self.archive_board()
-                self.back_to_main(dirs, log)
-            status, out = output_of([PLAN, repo, "omp", f"{self.home}/goal.md"], stderr=log)
+            self.archive_board()
+            self.back_to_main(dirs)
+        with self.for_a_program() as log:
+            status, out = output_of([*PLANNER, repo, "omp", f"{self.home}/goal.md"], stderr=log)
         goal = out.decode("utf-8", "surrogateescape").rstrip("\n")
         if status not in (0, FORMAT):
             self.no_plan(n)
@@ -335,7 +341,7 @@ class Pilot:
             if not passes:
                 self.replace(f"{self.home}/plan-failed", self.refused_plan(goal, lines))
                 self.note(f"after one repair the team's tools would still misread the backlog beside {goal}; the team starts when the backlog on main passes "
-                          f"('{SELF} doctor {repo}' shows the lines to fix)")
+                          f"('{SELF} doctor {typed(repo)}' shows the lines to fix)")
                 return
             if status == FORMAT:
                 loose = next((re.sub(r"\): the team reads.*", ")", l.removeprefix("warn backlog format: ")) for l in lines if "not in the planner's format" in l),
@@ -371,13 +377,13 @@ class Pilot:
             # What cannot go there is no reason to plan nothing.
             if os.path.exists(path):
                 try:
-                    os.rename(path, f"{old}/{os.path.basename(path)}")
+                    patiently(os.rename, path, f"{old}/{os.path.basename(path)}")
                 except OSError as e:
                     self.log(f"auto-team: {e}")
         # The page check's pictures are large: of the archives that have some, the three newest keep them. (A handover made
         # again after a failed planning archives none, and must not push out the last.)
-        for shots in sorted(glob.glob(f"{glob.escape(t)}/archive/*/shots/"))[:-3]:
-            shots = shots.rstrip("/")
+        for shots in sorted(filter(os.path.isdir, glob.glob(f"{glob.escape(t)}/archive/*/shots")))[:-3]:
+            shots = shots.replace(os.sep, "/")
             # What cannot be deleted (a command that ran as root made it) is no reason to plan nothing.
             left = clear(shots)
             if left:
@@ -386,18 +392,60 @@ class Pilot:
         for d in ("claims", "ready"):
             os.makedirs(f"{t}/{d}", exist_ok=True)
 
-    def back_to_main(self, dirs, log):
+    def back_to_main(self, dirs):
         for d in dirs:
             if not git("-C", d, "status", "--porcelain", "--untracked-files=no", errors=None).stdout:
-                git("-C", d, "switch", "-q", *([] if d == dirs[0] else ["--detach"]), "main", errors=log)
+                def head():
+                    return git("-C", d, "rev-parse", "HEAD").stdout.strip()
+                before = head()
+                # Refused, as somebody has just saved a file that main changes too? Then all stays as it is. Its status doesn't tell: a hook's takes its
+                # place. Nor does `main`, which may be a tag as well, or have moved since.
+                if self.git_complains(d, "switch", "-q", *([] if d == dirs[0] else ["--detach"]), "main") and head() != before:
+                    named = paths(d, "diff", "--name-status", "--no-renames", before, "HEAD", "--")
+                    self.replace_the_rest(d, dict(zip(named[1::2], named[::2])))
             elif d == dirs[0]:
                 self.note("main checkout has uncommitted changes; the next integrator will pick them up")
             else:
                 self.note(f"{d} has uncommitted changes; left as is")
 
+    def git_complains(self, d, *args, **options):
+        """Run git. Whether it has said something, which is in the log then. Its status is 0 also if it could not replace a file."""
+        with self.for_a_program() as log:
+            before = os.fstat(log.fileno()).st_size
+            git("-C", d, *args, errors=log, **options)
+            return os.fstat(log.fileno()).st_size > before
+
+    def replace_the_rest(self, d, switched):
+        """After git has complained at the switch to main: what it could not replace or remove, as Windows lets it do neither with a file that somebody
+        has open. An old file would look like a change of the next agent's, who may commit it. Only these files are touched, and each only until it
+        is done: somebody may be writing others. switched: the files that the switch has changed, or should have, each with git's letter for how: D if main no longer has it."""
+        def changed():
+            return paths(d, "diff", "--name-only", "--no-renames", "--ignore-submodules", "HEAD", "--")
+        old = [f for f in changed() if f in switched]
+        gone = {f for f, how in switched.items() if how == "D"}
+        # Not each that is there: main may have it in other capitals, or a directory of its name.
+        left = [f for f in paths(d, "ls-files", "--others") if f in gone] if any(os.path.lexists(f"{d}/{f}") for f in gone) else []
+        for _ in range(5):
+            if not old and not left:
+                return
+            time.sleep(1)
+            left = [f for f in left if not removed(f"{d}/{f}")]
+            # Without the project's hooks: what they say is no complaint of git's. If it has none, all are main's, however they look (line ends).
+            if old and self.git_complains(d, "-c", "core.hooksPath=/dev/null", "--literal-pathspecs", "checkout", "-q", "HEAD", "--pathspec-from-file=-",
+                                          "--pathspec-file-nul", input="\0".join(old).encode("utf-8", "surrogateescape")):
+                still = changed()
+                old = [f for f in old if f in still]
+            else:
+                old = []
+        if old or left:
+            todo = ([f"'git -C {typed(d)} --literal-pathspecs checkout HEAD -- {some(old)}'{more(old)}"] * bool(old)
+                    + [f"remove {some(left)}{more(left)}, which main no longer has"] * bool(left))
+            self.note(f"git could not replace or remove files in {d} (its own words are above), so the next agent there finds old ones: end the program that has "
+                      f"them open, or see whose their directory is, then {' and '.join(todo)}")
+
     # ---- the architect's part ----
     def again(self):
-        return f"'{SELF} architect {self.team.repo} --resume'"
+        return f"'{SELF} architect {typed(self.team.repo)} --resume'"
 
     def architect(self):
         """Once the architect's goal is complete, run the handoff's checks and act on what they say. Each outcome is logged with
@@ -411,14 +459,14 @@ class Pilot:
         # Nothing yet: 'architect' is still starting it. held, failed: the operator's move.
         if was in ("", "held") or was.startswith("failed:"):
             return
-        with open(f"{self.home}/pilot.log", "ab") as log:
+        with self.for_a_program() as log:
             if goal_state(repo, since or "0", stderr=log) != "complete":
                 return
         with self.if_alone() as ours:
             if not ours or (self.state("architect"), self.state("handoff-since")) != (was, since):
                 return  # a start or a new architect by hand: that goal is not its own
             write(at, "checking\n")
-            self.note(f"the architect's goal is complete; running the checks ('{SELF} doctor {repo} --handoff')")
+            self.note(f"the architect's goal is complete; running the checks ('{SELF} doctor {typed(repo)} --handoff')")
         status, out = output_of([*PROGRAM, "doctor", repo, f"@{self.team.roster.path}", "--handoff"], stderr=subprocess.STDOUT)
         said = out.decode("utf-8", "surrogateescape").rstrip("\n")
         with self.alone():
@@ -431,12 +479,12 @@ class Pilot:
                 self.send_back(at, said)
                 return
             # Its session stays open after the goal, in the checkout the integrator starts in.
-            with open(f"{self.home}/pilot.log", "ab") as log:
+            with self.for_a_program() as log:
                 runner("stop", repo, stdout=subprocess.DEVNULL, stderr=log)
             goal = f"{repo}/docs/goals/cycle-{self.state('handoff-cycle')}/GOAL.md"
             if self.team.settings.get("HOLD") == "1":
                 write(at, "held\n")
-                self.note(f"the checks pass (above); the team waits for you, as --hold asked: '{SELF} start {repo} @{goal}' starts it")
+                self.note(f"the checks pass (above); the team waits for you, as --hold asked: '{start_command(repo, goal)}' starts it")
                 return
         if self.start_team(goal):
             self.note(f"the checks pass; started the team on {goal}")
@@ -472,8 +520,31 @@ class Pilot:
             self.note(f"the checks did not pass and the architect did not start again (above); nothing is running. Fix that, then {self.again()} sends it back")
 
 
+def paths(d, *args):
+    """The paths that git names in a checkout, when it is asked with -z as well."""
+    at = args.index("--") if "--" in args else len(args)
+    return git("-C", d, *args[:at], "-z", *args[at:]).stdout.split("\0")[:-1]
+
+
+def some(files):
+    """The first of them, for a shell."""
+    return " ".join(map(typed, files[:5]))
+
+
+def more(files):
+    """How many some() leaves out. Not in it: a shell can't read that."""
+    return f" (and {len(files) - 5} more)" * (len(files) > 5)
+
+
+def removed(file):
+    """Remove it, if that goes at once. Whether it is gone."""
+    with contextlib.suppress(OSError):
+        os.remove(file)
+    return not os.path.lexists(file)
+
+
 def goal_state(directory, *since, stderr=None):
-    return runner("goal-state", directory, *since, stdout=subprocess.PIPE, stderr=stderr).stdout.decode().rstrip("\n")
+    return runner("goal-state", directory, *since, stdout=subprocess.PIPE, stderr=stderr).stdout.decode().rstrip()
 
 
 def board_busy(team_dir):
@@ -483,6 +554,6 @@ def board_busy(team_dir):
     fresh, board = time.time() - 120 * 60, glob.escape(team_dir)
     for f in glob.glob(f"{board}/reviewing/*/") + glob.glob(f"{board}/inbox-*.md"):
         with contextlib.suppress(FileNotFoundError):  # an agent has just taken it away
-            if os.path.getmtime(f) > fresh if f.endswith("/") else os.path.getsize(f):
+            if os.path.getmtime(f) > fresh if os.path.isdir(f) else os.path.getsize(f):
                 return True
     return False

@@ -519,6 +519,14 @@ steering.wontfix(sys.argv[2], "c1-001", "no")
         self.assertEqual(os.listdir(f"{e.repo}/.git/auto-team/ready"), [])
         self.assertEqual(e.sh("git", "show", "main:docs/goals/cycle-1/BACKLOG.md").stdout.count("[x]"), 2)
 
+    def test_a_batch_that_conflicts_with_main_is_told_the_teams_own_gate(self):
+        e = self.team("coder1 | builder | * | Coder\n@fast-gate python -m unittest -q\n", [item(1, "core")])
+        e.sh("bash", "-c", "git switch -q -C team/batch main && echo batch >1 && git add 1 && git commit -qm batch")
+        self.on_main(e, "1")
+        r = self.run_as(e, "lead", "land-batch", "c1-001")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("conflict with team/batch: git merge main, resolve, python -m unittest -q, then T land-batch again", r.stderr)
+
     def test_a_landing_does_not_wait_for_what_a_hook_leaves_behind(self):
         e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n@fast-gate true\n", [item(1, "core")])
         self.hand_in(e, "coder1", 1)

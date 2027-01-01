@@ -1,15 +1,20 @@
 """What starting and stopping a team does that no other test covers."""
 import contextlib
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import LEAD, ROOT, WINDOWS, Env, TeamCase, free, full, held, item, later, linux, real, tell, until_there  # noqa: E402
+from harness import LEAD, ROOT, WINDOWS, Env, TeamCase, asks, free, full, held, item, linux, real, tell, until_there  # noqa: E402
+sys.path.insert(0, ROOT)
+from autoteam import texts  # noqa: E402
+from autoteam.roster import route  # noqa: E402
 
 TEAM = "coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n"
 
@@ -23,11 +28,8 @@ class Life(TeamCase, unittest.TestCase):
         """A team command that has got as far as a call of systemctl (a shell pattern), which waits: (its process, what
         lets it go on)."""
         reached, go = f"{e.tmp}/reached", f"{e.tmp}/go"
-        os.mkdir(f"{e.tmp}/bin")
-        os.chmod(e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in {call}) : >{reached}; {until_there(go)} ;; esac\n'
-                                          f'exec {shutil.which("systemctl", path=e.env["PATH"])} "$@"\n'), 0o755)
-        p = subprocess.Popen([f"{e.scripts}/auto-team.sh", *argv], env={**e.env, "PATH": f"{e.tmp}/bin:{e.env['PATH']}"},
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        path = e.wrap("systemctl", f'case "$*" in {call}) : >{reached}; {until_there(go)} ;; esac')
+        p = subprocess.Popen([e.T, *argv], env={**e.env, "PATH": path}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(p.communicate)
         self.addCleanup(e.write, "go", "")
         e.until(lambda: os.path.exists(reached) or p.poll() is not None, 60, "systemctl to be called")
@@ -79,7 +81,7 @@ class Life(TeamCase, unittest.TestCase):
         def recorded():
             return {f: e.read(home, f) for f in os.listdir(home)}, e.read(home + ".team"), e.read(e.runs, "omp-app-coder1.goal.md")
         before = recorded()
-        for why, argv, lock in (("not enough agent budget for a team of 10", (*start, "9"), None),
+        for why, argv, lock in (("not enough agent budget for a team of 10", (*start, "@" + e.write("ten", LEAD + "".join(f"c{n} | builder | * | Coder\n" for n in range(9)))), None),
                                 ("a landing is in progress; try again when it's finished\n", start, f"{e.repo}/.git/auto-team/.land.lock"),
                                 ("another start of this team is under way; try again when it has finished\n", start, home),
                                 ("another start of this team is under way; try again when it has finished\n", (e.T, "resume", e.repo), home)):
@@ -211,6 +213,81 @@ class Life(TeamCase, unittest.TestCase):
         self.assertEqual({self.goal_of(e, a) for a in self.up(e)}, {"second"})
         e.team("stop", e.repo)
 
+    def test_a_resume_after_auto_omp_has_moved_is_refused(self):
+        """The agents' goals and what asks for their models have the old path. Only start writes them anew."""
+        there = full(tempfile.mkdtemp(prefix="wit"))
+        self.addCleanup(shutil.rmtree, there, ignore_errors=True)
+        shutil.copytree(ROOT, f"{there}/one", ignore=lambda _, names: [n for n in names if n in (".git", "docs", "tests", ".superpowers", "__pycache__")])
+        e = Env(scripts=f"{there}/one", FAKE_OMP_IDLE="1", AUTO_TEAM_AUTOPLAN="1", AUTO_TEAM_PREFLIGHT="0")
+        self.addCleanup(e.__exit__)
+        e.git_repo([item(1, "core")])
+        home, agents = f"{e.home}/.omp/auto-team/app", ["", "-coder1", "-coder2"]
+
+        def files():
+            return {f: e.read(d, f) for d in (home, e.runs) for f in os.listdir(d) if not f.endswith((".log", ".jsonl"))}
+
+        def routers():
+            return [re.search("(?m)^ROUTER=.*", e.read(e.runs, f"omp-app{a}.env"))[0] for a in agents]
+
+        def version(scripts):
+            e.scripts = scripts
+            if WINDOWS:
+                with open(f"{e.tmp}/fakes/T.to", "w") as f:
+                    f.write(f"{scripts}/autoteam".replace("\\", "/"))
+        e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM))
+        e.team("stop", e.repo)
+        version(ROOT)
+        e.team("resume", e.repo)  # what another version has started, and it is still there
+        self.assertEqual((self.up(e), ["/one/" in r for r in routers()]), (agents, [True] * 3))
+        e.team("stop", e.repo)
+        os.rename(f"{there}/one", f"{there}/two")
+        hook = f"{e.repo}/.git/hooks/pre-commit"
+        ours = e.read(hook)
+        with open(hook, "w") as f:  # as a team has it that no other version has resumed
+            f.write(f"#!/bin/sh\n# auto-team batch guard\nexec {there}/one/gone __batch-guard\n")
+        before = files()
+        r = e.team("resume", e.repo, check=False)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        gone, command = f"{there}/one/{'autoteam' if WINDOWS else 'auto-team.sh'}", f"{e.SELF} start {full(e.repo)} @{home}/goal.md"
+        self.assertRegex(r.stderr, rf"^auto-team: .*{re.escape(gone)} .*'{re.escape(command)}'")
+        self.assertEqual((files(), self.up(e), e.pilot_on()), (before, [], False))
+        self.assertEqual(e.read(hook), ours)  # commits in the repository work again
+        r = e.team("retry", e.repo, "coder1", check=False)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertRegex(r.stderr, rf"^auto-team: .*{re.escape(gone)} .*'{re.escape(command)}'")
+        self.assertEqual((files(), self.up(e)), (before, []))
+        # Only what that agent itself was started with counts.
+        self.sed(e, "s#/one/#/two/#g", f"{e.runs}/omp-app-coder1.env")
+        self.assertEqual(e.team("retry", e.repo, "coder1").stdout, "started coder1 again\n")
+        # The command of a start that did not get through names the old program too. Its goal need not be the recorded one: a start may be refused before that.
+        old = gone if not WINDOWS else f"python {gone}"
+        for program, goal, shown in ((old, f"@{e.tmp}/goal.md", f"{e.SELF} start {full(e.repo)} @{e.tmp}/goal.md"),
+                                     (old, f"@{e.tmp}/my goal.md", f'{e.SELF} start {full(e.repo)} "@{e.tmp}/my goal.md"'),  # as an older version wrote it
+                                     (old, f'"@{e.tmp}/my goal.md"', f'{e.SELF} start {full(e.repo)} "@{e.tmp}/my goal.md"'),
+                                     (old.replace("/one/", "/two/"), f"@{e.tmp}/goal.md", None)):
+            with self.subTest(goal):
+                recorded = f"{program} start {full(e.repo)} {goal}"
+                with open(f"{home}/start-failed", "w") as f:
+                    f.write(f"{recorded}\nauto-team: no room\n")
+                self.assertIn(f"'{shown or recorded}' starts the team", e.team("resume", e.repo).stdout)
+                self.assertIn(f"fix that, then: {shown or recorded}\n", e.team("status", e.repo).stdout)
+        r = e.sh("bash", "-c", command)
+        self.assertIn("Team of 3 running", r.stdout)
+        self.assertEqual((self.up(e), [there in r for r in routers()]), (agents, [False] * 3))
+        self.assertNotIn(there, e.read(home, "coder1.md"))
+        e.team("stop", e.repo)
+        self.assertEqual(e.team("resume", e.repo).stdout.count("Resumed "), 3)
+        e.team("stop", e.repo)
+
+    def test_a_path_in_a_command_is_one_word_of_a_shell(self):
+        for plain in "/home/me/my-app_1.2~x", "@C:/code/app/docs/goals/cycle-1/GOAL.md", "/home/jürgen/app", "@/a+b=c%d:e":
+            self.assertEqual(texts.typed(plain), plain)
+        for odd in "/my app", "@C:/my code/GOAL.md", "/it's", "/a&b;c", "/a(1)", '/say "hi"', "/$HOME/`x`", "/back\\slash n", "/*", "/a,b", "#x":
+            with self.subTest(odd):
+                word = texts.typed(odd)
+                self.assertEqual(word[0] + word[-1], '""')
+                self.assertEqual(subprocess.run([shutil.which("bash"), "-c", f" printf %s {word}"], stdout=subprocess.PIPE).stdout.decode(), odd)
+
     @linux("links need a right on Windows that few have")
     def test_a_repository_with_an_odd_name_behind_a_link(self):
         with Env(FAKE_OMP_IDLE="1") as e:
@@ -296,7 +373,6 @@ class Life(TeamCase, unittest.TestCase):
         command, *why = e.read(home, "start-failed").splitlines()
         self.assertEqual((command, why[0]), (f"{e.SELF} start {full(e.repo)} @{home}/goal.md", reason))
         with self.subTest("status"):
-            later("status: part 3")
             self.assertIn("problem: autopilot: the team did not start: " + reason, e.team("status", e.repo).stdout)
         self.assertIn("Team of 3 running", e.team("start", e.repo, f"@{home}/goal.md").stdout)
         self.assertEqual((self.up(e), os.path.exists(f"{home}/start-failed")), (["", "-coder1", "-coder2"], False))
@@ -492,49 +568,44 @@ class Life(TeamCase, unittest.TestCase):
                     e.team("stop", e.repo)
                     os.remove(copies[2])
 
-    @linux("it waits in systemctl, or reads what systemd was told")
     def test_what_tells_a_start_or_a_resume_to_end_waits_until_the_autopilot_runs(self):
         for command in "start", "resume":
             with self.subTest(command):
                 e = self.team(TEAM, [item(1, "core")])
                 self.sed(e, "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
                 e.env["AUTO_TEAM_AUTOPLAN"] = ""
-                p, go = self.held(e, "*enable*auto-team-pilot*", command, e.repo, *["Build it"] * (command == "start"))
-                p.send_signal(signal.SIGTERM)
+                p, go = self.held(e, asks("start", "pilot"), command, e.repo, *["Build it"] * (command == "start"))
+                tell(p)
                 with self.assertRaises(subprocess.TimeoutExpired):
                     p.wait(1)
                 go()
                 self.assertEqual(p.wait(60), 143)
-                self.assertTrue(os.path.exists(f"{e.home}/.fake-systemd/auto-team-pilot@app.service"))
+                self.assertTrue(e.pilot_on())
                 self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
                 e.team("stop", e.repo)
 
-    @linux("it waits in systemctl, or reads what systemd was told")
     def test_a_start_ends_when_systemd_refuses_the_autopilot(self):
         with Env(FAKE_OMP_IDLE="1", AUTO_TEAM_AUTOPLAN="1") as e:
             e.git_repo([item(1, "core")])
-            os.mkdir(f"{e.tmp}/bin")
-            real = shutil.which("systemctl", path=e.env["PATH"])
-            os.chmod(e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in *enable*auto-team-pilot*) echo "no $*" >&2; exit 5 ;; esac\nexec {real} "$@"\n'), 0o755)
-            r = e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM), check=False, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
-            self.assertEqual((r.returncode, r.stderr), (5, "no --user enable -q --now auto-team-pilot@app.service\n"))
+            path = e.wrap("systemctl", f'case "$*" in {asks("set up", "pilot")}) echo "no $1" >&2; exit 5 ;; esac')
+            r = e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM), check=False, PATH=path)
+            self.assertEqual((r.returncode, r.stderr), (5, f"no {'/create' if WINDOWS else '--user'}\n"))
             self.assertNotIn("Team of", r.stdout)
             self.assertEqual(self.up(e), ["", "-coder1", "-coder2"])  # the team works, with nobody to plan the next cycle
             self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
             e.team("stop", e.repo)
 
-    @linux("it waits in systemctl, or reads what systemd was told")
     def test_a_resume_ends_when_systemd_refuses_the_autopilot(self):
         e = self.team(TEAM, [item(1, "core")])
         self.sed(e, "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
-        os.remove(f"{e.home}/.config/systemd/user/auto-team-heavy.slice")
-        os.mkdir(f"{e.tmp}/bin")
-        real = shutil.which("systemctl", path=e.env["PATH"])
-        for refused, status, says in (("*daemon-reload", 4, "no --user daemon-reload\n"),
-                                      ("*enable*auto-team-pilot*", 5, "no --user enable -q --now auto-team-pilot@app.service\n")):
+        cases = [(asks("set up", "pilot"), 5, "no /create\n" if WINDOWS else "no --user enable -q --now auto-team-pilot@app.service\n")]
+        if not WINDOWS:
+            os.remove(f"{e.home}/.config/systemd/user/auto-team-heavy.slice")
+            cases.insert(0, ("*daemon-reload", 4, "no --user daemon-reload\n"))
+        for refused, status, says in cases:
             with self.subTest(refused):  # for the slice alone it does not matter, and nothing is said
-                os.chmod(e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in {refused}) echo "no $*" >&2; exit {status} ;; esac\nexec {real} "$@"\n'), 0o755)
-                r = e.team("resume", e.repo, check=False, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+                path = e.wrap("systemctl", f'case "$*" in {refused}) echo "no {"$1" if WINDOWS else "$*"}" >&2; exit {status} ;; esac')
+                r = e.team("resume", e.repo, check=False, PATH=path)
                 self.assertEqual((r.returncode, r.stdout, r.stderr), (status, "", says))
                 self.assertEqual(self.up(e), [])
 
@@ -686,6 +757,15 @@ class Life(TeamCase, unittest.TestCase):
         self.assertEqual(e.read(overrides), "tester\tfake/a\ncoder1\tfake/b\ncoder2\tstrong\n")
         r = e.team("route", e.repo, "coder2", "fast", check=False)
         self.assertEqual(r.stderr, "auto-team: the roster has no '@model fast <provider/model>' line\n")
+
+    def test_a_model_on_the_first_line_after_a_mark_is_found(self):
+        e = self.team(TEAM, [item(1, "core")])
+        with open(f"{e.home}/.omp/auto-team/app/roster", "r+") as f:
+            text = f.read()
+            f.seek(0)
+            f.write("\ufeff@model strong fake/strong\n" + text)
+        self.assertRegex(e.team("route", e.repo, "coder2", "strong").stdout, r"(?m)^coder2 .* fake/strong ")
+        self.assertTrue(route.read(f"{e.home}/.omp/auto-team/app/roster").startswith("@model "))  # as status and the view read it
 
     @linux("it names its process through /proc; tests/windows has its own")
     def test_fresh_ends_the_session_that_asks(self):

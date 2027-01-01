@@ -11,9 +11,10 @@ import tempfile
 
 from .board import clear, drop, read, write
 from .gates import leaving_nothing, render_check, split
-from .gitrepo import Stop, backlog_ref, git, here, push_error
-from .roster import SPACE, TEAM_HOME, Roster, Team, check_roster, load_team, repo_root, team_file
-from .system import INSTALL_PYTHON, PAGE_CHECK, PYTHON, PYTHON3, ROOT, UTF8, agents_path, cleaning_up, environment, gently, held_back, limited, output_of, run_apart, shell, timed_out, within
+from .gitrepo import Stop, backlog_ref, git, here, push_error, without_login
+from .roster import SPACE, TEAM_HOME, Roster, Team, check_roster, has_make_test, is_generated, load_team, repo_root, team_file
+from .system import (FILE_MODES, INSTALL_PYTHON, NO_WINDOW, OTHER_GATE, PAGE_CHECK, PYTHON, PYTHON3, ROOT, UTF8, agents_path, as_agents, cleaning_up, environment, gently,
+                     held_back, limited, opens_store, output_of, run_apart, shell, timed_out, which, within)
 from .texts import SELF, q
 
 USAGE = "doctor <repo> [@roster-file] [--gate | --handoff]"
@@ -92,12 +93,15 @@ def checks(repo, roster, mode, report):
     check_push(report)
     if stack:
         check_docker(stack, report)
-    if roster:
+    if not roster:  # the team that comes may well be one from a number of coders
+        check_gate(r, report)
+    else:
         for tool in split(r.value("needs").split("#")[0]):
-            if shutil.which(tool):
+            if which(tool):
                 report.say("ok", f"tools: {tool} is on PATH")
             else:
                 report.say("FAIL", f"tools: '{tool}' (@needs in the roster) is not on PATH; install it before the start, or every agent that misses it installs its own")
+        check_gate(r, report)
         if r.value("render") and not PAGE_CHECK:
             report.say("FAIL", "page check: there is none on this system, so nothing would ever land; take the @render lines out of the roster")
         elif r.value("render"):
@@ -121,7 +125,7 @@ def printed_apart(argv, **options):
     with tempfile.TemporaryFile() as f:
         status = run_apart(argv, stdout=f, stderr=f, **options)
         f.seek(0)
-        return status, f.read().decode("utf-8", "surrogateescape").rstrip("\n")
+        return status, f.read().decode("utf-8", "surrogateescape").replace(os.linesep, "\n").rstrip("\n")
 
 
 def check_tree(report):
@@ -218,28 +222,29 @@ def check_backlog(ref, roster, strict, report):
                            "(the error is above)")
     elif "backlog format" not in seen:
         report.say("FAIL", f"backlog format: the check of {name} did not finish, so nothing says the team can read every line of it; the error is above "
-                           "(in a terminal, or in the log of whoever ran this), and it is one of team-backlog.py or of python3 on this machine rather "
+                           f"(in a terminal, or in the log of whoever ran this), and it is one of team-backlog.py or of {PYTHON3} on this machine rather "
                            "than a line to fix: put that right and run this again")
     return stack
 
 
 def check_python(report):
-    """The python3 that the agents' team commands run with (autoteam/): the one on their PATH, not the caller's."""
+    """The Python that the agents' team commands run with (autoteam/): the one on their PATH, not the caller's."""
     path = agents_path()
     fix = f"the team's commands need 3.10 or later; {INSTALL_PYTHON}"
-    own = shutil.which(PYTHON3, path=path)
+    own = which(PYTHON3, path)
     if not own:
-        report.say("FAIL", f"python: there is no python3 on the agents' PATH ({path}), and {fix}")
+        report.say("FAIL", f"python: there is no {PYTHON3} on the agents' PATH ({path}), and {fix}")
         return
+    own = own.replace(os.sep, "/")
     # Through a shell, which has a status for a python3 that cannot be started at all.
-    status, version = printed([*shell('PATH=$1 exec "$0" -c "$2"'), own, path,
+    status, version = printed([*as_agents(), *shell('exec "$0" -c "$1"'), own,
                                'import sys; print("%d.%d.%d" % tuple(sys.version_info[:3])); sys.exit(sys.version_info < (3, 10))'], stderr=subprocess.DEVNULL)
     if not status:
         report.say("ok", f"python: the agents' {PYTHON3} is {version} ({own})")
     elif version:
-        report.say("FAIL", f"python: the agents' python3 ({own}) is {version}, and {fix}")
+        report.say("FAIL", f"python: the agents' {PYTHON3} ({own}) is {version}, and {fix}")
     else:
-        report.say("FAIL", f"python: the agents' python3 ({own}) does not run (status {status}), and {fix}")
+        report.say("FAIL", f"python: the agents' {PYTHON3} ({own}) does not run (status {status}), and {fix}")
 
 
 def check_push(report):
@@ -251,21 +256,21 @@ def check_push(report):
         return
     url = r.stdout.rstrip("\n")
     status, out = printed(within(30, ["git", "push", "--dry-run", "--no-verify", "origin", "main"]),
-                          stderr=subprocess.STDOUT, env=environment(GIT_TERMINAL_PROMPT="0"))
+                          stderr=subprocess.STDOUT, env=environment(GIT_TERMINAL_PROMPT="0", **NO_WINDOW))
     if not status:
-        report.say("ok", f"push: 'git push --dry-run origin main' works ({url})")
+        report.say("ok", f"push: 'git push --dry-run origin main' works ({without_login(url)})")
     else:
         why = "no answer from origin within 30 s" if status == 124 else push_error(out) or f"git ended with status {status}"
         report.say("FAIL", f"push: 'git push --dry-run origin main' failed: {why}; fix the remote or its credentials, or nothing the team lands leaves this machine")
     # GitHub refuses a push that adds or changes a workflow file unless the token has the workflow scope, which a dry
     # run doesn't show: from that commit on, every push of main is rejected.
     if (re.match(r"https://([^/@]*@)?github\.com/", url) and git("ls-tree", "--name-only", "main", ".github/workflows/").stdout
-            and "gh auth git-credential" in git("config", "--get-urlmatch", "credential.helper", url).stdout):
+            and re.search(r"gh(\.exe)?'? auth git-credential", git("config", "--get-urlmatch", "credential.helper", url).stdout)):
         check_scope(report)
 
 
 def check_scope(report):
-    if not shutil.which("gh"):
+    if not which("gh"):
         report.say("warn", "workflow scope: main has workflow files and git pushes with gh's token, but gh is not on PATH, so the token's scopes were not checked")
         return
     out = printed(within(15, ["gh", "auth", "status", "--hostname", "github.com"]), stderr=subprocess.STDOUT)[1]
@@ -297,7 +302,7 @@ def check_paths(check, setting, otherwise, roster, report):
         if path.startswith("#"):
             report.say("warn", f"{check}: '{' '.join(paths[i:])}' on the roster's @{setting} line is read as paths: a # starts no comment there; take it out")
             return False
-        if path.startswith("/"):
+        if path.startswith("/") or os.path.isabs(path):
             # git takes the full path of a file in the checkout it runs in, but the agents have checkouts of their own.
             status, why = 128, "it starts at the root of this machine"
         else:
@@ -317,16 +322,17 @@ def empty_tree():
     return git("hash-object", "-t", "tree", os.devnull).stdout.rstrip("\n")
 
 
-def as_agents():
+def as_landings():
     """What runs a command as the team's landings run the page check, whoever runs this: with the agents' PATH, and
     without an AUTO_TEAM_CHROME that only the caller's shell has."""
-    return ["env", "-u", "AUTO_TEAM_CHROME", f"PATH={agents_path()}"]
+    return as_agents("AUTO_TEAM_CHROME")
 
 
 def found(sets, word, runner=()):
     """Where a shell with those settings finds a program, or ""."""
     r = subprocess.run([*runner, *shell(sets + 'type -P -- "$0"'), word], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    return "" if r.returncode else r.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
+    program = r.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
+    return "" if r.returncode or opens_store(program) else program
 
 
 def ask_browser(sets, runner=()):
@@ -341,22 +347,65 @@ def ask_browser(sets, runner=()):
 SETTING = re.compile(rf"""[A-Za-z_][A-Za-z0-9_]*=([^{SPACE}"']|"[^"]*"|'[^']*')*[{SPACE}]+""")
 
 
-def check_render(roster, report):
-    """The roster's @render command as far as it can be told without running it, and its @render-paths. It is looked at as
-    the team's landings run it (as_agents). What only the caller's shell has gets a line of its own."""
-    command = rest = roster.value("render")
-    draws = ""
-    # What stands before the command is its environment (AUTO_TEAM_CHROME=/opt/chromium python3 ...).
+def begins(command):
+    """What stands before a roster's command, its environment (AUTO_TEAM_CHROME=/opt/chromium python3 ...), and its first word."""
+    rest = command
     while m := SETTING.match(rest):
         rest = rest[m.end():]
-    sets = command[:len(command) - len(rest)]
+    return command[:len(command) - len(rest)], split(rest)[0]
+
+
+def check_gate(roster, report):
+    """Where there is no `make`, a gate that cannot start is the usual one, and nothing would ever land. So its first program is looked
+    for before the start, and the `make` that agents are told to use if the gate has a `make test` anywhere."""
+    if not OTHER_GATE:
+        return
+    gate = roster.value("fast-gate", "make test")
+    sets, word = begins(gate)
+    why, mine = cannot_start(sets, word, "fast-gate")
+    if not why and has_make_test(gate):
+        why, mine = cannot_start(sets, "make", "fast-gate")
+    if why:
+        report.say("FAIL", f"gate: {no_gate(roster, why)}")
+    if mine:
+        report.say("warn", f"gate: {mine}")
+
+
+def no_gate(roster, why):
+    """What to do about a gate that cannot start."""
+    if is_generated(roster.path) and not roster.value("fast-gate"):
+        lines = "".join(f"\n      {line}" for line in [*read(roster.path).split("\n")[1:-1], OTHER_GATE])
+        return ("a team from a number of coders has the gate 'make test', and there is no make on the agents' PATH, so nothing would ever land. Save these "
+                f"lines as a file, with the command that runs this project's tests in the last one, and give \"@<file>\" instead of the number:{lines}")
+    without = "" if roster.value("fast-gate") else " (what a roster without a @fast-gate line has)"
+    return (f"cannot start: {why}. The roster's gate is '{roster.value('fast-gate', 'make test')}'{without}, and nothing would ever land. Write the line that runs this "
+            f"project's tests into the roster, for example: {OTHER_GATE}")
+
+
+def lacks_make(roster):
+    """What is wrong with a gate that needs `make` where there is none, "" if nothing is. An architect can write the script that a gate
+    names, but not this."""
+    gate = roster.value("fast-gate", "make test")
+    sets, word = begins(gate)
+    if not OTHER_GATE or word != "make" and not has_make_test(gate):
+        return ""
+    why = cannot_start(sets, "make", "fast-gate")[0]
+    return why and no_gate(roster, why)
+
+
+def check_render(roster, report):
+    """The roster's @render command as far as it can be told without running it, and its @render-paths. It is looked at as
+    the team's landings run it (as_landings). What only the caller's shell has gets a line of its own."""
+    command = roster.value("render")
+    draws = ""
+    sets, word = begins(command)
     # What is wrong comes before the command: a handoff that gives up on this line shows only its start.
-    why, mine = cannot_start(sets, split(rest)[0])
+    why, mine = cannot_start(sets, word, "render")
     if why:
         why = f"cannot start: {why}"
     elif "team-render.py" in command:
         chrome = os.environ.get("AUTO_TEAM_CHROME", "")
-        status, said = ask_browser(sets, as_agents())
+        status, said = ask_browser(sets, as_landings())
         if status:
             why = f"no browser to draw with: {said.removeprefix('team-render: ')}"
         else:
@@ -385,29 +434,34 @@ def that_changes(roster):
     return f" that changes {paths}" if paths else ""
 
 
-def cannot_start(sets, word):
-    """Why the agents cannot start the program word of the @render command, and what only the caller's shell has of it.
-    sets: the settings before it."""
+def cannot_start(sets, word, setting):
+    """Why the agents cannot start the program word of the roster's command for that setting, and what only the caller's
+    shell has of it. sets: the settings before it."""
     if not re.fullmatch("[A-Za-z0-9_@%+.,:/-]+", word):
         return "", ""  # quotes, a variable, a group: what the shell makes of it shows only when it runs (--gate)
-    if "/" in word and not word.startswith("/"):
+    absolute = word.startswith("/") or os.path.isabs(word)
+    if "/" in word and not absolute:
         on_main = git("ls-tree", "main", "--", word.removeprefix("./")).stdout
-        if on_main.startswith(("100755 ", "120000 ")):
+        if on_main.startswith(("100755 ", "120000 ") if FILE_MODES else "100"):
             return "", ""
+        if on_main.startswith("120000 "):
+            return f"{word} is a link on main, which a checkout here has as a file with the other's name in it; name the file it leads to", ""
         if on_main.startswith("100644 "):
             return (f"{word} is on main but may not be run; name what runs it first (bash {word}), or make it executable "
                     f"(git update-index --chmod=+x {word}) and commit that"), ""
+        if setting == "fast-gate" and not git("check-ignore", "-q", "--", word).returncode:
+            return "", ""  # .venv/Scripts/python: what git ignores stays in the checkouts that landings use, and only they know it
         return f"main has no file {word}; commit it there, or correct the line", ""
     kind = subprocess.run([*shell('type -t -- "$0"'), word], stdout=subprocess.PIPE).stdout.strip()
-    if kind in (b"builtin", b"keyword") or found(sets, word, as_agents()):
+    if kind in (b"builtin", b"keyword") or found(sets, word, as_landings()):
         return "", ""
     fix = "; install it, or correct the line"
-    if word.startswith("/"):
+    if absolute:
         return f"there is no program {word}{fix}", ""
     path, own, mine = agents_path(), found(sets, word), ""
     if own:
         mine = (f"your shell finds {word} at {own}, on a PATH the agents do not have; install it where they look, or give its directory in the line "
-                f"(@render PATH={own.rpartition('/')[0]}:$PATH {word} ...)")
+                f"(@{setting} PATH={own.rpartition('/')[0]}:$PATH {word} ...)")
     return f"there is no program {word} on the agents' PATH ({path}){' with the settings before it' if sets else ''}{fix}", mine
 
 
@@ -443,7 +497,7 @@ def run_gates(repo, roster, mode, report):
     # what ends the team's alert.) All they print is kept, for whoever has to fix what they fail.
     handoff, runner, on_main, kept = mode == "handoff", [], "on main", ""
     if handoff:
-        runner, on_main = ["env", f"PATH={agents_path()}"], f"on main with the agents' PATH ({agents_path()})"
+        runner, on_main = as_agents(), f"on main with the agents' PATH ({agents_path()})"
         kept = f" All it printed is in {kept_in}/handoff-gate.log."
         os.makedirs(kept_in, exist_ok=True)
         for name in ("gate", "render", "check"):
@@ -477,7 +531,7 @@ def run_gates(repo, roster, mode, report):
     passed, out = run("gate", roster.value("fast-gate", "make test"), f"fix main first, because every landing runs this gate.{kept}")
     if handoff:
         write(f"{kept_in}/handoff-gate.log", out + "\n")
-    if roster.value("render"):
+    if roster.value("render") and PAGE_CHECK:
         check_pages(repo, roster, limit, passed, f"{kept_in}/handoff-render.log" if handoff else "", report)
     command = roster.value("handoff-check")
     if handoff and command:
@@ -510,7 +564,7 @@ def check_pages(repo, roster, limit, gate_passed, keep, report):
     team = Team(repo, "", directory, "", render=command, gate_timeout=limit)
     go(tree)
     check = leaving_nothing(None, lambda: render_check(team, directory, log, "main",
-                                                       lambda argv, **options: run_apart([*as_agents(), *argv], **options)))
+                                                       lambda argv, **options: run_apart([*as_landings(), *argv], **options)))
     go(repo)
     said, kept, cleared = read(log), "", ""
     if keep:

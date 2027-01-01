@@ -48,12 +48,25 @@ Both use the same `omp_session.py`, `remind.ts`, `remind-card.md`, `strict-looku
 scripts have no Windows version.
 
 Teams on Windows are not finished. The agents' commands with `heavy` and landing, `add`, `wontfix`, `land-commit`, `start`,
-`stop`, `resume`, `cancel`, `retry`, `route`, `advisors` and `budget` work. `doctor` makes the checks that `start` needs, and has not been
-tried further. The autopilot, the architect, the planner, `status`, `list`, `logs`, `report`, `rate`, `attach` and the view don't work yet. So a
-team is started there with `AUTO_TEAM_AUTOPLAN=0`.
+`stop`, `resume`, `cancel`, `retry`, `route`, `advisors` and `budget` work. So do `doctor`, with `--gate` and `--handoff`, the planner
+(`autoteam __plan`, as there is no `auto-plan.sh`), the autopilot, the architect and `status`. `list`, `logs`, `report`, `rate`, `attach` and the view have not been tried or don't work yet.
 
-Two kinds of files are only there: `~/.omp/auto-team/<repo>/.lock`, which `start`, `architect`, `resume` and `stop` hold while they work on that team,
-and which stays, and `~/.omp/auto-omp/<run>.lock`, which is there while `auto-omp.ps1` starts, resumes or stops that run, and has the number of its process in it.
+What systemd does for the autopilot, Task Scheduler does there. `start` makes the task `\Auto-OMP\auto-team-pilot <repo>`, which Windows starts each minute
+while you are logged in, and which has no second instance: so an autopilot that has ended, crashed or been killed runs again within a minute, and after a logon
+too. The task runs `autoteam/system/keep.py` with `pythonw`, which has no window. That runs the autopilot itself in a console without a window (or each
+git that it starts would open one), and ends it when `stop` says so by an event. `stop` deletes the task.
+
+A team that was started before Windows had the autopilot has it off for good if that start was given `AUTO_TEAM_AUTOPLAN=0`, as was needed then: the setting
+is recorded with the team, and every `start` without one keeps it. One `start` with `AUTO_TEAM_AUTOPLAN=1` switches it on.
+
+An agent's task starts `conhost.exe --headless pwsh ... auto-omp.ps1 __launch ...`: a console without a window. A task of an older version starts `cmd /c pwsh ...`,
+which shows a window for a moment. It works as before, and gets the new form at the run's next `start` or `resume`. If the path of Auto-OMP or of the logs has
+two `%` in it, the old form stays, because conhost would read a variable there. It also stays on a Windows before 11, where nobody has tried
+`--headless`, which is undocumented. Task Scheduler shows the result 0 for every start: conhost keeps the program's own.
+
+Three kinds of files are only there: `~/.omp/auto-team/<repo>/.lock`, which `start`, `architect`, `resume` and `stop` hold while they work on that team,
+and which stays, `~/.omp/auto-team/<repo>/pilot-errors.log`, which has what the autopilot's programs say of their own (git's errors, a traceback) and begins
+anew at its next start once it is longer than 100 kB, and `~/.omp/auto-omp/<run>.lock`, which is there while `auto-omp.ps1` starts, resumes or stops that run, and has the number of its process in it.
 
 What is different on purpose:
 
@@ -70,6 +83,17 @@ What is different on purpose:
 | Files that are handed to a command (`T heavy cat <(...)`) | arrive | not possible |
 | A router (what a run asks for its next model) that hangs | the session waits for it | it is ended after 60 s, and omp's default model is taken |
 | What an agent's session leaves when it ends for a fresh one | omp ends it, but not what has a session of its own (`setsid`) | it is ended, a detached process too, if the processes that started it still run. One whose own parent had ended before goes on until `stop` |
+
+What the checks and the planner do differently there:
+
+| What | Linux | Windows |
+| --- | --- | --- |
+| A gate whose first program isn't there, or that has a `make test` and there is no `make` | seen by `--gate` or the first landing | `doctor` and `start` refuse it and name a line to write instead. `architect` refuses only one that needs the missing `make`: another script is its own to write |
+| The agents' `PATH` and `python` | the fixed `PATH` of their units | the account's `PATH`, with the folder of Python before it if the account's has none, as `auto-omp.ps1` does it |
+| A script of the repository that isn't marked as executable | can't be a command | can: Git's bash runs it |
+| A push that needs a password | git can't ask | Git's credential manager is kept from opening its window (`GCM_INTERACTIVE=never`), and `doctor` says that the push fails and how to sign in |
+| `start` or `architect` with a number of coders | their gate is `make test` | refused, as Windows has no `make`: it prints the roster to save, with a line for the gate, and is then given that file |
+| The planner's prompt | omp's last argument | omp's input, as a command line holds only 32,767 characters |
 
 Known limits on Windows:
 
@@ -88,6 +112,11 @@ Known limits on Windows:
   whose Python reads UTF-8 files without naming the encoding can pass in an agent's landing and fail there.
 - If the clock is set back while a team runs, a process may look older than the one that started it. A session is then not ended when it should be;
   the command says so.
+- The project's git hooks that a landing or the autopilot sets off have `NoDefaultCurrentDirectoryInExePath` in their environment, which keeps Auto-OMP
+  from starting a `git.exe` or `python.bat` of the project for the real one. A `cmd /c build` in such a hook finds no `build.bat` beside it then: write
+  `.\build`. Gates, `T heavy` and the planner's agent don't have it.
+- `doctor` and the landings keep Git's credential manager from asking for a login in a window. A program that the user has set for it (`GIT_ASKPASS`,
+  `core.askPass`, `SSH_ASKPASS`) can still open one.
 - omp has one shared daemon for all of a user's sessions. If an agent's omp had started it, `stop` ends it too: other sessions lose what ran in it, and
   start a new one.
 
@@ -119,21 +148,25 @@ The Windows tests need Windows, with PowerShell 7, Git, Python 3 and [psmux](htt
 on `PATH`. From the top of the repo:
 
 ```powershell
-python -B -m unittest discover -s tests/windows -t . -v    # about 40 minutes
+python -B -m unittest discover -s tests/windows -t . -v    # about an hour
 python -B -m unittest tests.windows.test_windows_runner.Runner.test_resume_continues
 python -B -m unittest tests.test_claims tests.test_lint tests.test_agents tests.test_steer    # about 24 minutes
 python -B -m unittest tests.test_landing tests.test_life tests.test_habits                 # about 35 minutes
+python -B -m unittest tests.test_pilot                                                     # about 30 minutes
+python -B -m unittest tests.test_handoff                                                   # about 30 minutes
+python -B -m unittest tests.test_doctor tests.test_plan tests.test_goals                   # about 12 minutes
 python -B tests/windows/stress.py                          # four agents at once, about 8 minutes
 ```
 
 They use a fake omp and a fake Task Scheduler in a temporary home, with psmux data of their own. GitHub runs
-`tests/windows`, `tests.test_claims` and `tests.test_lint` on every pull request that touches the files of the Windows version
-(`.github/workflows/windows.yml`). The other shared tests take 5 to 20 minutes each: run them by hand on a Windows machine
+`tests/windows`, `tests.test_claims`, `tests.test_lint`, `tests.test_goals` and `tests.test_plan` on every pull request that touches the files of the Windows
+version (`.github/workflows/windows.yml`). The other shared tests take 5 to 30 minutes each: run them by hand on a Windows machine
 before you merge a change to `autoteam/`. They need its desktop session, as Task Scheduler and psmux behave
-differently over ssh. Several can run side by side.
+differently over ssh. Several can run side by side, but `tests.windows.test_pilot` has to run alone: it fails if anybody opens a terminal meanwhile.
 
 A test of something that only Linux has is marked `@linux("why")` in the shared tests, and `tests/windows/test_team.py` tests what
-that leaves open. One that waits for a part of the Windows version that is still missing calls `later("why")`.
+that leaves open. A test puts a program of its own before the real one with `Env.wrap` on both systems, and `asks` gives the pattern for what the program asks of
+systemd or of Task Scheduler.
 
 ## Editing the scripts while runs are live
 
@@ -143,7 +176,7 @@ place while it may be running: write a copy, check it with `bash -n`, and `mv` i
 The agents start the team commands all the time, and each start reads `autoteam/` and the `team-*.py` files it
 needs. They belong together: put a new version of all of them in place in one quick step, not file by file.
 
-A running team pilot keeps its old code until `systemctl --user restart auto-team-pilot@<repo>`; don't restart it
+A running team pilot keeps its old code until `systemctl --user restart auto-team-pilot@<repo>` (on Windows until its `pythonw` is ended in Task Manager); don't restart it
 while it is planning, because that kills the planner. `architect` and `architect --resume` restart it themselves.
 An open view keeps its old updater, while its keys and buttons run the new code. Closing the view and opening it again
 doesn't change that: "Close view" only detaches, and the view and its updater go on. End it, then open it again:

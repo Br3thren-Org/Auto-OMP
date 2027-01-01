@@ -14,6 +14,10 @@ on:
       - tests/harness.py
       - tests/test_claims.py
       - tests/test_lint.py
+      - tests/test_goals.py
+      - tests/test_plan.py
+      - tests/test_handoff.py
+      - tests/test_pilot.py
       - 'tests/windows/**'
       - .github/workflows/windows.yml
       - .gitattributes
@@ -27,7 +31,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:  # side by side: one after the other they take most of an hour
-        tests: [tests.windows.test_windows_runner tests.windows.test_system, tests.windows.test_team, tests.test_claims tests.test_lint]
+        tests: [tests.windows.test_windows_runner tests.windows.test_system, tests.windows.test_team, tests.windows.test_doctor tests.windows.test_pilot,
+                tests.test_claims tests.test_lint tests.test_goals tests.test_plan]
     runs-on: windows-latest
     timeout-minutes: 45
     steps:

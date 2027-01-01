@@ -15,7 +15,7 @@ from .life import find_agent
 from .roster import TEAM_HOME, agent_dir, recorded, run_name, safe
 from .status import followed, known, state
 from .system import PROGRAM, ROOT, arguments, become, cleaning_up, end_terminal, lock, outlive_readers, processes, tell_to_end, tmux
-from .texts import CALL, SELF, q
+from .texts import CALL, SELF, q, typed
 
 grid = importlib.import_module("team-grid")
 MOST = 32  # tiles on one page of the grid; the usage of view in cli.py says it too
@@ -245,7 +245,7 @@ class View:
             if self.went("overview"):
                 return
             time.sleep(0.2)
-        raise Stop(f"the overview is gone and nothing has built it again: close this view (✕) and run '{SELF} view {self.repo}'")
+        raise Stop(f"the overview is gone and nothing has built it again: close this view (✕) and run '{SELF} view {typed(self.repo)}'")
 
     def show_page(self, page):
         """Go to that page, building its tiles if they aren't the ones on screen."""

@@ -16,7 +16,6 @@ import os
 import hashlib
 import re
 import select
-import socket
 import statistics
 import subprocess
 import sys
@@ -25,6 +24,10 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import omp_session as omp  # noqa: E402
 import importlib  # noqa: E402
+
+from autoteam.roster import safe  # noqa: E402
+from autoteam.system import ANSWER, lock_held, server_alive as alive, terminal_alive  # noqa: E402
+from autoteam.texts import start_again, typed  # noqa: E402
 
 route = importlib.import_module("team-route")
 backlog = route.backlog
@@ -51,45 +54,11 @@ def mtime(*parts):
 
 
 def git(repo, *args):
-    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, errors="replace")
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, encoding="utf-8", errors="replace")
     return r.stdout if r.returncode == 0 else ""
 
 
-def safe(name):  # autoteam/roster.py's safe()
-    return re.sub(rb"[^A-Za-z0-9_-]", b"_", os.fsencode(name)).decode().rstrip("_")  # bytes, like tr
-
-
-def alive(server):
-    """Is a tmux server listening? One connect, no process."""
-    path = os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", server)
-    with socket.socket(socket.AF_UNIX) as s:
-        s.settimeout(1)
-        try:
-            s.connect(path)
-            return True
-        except (TimeoutError, BlockingIOError):  # it hangs, and so many have asked it that it takes no more
-            return True
-        except OSError:
-            return False
-
-
 ASK_AGAIN = 30  # seconds for which a server that had its session is taken to have it still
-
-
-def has_session(server, session):
-    """Whether a tmux server has that session: one can outlive its last session, for days, and the view's mirrors start one
-    for a moment when they look for an agent that is down. One that hangs has not said no, and its agent may still be at work."""
-    return alive(server) and tmux(server, "has-session", "-t", session).returncode in (0, NO_ANSWER)
-
-
-def lock_held(path):
-    """Does somebody hold the flock on a file or directory? Read from /proc/locks, so looking can't get in the way."""
-    try:
-        ino = os.stat(path).st_ino
-        with open("/proc/locks") as f:
-            return any(re.search(rf"FLOCK .*:{ino} ", l) for l in f if "->" not in l)
-    except OSError:
-        return False
 
 
 class Session:
@@ -324,7 +293,11 @@ class Team:
             self.seen_up.pop(run, None)
             return False
         if time.time() - self.seen_up.get(run, 0) > ASK_AGAIN:
-            if not has_session("auto-" + run, run):
+            try:
+                up = terminal_alive("auto-" + run, run)
+            except OSError:  # no tmux (or psmux) on PATH, as cron may have it: that is no reason to say nothing of the team
+                up = False
+            if not up:
                 self.seen_up.pop(run, None)
                 return False
             self.seen_up[run] = time.time()
@@ -458,7 +431,7 @@ class Team:
             what = f" for {render[3]}" if len(render) > 3 else ""
             alert = self.joined({"agent": "page check", "name": "page check", "at": int(render[0]) if render[0].isdigit() else None,
                                  "text": omp.clean(f"could not run{what}: " + (render[2] if len(render) > 2 else "see the landing's log"), 400),
-                                 "action": f"fix the @render command (auto-team.sh doctor {self.repo} --gate runs it); until it runs, "
+                                 "action": f"fix the @render command (auto-team.sh doctor {typed(self.repo)} --gate runs it); until it runs, "
                                            f"nothing that touches {paths['render-paths'] or 'the repository'} lands"}, alert)
         # A line of the roster that git does not take (autoteam/gates.py line_refused: since when, the paths,
         # git's reason). It is over once the roster has another line there.
@@ -468,7 +441,7 @@ class Team:
             if len(refused) > 1 and refused[1] == paths[setting] and (wanted or setting == "protect"):
                 alert = self.joined({"agent": "roster", "name": "roster", "at": int(refused[0]) if refused[0].isdigit() else None,
                                      "text": omp.clean(f"git does not take the @{setting} line ({refused[1]}): {' '.join(refused[2:])}", 400),
-                                     "action": f"correct that line in {self.roster_path} (auto-team.sh doctor {self.repo} says which path it is); until then {until}"}, alert)
+                                     "action": f"correct that line in {self.roster_path} (auto-team.sh doctor {typed(self.repo)} says which path it is); until then {until}"}, alert)
         plan = route.read(self.home, self.name, "plan-failed").splitlines()
         if plan:
             n = re.search(r"cycle-(\d+)", plan[0])
@@ -485,15 +458,15 @@ class Team:
             said = failed[1:]
             at = max((i for i, l in enumerate(said) if re.match(r"\s*(auto-\w+|fatal|error):", l)), default=len(said) - 1)
             alert = {"agent": "autopilot", "name": "autopilot", "at": None, "text": omp.clean("the team did not start: " + " ".join(said[at:]), 400),
-                     "action": f"fix that, then: {omp.clean(failed[0], 500)}"}
+                     "action": f"fix that, then: {omp.clean(start_again(failed[0], self.repo), 500)}"}
         if arch == "held":
             n = route.read(self.home, self.name, "handoff-cycle").strip() or cycle or "N"
             alert = {"agent": "architect", "name": "architect", "at": None, "text": "the architect's work passes the checks and waits for you",
-                     "action": f"read it, then: auto-team.sh start {self.repo} @{self.repo}/docs/goals/cycle-{n}/GOAL.md"}
+                     "action": f"read it, then: auto-team.sh start {typed(self.repo)} {typed(f'@{self.repo}/docs/goals/cycle-{n}/GOAL.md')}"}
         elif arch.startswith("failed: "):
             alert = {"agent": "architect", "name": "architect", "at": None, "text": omp.clean("the handoff gave up: " + arch[8:]),
-                     "action": f"fix it ({self.home}/{self.name}/pilot.log has what the checks printed), then: auto-team.sh architect {self.repo} --resume"
-                               f" (auto-team.sh doctor {self.repo} --handoff runs the checks)"}
+                     "action": f"fix it ({self.home}/{self.name}/pilot.log has what the checks printed), then: auto-team.sh architect {typed(self.repo)} --resume"
+                               f" (auto-team.sh doctor {typed(self.repo)} --handoff runs the checks)"}
         # A roster line about the agents' tool habits that the team's start had to leave out (autoteam/life.py
         # habits_or_without). The team works without it, so it comes after whatever else is wrong.
         off = route.read(self.home, self.name, "habits-off").strip()
@@ -527,14 +500,13 @@ def label(a):
     return omp.clean(" · ".join(p for p in parts if p), 70).replace("#", "♯")
 
 
-ANSWER = 3  # seconds an agent's tmux server has to answer, as in autoteam/system/linux.py: one that hangs must not hold up status or the view for good
-NO_ANSWER = 124  # then this is the status, as timeout has it
+NO_ANSWER = 124  # the status of a tmux server that has not answered in time, as timeout has it
 
 
 def tmux(server, *args):
     argv = ["tmux", "-L", server, *args]
     try:
-        return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=ANSWER)
+        return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", timeout=ANSWER)
     except OSError as ex:
         return subprocess.CompletedProcess(argv, 127, "", str(ex))
     except subprocess.TimeoutExpired:

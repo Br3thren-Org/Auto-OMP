@@ -239,7 +239,9 @@ $InstallPython = 'winget install Python.Python.3.12'
 # Stops with the install commands of what is missing. Returns omp's path. <recorded> is the omp of a run that exists.
 function Get-Programs($recorded) {
   $missing = [ordered]@{}
-  if (-not (Find-Program 'pwsh')) { $missing['PowerShell 7 (pwsh)'] = 'winget install Microsoft.PowerShell' }
+  # Not a pwsh.cmd, which conhost doesn't start. Only a PowerShell from the Store can miss itself here: any other finds itself in its own folder, which
+  # it puts first on its PATH, whatever the account's has. Then Start-Run's message is all there is.
+  if (-not (Find-Program 'pwsh.exe')) { $missing['PowerShell 7 (pwsh)'] = 'winget install Microsoft.PowerShell' }
   if (-not $Psmux) { $missing['psmux'] = $InstallPsmux }
   if (-not (Find-Program 'git')) { $missing['Git'] = 'winget install Git.Git' }
   if (-not (Get-Python)) { $missing['Python 3'] = $InstallPython }
@@ -327,10 +329,11 @@ function Enter-Run($name) {
 }
 
 # What Task Scheduler has started for a run and is still opening its session (after a logon, or a start that was killed) comes first:
-# beside it a task has no second instance, and schtasks /run says nothing of that. Not schtasks /end: it ends cmd alone.
+# beside it a task has no second instance, and schtasks /run says nothing of that. Not schtasks /end: it ends the task's own program alone.
 function Wait-Launch($name) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
-  while ($launch = Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction Ignore | Where-Object { "$($_.CommandLine)".Contains((Get-LaunchArguments $name)) }) {
+  $calls = (Get-Quoted $StateDir), (Get-CmdQuoted $StateDir) | ForEach-Object { "__launch $name $_" }
+  while ($launch = Get-CimInstance Win32_Process -Filter "Name='conhost.exe' or Name='cmd.exe'" -ErrorAction Ignore | Where-Object { $line = "$($_.CommandLine)"; $calls.Where({ $line.Contains($_) }) }) {
     if ($clock.Elapsed.TotalSeconds -gt 30) { Stop-WithError "Task Scheduler has been launching '$name' for 30 seconds. If that hangs, end it: taskkill /t /f /pid $(@($launch)[0].ProcessId)" }
     Start-Sleep -Milliseconds 200
   }
@@ -345,14 +348,17 @@ function Get-Quoted($path) { '"' + ($path -replace '\\$', '\\') + '"' }
 # then, because they come before a quote.
 function Get-CmdQuoted($path) { (Get-Quoted $path) -replace '(\\*)%', '$1$1"^%"' }
 
-function Get-LaunchArguments($name) { "__launch $name $(Get-CmdQuoted $StateDir)" }
-
-# cmd starts pwsh, because it looks for it at every logon: an update of PowerShell can remove the path it has today.
+# pwsh without a path: it is looked for at every logon, as an update of PowerShell can remove the path it has today. conhost gives it a
+# console that has no window; -WindowStyle Hidden alone shows one for a moment. Its --headless is undocumented: it was tried on Windows 11
+# (build 26200), and nobody has tried it on Windows 10, so an older Windows than 11 (build 22000) keeps cmd and the moment's window, which
+# every task of an older version has. So does a path with a %NAME% in it: conhost puts that variable's value there, and there is no way to
+# write one that it leaves alone.
 function Get-TaskXml($name) {
   $e = { param($t) [Security.SecurityElement]::Escape($t) }
   $me = & $e ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
-  $command = & $e (Join-Path ([Environment]::SystemDirectory) 'cmd.exe')
-  $arguments = & $e "/d /s /c `"pwsh -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $(Get-CmdQuoted $PSCommandPath) $(Get-LaunchArguments $name)`""
+  $line = { param($quote) "pwsh -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $(& $quote $PSCommandPath) __launch $name $(& $quote $StateDir)" }
+  $program, $arguments = [Environment]::OSVersion.Version.Build -lt 22000 -or "$PSCommandPath $StateDir" -match '%.+%' ? ('cmd.exe', "/d /s /c `"$(& $line Get-CmdQuoted)`"") : ('conhost.exe', "--headless $(& $line Get-Quoted)")
+  $command = & $e (Join-Path ([Environment]::SystemDirectory) $program); $arguments = & $e $arguments
   @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -408,7 +414,7 @@ function Start-Run($name) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   while (-not ((Test-Live $name) -or (Test-Path -LiteralPath "$s.done") -or (Test-Path -LiteralPath "$s.failed"))) {
     if ($clock.Elapsed.TotalSeconds -gt 20) {
-      Stop-WithError "the run is set up but did not start: Windows starts it only while $env:USERNAME is logged in at this machine (a Remote Desktop session counts, SSH does not). It starts at the next logon. If you are logged in there, most likely pwsh is not on your account's PATH, as with a portable PowerShell: add its folder to that PATH, then resume this run"
+      Stop-WithError "the run is set up but did not start: Windows starts it only while $env:USERNAME is logged in at this machine (a Remote Desktop session counts, SSH does not). It starts at the next logon. If you are logged in there, most likely pwsh.exe is not on your account's PATH, as with a portable PowerShell: add its folder to that PATH, then resume this run. Or, if the task $task starts conhost.exe (Task Scheduler shows it), this Windows' conhost does not take --headless, which is undocumented"
     }
     Start-Sleep -Milliseconds 250
   }

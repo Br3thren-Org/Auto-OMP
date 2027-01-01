@@ -16,13 +16,14 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import ROOT, TESTS, Env  # noqa: E402
 
+# The gates have a `make test` that never runs: the older checkouts tell the agents to run that, whatever the gate is.
 TEAM = """lead | integrator | * | Owns main
 coder1 | builder | core,ui | Coder
 coder2 | builder | * | Coder: ünï
 scout | reviewer | * | Reads
 eyes | auditor | * | Looks back
 keeper | gatekeeper | * | Fast lane
-@fast-gate true
+@fast-gate true || make test
 """
 ITEMS = ["c1-001 (core, S, P0): First — works", "c1-002 (core, M, P1): Second — needs: c1-001. Works",
          "c1-003 (api, L, P0) [stack]: Third — works", "c1-004 (ui, S, P2) [tester]: Fourth — works",
@@ -48,7 +49,7 @@ def on_main(change):
 
 
 # Longer than a second: a landing's log is named after the second it began in.
-GATE = "@fast-gate sleep 1.1; echo gate in $(ls | tr '\\n' ' '); [ ! -e bad.txt ]\n@gate-retries 0\n"
+GATE = "@fast-gate sleep 1.1; echo gate in $(ls | tr '\\n' ' '); [ ! -e bad.txt ] || { exit 1; make test; }\n@gate-retries 0\n"
 RENDER = GATE + "@render bash ~/render.sh\n@render-paths site/\n"
 SAYS = "printf '%s\\n' '{0}' >~/render.sh"  # what the page check does from now on
 # For the planner, the architect and the autopilot. P is the planner; the fake omp -p runs what plans() gives it. done_with writes a
@@ -167,7 +168,7 @@ SCENARIOS = {
         ("lead", "git switch -q -c team/c1-004 main && echo 4 >4 && git add 4 && git commit -qm 4 && T submit c1-004 x")]),
     "page-check-waits": ("@render true\n@render-paths src\n", [*HAND_IN, ("scout", "T review >/dev/null; git switch -q -c review/c1-001 team/c1-001 && mkdir src && echo a >src/a && git add src && git commit -qm src && T reviewed c1-001 ok"),
         ("keeper", "T wait"), ("keeper", "echo x >../app/.git/auto-team/render-failed; T wait"), ("keeper", "touch -d '1 hour ago' ../app/.git/auto-team/render-failed; T wait")]),
-    "roster-forms": ("=\n# a comment\n  Boss|integrator\n\tone | builder | ui , core|  Role | with bars  # and a comment\ntwo|builder|*,docs\n@area-cap 1 of them\n  @fast-gate   make   x  \n@fresh off".replace("Boss", "boss").replace("ui , core", "ui,core"), [
+    "roster-forms": ("=\n# a comment\n  Boss|integrator\n\tone | builder | ui , core|  Role | with bars  # and a comment\ntwo|builder|*,docs\n@area-cap 1 of them\n  @fast-gate   make test   x  \n@fresh off".replace("Boss", "boss").replace("ui , core", "ui,core"), [
         ("one", "T todo; T claim c1-001"), ("two", "T todo; T claim c1-005; T claim c1-007"), ("lead", "T tell boss hi; T tell lead hi; T tell one hi; T inbox"), ("one", "T wait; T inbox")]),
     "no-team": ("", [("lead", "rm ~/.omp/auto-team/*.team; T todo; T claim c1-001; T tell coder1 x; T tell tester x; T wait"), ("coder1", "T todo; T queue; T inbox; T wait"), ("coder1", "T claim  c1-005")]),
     "old-team-file": ("", [("lead", "sed -i '/^ROSTER/d; $a CODERS=2' ~/.omp/auto-team/*.team; rm -r ~/.omp/auto-team/app; T tell coder2 x; cat ~/.omp/auto-team/app/roster"), ("coder1", "T todo")]),
@@ -237,9 +238,9 @@ SCENARIOS = {
     "start-usage": ("", [("lead", "T start; T start \"$PWD\"; T start /tmp x; T start \"$PWD\" x 0; T start \"$PWD\" x many; T start \"$PWD\" x @nothing"), ("lead", "T start \"$PWD\" @nothing"),
         ("lead", "for r in 'a | integrator' $'a | integrator\\nb | builder\\nc | integrator' 'b | builder' $'a | integrator\\nB | builder' $'a | integrator\\nb | builder\\nb | builder' $'a | integrator\\ntester | builder'"
                  " $'a | integrator\\nb | cook' $'a | integrator\\nb | builder | x y' $'a | integrator\\nb | builder\\n@route builder strong\\n@model fast x' ''; do printf '%s\\n' \"$r\" >../r; T start \"$PWD\" x @../r; echo \"= $?\"; done; ls -a ~/.omp/auto-team/app")]),
-    "start": ("@fast-gate true\n", [("lead", "T start \"$PWD\" 'Goal ü'"), ("lead", "T stop \"$PWD\""), ("lead", "AUTO_TEAM_AUTOPLAN=1 AUTO_TEAM_MAX_CYCLES=3 T start \"$PWD\" 'With the autopilot' 2"),
+    "start": ("@fast-gate true || make test\n", [("lead", "T start \"$PWD\" 'Goal ü'"), ("lead", "T stop \"$PWD\""), ("lead", "AUTO_TEAM_AUTOPLAN=1 AUTO_TEAM_MAX_CYCLES=3 T start \"$PWD\" 'With the autopilot' 2"),
         ("lead", "T stop \"$PWD\"; echo KEY=1 >.env; printf 'From a file' >../goal; mkdir -p sub; cd sub; env -u AUTO_TEAM_AUTOPLAN \"$TEAM\" start .. @../../goal @../../../roster; ls -a ../../app-coder1"), ("lead", "T stop \"$PWD\"; T start \"$PWD\" @../goal"), ("lead", "cd /; T stop ~/app; T resume ~/app")]),
-    "start-on-a-running-team": ("@fast-gate true\n", [("lead", "T start \"$PWD\" 'Goal ü'"), ("lead", "T start \"$PWD\" again 2")]),  # by itself: every later step would differ too
+    "start-on-a-running-team": ("@fast-gate true || make test\n", [("lead", "T start \"$PWD\" 'Goal ü'"), ("lead", "T start \"$PWD\" again 2")]),  # by itself: every later step would differ too
     "start-over-a-solo-run": ("", [("lead", "AUTO_OMP_AGENTS=2 \"$(dirname \"$TEAM\")/auto-omp.sh\" start \"$PWD\" alone >/dev/null; AUTO_AGENT_BUDGET=5 T start \"$PWD\" x"), ("lead", "AUTO_AGENT_BUDGET=6 T start \"$PWD\" x 5"), ("lead", "T budget")]),
     "start-refused-by-the-checks": ("@needs no-such-tool\n", [("lead", "T start \"$PWD\" x"), ("lead", "AUTO_TEAM_PREFLIGHT=0 T start \"$PWD\" x"), ("lead", "T stop \"$PWD\""), ("lead", "sed -i 's/@needs.*/@remind nothing.md/' ../../roster; T start \"$PWD\" x @../../roster; AUTO_TEAM_PREFLIGHT=0 T start \"$PWD\" x @../../roster"),
         ("lead", "T stop \"$PWD\""), ("lead", "sed -i 's/@remind.*/@remind general/' ../../roster; T start \"$PWD\" x @../../roster")]),
@@ -247,8 +248,9 @@ SCENARIOS = {
     "start-an-old-team": ("", [("lead", "sed -i '/^ROSTER/d; $a CODERS=2' ~/.omp/auto-team/*.team; rm -r ~/.omp/auto-team/app; T start \"$PWD\" x"), ("lead", "T stop \"$PWD\"; rm ~/.omp/auto-team/*.team; T stop \"$PWD\"; T resume \"$PWD\"; T advisors \"$PWD\"; T route \"$PWD\"; T cancel \"$PWD\" lead")]),
     "start-a-large-team": ("a1 | builder\na2 | builder\n", [("lead", "T resume \"$PWD\"")]),
     "goals-of-a-small-team": ("=boss | integrator | * | Leads: `code` $HOME \\\\n %s\none | builder | ui,*,core | Role | with bars\n", []),
+    "goals-of-another-gate": ("two | builder | core | Coder\n@fast-gate CI=1 npm run 'a b' && true\n", []),
     "goals-without-builders": ("=boss | integrator\nkeep | gatekeeper | core\nlook | auditor | docs,api\n@render make look\n@protect docs/ops 'x y'\n@land-max 3\n@batch-cap 90\n", []),
-    "goals-with-every-line": ("two | builder | core,ui | Coder\nmore | reviewer | *,docs\n@fast-gate make 'a b' && echo \"`date`\"\n@render python3 look.py $X\n@render-paths site/ docs/*.png\n@protect Makefile\n@protect ops/\n@remind general\n"
+    "goals-with-every-line": ("two | builder | core,ui | Coder\nmore | reviewer | *,docs\n@fast-gate make 'a b' && echo \"`date`\" || make test\n@render python3 look.py $X\n@render-paths site/ docs/*.png\n@protect Makefile\n@protect ops/\n@remind general\n"
                               "@remind-every 7 # often\n@lookups strict\n@context-cap 0\n@advisor * fake/fast\n@advisor builder fake/strong # best\n@advisor auditor off\n@advisor-every 5\n@model strong fake/strong\n@route builder strong\n", []),
     "advisors": ("", [("lead", "T advisors; printf '@advisor reviewer fake/fast\\n' >>~/.omp/auto-team/app/roster; T advisors \"$PWD\""), ("lead", "sed -i 's/@advisor.*/@advisor * off/' ~/.omp/auto-team/app/roster; mkdir -p .omp; git add -f .omp; T advisors \"$PWD\"")]),
     "stop-and-resume": ("", [("lead", "T stop; T resume"), ("lead", "T stop /tmp"), ("lead", "T route /tmp"), ("lead", "T resume \"$PWD\""), ("lead", "T resume \"$PWD\""), ("lead", "sed -i 's/^AUTOPLAN.*/AUTOPLAN=1/' ~/.omp/auto-team/app.team; T resume \"$PWD\""), ("lead", "T stop \"$PWD\"; T stop \"$PWD\""),
@@ -269,10 +271,10 @@ SCENARIOS = {
         ("lead", on_main("git rm -rq docs") + "; T doctor \"$PWD\"")]),
     "doctor-page-check-lines": ("", [("lead", "for r in 'nothing-here x' './look x' 'docs/goals/cycle-1/BACKLOG.md' '/no/such' 'A=1 B=\"x y\" true' '\"$X\" y' 'cd docs && true' 'if true; then true; fi' '../only-mine'; do sed -i '/^@render/d' ~/.omp/auto-team/app/roster; echo \"@render $r\" >>~/.omp/auto-team/app/roster; T doctor \"$PWD\" | grep render; done"),
         ("lead", "printf '#!/bin/sh\\n' >../mine; chmod +x ../mine; sed -i 's/^@render.*/@render mine now/' ~/.omp/auto-team/app/roster; PATH=$PWD/..:$PATH T doctor \"$PWD\" | grep render")]),
-    "doctor-gate": ("@fast-gate pwd >~/where; echo in the gate; [ ! -e bad.txt ]\n@render bash ~/render.sh\n@render-paths site/\n", [("lead", SAYS.format("echo looked; echo x >made; git add made; echo p >$AUTO_TEAM_SHOTS/p.png; exit 0") + "; T doctor \"$PWD\" --gate | tail -4"),
+    "doctor-gate": ("@fast-gate pwd >~/where; echo in the gate; [ ! -e bad.txt ] || { exit 1; make test; }\n@render bash ~/render.sh\n@render-paths site/\n", [("lead", SAYS.format("echo looked; echo x >made; git add made; echo p >$AUTO_TEAM_SHOTS/p.png; exit 0") + "; T doctor \"$PWD\" --gate | tail -4"),
         ("lead", SAYS.format("echo bad page; exit 1") + "; AUTO_TEAM_CHROME=/x T doctor \"$PWD\" --gate | tail -4"), ("lead", "echo x >.git/auto-team/render-failed; " + SAYS.format("echo y; exit 4") + "; T doctor \"$PWD\" --gate | tail -4; " + SAYS.format("exit 0") + "; T doctor \"$PWD\" --gate | tail -2"),
         ("lead", on_main("echo x >bad.txt") + "; T doctor \"$PWD\" --gate | tail -4; git worktree list | wc -l")]),
-    "doctor-handoff": ("@fast-gate echo $PATH; true\n@render bash ~/render.sh\n@handoff-check ./check.sh now\n", [("lead", SAYS.format("echo seen; exit 0") + "; T doctor \"$PWD\" --handoff"), ("lead", "git switch -q --detach; T doctor \"$PWD\" --handoff --gate | grep tree"),
+    "doctor-handoff": ("@fast-gate echo $PATH; true || make test\n@render bash ~/render.sh\n@handoff-check ./check.sh now\n", [("lead", SAYS.format("echo seen; exit 0") + "; T doctor \"$PWD\" --handoff"), ("lead", "git switch -q --detach; T doctor \"$PWD\" --handoff --gate | grep tree"),
         ("lead", on_main("printf '#!/bin/sh\\necho checking $1; [ -e done ]\\n' >check.sh; chmod +x check.sh; echo Ship it >docs/goals/cycle-1/GOAL.md") + "; git switch -q main; echo \"$(git rev-parse main) check.sh\" >~/.omp/auto-team/app/handoff-seal; echo 1 >~/.omp/auto-team/app/handoff-cycle; T doctor \"$PWD\" --handoff"),
         ("lead", "echo x >done; T doctor \"$PWD\" --handoff | grep tree; git add done; git commit -qm done; T doctor \"$PWD\" --handoff"), ("lead", "echo '# softer' >>check.sh; git commit -qam softer; echo 2 >~/.omp/auto-team/app/handoff-cycle; T doctor \"$PWD\" --handoff --gate | grep -E 'cycle|handoff'")]),
     "batch-guard": ("@batch-cap 0\n", [*ready("c1-001"), ("lead", "git merge -q --no-ff -m 'Merge c1-001' review/c1-001; echo b >b; git add b; git commit -qm 'not now'; git merge -q --no-ff -m x main")]),
@@ -287,7 +289,7 @@ SCENARIOS = {
         ("lead", "items 5 1 10 >~/plan; printf '\\377\\n' >>~/plan; FAKE_OMP_PLAN=$(plans 5) P \"$PWD\" omp 2>&1 | grep -v '^  \\|^Traceback\\|^Unicode'"),
         ("lead", "items 6 1 9 >~/plan; FAKE_OMP_PLAN=$(plans 6 'test ! -e ~/again || rm GOAL.md; touch ~/again; echo \" - [ ] c6-010 odd\" >>BACKLOG.md') P \"$PWD\" omp"),
         ("lead", "printf '#!/bin/bash\\necho \"$CLAUDE_CONFIG_DIR ${@:1:5}\"; bash -c \"$FAKE_OMP_PLAN\"\\n' >../claude; chmod +x ../claude; items 7 1 10 >~/plan; PATH=~:$PATH FAKE_OMP_PLAN=$(plans 7) P \"$PWD\" claude")]),
-    "planner-of-a-big-team": ("a1 | builder | x,*\na2 | builder | x,y\na3 | builder\na4 | builder\n@fast-gate make  'a  b' # and\n", [("lead", "items 2 1 10 >~/plan; FAKE_OMP_PLAN='printf \"%s\\n\" \"$FAKE_OMP_PROMPT\"; '\"$(plans 2)\" P \"$PWD\" omp")]),
+    "planner-of-a-big-team": ("a1 | builder | x,*\na2 | builder | x,y\na3 | builder\na4 | builder\n@fast-gate make test  'a  b' # and\n", [("lead", "items 2 1 10 >~/plan; FAKE_OMP_PLAN='printf \"%s\\n\" \"$FAKE_OMP_PROMPT\"; '\"$(plans 2)\" P \"$PWD\" omp")]),
     "architect": ("@handoff-check ./check.sh now\n@render bash ~/render.sh\n@remind general\n@lookups strict\n", [("lead", "T architect; T architect \"$PWD\"; T architect /tmp x; T architect \"$PWD\" --hold; T architect \"$PWD\" x 2 3; T architect \"$PWD\" --resume; T architect \"$PWD\" --resume x; T architect \"$PWD\" x x"),
         ("lead", "T architect \"$PWD\" @nothing"), ("lead", "T architect \"$PWD\" x @nothing"), ("lead", "AUTO_AGENT_BUDGET=5 T architect \"$PWD\" x; AUTO_AGENT_BUDGET=6 AUTO_OMP_AGENTS=7 T architect \"$PWD\" x; T resume \"$PWD\" >/dev/null; T architect \"$PWD\" x; T stop \"$PWD\"; T architect \"$PWD\" x @<(echo '@remind nothing-here'; cat ../../roster)"),
         ("lead", on_main("printf '#!/bin/sh\\n' >check.sh; chmod +x check.sh") + "; printf 'Build it.\\n\\nAll of it.\\n\\n' >../brief; T architect \"$PWD\" @../brief; T architect \"$PWD\" x; T architect \"$PWD\" --resume; T resume \"$PWD\""),
@@ -336,6 +338,8 @@ MEANT = {
     "pilot; rm $home.team; pilot": "an autopilot without a team says so before it ends, in its log too, as with whatever ends it",
     "T land  c1-001": "without a recorded team nobody knows the gate: it says so, where bash stopped with an unbound variable",
 }
+OWN_GATE = "the agents are told to run the team's own gate, not `make test`, which it does not have"
+ONE_WORD = "a path with a blank is one word of the commands that the program prints"
 REPO_NAMES = {"roster-forms": "my app's ü", "goals-of-a-small-team": "my app's #ü"}  # the others are called app
 
 
@@ -414,8 +418,17 @@ def play(scripts, name):
     return out
 
 
-def why(step):
-    """Why this step's difference is meant, or None."""
+def without_quotes(text):
+    """The text with each of those paths as it was printed before."""
+    return re.sub(rf'"(@?<tmp>/h/(?:{"|".join(map(re.escape, REPO_NAMES.values()))})[^"\n]*)"', r"\1", text)
+
+
+def why(name, step, old, new):
+    """Why the difference in this step of a scenario is meant, or None."""
+    if without_quotes(new) == old:
+        return ONE_WORD
+    if name == "goals-of-another-gate":
+        return OWN_GATE
     typed = step.partition(": ")[2]
     return OUTSIDE if typed.startswith("cd / && ") else MEANT.get(typed)
 
@@ -434,13 +447,14 @@ def main():
             print("\n".join(f"### {name}: {what}\n{said}" for what, said in old))
             continue
         differ = [(what, x, y) for (what, x), (_, y) in zip(old, play(a.new, name)) if x != y]
-        meant = [d for d in differ if why(d[0])]
-        differ = [d for d in differ if not why(d[0])]
+        meant = [d for d in differ if why(name, *d)]
+        differ = [d for d in differ if not why(name, *d)]
         steps += len(old)
         bad += len(differ)
         print(f"{'ok  ' if not differ else 'DIFF'} {name}: {len(old)} steps" + (f", {len(differ)} differ" if differ else ""), flush=True)
         for what, x, y in meant + differ[:3]:  # the later ones usually follow from the first
-            print(f"  meant, {why(what)}: {what}" if why(what) else f"  at: {what}")
+            reason = why(name, what, x, y)
+            print(f"  meant, {reason}: {what}" if reason else f"  at: {what}")
             print("".join("    " + l + "\n" for l in difflib.unified_diff(x.splitlines(), y.splitlines(), "old", "new", lineterm="", n=1)), end="")
     if not a.list:
         print(f"{steps} steps, {bad} differ")

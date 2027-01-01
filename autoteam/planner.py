@@ -1,7 +1,6 @@
 """The planner: one agent, run once, that writes the next cycle's goal and backlog. auto-plan.sh is its command: it says what
-the planner is given, and auto-claude.sh calls it too."""
+the planner is given, and auto-claude.sh calls it too. Windows has no such script: the autopilot calls `autoteam __plan`."""
 import os
-import posixpath
 import re
 import sys
 
@@ -9,10 +8,9 @@ from .board import read
 from .doctor import backlog_tool, go
 from .gitrepo import Stop, git
 from .roster import TEAM_HOME, Roster, repo_root, route
-from .system import ROOT, cleaning_up, run_apart, within
-from .texts import in_order
+from .system import PLAN_TYPED, cleaning_up, run_given, within
+from .texts import in_order, typed
 
-PLAN = posixpath.join(ROOT, "auto-plan.sh")
 FORMAT = 3  # the status for a plan that is still not in the team's format after its one repair
 
 
@@ -22,7 +20,7 @@ def planner(*args):
     with cleaning_up(lambda: None):
         try:
             if len(args) < 2:
-                raise Stop(f"usage: {PLAN} <repo> <omp|claude> [previous-goal-file]")
+                raise Stop(f"usage: {' '.join(map(typed, PLAN_TYPED))} <repo> <omp|claude> [previous-goal-file]")
             return plan(*args[:3])
         except (Stop, OSError) as e:
             sys.exit(f"auto-plan: {e}")
@@ -79,7 +77,7 @@ def plan(repo, harness, previous=""):
         run(repair(n, rel, fails))
         if not written():
             raise Stop(f"the planner removed {rel}/GOAL.md or BACKLOG.md while repairing the backlog; get them back from the last commit "
-                       f"that has them (git -C {top} log --oneline -- {rel})")
+                       f"that has them (git -C {typed(top)} log --oneline -- {rel})")
         if git("status", "--porcelain", "--", goal, backlog).stdout:
             commit(f"plan: repair cycle {n} backlog")
         passes, lines = lint()
@@ -114,7 +112,7 @@ def run_omp(model, prompt, goal):
     """Whether that model answered and the goal's file is there."""
     name = model or "the omp default model"
     say(f"planning with {name}")
-    if not run_apart(within(3600, ["omp", "-p", "--approval-mode", "yolo", *(["--model", model] if model else []), prompt]), stdout=sys.stderr) and os.path.isfile(goal):
+    if not run_given(within(3600, ["omp", "-p", "--approval-mode", "yolo", *(["--model", model] if model else [])]), prompt, stdout=sys.stderr) and os.path.isfile(goal):
         return True
     say(f"{name} failed")
     return False
@@ -122,8 +120,8 @@ def run_omp(model, prompt, goal):
 
 def run_claude(prompt):
     env = {**os.environ, "CLAUDE_CONFIG_DIR": os.environ.get("AUTO_CLAUDE_PROFILE") or os.path.expanduser("~/.claude-auto")}
-    return not run_apart(within(3600, ["claude", "-p", "--permission-mode", "bypassPermissions",
-                                       "--model", os.environ.get("AUTO_PLAN_CLAUDE_MODEL") or "sonnet", prompt]), stdout=sys.stderr, env=env)
+    return not run_given(within(3600, ["claude", "-p", "--permission-mode", "bypassPermissions",
+                                       "--model", os.environ.get("AUTO_PLAN_CLAUDE_MODEL") or "sonnet"]), prompt, stdout=sys.stderr, env=env)
 
 
 def prompt(n, rel, roster, prev_text):
