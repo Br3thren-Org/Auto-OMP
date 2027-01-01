@@ -74,6 +74,21 @@ class System(unittest.TestCase):
         with system.lock(path):
             pass
 
+    def test_whether_a_lock_is_held_can_be_asked_and_is_in_nobody_s_way(self):
+        file, directory = f"{self.dir}/lock", f"{self.dir}/team"
+        os.mkdir(directory)
+        for path, name, how in (file, file, system.lock), (directory, f"{directory}/.lock", system.lock_directory):
+            with self.subTest(how.__name__):
+                self.assertFalse(system.lock_held(path))  # there is no such file yet
+                with how(path):
+                    self.assertTrue(system.lock_held(path))
+                self.assertFalse(system.lock_held(path))
+                with open(name, "rb") as f:  # as lock_held has it open at that moment
+                    p = python(f"with system.{how.__name__}(sys.argv[1]) as ours:\n    print(bool(ours))", path)
+                    self.addCleanup(p.kill)
+                    self.assertEqual(p.communicate(timeout=10)[0], "True\n")
+                    self.assertEqual(f.read(), b"")
+
     def test_who_waits_for_a_lock_says_so_and_gets_it(self):
         path = f"{self.dir}/lock"
         with system.lock(path):
@@ -806,16 +821,16 @@ for _ in range(1200):
         psmux = mock.patch.dict(os.environ, PSMUX_DATA_DIR=f"{self.dir}/mux")  # not among the user's own
         psmux.start()
         self.addCleanup(psmux.stop)
-        self.assertFalse(system.terminal_alive(server, "Omp-x"))
+        self.assertFalse(system.server_alive(server) or system.terminal_alive(server, "Omp-x"))
         self.addCleanup(system.end_terminal, server)
         self.assertEqual(system.tmux(server, "new-session", "-d", "-s", "omp-x", "--", sys.executable, "-B", "-c", code, f"{self.dir}/inside").returncode, 0)
         self.until(lambda: self.read(f"{self.dir}/inside"), "the session to say something")
         self.assertEqual(self.read(f"{self.dir}/inside"), "True")
-        self.assertTrue(system.terminal_alive(server, "Omp-x"))
+        self.assertTrue(system.server_alive(server) and system.terminal_alive(server, "Omp-x"))
         self.assertFalse(system.terminal_alive(server, "other"))
-        self.assertFalse(system.terminal_alive(server + "2", "omp-x"))
+        self.assertFalse(system.server_alive(server + "2") or system.terminal_alive(server + "2", "omp-x"))
         system.end_terminal(server)
-        self.assertFalse(system.terminal_alive(server, "omp-x"))
+        self.assertFalse(system.server_alive(server) or system.terminal_alive(server, "omp-x"))
 
     def test_a_terminal_that_hangs_holds_nobody_up(self):
         # What it has started has its output too, and goes on.

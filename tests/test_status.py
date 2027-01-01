@@ -85,6 +85,18 @@ class Status(unittest.TestCase):
             server.close()
             self.assertEqual((server_alive("auto-x"), terminal_alive("auto-x", "x")), (False, False))
 
+    def test_without_a_tmux_no_terminal_is_running(self):
+        """As for cron, whose PATH may lack it: that is no error, and a server's socket alone says nothing of a session."""
+        e = Env()
+        self.addCleanup(e.__exit__)
+        at = f"{e.tmp}/t/tmux-{os.getuid()}"
+        os.mkdir(at, 0o700)
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(at + "/auto-x")
+            server.listen()
+            with mock.patch.dict(os.environ, TMUX_TMPDIR=e.tmp + "/t", PATH=e.tmp + "/none"):
+                self.assertEqual((server_alive("auto-x"), terminal_alive("auto-x", "x")), (True, False))
+
     def test_rate_counts_the_agents_of_a_project_outside_the_home_directory(self):
         e = self.env("work/app")
         self.a_team(e)

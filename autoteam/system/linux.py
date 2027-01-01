@@ -122,6 +122,8 @@ def terminal_alive(server, session):
         return not subprocess.run(["tmux", "-L", server, "has-session", "-t", session], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=ANSWER).returncode
     except subprocess.TimeoutExpired:
         return True
+    except FileNotFoundError:  # no tmux on PATH, as cron may have it
+        return False
 
 
 def units(name):
