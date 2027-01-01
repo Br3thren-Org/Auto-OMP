@@ -47,7 +47,11 @@ REQUESTS = os.path.join(D, "requests")
 def put(path, value):
     with open(path + ".new", "w", encoding="utf-8") as f:
         json.dump(value, f)
-    os.rename(path + ".new", path)
+    while True:
+        try:
+            return os.rename(path + ".new", path)
+        except PermissionError:  # a virus scanner looks at each new file for a moment
+            time.sleep(0.02)
 
 
 def launch(line, wait):
@@ -70,8 +74,11 @@ if A[0] == "__service":
         for name in os.listdir(REQUESTS):
             if name.endswith(".request"):
                 path = os.path.join(REQUESTS, name)
-                asked = json.loads(read(path))
-                os.remove(path)
+                try:
+                    asked = json.loads(read(path))
+                    os.remove(path)
+                except PermissionError:  # as in put(): the next round has it. Without this service nothing would start any more
+                    continue
                 at_work[path] = subprocess.Popen(asked["line"], env=asked["env"], cwd=asked["cwd"], creationflags=subprocess.CREATE_NO_WINDOW, **NOTHING)
         for path in [path for path, p in at_work.items() if p.poll() is not None]:
             put(path.replace(".request", ".done"), at_work.pop(path).returncode)
