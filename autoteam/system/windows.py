@@ -1126,7 +1126,7 @@ TILE_TITLE = " #{pane_title} "  # psmux puts in nothing else, and no colours
 OTHER_WINDOWS = {}  # next-window and previous-window would go to a button
 ASKS_RATES = "@rate"  # how the option begins that is there if the status bar shows the rates: psmux does not tell of its status-format
 HINTS = 1  # the line below the grid's tiles. It is the selected pane while no tile is enlarged: a click on the one that is selected already would say nothing
-HEARD = False  # psmux shows what a key's program prints only with a box over the window, so it is asked not to
+HEARD = False  # what a button's program prints is lost, and what a key's does comes in a box over the window
 FIRST = 1000  # the overview's place among the windows: behind the buttons, so that closing a window leads to one of the others
 CURSES_RESIZES = False  # PDCurses has to be told that the terminal has another size
 SLICE = 0.2  # seconds after which a wait for psmux has to look whether this program is told to end
@@ -1194,14 +1194,28 @@ def nested(text):
 
 
 def start_behind(server, argv, tell):
-    """Have the view's server start a program that has no window and ends by itself. Not with run-shell alone: psmux runs that itself and not in the server,
-    and the program would hold our pipe and end with this terminal."""
-    tell("if", "-F", "1", f"run-shell -b {nested(started(argv).replace('#', '##'))}")
+    """Start a program that has no window and ends by itself as a child of the view's server: whoever ends what belongs to this terminal does not end it, as
+    psmux does for its panes. Not with run-shell -b: that fails for good once psmux has passed a click on to a program."""
+    class Startup(ctypes.Structure):  # STARTUPINFOEX
+        _fields_ = [("size", w.DWORD), ("unused", ctypes.c_byte * 100), ("attributes", ctypes.c_void_p)]
+    size, started, line = ctypes.c_size_t(), (ctypes.c_void_p * 3)(), ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
+    kernel.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+    attributes = ctypes.create_string_buffer(size.value)
+    must(kernel.InitializeProcThreadAttributeList(attributes, 1, 0, ctypes.byref(size)), "InitializeProcThreadAttributeList")
+    with opened(int(tell("display", "-p", "#{pid}")), 0x80) as h:  # PROCESS_CREATE_PROCESS
+        parent = w.HANDLE(must(h, "OpenProcess"))
+        must(kernel.UpdateProcThreadAttribute(attributes, 0, ctypes.c_size_t(0x20000), ctypes.byref(parent), ctypes.c_size_t(ctypes.sizeof(parent)), None, None),
+             "UpdateProcThreadAttribute")  # PARENT_PROCESS
+        startup = Startup(size=ctypes.sizeof(Startup), attributes=ctypes.addressof(attributes))
+        must(kernel.CreateProcessW(None, line, None, None, False, 0x08080000, None, os.path.expanduser("~"), ctypes.byref(startup), ctypes.byref(started)),
+             "CreateProcess")  # CREATE_NO_WINDOW and EXTENDED_STARTUPINFO_PRESENT
+    for handle in started[:2]:
+        kernel.CloseHandle(w.HANDLE(handle))
 
 
 def asks(us, action):
     """The words with which a key starts us (__ui) for an action."""
-    return ["run-shell", "-b", "#{@us} " + action]
+    return ["run-shell", "#{@us} " + action]
 
 
 def remembered(server, us):
@@ -1220,23 +1234,25 @@ def finish_view(server, us, tell):
     def both(a, b):
         return "#{&&:%s,%s}" % (a, b)
     grid, small, tile = "#{==:#{window_name},grid}", "#{!=:#{window_zoomed_flag},1}", "#{m:p*,#{@act}}"
-    ours, overview = 'run-shell -b "#{@us} click #{@act} #{client_tty}"', f"select-window -t {AT}overview"
+    ours, overview = 'run-shell "#{@us} click #{@act} #{client_tty}"', f"select-window -t {AT}overview"
     # As on Linux, what needs nothing built is done without starting us: see click() in linux.py. An agent on the grid's page has its tile there.
     here = both(grid, "#{m:*|#{@act}|*,#{@page}}")
     click = " ; ".join((
         'set -gF @act "#{s/^do-//:window_name}"', "last-window",
         case(button("overview"), overview), case(button("help"), f"{overview} ; send-keys -t {AT}overview ?"),
-        case(button("close"), 'run-shell -b "#{@mux} detach-client -t #{client_tty}"'),
+        case(button("close"), 'run-shell "#{@mux} detach-client -t #{client_tty}"'),
         case(button("grid"), case(both(grid, "#{window_zoomed_flag}"), f"resize-pane -Z -t {AT}grid", case(has("grid"), f"select-window -t {AT}grid", ours))),
-        case(tile, case(here, 'set -gF @grid_anchor "#{s/^p//:@act}" ; run-shell -b "#{@mux} select-pane -t view:grid.#{e|-:#{@grid_anchor},#{@first}}"', ours)),
+        case(tile, case(here, 'set -gF @grid_anchor "#{s/^p//:@act}" ; run-shell "#{@mux} select-pane -t view:grid.#{e|-:#{@grid_anchor},#{@first}}"', ours)),
         case("#{m/r:^(more|less|prev|next)$,#{@act}}", ours)))
     # The grid has its agent buttons, and titles over its tiles: both are the whole view's in psmux. Worked out when it is set, as the window may have
     # changed again by then. Its tiles are evened if the terminal has another size than when they last were.
+    loose, hint = both(grid, both(small, "#{!=:#{pane_index},#{@hint}}")), 'run-shell "#{@mux} select-pane -t view:grid.#{@hint}"'
     built = "#{m/r:^grid(-next)?$,#{window_name}}"
     dress = " ; ".join((
         'set -gF status "#{?%s,#{?@grid_rows,#{@grid_rows},on},on}"' % built, 'set -gF pane-border-status "#{?%s,top,off}"' % built,
-        case(both(grid, both(small, "#{!=:#{window_width}x#{window_height},#{@laid}}")), 'run-shell -b "#{@us} layout"')))
-    tell("set", "-g", "base-index", str(FIRST))
+        case(loose, hint),  # what the updater asked of a tile while the grid was not in front has selected that
+        case(both(grid, both(small, "#{!=:#{window_width}x#{window_height},#{@laid}}")), 'run-shell "#{@us} layout"')))
+    tell("set", "-g", "base-index", str(FIRST), ";", "set", "-g", "display-time", "1")  # else what the updater asks of a tile that is just gone covers the buttons
     tell(*buttons(BUTTONS))
     for key in "l", "w", "'", ".":  # psmux' own, that lead to any window or move one
         tell("unbind", key)
@@ -1244,9 +1260,8 @@ def finish_view(server, us, tell):
     for hook in "client-resized", "client-attached":
         tell("set-hook", "-g", hook, case("1", dress))
     # A tile that is clicked, or gone to with a key, is enlarged; once none is, the hint is selected.
-    loose = both(grid, both(small, "#{!=:#{pane_index},#{@hint}}"))
     tell("set-hook", "-g", "after-select-pane", case(loose, "resize-pane -Z"))
-    tell("set-hook", "-g", "after-resize-pane", case(loose, 'run-shell -b "#{@mux} select-pane -t view:grid.#{@hint}"'))
+    tell("set-hook", "-g", "after-resize-pane", case(loose, hint))
 
 
 def buttons(names):

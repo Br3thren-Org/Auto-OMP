@@ -105,5 +105,23 @@ LLM provider (input, output, cached, hit rate). It reads token usage from omp's
 session files, so it is the real rate, not a sum of the live counters (which only show while an agent
 is streaming).
 
+## On Windows
+
+The view runs in psmux and is used as above. It needs one package, as Python for Windows cannot draw the overview without it;
+`view` says so if it is missing, and everything else works without:
+
+```powershell
+python -m pip install windows-curses
+```
+
+What is different:
+
+- There is no system panel, and so no keys `s` and `m`.
+- The line below the grid's tiles takes what you type while no tile is enlarged. On Linux that goes to the selected tile's agent.
+- A tile's title is in one colour. The agent buttons have the colours of the states.
+- While the grid is open, an agent's screen has the size of the terminal that was used last, also if you have attached to the agent
+  elsewhere.
+- Mirroring 4 idle agents costs about a tenth of one core.
+
 The view's keyboard prefix is Ctrl-a, so Ctrl-b still reaches the agent's own tmux. Ctrl-b d detaches
 only that mirror, and it reattaches.

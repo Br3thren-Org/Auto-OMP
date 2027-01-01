@@ -44,6 +44,7 @@ class Terminal:
 
     def click(self, text, nth=0):
         """Click where that text is on the screen."""
+        self.e.until(lambda: text in self.screen(), 5, f"{text!r} on the screen")
         lines = self.screen().split("\n")
         at = [(line.index(text) + 2, y) for y, line in enumerate(lines, 1) if text in line]
         if len(at) <= nth:
@@ -135,6 +136,9 @@ class ViewCase(unittest.TestCase):
         run = self.runs[name]
         return self.e.tmux("auto-" + run, "display", "-p", "-t", run.lower(), "#{window_width}x#{window_height}").stdout.strip()
 
+    def tile_width(self, name):
+        return self.v("display", "-p", "-t", f"view:grid.{self.names.index(name)}", "#{pane_width}")
+
     def processes(self, *words):
         """Those of this view's processes that have these words in their command lines."""
         every = {pid: windows.arguments(pid) for pid in windows.processes()}
@@ -194,13 +198,13 @@ class Four(ViewCase):
         self.until(lambda: self.at() == "overview 0 0", "the overview again")
         t.type("g")
         self.until(lambda: self.at() == "grid 0 4" and self.tiles() == self.names, "the grid")
-        self.until(lambda: self.agent_size("coder1").startswith("75x"), "the tile's size")
+        self.until(lambda: self.agent_size("coder1").startswith(self.tile_width("coder1") + "x"), "the tile's size")
         t.type("C-a", "o")
         self.until(lambda: self.at() == "overview 0 0", "the overview again")
         t.type("Enter")  # it is open, and its mirror has been there all the time
         self.until(lambda: self.at() == "coder1 0 0" and self.agent_size("coder1").startswith("150x"), "the whole window again")
         t.type("C-a", "g")
-        self.until(lambda: self.at() == "grid 0 4" and self.agent_size("coder1").startswith("75x"), "the tile's size again")
+        self.until(lambda: self.at() == "grid 0 4" and self.agent_size("coder1").startswith(self.tile_width("coder1") + "x"), "the tile's size again")
         self.assertEqual(self.windows(), ["overview", "coder1", "grid"])
         # Neither these keys nor the end of a window lead to a button.
         t.type("C-a", "o")

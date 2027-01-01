@@ -147,9 +147,9 @@ def ui(repo, v, act="", arg="", client=""):
     try:
         View(settings["REPO"], roster, v).do(act, arg, client)
     except Stop as e:
-        if not HEARD:  # tmux shows what its keys' programs say
-            tmux(v, "display-message", str(e))
-        raise
+        if HEARD:  # tmux shows what its keys' programs say
+            raise
+        tmux(v, "display-message", "-d", "5000", str(e))
 
 
 class View:
