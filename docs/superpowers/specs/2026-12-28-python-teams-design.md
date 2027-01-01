@@ -1,6 +1,6 @@
 # Teams in Python, for Linux and Windows
 
-Status: steps 1 to 5 of six are merged and live on dev-box (#28, #30, #32, #34, #36). Step 6 comes in three parts, and the first is planned. The operator chose Python for both systems over a second version in PowerShell and
+Status: steps 1 to 5 of six are merged and live on dev-box (#28, #30, #32, #34, #36). Step 6 comes in three parts: the first is merged (#38), the second is planned. The operator chose Python for both systems over a second version in PowerShell and
 over Go. A trial of what is new on Windows has passed; its results are at the end.
 
 ## Problem
@@ -68,7 +68,7 @@ A package `autoteam/` beside the scripts. Each module has one job, and only `sys
 | --- | --- | --- |
 | a lock that ends with its process | `fcntl.flock` | `msvcrt.locking` |
 | run a command and end all it started | a systemd scope in the heavy slice | a job object |
-| keep the autopilot running | a systemd user service | a Task Scheduler task at logon, with a loop of its own |
+| keep the autopilot running | a systemd user service | a Task Scheduler task that is started each minute and has no second instance |
 | start and stop an agent | `auto-omp.sh` | `auto-omp.ps1` |
 | terminal sessions | `tmux` | `psmux` |
 | the shell for `@fast-gate` and other roster commands | `bash` | Git's `bash.exe`, by its full path: a bare `bash` can be WSL's |
@@ -105,8 +105,9 @@ test is written against bash first.
 
 - A team starts when its user logs in, like the single agent, and for the same reasons.
 - **The gate:** Windows has no `make`. `start` refuses a team whose `@fast-gate` cannot run and names the line to add,
-  for example `@fast-gate python -m unittest`. The agents' texts name the team's own gate instead of `make test`, on
-  both systems.
+  for example `@fast-gate python -m unittest`. The agents' texts say `make test` if the gate has it in it, and else name
+  the team's own gate, on both systems: a gate can also hold builds and a browser's tests, which are too much for every
+  item. A team from a number of coders is refused for the same reason, with the roster to save instead.
 - **Heavy commands** wait for a slot and run at low priority, but there is no common CPU limit of 70% as on Linux.
 - **Left out:** the page check (`@render`) and the view's system panel. `doctor` and the view say so.
 - **The view:** psmux 3.4.0 lacks four things the view uses, and each has another way:
