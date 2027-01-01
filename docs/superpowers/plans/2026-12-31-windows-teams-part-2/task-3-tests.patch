@@ -1,0 +1,709 @@
+diff --git a/tests/test_doctor.py b/tests/test_doctor.py
+index d0e5ca4f82ad8e2f3f201c2a7fe423611a850c88..f45e1b3b245a654d86965342fe783e85a17638b0 100644
+--- a/tests/test_doctor.py
++++ b/tests/test_doctor.py
+@@ -1,6 +1,5 @@
+ """auto-team.sh doctor: what is checked before a team starts, that `start` runs the same checks,
+ and that a push the remote rejects shows up in the team's status."""
+-import fcntl
+ import json
+ import os
+ import shutil
+@@ -12,7 +11,12 @@ import time
+ import unittest
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+-from harness import ROSTER, TESTS, Env  # noqa: E402
++from harness import ROSTER, TESTS, WINDOWS, Env, alive, fake_program, held, linux, real, tell  # noqa: E402
++
++PYTHON3 = "python" if WINDOWS else "python3"  # as the agents' commands name it
++PID, PWD = ("cat /proc/$$/winpid", "pwd -W") if WINDOWS else ("echo $$", "pwd")  # a script's number and place, as the test knows them
++SIGNALS = (signal.SIGTERM,) if WINDOWS else (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
++STAYS = "sleep 300; true" if WINDOWS else "exec sleep 300"  # with exec it would get another number there
+ 
+ ITEMS = [f"c1-00{i} (core, S, P0): Item {i} — works" for i in range(1, 4)]
+ LANES = """lead | integrator | * | Owns main
+@@ -31,25 +35,24 @@ class Case(unittest.TestCase):
+         self.addCleanup(shutil.rmtree, fakes, ignore_errors=True)
+         e = Env(PATH=f"{fakes}:{TESTS}/fakes:{path or os.environ['PATH']}", **extra)
+         e.bin = fakes
++        if WINDOWS:
++            e.bin = fakes.replace("\\", "/")
++            e.env["PATH"] = os.pathsep.join((e.bin, f"{e.tmp}/fakes", path or os.environ["PATH"]))
++            e.with_agents_path()
+         return e
+ 
+     def fake(self, e, name, script):
+-        p = os.path.join(e.bin, name)
+-        with open(p, "w") as f:
+-            f.write("#!/bin/bash\n" + script + "\n")
+-        os.chmod(p, 0o755)
++        fake_program(f"{e.bin}/{name}", "#!/bin/bash\n" + script + "\n")
+ 
+     def agents_have(self, e, name, script):
+         """A program in the first directory of the agents' PATH, which is not on the caller's."""
+-        d = os.path.join(e.home, ".local/bin")
+-        os.makedirs(d, exist_ok=True)
+-        with open(os.path.join(d, name), "w") as f:
+-            f.write("#!/bin/bash\n" + script + "\n")
+-        os.chmod(os.path.join(d, name), 0o755)
+-        return os.path.join(d, name)
++        fake_program(f"{e.home}/.local/bin/{name}", "#!/bin/bash\n" + script + "\n")
++        return f"{e.home}/.local/bin/{name}"
+ 
+     def path_without(self, prog):
+         """PATH where every directory that has <prog> is replaced by links to all its other programs."""
++        if WINDOWS:  # there a program has a directory of its own, and links need a right
++            return os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep) if not shutil.which(prog, path=d))
+         out = []
+         for d in os.environ["PATH"].split(":"):
+             if not os.path.exists(os.path.join(d, prog)):
+@@ -93,6 +96,8 @@ class Case(unittest.TestCase):
+ 
+     def no_answer(self, e, push):
+         """`timeout ... git push <push> ...` ends as it does when origin doesn't answer in time."""
++        if WINDOWS:  # there is no timeout to stand in for: it really takes that long
++            return self.fake(e, "git", f'[[ " $* " == *" push {push} "* ]] && sleep 200\nexec {real("git")} "$@"')
+         self.fake(e, "timeout", f'[[ " $* " == *" push {push} "* ]] && exit 124\nexec {shutil.which("timeout")} "$@"')
+ 
+     def doctor(self, e, *args, roster=ROSTER, **env):
+@@ -224,26 +229,27 @@ class Checks(Case):
+         with self.env() as e:
+             e.git_repo(ITEMS)
+             self.origin(e)
+-            hangs = 'echo $$ >"$HOME/pid"; exec sleep 300'
++            hangs = f'{PID} >"$HOME/pid"; {STAYS}'
+             roster = "@" + e.write("roster", ROSTER)
+-            push = lambda: self.fake(e, "git", f'[[ $1 != push ]] || {{ {hangs}; }}\nexec {shutil.which("git")} "$@"')
++            push = lambda: self.fake(e, "git", f'[[ $1 != push ]] || {{ {hangs}; }}\nexec {real("git")} "$@"')
+             for check, stand_in, *command in (("push", push, "doctor", e.repo, roster), ("push", push, "start", e.repo, "Build it", roster),
+-                                              ("python", lambda: self.agents_have(e, "python3", hangs), "doctor", e.repo, roster)):  # it is asked before the push
++                                              ("python", lambda: self.agents_have(e, PYTHON3, hangs), "doctor", e.repo, roster)):  # it is asked before the push
+                 stand_in()
+-                for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
++                for sig in SIGNALS:
+                     with self.subTest(command[0], check=check, sig=sig):
+-                        p = subprocess.Popen([e.scripts + "/auto-team.sh", *command], cwd=e.repo, env=e.env,
++                        p = subprocess.Popen([e.T, *command], cwd=e.repo, env=e.env,
+                                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                         self.addCleanup(p.kill)
+                         e.until(lambda: e.read(e.home, "pid").strip(), 60, "the check to run")
+                         pid = e.read(e.home, "pid").strip()
+                         os.remove(e.home + "/pid")
+-                        p.send_signal(sig)  # to the program alone
++                        tell(p, sig)  # the program alone
+                         self.assertEqual(p.wait(30), 128 + sig)
+-                        self.assertFalse(os.path.exists(f"/proc/{pid}"))
++                        self.assertFalse(alive(pid))
+                 if command[0] == "start":  # nothing was recorded, and nothing holds the autopilot
+-                    self.assertEqual(os.listdir(e.home + "/.omp/auto-team/app"), [])
++                    self.assertEqual(os.listdir(e.home + "/.omp/auto-team/app"), [".lock"] if WINDOWS else [])
+ 
++    @linux("links need a right on Windows that few have")
+     def test_a_roster_path_through_a_link(self):
+         with self.env() as e:
+             e.git_repo(ITEMS)
+@@ -351,18 +357,19 @@ class Checks(Case):
+             python = 'exec %s -c \'import sys; sys.version_info = %s; exec(sys.argv[1])\' "$2"'
+             for version, severity in (((3, 9, 21), "FAIL"), ((2, 7, 18), "FAIL"), ((3, 10, 0), "ok"), ((3, 12, 3), "ok")):
+                 with self.subTest(version):
+-                    theirs = self.agents_have(e, "python3", python % (sys.executable, version))
++                    theirs = self.agents_have(e, PYTHON3, python % (real(sys.executable), version))
+                     rc, out = self.doctor(e)
+                     self.has(out, severity, "python: .*" + ".".join(map(str, version)))
+                     self.assertIn(theirs, out)
+                     self.assertEqual(rc, int(severity == "FAIL"), out)
+                     if severity == "FAIL":
+-                        self.has(out, "FAIL", r"python: .*3\.10 or later.*~/\.local/bin/python3")
+-            self.agents_have(e, "python3", "exit 3")
++                        self.has(out, "FAIL", r"python: .*3\.10 or later.*" + (r"winget install Python\." if WINDOWS else r"~/\.local/bin/python3"))
++            self.agents_have(e, PYTHON3, "exit 3")
+             rc, out = self.doctor(e)
+             self.has(out, "FAIL", r"python: .*does not run \(status 3\)")
+             self.assertEqual(rc, 1)
+ 
++    @linux("the Python that runs the program is always on the agents' PATH there; tests/windows has its own")
+     def test_agents_without_a_python(self):
+         with self.env() as e:
+             e.git_repo(ITEMS)
+@@ -380,7 +387,7 @@ class Checks(Case):
+     def test_the_gate_runs_on_main_outside_the_checkout(self):
+         with self.env() as e:
+             e.git_repo(ITEMS)
+-            roster = ROSTER.replace("@fast-gate true", '@fast-gate pwd >"$HOME/gate-dir"; seq 1 7; test -f ok.txt')
++            roster = ROSTER.replace("@fast-gate true", f'@fast-gate {PWD} >"$HOME/gate-dir"; seq 1 7; test -f ok.txt')
+             with open(e.repo + "/ok.txt", "w") as f:  # in the checkout but not on main
+                 f.write("x\n")
+             self.hasnt(self.doctor(e, roster=roster)[1], "gate:")  # only with --gate
+@@ -404,13 +411,14 @@ class Checks(Case):
+             with open(hook, "w") as f:
+                 f.write("#!/bin/sh\necho 'one line'\necho 'no room' >&2\nexit 3\n")
+             os.chmod(hook, 0o755)
+-            rc, out = self.doctor(e, "--gate", roster=ROSTER.replace("@fast-gate true", '@fast-gate echo x >"$HOME/gate-ran"') + "@render true\n")
++            rc, out = self.doctor(e, "--gate", roster=ROSTER.replace("@fast-gate true", '@fast-gate echo x >"$HOME/gate-ran"') + ("" if WINDOWS else "@render true\n"))
+             self.has(out, "FAIL", "gate: could not check out main in a temporary worktree: no room$")
+             self.assertEqual((rc, out.count("FAIL")), (1, 1), out)
+             self.hasnt(out, "page check:")
+             self.assertFalse(os.path.exists(e.home + "/gate-ran"))
+             self.assertEqual(len(e.sh("git", "worktree", "list").stdout.splitlines()), 1)
+ 
++    @linux("timeout, for which a program of the test's stands in; tests/windows has its own")
+     def test_the_gates_time_limit_is_the_rosters(self):
+         with self.env() as e:
+             e.git_repo(ITEMS)
+@@ -420,6 +428,13 @@ class Checks(Case):
+             limits = [l.split()[1] for l in e.read(e.home, "limits").splitlines() if "bash -c" in l]
+             self.assertEqual(limits, ["15m", "7m"])
+ 
++    def test_a_roster_that_begins_with_a_mark(self):
++        """As PowerShell 5 and other Windows programs write UTF-8."""
++        with self.env() as e:
++            e.git_repo(ITEMS)
++            r = e.team("doctor", e.repo, "@" + e.write("roster", "\ufeff" + ROSTER), check=False)
++            self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
++
+     def test_a_bad_roster_is_refused(self):
+         with self.env() as e:
+             e.git_repo(ITEMS)
+@@ -513,8 +528,9 @@ class Handoff(Case):
+         with self.env() as e:
+             self.repo(e, **{"check.sh": "#!/bin/bash\necho 'the work is not done'; exit 1\n"})
+             roster = ROSTER + "@handoff-check ./check.sh\n"
+-            e.sh("chmod", "+x", "check.sh")
+-            e.sh("git", "commit", "-qam", "the check can be run")
++            os.chmod(e.repo + "/check.sh", 0o755)
++            e.sh("git", "update-index", "--chmod=+x", "check.sh")
++            e.sh("git", "commit", "-qm", "the check can be run")
+             sealed = e.sh("git", "rev-parse", "main").stdout.strip()
+             os.makedirs(e.home + "/.omp/auto-team/app")
+             with open(e.home + "/.omp/auto-team/app/handoff-seal", "w") as f:
+@@ -531,6 +547,7 @@ class Handoff(Case):
+             self.assertIn("the work is not done", out)
+             self.assertEqual(rc, 1)
+ 
++    @linux("a python3 found on PATH; there it is the one that runs the program, by its full path")
+     def test_a_backlog_check_that_stops_half_way_is_not_a_pass(self):
+         with self.env() as e:
+             self.repo(e)
+@@ -543,6 +560,7 @@ class Handoff(Case):
+                 self.has(out, "FAIL", "backlog format: the check of docs/goals/cycle-1/BACKLOG.md did not finish")
+                 self.assertEqual(rc, 1, out)
+ 
++    @linux("a python3 found on PATH; there it is the one that runs the program, by its full path")
+     def test_a_backlog_check_that_dies_before_it_has_read_a_long_backlog(self):
+         with self.env() as e:
+             self.repo(e)
+@@ -587,7 +605,7 @@ git add drawn.txt; git commit -qm "the check's own commit"
+ [[ ! -e $HOME/check-waits ]] || { echo $$ >"$HOME/check-pid"; exec sleep 300; }
+ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
+ """
+-    GATED = ROSTER.replace("@fast-gate true", '@fast-gate pwd >"$HOME/gate-ran"; echo built >built.txt')
++    GATED = ROSTER.replace("@fast-gate true", f'@fast-gate {PWD} >"$HOME/gate-ran"; echo built >built.txt')
+     RENDER = GATED + "@render bash check.sh --all\n@render-paths site/\n"
+     FINDING = 'app /bad.html 390 light: squeezed text: 4 words on 4 lines in a column 9 px wide: main > p "Four words drawn here"'
+ 
+@@ -604,7 +622,7 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
+         e.git_repo(ITEMS)
+         for path, text in {"site/index.html": "x\n", "check.sh": self.CHECK, **files}.items():
+             self.put(e, path, text)
+-        e.env["TMPDIR"] = os.path.join(e.tmp, "tmp")
++        e.env["TMPDIR"] = e.env["TEMP"] = e.env["TMP"] = os.path.join(e.tmp, "tmp")
+         os.mkdir(e.env["TMPDIR"])
+ 
+     def nothing_left(self, e):
+@@ -622,6 +640,7 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
+                 self.hasnt(out, "(render|protect|page check):")
+             self.assertFalse(os.path.exists(e.repo + "/.git/auto-team"))
+ 
++    @linux("Windows has no page check")
+     def test_the_command_must_be_there_to_run(self):
+         with self.env() as e:
+             self.repo(e, **{"tools/plain.sh": "true\n", "tools/run.sh": "true\n"})
+@@ -651,6 +670,7 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
+                     if wrong:  # what is wrong comes first: a long command would push it out of the status
+                         self.assertLess(text.index(wrong), text.index(f"'{command}'"))
+ 
++    @linux("Windows has no page check")
+     def test_a_program_only_the_caller_has_is_said_apart(self):
+         with self.env() as e:
+             self.repo(e)
+@@ -667,6 +687,7 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
+             rc, out = self.doctor(e, "--gate", roster=ROSTER + "@render only-theirs\n")
+             self.assertEqual([s for s, _ in self.said(out, "render") + self.said(out, "page check")], ["ok", "ok"], out)
+ 
++    @linux("Windows has no page check")
+     def test_the_browser_must_start(self):
+         with self.env() as e:
+             self.repo(e)
+@@ -717,7 +738,7 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
+     def test_paths_that_name_nothing_warn_and_those_git_refuses_fail(self):
+         with self.env() as e:
+             self.repo(e, **{"docs/approved/a.png": "a\n", "docs/approved/b.png": "b\n", "docs/my dir/c.png": "c\n", "ops/x.sh": "x\n"})
+-            for setting, check in (("protect", "protect"), ("render-paths", "render")):
++            for setting, check in (("protect", "protect"), ("render-paths", "render"))[:1 if WINDOWS else 2]:
+                 for paths, bad in (
+                         ("docs/approved/ ops/", []), ("docs/*.png ops/x.sh", []), ("docs/my?dir/*", []), (":(glob)docs/**/*.png", []),
+                         ("docs/desing/ ops/ docs/top.png", [("warn", "docs/desing/"), ("warn", "docs/top.png")]),
+@@ -742,14 +763,14 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
+             self.assertEqual(r.returncode, 1)
+             self.assertRegex(r.stderr, r"(?m)^FAIL +protect: .*'/ops/'.*T submit")
+ 
++    @linux("Windows has no page check")
+     def test_gate_runs_the_command_after_the_gate_where_it_ran(self):
+         with self.env() as e:
+             self.repo(e)
+             self.assertEqual(self.said(self.doctor(e, roster=self.RENDER)[1], "page check"), [])  # only with --gate
+             before = e.sh("git", "rev-parse", "main").stdout
+             os.makedirs(e.repo + "/.git/auto-team")
+-            with open(e.repo + "/.git/auto-team/.land.lock", "w") as lock:
+-                fcntl.flock(lock, fcntl.LOCK_EX)  # a landing is in progress: doctor does not wait for it
++            with held(e.repo + "/.git/auto-team/.land.lock"):  # a landing is in progress: doctor does not wait for it
+                 rc, out = self.doctor(e, "--gate", roster=self.RENDER)
+             self.assertEqual(self.said(out, "page check"), [("ok", "'bash check.sh --all' finds nothing on main")], out)
+             self.assertEqual(rc, 0, out)
+@@ -760,6 +781,7 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
+             self.assertEqual(e.sh("git", "rev-parse", "main").stdout, before)
+             self.nothing_left(e)
+ 
++    @linux("Windows has no page check")
+     def test_gate_reports_findings_and_what_could_not_run(self):
+         with self.env() as e:
+             self.repo(e)
+@@ -789,6 +811,7 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
+             rc, out = self.doctor(e, "--gate", roster=self.RENDER.replace("echo built >built.txt", "false"))
+             self.assertIn("The gate failed before it", self.said(out, "page check")[0][1])
+ 
++    @linux("Windows has no page check")
+     def test_a_run_that_works_ends_the_record_of_one_that_could_not(self):
+         with self.env() as e:
+             self.repo(e)
+@@ -818,6 +841,7 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
+             self.assertEqual(after, text)
+             self.assertRegex(line, r"^could not run on main: no browser was found \(status 2\); ")
+ 
++    @linux("Windows has no page check")
+     def test_an_interrupted_run_leaves_nothing(self):
+         with self.env() as e:
+             self.repo(e)
+@@ -844,21 +868,22 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
+     def test_a_gate_that_is_interrupted_leaves_nothing(self):
+         with self.env() as e:
+             self.repo(e)
+-            roster = self.GATED.replace("@fast-gate ", '@fast-gate echo $$ >"$HOME/gate-pid"; exec sleep 300; ')
+-            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
++            roster = self.GATED.replace("@fast-gate ", f'@fast-gate {PID} >"$HOME/gate-pid"; {STAYS}; ')
++            for sig in SIGNALS:
+                 with self.subTest(sig=sig):
+-                    p = subprocess.Popen([e.scripts + "/auto-team.sh", "doctor", e.repo, "@" + e.write("roster", roster), "--gate"], cwd=e.repo, env=e.env,
++                    p = subprocess.Popen([e.T, "doctor", e.repo, "@" + e.write("roster", roster), "--gate"], cwd=e.repo, env=e.env,
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                     self.addCleanup(p.kill)
+                     e.until(lambda: e.read(e.home, "gate-pid").strip(), 60, "the gate to run")
+                     gate = e.read(e.home, "gate-pid").strip()
+-                    p.send_signal(sig)  # to the program alone: a service manager, a kill
++                    tell(p, sig)  # the program alone: a service manager, a kill
+                     self.assertEqual(p.wait(30), 128 + sig)
+-                    self.assertFalse(os.path.exists(f"/proc/{gate}"))
++                    self.assertFalse(alive(gate))
+                     self.assertEqual(os.listdir(e.env["TMPDIR"]), [])
+                     self.nothing_left(e)
+                     os.remove(f"{e.home}/gate-pid")
+ 
++    @linux("Windows has no page check")
+     def test_what_the_page_check_stages_is_not_there_for_the_handoffs_check(self):
+         with self.env() as e:
+             self.repo(e, **{".gitignore": "*.out\n", "docs/goals/cycle-1/GOAL.md": "The goal.\n"})
+@@ -869,6 +894,7 @@ exit "$(cat "$HOME/check-exit" 2>/dev/null || echo 0)"
+             self.has(out, "ok", "handoff check: ")
+             self.assertEqual(rc, 0, out)
+ 
++    @linux("Windows has no page check")
+     def test_handoff_runs_it_as_the_team_would(self):
+         with self.env() as e:
+             self.repo(e, **{"docs/goals/cycle-1/GOAL.md": "The goal.\n"})
+@@ -915,7 +941,7 @@ class Start(Case):
+     def test_start_refuses_when_the_agents_python_is_too_old(self):
+         with self.env() as e:
+             e.git_repo(ITEMS)
+-            self.agents_have(e, "python3", "echo 3.9.21; exit 1")
++            self.agents_have(e, PYTHON3, "echo 3.9.21; exit 1")
+             r = e.team("start", e.repo, "Build it", "@" + e.write("roster", ROSTER), check=False)
+             self.assertEqual(r.returncode, 1)
+             self.assertRegex(r.stderr, r"(?m)^FAIL +python: .*3\.9\.21")
+@@ -976,7 +1002,7 @@ class Start(Case):
+ class RejectedPush(Case):
+     def land(self, e, item):
+         """Build, submit, review and land one item by hand; returns what `land` printed."""
+-        T, w, k = e.scripts + "/auto-team.sh", e.repo + "-coder1", e.repo + "-keeper"
++        T, w, k = e.T, e.repo + "-coder1", e.repo + "-keeper"
+         e.sh(T, "claim", item, cwd=w)
+         e.sh("bash", "-c", f"git switch -q -c team/{item} main && echo x >{item} && git add {item} && git commit -qm {item}", cwd=w)
+         e.sh(T, "submit", item, "n", cwd=w)
+@@ -1040,14 +1066,15 @@ class RejectedPush(Case):
+             self.assertRegex(a["text"], "^" + both[0])
+             self.assertRegex(a["action"], "^" + both[1])
+             line = next(l for l in e.team("status", e.repo).stdout.splitlines() if l.startswith("  problem: "))
+-            view = e.sh(sys.executable, "-B", e.scripts + "/team-ui.py", "--once", "--width", "600", e.write("state.json", out)).stdout
+-            for shown in (line, view):
++            # Not the view on Windows, whose Python has no curses.
++            view = [] if WINDOWS else [e.sh(sys.executable, "-B", e.scripts + "/team-ui.py", "--once", "--width", "600", e.write("state.json", out)).stdout]
++            for shown in (line, *view):
+                 self.assertRegex(shown, both[0] + ".*" + both[1])
+             for who in ("coder1", "coder2"):
+                 os.remove(f"{e.runs}/omp-app-{who}.failed")
+             with open(e.home + "/.omp/auto-team/app/pilot.log", "w") as f:
+                 f.write("[2026-01-01T03:00:00+00:00] planning failed (see above); retrying in about 20 minutes\n")
+-            e.sh("sed", "-i", "s/^AUTOPLAN=.*/AUTOPLAN=1/", e.home + "/.omp/auto-team/app.team")  # with it off nobody plans any more
++            e.sh("bash", "-c", 'sed -i "s/^AUTOPLAN=.*/AUTOPLAN=1/" "$0"', e.home + "/.omp/auto-team/app.team")  # with it off nobody plans any more
+             a = self.alert(e)
+             self.assertRegex(a["text"], r"^main is 3 commits ahead of origin: .*; also autopilot: .*planning failed")
+             self.assertRegex(a["action"], r"^fix the remote.*; autopilot: see .*pilot\.log$")
+diff --git a/tests/test_plan.py b/tests/test_plan.py
+index b83f138b8a9c1b833ab9eb5180f2a708f9dab75f..1c17b39f2aa21daabddd46080dc8c9332a18459e 100644
+--- a/tests/test_plan.py
++++ b/tests/test_plan.py
+@@ -4,7 +4,9 @@ import sys
+ import unittest
+ 
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+-from harness import ROSTER, Env  # noqa: E402
++from harness import ROSTER, WINDOWS, Env, fake_program, full  # noqa: E402
++
++PROMPT = "cat" if WINDOWS else 'printf "%s" "${@: -1}"'  # what the planner is told: too long for a command line of Windows'
+ 
+ 
+ class Plan(unittest.TestCase):
+@@ -14,12 +16,10 @@ class Plan(unittest.TestCase):
+         os.makedirs(d)
+         with open(d + "/roster", "w") as f:
+             f.write(roster)
+-        os.makedirs(e.tmp + "/bin")
+-        e.write("bin/omp", f'#!/bin/bash\nprintf "%s" "${{@: -1}}" >"{e.tmp}/prompt"\nd=docs/goals/cycle-2; mkdir -p $d; echo g >$d/GOAL.md\n'
++        fake_program(e.tmp + "/bin/omp", f'#!/bin/bash\n{PROMPT} >"{e.tmp}/prompt"\nd=docs/goals/cycle-2; mkdir -p $d; echo g >$d/GOAL.md\n'
+                            'for i in 1 2 3 4 5 6 7 8 9; do echo "- [ ] c2-00$i (core, S, P0): Item $i — it does what item $i says"; done >$d/BACKLOG.md\n'
+                            'echo "- [ ] c2-010 (core, S, P0): Item 10 — it does what item 10 says" >>$d/BACKLOG.md\n')
+-        os.chmod(e.tmp + "/bin/omp", 0o755)
+-        e.sh(e.scripts + "/auto-plan.sh", e.repo, "omp", PATH=f"{e.tmp}/bin:{e.env['PATH']}")
++        e.sh(*e.planner, e.repo, "omp", PATH=f"{e.tmp}/bin{os.pathsep}{e.env['PATH']}")
+         return e.read(e.tmp, "prompt")
+ 
+     def test_stack_rule_names_the_fast_gate(self):
+@@ -40,11 +40,9 @@ class Plan(unittest.TestCase):
+         os.makedirs(d)
+         with open(d + "/roster", "w") as f:
+             f.write(ROSTER)
+-        os.makedirs(e.tmp + "/bin")
+-        e.write("bin/omp", f'#!/bin/bash\nn=$(cat "{e.tmp}/n" 2>/dev/null || echo 0); n=$((n + 1)); echo $n >"{e.tmp}/n"\n'
+-                           f'printf "%s" "${{@: -1}}" >"{e.tmp}/prompt-$n"\nd=docs/goals/cycle-2; mkdir -p $d; echo g >$d/GOAL.md\n{script}\n')
+-        os.chmod(e.tmp + "/bin/omp", 0o755)
+-        r = e.sh(e.scripts + "/auto-plan.sh", e.repo, "omp", PATH=f"{e.tmp}/bin:{e.env['PATH']}", check=False)
++        fake_program(e.tmp + "/bin/omp", f'#!/bin/bash\nn=$(cat "{e.tmp}/n" 2>/dev/null || echo 0); n=$((n + 1)); echo $n >"{e.tmp}/n"\n'
++                           f'{PROMPT} >"{e.tmp}/prompt-$n"\nd=docs/goals/cycle-2; mkdir -p $d; echo g >$d/GOAL.md\n{script}\n')
++        r = e.sh(*e.planner, e.repo, "omp", PATH=f"{e.tmp}/bin{os.pathsep}{e.env['PATH']}", check=False)
+         n = int(e.read(e.tmp, "n") or 0)
+         return r.returncode, r.stdout, [e.read(e.tmp, f"prompt-{i}") for i in range(1, n + 1)]
+ 
+@@ -97,10 +95,10 @@ class Plan(unittest.TestCase):
+         with Env() as e:
+             e.git_repo(["c1-001 (core, S, P0): x"])
+             goal = e.write("goal", "before\0after\n")
+-            os.makedirs(e.tmp + "/bin")
+-            os.chmod(e.write("bin/omp", f'#!/bin/bash\ntr "\\0" "\\n" </proc/$$/environ >"{e.tmp}/env"\nprintf "%s" "${{@: -1}}" >"{e.tmp}/prompt"\nexit 1\n'), 0o755)
+-            e.sh(e.scripts + "/auto-plan.sh", e.repo, "omp", goal, cwd=e.home, check=False, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+-            self.assertIn(f"PWD={e.repo}", e.read(e.tmp, "env").splitlines())
++            env = 'echo "PWD=$(pwd -W)"' if WINDOWS else 'tr "\\0" "\\n" </proc/$$/environ'  # there a bash works out its own PWD
++            fake_program(e.tmp + "/bin/omp", f'#!/bin/bash\n{env} >"{e.tmp}/env"\n{PROMPT} >"{e.tmp}/prompt"\nexit 1\n')
++            e.sh(*e.planner, e.repo, "omp", goal, cwd=e.home, check=False, PATH=f"{e.tmp}/bin{os.pathsep}{e.env['PATH']}")
++            self.assertIn(f"PWD={full(e.repo)}", e.read(e.tmp, "env").splitlines())
+             self.assertTrue(e.read(e.tmp, "prompt").endswith("\nbeforeafter"))
+ 
+     def test_the_prompt_says_lanes_are_an_order(self):
+diff --git a/tests/windows/shared/autoteam b/tests/windows/shared/autoteam
+index 7a3d8f1662501367363e8149ca80075ab3bd9899..fecaf5dcbf655e3532f5e3286f3710c7e8e14f58 100644
+--- a/tests/windows/shared/autoteam
++++ b/tests/windows/shared/autoteam
+@@ -16,7 +16,7 @@ if theirs:  # before the other modules take it
+     system.agents_path = system.windows.agents_path = lambda: path
+ python = (shutil.which("python") or "").replace("\\", "/")
+ if python.startswith(os.environ["FAKE_DIR"]):
+-    system.PYTHON = system.PROGRAM[0] = python
++    system.PYTHON = system.PROGRAM[0] = system.PLANNER[0] = python
+ from autoteam.cli import main  # noqa: E402
+ 
+ main()
+diff --git a/tests/windows/test_doctor.py b/tests/windows/test_doctor.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..93a8db325cfd14e4fe78e49eb1863c916882b63a
+--- /dev/null
++++ b/tests/windows/test_doctor.py
+@@ -0,0 +1,270 @@
++"""The checks and the planner on Windows: what the shared tests leave open, because Linux has nothing like it or another way."""
++import contextlib
++import os
++import re
++import subprocess
++import sys
++import tempfile
++import time
++import unittest
++from unittest import mock
++
++from tests.harness import LEAD, ROSTER, Env, alive, fake_program, full, real, tell
++
++if os.name == "nt":
++    from autoteam import board, system
++    from autoteam.system import windows
++
++ITEMS = [f"c1-00{i} (core, S, P0): Item {i} — works" for i in range(1, 4)]
++STUB = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps\python3.exe")
++LEFT = 'sleep 300 & cat /proc/$!/winpid >"$HOME/left"; '  # a process that a command leaves behind, by its Windows number
++
++
++class Case(unittest.TestCase):
++    def env(self, **extra):
++        """An Env with a repository, whose doctor gives the agents a PATH with no more than Python, Git and Windows on it."""
++        e = Env(**extra)
++        self.addCleanup(e.__exit__)
++        e.git_repo(ITEMS)
++        e.with_agents_path()
++        git = os.path.dirname(os.path.dirname(system.bash()))
++        e.env["FAKE_AGENTS_PATH"] = os.pathsep.join((os.path.dirname(system.PYTHON), rf"{git}\cmd", rf"{os.environ['SystemRoot']}\System32"))
++        return e
++
++    def put(self, e, path, text):
++        os.makedirs(os.path.dirname(f"{e.repo}/{path}"), exist_ok=True)
++        with open(f"{e.repo}/{path}", "w") as f:
++            f.write(text)
++        e.sh("git", "add", path)
++        e.sh("git", "commit", "-qm", path)
++        e.sh("git", "branch", "-f", "main", "HEAD")
++
++    def doctor(self, e, *args, roster=ROSTER, **env):
++        r = e.team("doctor", e.repo, "@" + e.write("roster", roster), *args, check=False, **env)
++        return r.returncode, r.stdout
++
++    def lines(self, out, check):
++        return [line for line in out.splitlines() if line[6:].startswith(check + ": ")]
++
++
++class Gate(Case):
++    def test_a_gate_that_cannot_start_is_refused_with_the_line_to_add(self):
++        e = self.env()
++        self.put(e, "tools/run.sh", "echo no line says what runs it\n")
++        for gate, wrong in ((None, "make"), ("make test", "make"), ("tools/run.sh && make test", "make"), ("cd tools && make test", "make"), ("CI=1 make test", "make"),
++                            ("no-such-tool --all", "no-such-tool"), ("C:/none/such.exe x", "C:/none/such.exe"), ("tools/none.sh", "tools/none.sh"),
++                            ("make-test", "make-test"), ("tools/run.sh", None), ("./tools/run.sh", None), ("python -m unittest", None), ("cd tools && ./run.sh", None),
++                            ("A='x y' python -m unittest", None), ('"$HOME/x" y', None), ("(exit 0)", None), ("bash -c 'exit 0'", None), ("true", None)):
++            with self.subTest(gate):
++                rc, out = self.doctor(e, roster=LEAD.partition("\n")[0] + "\ncoder1 | builder | * | C\n" + (f"@fast-gate {gate}\n" if gate else ""))
++                said = [line for line in self.lines(out, "gate") if line.startswith("FAIL")]
++                self.assertEqual((len(said), rc), (1, 1) if wrong else (0, 0), out)
++                if wrong:
++                    self.assertRegex(said[0], rf"^FAIL  gate: cannot start: .*{wrong}.*for example: @fast-gate python -m unittest$")
++
++    def test_a_start_is_refused_too_also_one_with_a_number_of_coders(self):
++        e = self.env()
++        for spec in "2", "@" + e.write("roster", "lead | integrator | * | L\nc | builder | * | C\n"):
++            r = e.team("start", e.repo, "Build it", spec, check=False)
++            self.assertEqual(r.returncode, 1)
++            if spec == "2":
++                lines = re.search(r"(?m)^FAIL  gate: a team from a number of coders .* give @<file> instead of the number:\n((?:      .*\n)+)", r.stderr)[1]
++            else:
++                self.assertRegex(r.stderr, r"(?m)^FAIL  gate: cannot start: there is no program make .*a roster without a @fast-gate line.*@fast-gate python -m unittest$")
++            self.assertFalse(os.path.exists(e.runs))
++        # They will do as they are, once the last one is right.
++        self.assertEqual([line.split()[0] for line in lines.splitlines()], ["tester", "coder1", "coder2", "@fast-gate"])
++        r = e.team("start", e.repo, "Build it", "@" + e.write("mine", lines.replace("python -m unittest", "true")), AUTO_OMP_MODEL="x", check=False)
++        self.assertIn("AUTO_OMP_MODEL must be", r.stderr)  # as far as the first agent
++
++    def test_where_there_is_a_make_nothing_is_refused(self):
++        e = self.env()
++        fake_program(f"{e.tmp}/theirs/make", "#!/bin/bash\n")
++        e.env["FAKE_AGENTS_PATH"] += os.pathsep + f"{e.tmp}/theirs"
++        for roster in LEAD.partition("\n")[0] + "\ncoder1 | builder | * | C\n", ROSTER.replace("true", "make test"):
++            rc, out = self.doctor(e, roster=roster)
++            self.assertEqual((self.lines(out, "gate"), rc), ([], 0), out)
++        r = e.team("start", e.repo, "Build it", "2", AUTO_OMP_MODEL="x", check=False)
++        self.assertIn("AUTO_OMP_MODEL must be", r.stderr)  # as far as the first agent
++
++    def test_a_roster_that_notepad_has_saved(self):
++        """With a mark before the first line and Windows' line ends."""
++        e = self.env()
++        for gate, fails in (("python -m unittest", 0), ("make test", 1), ("no-such-tool", 1)):
++            with open(f"{e.tmp}/theirs.txt", "wb") as f:
++                f.write(ROSTER.replace("true", gate).replace("\n", "\r\n").encode("utf-8-sig"))
++            r = e.team("doctor", e.repo, f"@{e.tmp}/theirs.txt", check=False)
++            said = [line for line in self.lines(r.stdout, "gate") if line.startswith("FAIL")]
++            self.assertEqual((len(said), r.returncode), (fails, fails), r.stdout + r.stderr)
++            self.assertNotIn("\r", "".join(said))
++
++    def test_an_architect_is_refused_only_what_it_cannot_put_right(self):
++        e = self.env()
++        for spec, said in (("2", "a team from a number of coders has the gate 'make test'"),
++                           ("@" + e.write("none", "lead | integrator | * | L\nc | builder | * | C\n"), "cannot start: there is no program make "),
++                           ("@" + e.write("late", ROSTER.replace("true", "tools/lint.sh && make test")), "cannot start: there is no program make ")):
++            with self.subTest(spec):
++                r = e.team("architect", e.repo, "Build it", spec, check=False)
++                self.assertEqual(r.returncode, 1)
++                self.assertIn(f"roster: {said}", r.stderr)
++                self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/architect.md"))
++        # A script that is not there yet is the architect's to write: this one gets as far as its budget.
++        r = e.team("architect", e.repo, "Build it", "@" + e.write("new", ROSTER.replace("true", "tools/gate.sh")), check=False, AUTO_OMP_AGENTS="x")
++        self.assertIn("AUTO_OMP_AGENTS takes a whole number", r.stderr)
++
++    def test_a_gate_that_hangs_and_leaves_things_behind(self):
++        """In a temporary directory with a blank, an umlaut and a short name."""
++        e = self.env()
++        temp = os.path.join(e.tmp, "Tëmp dir")
++        os.mkdir(temp)
++        short = subprocess.run(["cmd", "/d", "/c", f'for %i in ("{temp}") do @echo %~si'], capture_output=True).stdout.decode("oem").strip()
++        e.env.update(TEMP=short, TMP=short)
++        with open(e.repo + "/.env", "w") as f:
++            f.write("KEY=1\n")
++        leaves = LEFT + "cat .env; pwd -W >$HOME/where; mkdir -p new/deep; echo x >new/deep/file; attrib +r 'new\\deep\\file'; [ ! -w new/deep/file ] || exit 9; "
++        for gate, flag, said in ((leaves + "echo done", "--gate", "ok    gate: "), (leaves + "sleep 200", "--gate", " ran longer than 1 minutes on main; "),
++                                 (leaves + "false", "--handoff", " failed on main with the agents' PATH ")):
++            with self.subTest(gate[-10:]):
++                out = self.doctor(e, flag, roster=ROSTER + f"@fast-gate {gate}\n@gate-timeout 1\n")[1]
++                line, = self.lines(out, "gate")
++                self.assertIn(said, line)
++                if line.startswith("FAIL"):
++                    self.assertIn("\n      KEY=1\n", out + "\n")
++                self.assertFalse(alive(e.read(e.home, "left")))
++                self.assertFalse(os.path.exists(e.read(e.home, "where").strip()))
++                self.assertEqual(os.listdir(temp), [])
++                self.assertEqual(len(e.sh("git", "worktree", "list").stdout.splitlines()), 1)
++
++    def test_a_handoffs_gate_runs_as_the_agents_do(self):
++        e = self.env()
++        fake_program(f"{e.tmp}/mine/only-mine", "#!/bin/bash\n")
++        show = 'echo "utf8=$PYTHONUTF8 path=$PATH"; type -P python git; only-mine'
++        out = self.doctor(e, "--handoff", roster=ROSTER + f"@fast-gate {show}\n", PATH=f"{e.tmp}/mine{os.pathsep}{e.env['PATH']}")[1]
++        self.assertIn(" failed on main with the agents' PATH ", self.lines(out, "gate")[0])
++        said = e.read(e.home, ".omp/auto-team/app/handoff-gate.log")
++        self.assertRegex(said, r"utf8=1 path=/")
++        self.assertNotIn(":C:", said)
++        self.assertRegex(said, r"(?m)^/.*/python$")
++        self.assertRegex(said, r"(?m)^/.*/git$")
++        self.assertIn("only-mine: command not found", said)
++
++
++class Machine(Case):
++    def test_git_is_not_let_ask_for_a_password(self):
++        e = self.env()
++        fake_program(f"{e.tmp}/mine/git", f"""#!/bin/bash
++[[ $1 != push ]] || {{ echo "fatal: $GCM_INTERACTIVE $GIT_TERMINAL_PROMPT"; exit 128; }}
++exec {real("git")} "$@"
++""")
++        e.sh("git", "remote", "add", "origin", "https://example.invalid/app.git")
++        line, = self.lines(self.doctor(e, PATH=f"{e.tmp}/mine{os.pathsep}{e.env['PATH']}")[1], "push")
++        self.assertIn("failed: fatal: never 0;", line)
++
++    def test_a_push_that_needs_a_login_says_how_to_get_one(self):
++        e = self.env()
++        said = "fatal: Cannot prompt because user interactivity has been disabled."
++        fake_program(f"{e.tmp}/mine/git", f"""#!/bin/bash
++[[ $1 != push ]] || {{ echo "{said}"; echo "fatal: could not read Username for 'https://example.invalid': terminal prompts disabled"; exit 128; }}
++exec {real("git")} "$@"
++""")
++        e.sh("git", "remote", "add", "origin", "https://example.invalid/app.git")
++        line, = self.lines(self.doctor(e, PATH=f"{e.tmp}/mine{os.pathsep}{e.env['PATH']}")[1], "push")
++        self.assertIn(f"failed: {said} (no login is saved: run 'git push --dry-run origin main' once by hand in this repository, and sign in); fix the remote", line)
++
++    def test_the_scope_of_gh_s_token_is_looked_at_with_the_helper_that_gh_writes_there(self):
++        e = self.env(GIT_ALLOW_PROTOCOL="file")
++        self.put(e, ".github/workflows/ci.yml", "on: push\n")
++        e.sh("git", "remote", "add", "origin", "https://github.com/example/app.git")
++        e.sh("git", "config", "--global", "credential.https://github.com.helper", r"!'C:\Program Files\GitHub CLI\gh.exe' auth git-credential")
++        fake_program(f"{e.tmp}/mine/gh", "#!/bin/bash\necho \"  - Token scopes: 'gist', 'repo'\"\n")
++        out = self.doctor(e, PATH=f"{e.tmp}/mine{os.pathsep}{e.env['PATH']}")[1]
++        self.assertIn("lacks the 'workflow' scope", self.lines(out, "workflow scope")[0])
++
++    def test_a_docker_that_does_not_answer(self):
++        """Docker Desktop while it starts: its pipe is there, and nobody answers."""
++        e = self.env()
++        self.put(e, "docs/goals/cycle-1/BACKLOG.md", "- [ ] c1-001 (core, S, P0) [stack]: Live — works\n")
++        fake_program(f"{e.tmp}/mine/docker", f"#!/bin/bash\n{LEFT}sleep 300\n")
++        began = time.monotonic()
++        line, = self.lines(self.doctor(e, PATH=f"{e.tmp}/mine{os.pathsep}{e.env['PATH']}")[1], "docker")
++        self.assertIn("'docker info' failed: no answer within 10 s;", line)
++        self.assertLess(time.monotonic() - began, 40)
++        self.assertFalse(alive(e.read(e.home, "left")))
++
++    def test_needs_finds_a_cmd_and_not_the_python3_that_opens_the_store(self):
++        e = self.env()
++        for name in "npm", "onlyps":
++            e.write(f"{name}.{'cmd' if name == 'npm' else 'ps1'}", "")
++        out = self.doctor(e, roster=ROSTER + "@needs npm onlyps python\n", PATH=f"{e.tmp}{os.pathsep}{e.env['PATH']}")[1]
++        self.assertEqual([line[:4] for line in self.lines(out, "tools")], ["ok  ", "FAIL", "ok  "])
++
++    @unittest.skipUnless(os.path.lexists(STUB), "no python3.exe that opens the Store")
++    def test_the_python3_that_opens_the_store_is_none(self):
++        if not subprocess.run([STUB, "--version"], stdin=subprocess.DEVNULL, capture_output=True).returncode:
++            self.skipTest("a Python from the Store is installed")
++        with mock.patch.dict(os.environ, PATH=os.path.dirname(STUB)):
++            self.assertIsNone(system.which("python3"))
++        # What the agents get then has the Python that runs this, as auto-omp.ps1 sees to it.
++        for theirs, first in ((os.path.dirname(STUB), os.path.dirname(system.PYTHON)), (os.path.dirname(system.PYTHON), os.path.dirname(system.PYTHON))):
++            theirs = theirs.replace("/", "\\")
++            with mock.patch.object(windows.winreg, "QueryValueEx", lambda *_, theirs=theirs: (theirs, 1)):
++                path = system.agents_path().split(";")
++            self.assertEqual(os.path.normcase(path[0]), os.path.normcase(first))
++            self.assertEqual(path[-1], theirs)
++
++    def test_a_directory_with_read_only_files_goes(self):
++        top = tempfile.mkdtemp(prefix="wit")
++        os.makedirs(f"{top}/a/b")
++        for f in f"{top}/one", f"{top}/a/b/two":
++            open(f, "w").close()
++            os.chmod(f, 0o400)
++        self.assertEqual((board.clear(top), os.path.exists(top)), ([], False))
++        with contextlib.ExitStack() as held:  # what somebody has open stays, and says so
++            top = tempfile.mkdtemp(prefix="wit")
++            held.enter_context(open(f"{top}/open", "w"))
++            self.assertRegex("\n".join(board.clear(top)), r"^auto-team: cannot remove .*open: ")
++        self.assertEqual(board.clear(top), [])
++
++
++class Planner(Case):
++    PLAN = ('d=docs/goals/cycle-2; mkdir -p $d; echo g >$d/GOAL.md; for i in $(seq 10 20); do echo "- [ ] c2-0$i (core, S, P0): Item $i — it does what item $i says"; '
++            'done >$d/BACKLOG.md')
++
++    def plan(self, e, script):
++        fake_program(f"{e.tmp}/bin/omp", f'#!/bin/bash\necho "$*" >{e.tmp}/argv; cat >{e.tmp}/prompt\n{script}\n')
++        return {**e.env, "PATH": f"{e.tmp}/bin{os.pathsep}{e.env['PATH']}"}
++
++    def test_a_prompt_that_no_command_line_holds(self):
++        e = self.env()
++        road = 'A "quoted" % line of the röad\\map $HOME\n' * 1500
++        self.put(e, "docs/goals/ROADMAP.md", road)
++        r = e.sh(*e.planner, e.repo, "omp", e.write("goal", "The goal before: ü\n"), **self.plan(e, LEFT + self.PLAN))
++        self.assertEqual(r.stdout, f"{full(e.repo)}/docs/goals/cycle-2/GOAL.md\n")
++        said = e.read(e.tmp, "prompt")
++        self.assertGreater(len(said), 50_000)
++        self.assertIn(road, said)
++        self.assertTrue(said.startswith("You are the planner ") and said.endswith("The goal before: ü"), said[-100:])
++        self.assertEqual(e.read(e.tmp, "argv"), "-p --approval-mode yolo\n")
++        self.assertFalse(alive(e.read(e.home, "left")))
++
++    def test_told_to_end_it_ends_omp_and_all_it_started(self):
++        e = self.env()
++        env = self.plan(e, LEFT + 'cat /proc/$$/winpid >"$HOME/omp"; sleep 300; true')
++        p = subprocess.Popen([*e.planner, e.repo, "omp"], cwd=e.repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++        self.addCleanup(p.kill)
++        e.until(lambda: e.read(e.home, "omp").strip(), 60, "omp to run")
++        tell(p)
++        self.assertEqual(p.wait(30), 143)
++        self.assertEqual([alive(e.read(e.home, f)) for f in ("omp", "left")], [False, False])
++
++    def test_the_hours_limit_ends_them_too(self):
++        e = self.env()
++        env = self.plan(e, LEFT + "sleep 300")
++        with mock.patch.dict(os.environ, {k: env[k] for k in ("PATH", "HOME", "FAKE_DIR", "FAKE_PYTHON", "USERPROFILE")}):
++            self.assertEqual(system.run_given(system.within(5, ["omp", "-p"]), "Plän", stdout=subprocess.DEVNULL), 124)
++        self.assertEqual(e.read(e.tmp, "prompt"), "Plän")
++        self.assertFalse(alive(e.read(e.home, "left")))
++
++
++if __name__ == "__main__":
++    sys.exit(unittest.main())

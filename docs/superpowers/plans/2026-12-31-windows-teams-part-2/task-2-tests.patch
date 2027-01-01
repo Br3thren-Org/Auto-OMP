@@ -1,0 +1,484 @@
+diff --git a/tests/fakes/omp b/tests/fakes/omp
+index 029d2d093eab51bae9a811370add4087b6b8b6b4..7d7ca07464bcb086403019c3959f6310b28ab29b 100755
+--- a/tests/fakes/omp
++++ b/tests/fakes/omp
+@@ -15,13 +15,15 @@ import json, os, re, select, subprocess, sys, time, uuid
+ 
+ A = sys.argv[1:]
+ MODELS = os.environ.get("FAKE_OMP_MODELS", "fake/default fake/fast fake/balanced fake/strong fake/auth fake/flaky").split()
++BASH = os.environ.get("FAKE_BASH", "bash")  # on Windows a bare one can be WSL's
+ THINK = float(os.environ.get("FAKE_OMP_THINK", "0.2"))
+ if A[:1] == ["models"]:
+     print(json.dumps({"models": [{"selector": m, "provider": m.split("/")[0], "id": m.split("/", 1)[1]} for m in MODELS]}))
+     sys.exit()
+ if "-p" in A:  # one shot, as auto-plan.sh runs the planner: a scripted plan
+-    sys.exit(subprocess.run(["bash", "-c", os.environ.get("FAKE_OMP_PLAN", "true")], env={**os.environ, "FAKE_OMP_PROMPT": A[-1]}).returncode)
+-open("/proc/self/comm", "w").write("omp")  # fresh_session looks for a process called omp
++    sys.exit(subprocess.run([BASH, "-c", os.environ.get("FAKE_OMP_PLAN", "true")], env={**os.environ, "FAKE_OMP_PROMPT": A[-1]}).returncode)
++if os.name != "nt":  # there it is called omp.exe
++    open("/proc/self/comm", "w").write("omp")  # fresh_session looks for a process called omp
+ opt = lambda k, d=None: A[A.index(k) + 1] if k in A else d
+ cwd, home = os.getcwd(), os.environ["HOME"]
+ model = opt("--model", "fake/default")
+@@ -30,7 +32,11 @@ if model not in MODELS:  # what omp's TUI does: it stays open without a model
+ if os.environ.get("FAKE_OMP_IDLE"):  # a live screen that makes no calls (the ui benchmark)
+     print("\u238b Running tests", flush=True); time.sleep(1e6)
+ rel = cwd[len(home):] if cwd.startswith(home + "/") else cwd
+-sdir = os.path.join(home, ".omp/agent/sessions", rel.replace("/", "-")); os.makedirs(sdir, exist_ok=True)
++sdir = os.path.join(home, ".omp/agent/sessions", rel.replace("/", "-"))
++if os.name == "nt":
++    import omp_session  # copied beside this file
++    sdir = omp_session.session_dir(cwd)
++os.makedirs(sdir, exist_ok=True)
+ old = sorted((os.path.join(sdir, f) for f in os.listdir(sdir)), key=os.path.getmtime)
+ cont = "--continue" in A and old
+ path = old[-1] if cont else os.path.join(sdir, f"{time.time_ns()}_{uuid.uuid4()}.jsonl")
+@@ -72,7 +78,7 @@ def call(intent, cmd=None):
+     rec(type="message", message=msg)
+     if err or not cmd:
+         return None
+-    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, stdin=subprocess.DEVNULL)
++    r = subprocess.run([BASH, "-c", cmd], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+     rec(type="message", message={"role": "toolResult", "toolName": "bash", "content": [{"type": "text", "text": (r.stdout + r.stderr)[-4000:]}]})
+     print("⎋ " + intent, flush=True)
+     return r.stdout + r.stderr
+diff --git a/tests/harness.py b/tests/harness.py
+index c7ebf1a30e048be2d0fe90f0577c8b62a026e862..8c85714d3c78e098166ffb250c720f1245662ddb 100644
+--- a/tests/harness.py
++++ b/tests/harness.py
+@@ -2,9 +2,12 @@
+ and fake systemctl. Nothing here reaches the real user manager, tmux server, omp config or network."""
+ import builtins
+ import contextlib
++import json
+ import os
++import re
+ import shlex
+ import shutil
++import signal
+ import subprocess
+ import sys
+ import tempfile
+@@ -19,11 +22,11 @@ coder2 | builder | * | Coder
+ keeper | gatekeeper | * | Fast lane
+ @fast-gate true
+ """
+-LEAD = "lead | integrator | * | Owns main\n"
+ WINDOWS = os.name == "nt"
++LEAD = "lead | integrator | * | Owns main\n" + "@fast-gate true\n" * WINDOWS  # without a gate it is `make test`, and there is no make there
+ if WINDOWS:
+     sys.path.insert(0, ROOT)
+-    from autoteam.system import bash  # noqa: E402
++    from autoteam.system import PYTHON, bash  # noqa: E402
+     from tests.windows.harness import delete, end, launcher, only_fakes  # noqa: E402
+     _open = builtins.open
+ 
+@@ -78,6 +81,22 @@ class Env:
+         """What it calls itself."""
+         return f"python {self.scripts}/autoteam".replace("\\", "/") if WINDOWS else self.T
+ 
++    @property
++    def planner(self):
++        """What plans the next cycle."""
++        return [self.T, "__plan"] if WINDOWS else [f"{self.scripts}/auto-plan.sh"]
++
++    def with_agents_path(self):
++        """On Windows: from here on the .local/bin of this home is on the agents' PATH, where Linux has it anyway."""
++        self.stand_in()
++        self.env["FAKE_AGENTS_PATH"] = "the account's"
++
++    def stand_in(self):
++        """On Windows: from here on T is the program as tests/windows/shared/autoteam runs it."""
++        self.program = f"{TESTS}/windows/shared/autoteam".replace("\\", "/")
++        with open(f"{self.tmp}/fakes/T.to", "w") as f:
++            f.write(self.program)
++
+     @property
+     def RUNNER(self):
+         """What starts and stops one agent."""
+@@ -174,6 +193,136 @@ class Env:
+             time.sleep(every)
+         raise AssertionError(f"timed out after {timeout}s waiting for {what}")
+ 
++    def wrap(self, name, text):
++        """Put a program of that name before the real one, which it then becomes, for those who get the PATH that this returns. text is bash's, and may
++        call the real one. systemctl is Task Scheduler's schtasks on Windows."""
++        file, own = {"systemctl": ("schtasks", 'schtasks "$@"'), "python3": ("python", f'"{PYTHON}" "$@"')}.get(name, (name, "")) if WINDOWS else (name, "")
++        last = own or f'{name} "$@"'
++        known, path = f"{name}() {{ {own}; }}\n" if own else "", "/usr/bin:" * WINDOWS + in_bash(self.env["PATH"])
++        fake_program(f"{self.tmp}/bin/{file}", f"#!/bin/bash\nPATH={path}\n{known}{text}\nexec {last}\n")
++        return f"{self.tmp}/bin{os.pathsep}{self.env['PATH']}"
++
++    def pilot_on(self):
++        """Whether systemd, or Task Scheduler, runs an autopilot for the team."""
++        return os.path.exists(f"{self.tmp}/tasks/Auto-OMP_auto-team-pilot app.xml" if WINDOWS else f"{self.home}/.fake-systemd/auto-team-pilot@app.service")
++
++
++# ---- for the tests of the autopilot ----
++def asks(what, name):
++    """What the program asks of systemd, or of Task Scheduler, as a pattern of sh for the arguments: to start or to stop a run or "pilot"; "set up" is
++    the first that is asked for that one."""
++    if not WINDOWS:
++        return f"*{ {'set up': 'enable', 'start': 'enable', 'stop': 'disable'}[what]}*{'auto-team-pilot*' if name == 'pilot' else name + '.service*'}"
++    if name == "pilot":
++        return f'"/{ {"set up": "create", "start": "run", "stop": "delete"}[what]} "*auto-team-pilot*'
++    return {"start": f'"/run "*"OMP\\{name}"', "stop": f'"/change "*"OMP\\{name} /disable"'}[what]
++
++
++class PilotEnv(Env):
++    """With an omp that plans and builds and is an architect, and with programs of a test's own before the real ones."""
++
++    def __init__(self, **extra):
++        super().__init__(**extra)
++        self.pilots = []
++        if WINDOWS:
++            shutil.copy(f"{TESTS}/fakes/omp", f"{self.tmp}/fakes/omp.py")
++            self.env["FAKE_BASH"] = bash()
++            self.repo = full(self.repo)  # as the program says it
++            fake_program(f"{self.home}/.local/bin/make", "#!/bin/bash\n")  # else no team from a number of coders is taken
++            self.with_agents_path()
++            # What Task Scheduler starts is not the caller's: an autopilot ends all that it has started, and not the agents.
++            subprocess.Popen([sys.executable, f"{self.tmp}/fakes/schtasks.py", "__service"], env=self.env, stdin=subprocess.DEVNULL).returncode = 0  # end() ends it
++            self.until(lambda: os.path.isdir(f"{self.tmp}/requests"), 20, "the fake Task Scheduler")
++
++    def __exit__(self, *exc):
++        for p in self.pilots:
++            kill(p)
++        super().__exit__(*exc)
++
++    def begin(self, *args, cwd=None, **options):
++        """The program, in the background: the process itself, which can be told to end, suspended and killed."""
++        env = {**self.env, **options.pop("env", {})}
++        argv = [PYTHON, "-X", "utf8", self.program] if WINDOWS else [self.T]
++        return subprocess.Popen([*argv, *args], env=env, cwd=cwd or self.repo, stdin=subprocess.DEVNULL, **options)
++
++    def pilot(self, **env):
++        p = self.begin("__pilot", "app", env=env, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++        self.pilots.append(p)
++        return p
++
++    def asked_of_pilot(self):
++        """What was asked about it, a line each, without the -q; but not whether there is one."""
++        if not WINDOWS:
++            return [line for line in self.read(self.home, ".fake-systemd/calls").replace(" -q", "").splitlines() if "auto-team-pilot" in line]
++        calls = [json.loads(line) for line in self.read(self.tmp, "schtasks").splitlines()]
++        return [c[0] for c in calls if "auto-team-pilot" in " ".join(c) and c[0] != "/query"]
++
++    def sessions(self, directory):
++        """Where omp keeps the sessions of a directory."""
++        if not WINDOWS:
++            return f"{self.home}/.omp/agent/sessions/{directory.removeprefix(self.home).replace('/', '-')}"
++        import omp_session
++        return f"{self.home}/.omp/agent/sessions/" + omp_session.folder_name(*(omp_session.windows_path(p) for p in (directory, self.home)), True,
++                                                                             omp_session.windows_path(os.environ["TEMP"]))
++
++
++def in_bash(path):
++    """A PATH as a script has it."""
++    if WINDOWS:
++        path = ":".join(re.sub("^([A-Za-z]):", lambda m: "/" + m[1].lower(), d.replace("\\", "/")) for d in path.split(os.pathsep) if d)
++    return shlex.quote(path)
++
++
++def kill(p):
++    """End a pilot and whatever it is running, as the power does."""
++    if p.returncode is None:  # not waited for yet, so the group's number is still its own
++        if WINDOWS:
++            p.kill()
++        else:
++            os.killpg(p.pid, signal.SIGKILL)
++        p.wait()
++
++
++def suspend(p, how=True):
++    """Stop a process as Ctrl-Z does, or have it go on."""
++    if WINDOWS:
++        from autoteam.system import windows
++        getattr(windows.ntdll, "NtSuspendProcess" if how else "NtResumeProcess")(windows.w.HANDLE(int(p._handle)))
++    else:
++        os.kill(p.pid, signal.SIGSTOP if how else signal.SIGCONT)
++
++
++class Pipe:
++    """A file whose reader waits until text comes: a goal that is still being typed."""
++
++    def __init__(self, e):
++        self.end = None
++        if WINDOWS:
++            import _winapi
++            self.api, self.path = _winapi, rf"\\.\pipe\{os.path.basename(e.tmp)}-{time.monotonic_ns()}"
++            # 2: it only sends
++            self.end = _winapi.CreateNamedPipe(self.path, 2 | _winapi.FILE_FLAG_OVERLAPPED, _winapi.PIPE_WAIT, 1, 4096, 4096, 0, 0)
++            self.reader = _winapi.ConnectNamedPipe(self.end, overlapped=True)
++        else:
++            self.path = f"{e.tmp}/pipe"
++            os.mkfifo(self.path)
++
++    def read(self):
++        """Whether somebody reads it by now."""
++        if WINDOWS:
++            return self.api.WaitForSingleObject(self.reader.event, 0) == 0 and self.reader.GetOverlappedResult(True) is not None
++        with contextlib.suppress(OSError):  # nobody reads it yet
++            self.end = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK)
++        return self.end is not None
++
++    def close(self, text=b""):
++        if WINDOWS:
++            text and self.api.WriteFile(self.end, text)
++            self.api.CloseHandle(self.end)
++        else:
++            os.write(self.end, text)
++            os.close(self.end)
++
+ 
+ def full(path):
+     """A place as git and the program name it: Windows can write a directory with a short name as well (RUNNER~1), as TEMP often is."""
+@@ -233,14 +382,23 @@ def users_of(path):
+         rm.RmEndSession(session)
+ 
+ 
+-def tell(p):
++def alive(pid):
++    """Whether a process of that number runs."""
++    if WINDOWS:
++        from autoteam.system import process
++        return process(int(pid)) is not None
++    return os.path.exists(f"/proc/{pid}")
++
++
++def tell(p, sig=signal.SIGTERM):
+     """Tell a program of ours to end, as a stop does."""
+     if WINDOWS:
+         from autoteam.system import family, tell_to_end
+-        for pid in [n for n, (parent, _) in family().items() if parent == p.pid] or [p.pid]:  # T.exe only starts it
++        ours = os.path.basename(p.args[0]) != "T.exe"  # that only starts it
++        for pid in [p.pid] if ours else [n for n, (parent, _) in family().items() if parent == p.pid] or [p.pid]:
+             tell_to_end(pid)
+     else:
+-        p.terminate()
++        p.send_signal(sig)
+ 
+ 
+ def real(name):
+@@ -257,7 +415,16 @@ def fake_program(path, script):
+     if WINDOWS:
+         shutil.copy(launcher(), path + ".exe")
+         with open(path + ".py", "w", encoding="utf-8") as f:
+-            f.write(f"import subprocess, sys\nsys.exit(subprocess.run([{bash()!r}, {path!r}, *sys.argv[1:]]).returncode)\n")
++            # Its arguments come in a file: what Windows starts, Git's bash reads @goal as a file with more of them, and * as names. Nor may it take /run for a path.
++            start = ' export MSYS_NO_PATHCONV=1; mapfile -d "" -t args <"$1"; set -- "${args[@]}"; unset args; . "$0"'
++            f.write(f"""import os, subprocess, sys
++file = {path!r} + f".{{os.getpid()}}"
++with open(file, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
++    f.write("".join(a + "\\0" for a in sys.argv[1:]))
++status = subprocess.run([{bash()!r}, "-c", {start!r}, {path!r}, file]).returncode
++os.remove(file)
++sys.exit(status)
++""")
+ 
+ 
+ def linux(why):
+diff --git a/tests/test_status.py b/tests/test_status.py
+index 3deec6ff10ba8e6591e3294a8ece4c7a7ccc6dcc..a2f2fe6b70c974aacb95cc8dca35cbe0d2258bbc 100644
+--- a/tests/test_status.py
++++ b/tests/test_status.py
+@@ -1,5 +1,4 @@
+ """What status, list and rate say of a team when something is odd, and a resume that is told to end."""
+-import importlib
+ import json
+ import os
+ import shutil
+@@ -14,7 +13,7 @@ from unittest import mock
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ from harness import ROOT, ROSTER, Env  # noqa: E402
+ sys.path.insert(0, ROOT)
+-from autoteam.system import pilot_state, terminal_alive  # noqa: E402
++from autoteam.system import pilot_state, server_alive, terminal_alive  # noqa: E402
+ 
+ VIEW = "auto-team-view-app"
+ ITEM = "c1-001 (core, S, P0): Only — works"
+@@ -69,7 +68,6 @@ class Status(unittest.TestCase):
+         e.until(lambda: json.loads(snapshot())["written"] > json.loads(first)["written"], 30, "the next one")
+ 
+     def test_a_terminal_server_that_never_answers_still_counts(self):
+-        state = importlib.import_module("team-state")
+         e = Env()
+         self.addCleanup(e.__exit__)
+         at = f"{e.tmp}/t/tmux-{os.getuid()}"
+@@ -79,13 +77,13 @@ class Status(unittest.TestCase):
+         server.bind(at + "/auto-x")
+         server.listen(0)
+         with mock.patch.dict(os.environ, TMUX_TMPDIR=e.tmp + "/t"):
+-            for ask in (terminal_alive, state.has_session) * 2:  # those before fill its queue: at the end one can't even connect
+-                with self.subTest(ask.__name__):
++            for n in range(4):  # those before fill its queue: at the end one can't even connect
++                with self.subTest(n):
+                     began = time.monotonic()
+-                    self.assertTrue(ask("auto-x", "x"))
++                    self.assertTrue(server_alive("auto-x") and terminal_alive("auto-x", "x"))
+                     self.assertLess(time.monotonic() - began, 10)
+             server.close()
+-            self.assertEqual((terminal_alive("auto-x", "x"), state.has_session("auto-x", "x")), (False, False))
++            self.assertEqual((server_alive("auto-x"), terminal_alive("auto-x", "x")), (False, False))
+ 
+     def test_rate_counts_the_agents_of_a_project_outside_the_home_directory(self):
+         e = self.env("work/app")
+diff --git a/tests/windows/fake_schtasks.py b/tests/windows/fake_schtasks.py
+index 2fb49e4dfb5cd18eb6e65ebf6f344541f1839955..78ab2b0fbd0fd990595e9c3dc6a20d87708952d3 100644
+--- a/tests/windows/fake_schtasks.py
++++ b/tests/windows/fake_schtasks.py
+@@ -1,6 +1,10 @@
+ """Fake schtasks: keeps each task's XML in FAKE_DIR/tasks and logs its calls to FAKE_DIR/schtasks. /run starts the task's
+ program and waits for it, unless one that it started before still runs: then it says so, starts nothing and answers 0, as the real
+ one does. With FAKE_NO_LOGON it answers 0 and starts nothing, as the real one does when nobody is logged in.
++An autopilot's task it does not wait for, as the real one waits for none. A task that has been deleted and made anew is another one, and runs beside
++what is left of the first. What runs is a stand-in for keep.py, which is only there, as the shared tests run the autopilot themselves; with
++FAKE_KEEP it is keep.py. Nothing starts it again after a minute.
++What it starts is its caller's child, and ends with the caller's job, which that of the real one doesn't. Where `schtasks __service` runs, that starts it.
+ With FAKE_STOP_AFTER_QUERY the task is disabled right after a /query, as by a `stop` at that moment. What FAKE_REFUSE names
+ (/change /query) fails. A call that FAKE_HOLD (a pattern) matches writes FAKE_DIR/reached and waits until there is a FAKE_DIR/go, two
+ minutes at most."""
+@@ -14,6 +18,75 @@ import time
+ from html import unescape
+ 
+ A, D = sys.argv[1:], os.environ["FAKE_DIR"]
++
++
++def locked(path):
++    """The file, locked while an instance runs, or None if one does."""
++    f = open(path, "w")
++    try:
++        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
++        return f
++    except OSError:
++        f.close()
++
++
++def read(path):
++    with open(path, encoding="utf-8") as f:
++        return f.read()
++
++
++def action(xml):
++    return [unescape(re.search(f"<{tag}>(.*?)</{tag}>", xml, re.S)[1]) for tag in ("Command", "Arguments")]
++
++
++# As the real one starts a program: without any input or output, not with an empty one, for which `conhost --headless` starts nothing.
++NOTHING = {"startupinfo": subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESTDHANDLES)}
++REQUESTS = os.path.join(D, "requests")
++
++
++def put(path, value):
++    with open(path + ".new", "w", encoding="utf-8") as f:
++        json.dump(value, f)
++    os.rename(path + ".new", path)
++
++
++def launch(line, wait):
++    """Start a command line without a window (-WindowStyle Hidden would otherwise hide the console the tests are started from), and wait for its end."""
++    if os.path.isdir(REQUESTS):
++        request = os.path.join(REQUESTS, f"{time.time_ns()}-{os.getpid()}")
++        put(request + ".request", {"line": line, "env": dict(os.environ), "cwd": os.getcwd()})
++        while wait and not os.path.exists(request + ".done"):
++            time.sleep(0.02)
++        return
++    p = subprocess.Popen(line, creationflags=subprocess.CREATE_NO_WINDOW, **NOTHING)
++    if wait:
++        p.wait()
++
++
++if A[0] == "__service":
++    os.mkdir(REQUESTS)
++    at_work = {}
++    while True:
++        for name in os.listdir(REQUESTS):
++            if name.endswith(".request"):
++                path = os.path.join(REQUESTS, name)
++                asked = json.loads(read(path))
++                os.remove(path)
++                at_work[path] = subprocess.Popen(asked["line"], env=asked["env"], cwd=asked["cwd"], creationflags=subprocess.CREATE_NO_WINDOW, **NOTHING)
++        for path in [path for path, p in at_work.items() if p.poll() is not None]:
++            put(path.replace(".request", ".done"), at_work.pop(path).returncode)
++        time.sleep(0.02)
++if A[0] == "__instance":  # of an autopilot's task, in the background: the file to lock, the program and its arguments
++    running = locked(A[1])
++    if not running:
++        sys.exit()
++    if os.environ.get("FAKE_KEEP"):
++        sys.exit(subprocess.call(f'"{A[2]}" {A[3]}', **NOTHING))
++    top, name = re.fullmatch(r'-X utf8 "?(.*?)/autoteam/system/keep\.py"? "?(.*?)"?', A[3]).groups()
++    sys.path.insert(0, top)
++    from autoteam.system import windows
++    windows.kernel.WaitForSingleObject(windows.kernel.CreateEventW(None, True, False, windows.pilot_event(name)), 0xFFFFFFFF)
++    sys.exit()
+ with open(os.path.join(D, "schtasks"), "a", encoding="utf-8") as f:
+     f.write(json.dumps(A) + "\n")
+ if A[0] in os.environ.get("FAKE_REFUSE", "").split():
+@@ -28,13 +101,15 @@ task = os.path.join(D, "tasks", A[A.index("/tn") + 1].strip("\\").replace("\\",
+ if A[0] == "/create":
+     with open(A[A.index("/xml") + 1], encoding="utf-16") as f:
+         xml = f.read()
++    if not os.path.exists(task):
++        with open(task + ".since", "w") as f:
++            f.write(str(time.time_ns()))
+     with open(task, "w", encoding="utf-8") as f:
+         f.write(xml)
+     sys.exit()
+ if not os.path.exists(task):
+     sys.exit("ERROR: The system cannot find the file specified.")
+-with open(task, encoding="utf-8") as f:
+-    xml = f.read()
++xml = read(task)
+ if A[0] == "/delete":
+     os.remove(task)
+ if A[0] == "/query":
+@@ -43,12 +118,13 @@ if A[0] == "/change" or A[0] == "/query" and os.environ.get("FAKE_STOP_AFTER_QUE
+     with open(task, "w", encoding="utf-8") as f:
+         f.write(re.sub(r"(<Settings>.*?<Enabled>)\w+", r"\1" + str("/enable" in A).lower(), xml, flags=re.S))
+ elif A[0] == "/run" and not os.environ.get("FAKE_NO_LOGON"):
+-    running = open(task + ".running", "w")  # locked while an instance runs
+-    try:
+-        msvcrt.locking(running.fileno(), msvcrt.LK_NBLCK, 1)
+-    except OSError:
++    file = f"{task}.{read(task + '.since')}.running"
++    running = locked(file)
++    if not running:
+         sys.exit(print("INFO: it is currently running.\nSUCCESS: Attempted to run it."))
+-    program, arguments = (unescape(re.search(f"<{tag}>(.*?)</{tag}>", xml, re.S)[1]) for tag in ("Command", "Arguments"))
+-    # No window: -WindowStyle Hidden would otherwise hide the console the tests are started from.
+-    subprocess.run(f'"{program}" {arguments}', stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+-                   stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
++    program, arguments = action(xml)
++    if "auto-team-pilot" in task:
++        running.close()
++        launch(subprocess.list2cmdline([sys.executable, __file__, "__instance", file, program, arguments]), wait=False)
++    else:
++        launch(f'"{program}" {arguments}', wait=True)
+diff --git a/tests/windows/shared/autoteam b/tests/windows/shared/autoteam
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a3d8f1662501367363e8149ca80075ab3bd9899
+--- /dev/null
++++ b/tests/windows/shared/autoteam
+@@ -0,0 +1,22 @@
++"""The program, with what a test puts in the place of this machine's. FAKE_AGENTS_PATH: the agents' PATH after the .local/bin of the home, where the
++shared tests put what only the agents have; or "the account's", for the real one, which comes from the account's settings, and no test may touch those.
++A python that a test has put before the real one runs what the program has a Python do: on Linux it finds that on PATH, here it knows its own by the
++full path."""
++import os
++import shutil
++import sys
++
++ROOT = os.path.abspath(__file__ + "/../../../..").replace("\\", "/")
++sys.path[0] = ROOT
++from autoteam import system, texts  # noqa: E402, F401  (texts before the change: what hooks and routers are told to run stays)
++
++theirs = os.environ.get("FAKE_AGENTS_PATH")
++if theirs:  # before the other modules take it
++    path = os.path.join(os.environ["USERPROFILE"], ".local", "bin") + os.pathsep + (system.agents_path() if theirs == "the account's" else theirs)
++    system.agents_path = system.windows.agents_path = lambda: path
++python = (shutil.which("python") or "").replace("\\", "/")
++if python.startswith(os.environ["FAKE_DIR"]):
++    system.PYTHON = system.PROGRAM[0] = python
++from autoteam.cli import main  # noqa: E402
++
++main()
