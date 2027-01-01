@@ -20,6 +20,7 @@ if os.name == "nt":
     from autoteam import system
     from autoteam.pilot import Pilot
     from autoteam.system import windows
+    from autoteam.texts import q
 
 NAMES = "app", "Grün (2) ü", "100% & x"
 
@@ -374,7 +375,7 @@ class WithATeam(Case):
         for run in runs:
             was = e.read(run)
             with open(run, "w") as f:
-                f.write(was.replace(f"ROUTER='{windows.PYTHON} ", "ROUTER='C:/gone/python.exe "))
+                f.write(was.replace(f"ROUTER='{q(windows.PYTHON)} ", "ROUTER='C:/gone/python.exe "))
             self.assertNotEqual(e.read(run), was)
         before = {f: e.read(f) for f in [*runs, *(f"{home}/{f}" for f in os.listdir(home))]}
         r = e.team("resume", e.repo, check=False)

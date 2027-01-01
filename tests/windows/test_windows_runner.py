@@ -34,6 +34,9 @@ def values(call, flag):
     return [call[i + 1] for i, word in enumerate(call[:-1]) if word == flag]
 
 
+through_conhost = unittest.skipIf(sys.getwindowsversion().build < 22000, "before Windows 11 a task keeps cmd")
+
+
 class Runner(unittest.TestCase):
     def started(self, e, *args, **env):
         e.omp("start", *(args or (e.project, "Build it")), **env)
@@ -810,6 +813,7 @@ class Runner(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as f:
             f.write(re.sub("<Command>.*</Arguments>", lambda _: action, xml))
 
+    @through_conhost
     def test_a_task_from_before_goes_on_and_gets_the_new_form_at_the_next_start(self):
         new = "System32\\conhost.exe</Command><Arguments>--headless pwsh "
         for command, *goal in ("start", "Another goal"), ("resume",):
@@ -869,6 +873,7 @@ class Runner(unittest.TestCase):
             self.assertIn("system32\\cmd.exe</command>", e.task(RUN).lower())
             self.assertRegex(e.omp("status", e.project).stdout, r"starts at logon: +yes\s+running now: +yes")
 
+    @through_conhost
     def test_a_folder_with_an_odd_name_goes_through_conhost(self):
         with WinEnv() as e:
             e.clone("it's a & b ^ (x) 100% ü")
@@ -886,6 +891,8 @@ class Runner(unittest.TestCase):
             e.write("npm/pwsh.cmd", "@echo off\r\n")
             own = os.path.normcase(os.path.dirname(e.pwsh))
             path = os.pathsep.join([os.path.join(e.tmp, "npm"), *(p for p in e.env["PATH"].split(os.pathsep) if os.path.normcase(p).rstrip("\\") != own and not shutil.which("pwsh", path=p))])
+            if e.sh(e.pwsh, "-NoProfile", "-Command", "(Get-Command pwsh.exe -CommandType Application -ErrorAction Ignore).Source", PATH=path).stdout.strip():
+                self.skipTest("this PowerShell finds itself whatever PATH it is given, as it puts its own folder first; the Store's doesn't")
             self.assertIn("winget install Microsoft.PowerShell", self.refused(e, e.project, "Build it", PATH=path))
 
     def test_a_launch_that_is_under_way_comes_first(self):

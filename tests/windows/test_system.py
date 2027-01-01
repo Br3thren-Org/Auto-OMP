@@ -261,37 +261,38 @@ with system.cleaning_up(lambda: print('cleaned', flush=True)):
         self.assertEqual(self.heavy("said", "a|b", "%PATH%", "c&d", "^e", "f g"), (0, "[a|b][%PATH%][c&d][^e][f g]"))
 
     def test_a_program_is_not_looked_for_where_one_stands(self):
-        self.write("here/make.bat", "@echo the wrong one\r\n")
-        self.write("make", "#!/bin/sh\necho the right one\n")
-        self.assertEqual(self.heavy("make", cwd=f"{self.dir}/here"), (0, "the right one\n"))
-        self.assertEqual(self.heavy("./make.bat", cwd=f"{self.dir}/here"), (0, "the wrong one\n"))
+        # A name that no machine has: a make.exe further on PATH would be taken before this script, which has no ending.
+        self.write("here/ao-build.bat", "@echo the wrong one\r\n")
+        self.write("ao-build", "#!/bin/sh\necho the right one\n")
+        self.assertEqual(self.heavy("ao-build", cwd=f"{self.dir}/here"), (0, "the right one\n"))
+        self.assertEqual(self.heavy("./ao-build.bat", cwd=f"{self.dir}/here"), (0, "the wrong one\n"))
 
     def test_where_a_program_is_looked_for(self):
         """Never where the caller stands, which may be a repository with a git.exe of its own. Python looks there first, before 3.12 in any case."""
         os.mkdir(f"{self.dir}/repo")
         for name in "git.exe", "pwsh.exe":
             shutil.copy(launcher(), f"{self.dir}/repo/{name}")
-        for name in "python", "psmux", "tool":
+        for name in "python", "psmux", "ao-tool":
             self.write(f"repo/{name}.bat", "")
-        self.write("theirs/tool.cmd", "")
+        self.write("theirs/ao-tool.cmd", "")
         theirs = f"{self.dir}/theirs".replace("/", "\\")
-        code = ("from autoteam.system import windows\nprint(system.RUNNER[0])\nfor name, *path in ('git',), ('git.exe',), ('python',), ('tool',), ('tool', sys.argv[1]), ('tool.cmd', sys.argv[1]), ('.\\\\tool.bat',):\n"
-                "    print(windows.on_path(name, *path))\nprint(system.which('tool'), windows.psmux(), system.bash())")
+        code = ("from autoteam.system import windows\nprint(system.RUNNER[0])\nfor name, *path in ('git',), ('git.exe',), ('python',), ('ao-tool',), ('ao-tool', sys.argv[1]), ('ao-tool.cmd', sys.argv[1]), ('.\\\\ao-tool.bat',):\n"
+                "    print(windows.on_path(name, *path))\nprint(system.which('ao-tool'), windows.psmux(), system.bash())")
         for more in {}, {"NoDefaultCurrentDirectoryInExePath": "1"}:
             with self.subTest(more):
                 env = {k: v for k, v in os.environ.items() if k.upper() != "NODEFAULTCURRENTDIRECTORYINEXEPATH"}
                 said = python(code, theirs, cwd=f"{self.dir}/repo", env={**env, **more}).communicate(timeout=20)[0].splitlines()
                 git, real = shutil.which("git"), [shutil.which("pwsh"), shutil.which("psmux")]
                 self.assertEqual([line.lower() for line in said],
-                                 [str(line).lower() for line in (real[0], git, git, shutil.which("python"), None, f"{theirs}\\tool.cmd", f"{theirs}\\tool.cmd", ".\\tool.bat", f"None {real[1]} {windows.bash()}")])
+                                 [str(line).lower() for line in (real[0], git, git, shutil.which("python"), None, f"{theirs}\\ao-tool.cmd", f"{theirs}\\ao-tool.cmd", ".\\ao-tool.bat", f"None {real[1]} {windows.bash()}")])
 
     def test_a_command_of_the_caller_s_finds_what_is_where_it_stands(self):
         """Only the program itself looks nowhere but on PATH: a gate may be `cmd /c build`, and the planner's agent types what it likes."""
-        self.write("mine.bat", "@echo mine\r\n")
+        self.write("ao-mine.bat", "@echo mine\r\n")
         for run in "system.run_through({})", "print(system.output_of(system.within(20, {}))[1].decode(), end='')", "print(system.output_of(system.gently({}))[1].decode(), end='')":
             for own in {}, {"NoDefaultCurrentDirectoryInExePath": "1"}:  # unless the caller's own says so
                 with self.subTest(run, own=own):
-                    p = python(f"system.begin()\n{run.format(['cmd', '/d', '/c', 'mine'])}", cwd=self.dir, env={**os.environ, **own})
+                    p = python(f"system.begin()\n{run.format(['cmd', '/d', '/c', 'ao-mine'])}", cwd=self.dir, env={**os.environ, **own})
                     self.assertEqual(p.communicate(timeout=20)[0].endswith("mine\n"), not own)
 
     def test_a_name_that_git_and_windows_have_is_git_s(self):

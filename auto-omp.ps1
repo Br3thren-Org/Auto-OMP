@@ -239,7 +239,9 @@ $InstallPython = 'winget install Python.Python.3.12'
 # Stops with the install commands of what is missing. Returns omp's path. <recorded> is the omp of a run that exists.
 function Get-Programs($recorded) {
   $missing = [ordered]@{}
-  if (-not (Find-Program 'pwsh.exe')) { $missing['PowerShell 7 (pwsh)'] = 'winget install Microsoft.PowerShell' }  # conhost starts no pwsh.cmd
+  # Not a pwsh.cmd, which conhost doesn't start. Only a PowerShell from the Store can miss itself here: any other finds itself in its own folder, which
+  # it puts first on its PATH, whatever the account's has. Then Start-Run's message is all there is.
+  if (-not (Find-Program 'pwsh.exe')) { $missing['PowerShell 7 (pwsh)'] = 'winget install Microsoft.PowerShell' }
   if (-not $Psmux) { $missing['psmux'] = $InstallPsmux }
   if (-not (Find-Program 'git')) { $missing['Git'] = 'winget install Git.Git' }
   if (-not (Get-Python)) { $missing['Python 3'] = $InstallPython }

@@ -2,6 +2,7 @@
 import contextlib
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -105,7 +106,7 @@ class Gate(Case):
                 e.env["FAKE_AGENTS_PATH"] += os.pathsep + f"{e.tmp}/theirs"
             with self.subTest(make=make):
                 r = e.team("doctor", e.repo, check=False)
-                said = self.lines(r.stdout, "gate")
+                said = [line for line in self.lines(r.stdout, "gate") if line.startswith("FAIL")]  # a warn may follow: the caller can have a make
                 self.assertEqual((len(said), r.returncode), (0, 0) if make else (1, 1), r.stdout)
                 if not make:
                     self.assertRegex(said[0], "^FAIL  gate: cannot start: there is no program make ")
@@ -227,11 +228,13 @@ exec {real("git")} "$@"
             self.skipTest("a Python from the Store is installed")
         with mock.patch.dict(os.environ, PATH=os.path.dirname(STUB)):
             self.assertIsNone(system.which("python3"))
-        # Nor is it a program that a gate could start, as Git's bash finds it.
+        # Nor is it a program that a gate could start, as Git's bash finds it. No other python3 is on either PATH: some machines have one beside python.exe.
         e = self.env()
-        e.env["FAKE_AGENTS_PATH"] += os.pathsep + os.path.dirname(STUB)
-        rc, out = self.doctor(e, roster=ROSTER.replace("true", "python3 -m unittest"), PATH=e.env["PATH"] + os.pathsep + os.path.dirname(STUB))
-        self.assertEqual(rc, 1, out)
+        fake_program(f"{e.tmp}/agents/python", f'#!/bin/bash\nexec "{system.PYTHON}" "$@"\n')
+        e.env["FAKE_AGENTS_PATH"] = os.pathsep.join((f"{e.tmp}/agents", *e.env["FAKE_AGENTS_PATH"].split(os.pathsep)[1:], os.path.dirname(STUB)))
+        mine = [d for d in e.env["PATH"].split(os.pathsep) if not shutil.which("python3", path=d)]
+        rc, out = self.doctor(e, roster=ROSTER.replace("true", "python3 -m unittest"), PATH=os.pathsep.join((*mine, os.path.dirname(STUB))))
+        self.assertEqual((rc, out.count("FAIL  ")), (1, 1), out)
         line, = self.lines(out, "gate")  # and not a second one, that the caller's shell has it
         self.assertRegex(line, "^FAIL  gate: cannot start: there is no program python3 on the agents' PATH ")
         # What the agents get then has the Python that runs this, as auto-omp.ps1 sees to it.
