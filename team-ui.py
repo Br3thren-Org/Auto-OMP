@@ -932,7 +932,7 @@ class UI:
             curses.mousemask(curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED)
         except curses.error:
             pass
-        sig, rows, force = None, [], False
+        sig, rows, force, typed = None, [], False, []
         while True:
             # See an action end soon after it does, and take the panel's second reading on time.
             scr.timeout(50 if self.proc is not None else 100 if self.sys_on and self.sampler and not self.sys_shown else 500)
@@ -971,12 +971,15 @@ class UI:
                     break
                 except curses.error:
                     pass
-            k = self.read_key(scr)
+            k = typed.pop(0) if typed else self.read_key(scr)
             if k is None:
                 break
             if k == -1:
                 continue
             if k == curses.KEY_RESIZE and not CURSES_RESIZES:
+                scr.timeout(20)     # PDCurses forgets what was typed meanwhile: a click on Help changes the size too
+                while (more := self.read_key(scr)) not in (-1, None):
+                    typed += [more] * (more != curses.KEY_RESIZE)
                 curses.resize_term(0, 0)
             if k == 12:
                 scr.clearok(True)

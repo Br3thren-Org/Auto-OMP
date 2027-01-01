@@ -225,6 +225,10 @@ class Four(ViewCase):
     def test_the_grid(self):
         t = self.open("--grid")
         self.until(lambda: self.at() == "grid 0 4" and t.screen().count("fake omp at work") == 4, "four live tiles")
+        t.click("? Help")
+        self.until(lambda: self.at() == "overview 0 0" and "press any key" in t.screen(), "the help")
+        t.type("x", "C-a", "g")
+        self.until(lambda: self.at() == "grid 0 4", "the grid again")
         self.assertEqual(self.tiles(), self.names)
         self.assertRegex(t.screen().split("\n")[1], r"^ +lead +coder1 +coder2 +keeper *$")
         self.until(lambda: HINT in t.screen(), "the line below the tiles")
