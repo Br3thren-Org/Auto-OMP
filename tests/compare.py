@@ -320,6 +320,7 @@ MEANT = {
     "cd / && T todo": OUTSIDE,
     "T accept 001": "an id is the whole id: bash took c1-001 for it",
     "T mine": "it follows from T accept 001: c1-001 is still queued",
+    "T mine; T inbox; T inbox": "mine says that there are unread messages",
     "T claim  c1-005": "without a recorded team bash stopped after the claim (FRESH: unbound variable) and did not show the item",
     "mkdir -p a/b && cd a/b && T claim c1-002; T todo; T claims": "below the top of a checkout bash found no backlog: todo knew no items and claim checked nothing",
     "T land 001": "an id is the whole id: bash landed c1-001 for it",

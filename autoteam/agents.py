@@ -118,10 +118,16 @@ def mine():
             for item, owner, _ in board.claims() if owner == who]
     rows += [(item, "UNFINISHED REVIEW: nobody else can review it while it is yours. Finish it before claiming anything new; T review shows it again")
              for item in board.unfinished_reviews(who)]
+    # Asked only now: when a rejection has put an item in progress again, its reason is in the inbox already.
+    unread = read(board.inbox(who))
+    if unread and reroute(team(h)):  # as inbox does it: the messages stay for the session on the other model
+        return
     for item, state in rows:
         print(f"{item:<12} {state}")
     if not rows:
         print("(no claims: T todo)")
+    if unread:
+        print("you have unread messages: T inbox first")
 
 
 def queue():
