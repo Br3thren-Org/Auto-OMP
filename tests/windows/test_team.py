@@ -988,6 +988,14 @@ class Watch(Case):
         subprocess.run([*pwsh, "-Command", line], env=e.env, creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=60)
         self.assertRegex(e.read(e.tmp, "piped"), "says    Grüße — ✓$")
 
+    def test_rate_clears_the_window_that_cmd_has_opened(self):
+        """Such a window shows the sequence for it as text, until a program says that it means one."""
+        e = self.running()
+        for_5_s = "import contextlib, subprocess, sys\nwith contextlib.suppress(subprocess.TimeoutExpired): subprocess.run(sys.argv[1:], timeout=5)"
+        subprocess.run([sys.executable, "-c", SCREEN, f"{e.tmp}/screen", sys.executable, "-c", for_5_s, *system.PROGRAM, "rate", e.repo, "--watch"],
+                       env=e.env, creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=60)
+        self.assertRegex(e.read(e.tmp, "screen"), r"\AOutput tokens/s [^\x1b\[]*\(every 10 s")
+
     def test_who_reads_a_file_keeps_nobody_from_writing_to_it_or_removing_it(self):
         """auto-omp.ps1 removes a run's files at each start, and the view reads them all the time."""
         e = Env()
