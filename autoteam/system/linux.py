@@ -515,3 +515,12 @@ def timed_out(status):
 def shell(command):
     """What runs a roster's command line."""
     return ["bash", "-c", command]
+
+
+# The words of the agents' rule on the host (goals.py) that are this system's own.
+AS_ADMIN = "sudo, su, pkexec or any other way to act as root"
+NO_CHANGES = """\
+setenforce or SELinux changes, no chmod/chown outside the repo, no packages, no system services or
+  files under /etc or /usr"""
+IN_THE_WAY = "podman, user namespaces, SELinux, permissions"
+BE_ADMIN = "use sudo"

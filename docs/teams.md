@@ -62,7 +62,8 @@ More on [`architect`](architect.md), [`doctor`](doctor.md), [`view`, `status`, `
 The role prompts assume a few conventions. Adapt your repo to them, or edit the prompts in
 `autoteam/goals.py`:
 
-- **`make test`** runs the fast checks (lint, types, unit tests) without containers.
+- **`make test`** runs the fast checks (lint, types, unit tests) without containers. If your `@fast-gate` has no
+  `make test` in it, the agents are told to run the whole gate on each item instead.
 - **Slow or live checks** (image builds, a compose stack, integration, browser tests against the stack)
   are run only by the integrator. The others are told never to start containers. If some of your browser
   tests stub the backend, give them a command that needs no stack and add it to `@fast-gate`: those items

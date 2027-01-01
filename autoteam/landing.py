@@ -297,7 +297,7 @@ def land_batch(*items):
             n = git("rev-list", "--count", "HEAD..main", check=True).stdout.rstrip("\n")
             if git("merge", "-q", "--no-edit", "-m", f"merge main into {branch}", "main").returncode:
                 git("merge", "--abort")
-                raise Stop(f"main gained {n} commit(s) that conflict with {branch}: git merge main, resolve, make test, then T land-batch again")
+                raise Stop(f"main gained {n} commit(s) that conflict with {branch}: git merge main, resolve, {t.tests}, then T land-batch again")
             print(f"merged {n} new commit(s) from main into {branch} (fast-lane landings, already gated)")
         # main moves to this commit, whatever the page check does to the checkout after it.
         base, head = (git("rev-parse", at, check=True).stdout.rstrip("\n") for at in ("main", "HEAD"))

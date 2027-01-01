@@ -9,7 +9,7 @@ from typing import NamedTuple
 from .board import read, write
 from .gitrepo import Stop, git, here
 from .system import units
-from .texts import q
+from .texts import q, quoted
 
 route = importlib.import_module("team-route")  # no name an import statement takes
 TEAM_HOME = os.environ.get("AUTO_TEAM_HOME") or os.path.expanduser("~/.omp/auto-team").replace(os.sep, "/")
@@ -183,6 +183,21 @@ class Team(NamedTuple):
     gate_retries: int = 1
     gate_timeout: int = 0  # minutes, 0 for no limit
     land_max: int = 6
+
+    @property
+    def tests(self):
+        """What agents are told to run on an item, as they type it: `make test` if the fast gate has that in it, as the rest of such a
+        gate (isolation tests, builds, a browser's) is too much for every item; else all of the gate. Whole, also behind `T heavy`,
+        which takes a program and its arguments."""
+        gate = self.fast_gate
+        if has_make_test(gate):
+            return "make test"
+        return gate if re.fullmatch(r"(?!\w+=)[\w@%+.,:/=-]+( +[\w@%+.,:/=-]+)*", gate) else f"bash -c {quoted(gate)}"
+
+
+def has_make_test(gate):
+    """Whether a gate has `make test` as a command of its own: not as a part of `make test-isolation`."""
+    return bool(re.search(r"(?<![\w./-])make test(?![\w./:-])", gate))
 
 
 def team_file(repo):

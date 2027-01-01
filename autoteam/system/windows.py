@@ -852,6 +852,16 @@ def agents_path():
     return ";".join(p for p in parts if p)
 
 
+# The words of the agents' rule on the host (goals.py) that are this system's own.
+AS_ADMIN = "runas, sudo, gsudo, Start-Process -Verb RunAs or any other way to act as administrator"
+NO_CHANGES = """\
+registry, firewall, Defender or execution policy changes, no icacls/takeown outside the repo, no
+  installing of programs (winget, choco, scoop, an .msi), no services or scheduled tasks, no files under
+  C:/Windows or C:/Program Files"""
+IN_THE_WAY = "permissions, Defender, Docker Desktop, virtualisation"
+BE_ADMIN = "act as administrator"
+
+
 # ---- the autopilot ----
 def start_pilot(name, program):
     """Part 2 has it."""
