@@ -1194,8 +1194,9 @@ def nested(text):
 
 
 def start_behind(server, argv, tell):
-    """Have the view's server start a program that has no window and ends by itself."""
-    tell("run-shell", "-b", started(argv).replace("#", "##"))
+    """Have the view's server start a program that has no window and ends by itself. Not with run-shell alone: psmux runs that itself and not in the server,
+    and the program would hold our pipe and end with this terminal."""
+    tell("if", "-F", "1", f"run-shell -b {nested(started(argv).replace('#', '##'))}")
 
 
 def asks(us, action):
@@ -1282,19 +1283,9 @@ def laid(width, height):
     return f" ; set -g @laid {width}x{height}"
 
 
-def let_go():
-    """Close the connections that are not this program's. What a psmux server starts gets all that it has open just then, and whoever has asked something
-    through one waits for its end: with an updater that holds it, for days. Not from a program between the two that ends at once: Windows soon gives its
-    number to another, psmux takes that for the updater's parent, and ends the updater with it."""
-    for handle in range(4, 1 << 14, 4):
-        with contextlib.suppress(OSError):  # it is none, or no connection
-            socket.socket(fileno=handle).close()
-
-
 @contextlib.contextmanager
 def alone(path):
     """Whether this is the view's only updater. One that has just been told to end gets the time to."""
-    let_go()
     until, f = time.monotonic() + 10, try_lock(path)
     while not f and time.monotonic() < until:
         time.sleep(0.1)
