@@ -73,7 +73,7 @@ def load(path):
 
 def read(*parts):
     try:
-        with open(os.path.join(*parts), encoding="utf-8", errors="replace") as f:
+        with open(os.path.join(*parts), encoding="utf-8-sig", errors="replace") as f:
             return f.read().strip()
     except OSError:
         return ""

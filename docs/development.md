@@ -88,6 +88,10 @@ Known limits on Windows:
   whose Python reads UTF-8 files without naming the encoding can pass in an agent's landing and fail there.
 - If the clock is set back while a team runs, a process may look older than the one that started it. A session is then not ended when it should be;
   the command says so.
+- Python looks for a program in the current directory before `PATH`. So a `make.bat` or `python.bat` at the top of a project can make `doctor` say that
+  a program of `@needs` is there when it isn't. The look at the gate asks Git's bash, which doesn't do that.
+- `doctor` and the landings keep Git's credential manager from asking for a login in a window. A program that the user has set for it (`GIT_ASKPASS`,
+  `core.askPass`, `SSH_ASKPASS`) can still open one.
 - omp has one shared daemon for all of a user's sessions. If an agent's omp had started it, `stop` ends it too: other sessions lose what ran in it, and
   start a new one.
 

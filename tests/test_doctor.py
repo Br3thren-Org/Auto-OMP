@@ -209,6 +209,22 @@ class Checks(Case):
             self.has(out, "FAIL", "push: .*does not appear to be a git repository")
             self.assertEqual(rc, 1)
 
+    def test_a_url_is_shown_without_its_login(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            for login in "me:s3cret@", "s3cret@", "me:s3@cret@":
+                e.sh("git", "config", "remote.origin.url", f"https://{login}example.invalid/app.git")
+                for said, status, shown in (("", 0, r"works \(https://example\.invalid/app\.git\)$"),
+                                            (f"fatal: could not read Password for 'https://{login}example.invalid': no", 128, "Password for 'https://example.invalid': no;")):
+                    with self.subTest(login, status=status):
+                        self.fake(e, "git", f'[[ $1 != push ]] || {{ echo "{said}"; exit {status}; }}\nexec {real("git")} "$@"')
+                        out = self.doctor(e)[1]
+                        self.has(out, "FAIL" if status else "ok", "push: .*" + shown)
+                        self.assertNotIn("cret", out)
+            e.sh("git", "config", "remote.origin.url", "ssh://git@example.invalid/app.git")  # that is no secret, and belongs to the address
+            self.fake(e, "git", f'[[ $1 != push ]] || exit 0\nexec {real("git")} "$@"')
+            self.has(self.doctor(e)[1], "ok", r"push: .*\(ssh://git@example\.invalid/app\.git\)$")
+
     def test_the_dry_run_skips_the_pre_push_hook_and_names_a_timeout(self):
         with self.env() as e:
             e.git_repo(ITEMS)
@@ -1079,6 +1095,17 @@ class RejectedPush(Case):
             self.assertRegex(a["text"], r"^main is 3 commits ahead of origin: .*; also autopilot: .*planning failed")
             self.assertRegex(a["action"], r"^fix the remote.*; autopilot: see .*pilot\.log$")
             e.team("stop", e.repo)
+
+    def test_a_landing_s_push_that_fails_keeps_the_login_to_itself(self):
+        with self.env() as e:
+            e.git_repo(ITEMS)
+            e.sh("git", "remote", "add", "origin", "https://me:s3cret@example.invalid/app.git")
+            self.fake(e, "git", f'[[ $1 != push ]] || {{ echo "fatal: unable to access \'https://me:s3cret@example.invalid/app.git/\': no"; exit 128; }}\nexec {real("git")} "$@"')
+            e.team("start", e.repo, "Build it", "@" + e.write("roster", ROSTER), AUTO_TEAM_PREFLIGHT="0", FAKE_OMP_IDLE="1")
+            e.team("stop", e.repo)
+            r = e.team("wontfix", e.repo, "c1-001", "no")
+            self.assertIn("fatal: unable to access 'https://example.invalid/app.git/': no\n", r.stdout)
+            self.assertEqual(self.record(e)[2:], ["fatal: unable to access 'https://example.invalid/app.git/': no"])
 
     def test_a_push_counts_as_done_when_git_says_so(self):
         """origin/main is not a branch every repository tracks: a single-branch clone, a mirror."""

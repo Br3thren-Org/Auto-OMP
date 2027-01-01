@@ -130,12 +130,17 @@ class Habits(NamedTuple):
 KINDS = ("integrator", "builder", "reviewer", "auditor", "gatekeeper")
 
 
+def text_of(path):
+    """A roster's text, without the mark that some programs on Windows put before one."""
+    return read(path).removeprefix("\ufeff")
+
+
 def check_roster(path):
     """Stop unless a team can start on the roster."""
     if not os.path.isfile(path):
         raise Stop(f"no roster file: {path}")
     seen, leads = set(), 0
-    for line in read(path).removeprefix("\ufeff").split("\n"):  # the mark that some programs on Windows put before a text
+    for line in text_of(path).split("\n"):
         line = line.split("#")[0].strip(SPACE)
         if not line or line.startswith("@"):
             continue
@@ -285,7 +290,7 @@ def is_generated(path):
 
 
 def gen_roster(coders, path):
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(f"{GENERATED} an integrator plus {coders} coders\ntester | integrator | * | Tester and integrator\n")
         f.writelines(f"coder{n} | builder | * | Coder\n" for n in range(1, coders + 1))
 

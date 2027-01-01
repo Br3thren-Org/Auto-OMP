@@ -905,8 +905,10 @@ BE_ADMIN = "act as administrator"
 
 
 def opens_store(program):
-    """Whether it is the python.exe or python3.exe that Windows has where none is installed, which only names the Store."""
-    return bool(re.search(r"\\WindowsApps\\python3?\.exe$", program, re.I)) and subprocess.run(
+    """Whether it is the python.exe or python3.exe that Windows has where none is installed, which only names the Store. program: its path
+    as Windows has it, or as Git's bash does (/c/..., without the .exe)."""
+    program = re.sub("^/([A-Za-z])/", r"\1:/", program).replace("/", "\\")
+    return bool(re.search(r"\\WindowsApps\\python3?(\.exe)?$", program, re.I)) and subprocess.run(
         [program, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW).returncode != 0
 
 

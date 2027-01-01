@@ -51,8 +51,14 @@ class Gate(Case):
     def test_a_gate_that_cannot_start_is_refused_with_the_line_to_add(self):
         e = self.env()
         self.put(e, "tools/run.sh", "echo no line says what runs it\n")
+        self.put(e, ".gitignore", ".venv/\nnode_modules/\n")
+        blob = e.sh("git", "hash-object", "-w", e.write("to", "run.sh")).stdout.strip()
+        e.sh("git", "update-index", "--add", "--cacheinfo", f"120000,{blob},tools/link.sh")
+        e.sh("git", "commit", "-qm", "a link, which is a file with a name in it here")
+        e.sh("git", "branch", "-f", "main", "HEAD")
         for gate, wrong in ((None, "make"), ("make test", "make"), ("tools/run.sh && make test", "make"), ("cd tools && make test", "make"), ("CI=1 make test", "make"),
-                            ("no-such-tool --all", "no-such-tool"), ("C:/none/such.exe x", "C:/none/such.exe"), ("tools/none.sh", "tools/none.sh"),
+                            ("no-such-tool --all", "no-such-tool"), ("C:/none/such.exe x", "C:/none/such.exe"), ("tools/none.sh", "tools/none.sh"), ("tools/link.sh", "tools/link.sh is a link"),
+                            (".venv/Scripts/python -m pytest", None), ("./node_modules/.bin/jest", None), ("venv/Scripts/python -m pytest", "venv/Scripts/python"),
                             ("make-test", "make-test"), ("tools/run.sh", None), ("./tools/run.sh", None), ("python -m unittest", None), ("cd tools && ./run.sh", None),
                             ("A='x y' python -m unittest", None), ('"$HOME/x" y', None), ("(exit 0)", None), ("bash -c 'exit 0'", None), ("true", None)):
             with self.subTest(gate):
@@ -72,6 +78,9 @@ class Gate(Case):
             else:
                 self.assertRegex(r.stderr, r"(?m)^FAIL  gate: cannot start: there is no program make .*a roster without a @fast-gate line.*@fast-gate python -m unittest$")
             self.assertFalse(os.path.exists(e.runs))
+        # As bytes: the harness takes a \r for the end of a line.
+        raw = subprocess.run([e.T, "start", e.repo, "Build it", "2"], cwd=e.repo, env=e.env, stdin=subprocess.DEVNULL, capture_output=True).stderr
+        self.assertIn(b"\n      coder2 | builder | * | Coder\n", raw)
         # They will do as they are, once the last one is right.
         self.assertEqual([line.split()[0] for line in lines.splitlines()], ["tester", "coder1", "coder2", "@fast-gate"])
         r = e.team("start", e.repo, "Build it", "@" + e.write("mine", lines.replace("python -m unittest", "true")), AUTO_OMP_MODEL="x", check=False)
@@ -204,6 +213,13 @@ exec {real("git")} "$@"
             self.skipTest("a Python from the Store is installed")
         with mock.patch.dict(os.environ, PATH=os.path.dirname(STUB)):
             self.assertIsNone(system.which("python3"))
+        # Nor is it a program that a gate could start, as Git's bash finds it.
+        e = self.env()
+        e.env["FAKE_AGENTS_PATH"] += os.pathsep + os.path.dirname(STUB)
+        rc, out = self.doctor(e, roster=ROSTER.replace("true", "python3 -m unittest"), PATH=e.env["PATH"] + os.pathsep + os.path.dirname(STUB))
+        self.assertEqual(rc, 1, out)
+        line, = self.lines(out, "gate")  # and not a second one, that the caller's shell has it
+        self.assertRegex(line, "^FAIL  gate: cannot start: there is no program python3 on the agents' PATH ")
         # What the agents get then has the Python that runs this, as auto-omp.ps1 sees to it.
         for theirs, first in ((os.path.dirname(STUB), os.path.dirname(system.PYTHON)), (os.path.dirname(system.PYTHON), os.path.dirname(system.PYTHON))):
             theirs = theirs.replace("/", "\\")

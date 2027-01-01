@@ -13,7 +13,7 @@ from .board import Board, drop, read, write
 from .budget import fits
 from .gitrepo import Stop, git, here, install_batch_guard
 from .goals import goal, watchdog
-from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of, unquote
+from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of, text_of, unquote
 from .system import (PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, environment, held_back,
                      lock_directory, patiently, runner_at_work, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
 from .texts import CALL, SELF, q
@@ -620,7 +620,7 @@ def show_route(repo, *change):
         who, to = change
         a, f = find_agent(team, who), overrides(team)
         if to in route.TIERS:
-            if not any(re.match(rf"\s*@model\s+{to}\s", line, re.A) for line in read(team.roster.path).split("\n")):
+            if not any(re.match(rf"\s*@model\s+{to}\s", line, re.A) for line in text_of(team.roster.path).split("\n")):
                 raise Stop(f"the roster has no '@model {to} <provider/model>' line")
         elif to != "auto" and not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._:/@+-]+", to):
             raise Stop(f"'{to}' is neither a tier nor a <provider/model>")

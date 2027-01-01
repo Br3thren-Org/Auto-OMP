@@ -10,6 +10,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import LEAD, ROOT, WINDOWS, Env, TeamCase, free, full, held, item, later, linux, real, tell, until_there  # noqa: E402
+sys.path.insert(0, ROOT)
+from autoteam.roster import route  # noqa: E402
 
 TEAM = "coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n"
 
@@ -686,6 +688,15 @@ class Life(TeamCase, unittest.TestCase):
         self.assertEqual(e.read(overrides), "tester\tfake/a\ncoder1\tfake/b\ncoder2\tstrong\n")
         r = e.team("route", e.repo, "coder2", "fast", check=False)
         self.assertEqual(r.stderr, "auto-team: the roster has no '@model fast <provider/model>' line\n")
+
+    def test_a_model_on_the_first_line_after_a_mark_is_found(self):
+        e = self.team(TEAM, [item(1, "core")])
+        with open(f"{e.home}/.omp/auto-team/app/roster", "r+") as f:
+            text = f.read()
+            f.seek(0)
+            f.write("\ufeff@model strong fake/strong\n" + text)
+        self.assertRegex(e.team("route", e.repo, "coder2", "strong").stdout, r"(?m)^coder2 .* fake/strong ")
+        self.assertTrue(route.read(f"{e.home}/.omp/auto-team/app/roster").startswith("@model "))  # as status and the view read it
 
     @linux("it names its process through /proc; tests/windows has its own")
     def test_fresh_ends_the_session_that_asks(self):

@@ -11,10 +11,10 @@ import tempfile
 
 from .board import clear, drop, read, write
 from .gates import leaving_nothing, render_check, split
-from .gitrepo import Stop, backlog_ref, git, here, push_error
+from .gitrepo import Stop, backlog_ref, git, here, push_error, without_login
 from .roster import SPACE, TEAM_HOME, Roster, Team, check_roster, has_make_test, is_generated, load_team, repo_root, team_file
 from .system import (FILE_MODES, INSTALL_PYTHON, NO_WINDOW, OTHER_GATE, PAGE_CHECK, PYTHON, PYTHON3, ROOT, UTF8, agents_path, as_agents, cleaning_up, environment, gently,
-                     held_back, limited, output_of, run_apart, shell, timed_out, which, within)
+                     held_back, limited, opens_store, output_of, run_apart, shell, timed_out, which, within)
 from .texts import SELF, q
 
 USAGE = "doctor <repo> [@roster-file] [--gate | --handoff]"
@@ -256,7 +256,7 @@ def check_push(report):
     status, out = printed(within(30, ["git", "push", "--dry-run", "--no-verify", "origin", "main"]),
                           stderr=subprocess.STDOUT, env=environment(GIT_TERMINAL_PROMPT="0", **NO_WINDOW))
     if not status:
-        report.say("ok", f"push: 'git push --dry-run origin main' works ({url})")
+        report.say("ok", f"push: 'git push --dry-run origin main' works ({without_login(url)})")
     else:
         why = "no answer from origin within 30 s" if status == 124 else push_error(out) or f"git ended with status {status}"
         report.say("FAIL", f"push: 'git push --dry-run origin main' failed: {why}; fix the remote or its credentials, or nothing the team lands leaves this machine")
@@ -329,7 +329,8 @@ def as_landings():
 def found(sets, word, runner=()):
     """Where a shell with those settings finds a program, or ""."""
     r = subprocess.run([*runner, *shell(sets + 'type -P -- "$0"'), word], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    return "" if r.returncode else r.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
+    program = r.stdout.decode("utf-8", "surrogateescape").rstrip("\n")
+    return "" if r.returncode or opens_store(program) else program
 
 
 def ask_browser(sets, runner=()):
@@ -439,11 +440,15 @@ def cannot_start(sets, word, setting):
     absolute = word.startswith("/") or os.path.isabs(word)
     if "/" in word and not absolute:
         on_main = git("ls-tree", "main", "--", word.removeprefix("./")).stdout
-        if on_main.startswith(("100755 ", "120000 ") if FILE_MODES else ("100", "120000 ")):
+        if on_main.startswith(("100755 ", "120000 ") if FILE_MODES else "100"):
             return "", ""
+        if on_main.startswith("120000 "):
+            return f"{word} is a link on main, which a checkout here has as a file with the other's name in it; name the file it leads to", ""
         if on_main.startswith("100644 "):
             return (f"{word} is on main but may not be run; name what runs it first (bash {word}), or make it executable "
                     f"(git update-index --chmod=+x {word}) and commit that"), ""
+        if setting == "fast-gate" and not git("check-ignore", "-q", "--", word).returncode:
+            return "", ""  # .venv/Scripts/python: what git ignores stays in the checkouts that landings use, and only they know it
         return f"main has no file {word}; commit it there, or correct the line", ""
     kind = subprocess.run([*shell('type -t -- "$0"'), word], stdout=subprocess.PIPE).stdout.strip()
     if kind in (b"builtin", b"keyword") or found(sets, word, as_landings()):

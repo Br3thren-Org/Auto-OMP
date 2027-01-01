@@ -539,6 +539,20 @@ class Land(Case):
         e.write("go", "")  # the push goes on without it
         e.until(lambda: e.sh("git", "rev-parse", "main", cwd=origin, check=False).stdout.strip() == self.main(e), 20, "main at origin")
 
+    def test_a_landing_s_push_asks_for_no_login_in_a_window_and_says_how_to_get_one(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        e.sh("git", "remote", "add", "origin", "https://example.invalid/app.git")
+        said = "fatal: Cannot prompt because user interactivity has been disabled."
+        fake_program(f"{e.tmp}/mine/git", f"""#!/bin/bash
+[[ $1 != push ]] || {{ echo "$GCM_INTERACTIVE" >{e.tmp}/asks; echo "{said}"; exit 128; }}
+exec {real("git")} "$@"
+""")
+        r = e.team("wontfix", e.repo, "c1-001", "no", PATH=f"{e.tmp}/mine{os.pathsep}{e.env['PATH']}")
+        self.assertIn("auto-team: pushing main failed;", r.stdout)
+        self.assertEqual(e.read(e.tmp, "asks"), "never\n")
+        self.assertEqual(e.read(e.repo, ".git/auto-team/push-failed").splitlines()[2],
+                         f"{said} (no login is saved: run 'git push --dry-run origin main' once by hand in this repository, and sign in)")
+
     def test_the_batch_guard_knows_what_git_is_doing(self):
         e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
         git = lambda line, **env: e.sh("bash", "-c", line, check=False, **env)

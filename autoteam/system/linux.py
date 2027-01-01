@@ -124,8 +124,6 @@ def terminal_alive(server, session):
         return not subprocess.run(["tmux", "-L", server, "has-session", "-t", session], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=ANSWER).returncode
     except subprocess.TimeoutExpired:
         return True
-    except FileNotFoundError:  # no tmux on PATH, as cron may have it
-        return False
 
 
 def units(name):
@@ -569,6 +567,11 @@ BE_ADMIN = "use sudo"
 def which(name):
     """Where a program of that name is on this program's PATH, None if it isn't."""
     return shutil.which(name)
+
+
+def opens_store(program):
+    """Whether it is only the stand-in for a program that isn't installed: there is none here."""
+    return False
 
 
 def removable(path):

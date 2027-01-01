@@ -11,7 +11,8 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import ROOT, ROSTER, Env  # noqa: E402
+from harness import ROOT, ROSTER, TESTS, Env  # noqa: E402
+from test_doctor import Case  # noqa: E402
 sys.path.insert(0, ROOT)
 from autoteam.system import pilot_state, server_alive, terminal_alive  # noqa: E402
 
@@ -85,17 +86,26 @@ class Status(unittest.TestCase):
             server.close()
             self.assertEqual((server_alive("auto-x"), terminal_alive("auto-x", "x")), (False, False))
 
-    def test_without_a_tmux_no_terminal_is_running(self):
-        """As for cron, whose PATH may lack it: that is no error, and a server's socket alone says nothing of a session."""
-        e = Env()
-        self.addCleanup(e.__exit__)
-        at = f"{e.tmp}/t/tmux-{os.getuid()}"
-        os.mkdir(at, 0o700)
-        with socket.socket(socket.AF_UNIX) as server:
-            server.bind(at + "/auto-x")
-            server.listen()
-            with mock.patch.dict(os.environ, TMUX_TMPDIR=e.tmp + "/t", PATH=e.tmp + "/none"):
-                self.assertEqual((server_alive("auto-x"), terminal_alive("auto-x", "x")), (True, False))
+    def test_without_a_tmux_status_still_answers(self):
+        """As for cron, whose PATH may lack it."""
+        e = self.env()
+        self.a_team(e)
+        r = e.team("status", e.repo, "--json", PATH=f"{TESTS}/fakes:{Case.path_without(self, 'tmux')}", check=False)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual({a["id"]: a["state"] for a in json.loads(r.stdout)["agents"]}, dict.fromkeys(("tester", "coder1", "coder2", "keeper"), "off"))
+
+    def test_without_a_tmux_no_start_takes_the_place_of_a_team_that_runs(self):
+        """Who can't ask whether an agent runs must not take it for stopped."""
+        e = self.env()
+        self.a_team(e)
+        home = f"{e.home}/.omp/auto-team/app"
+        kept = lambda: [e.read(home, f) for f in ("roster", "goal.md")]
+        before = kept()
+        r = e.team("start", e.repo, "Another goal", "@" + e.write("other", ROSTER.replace("coder2", "coder3")),
+                   PATH=f"{TESTS}/fakes:{Case.path_without(self, 'tmux')}", check=False)
+        self.assertEqual((r.returncode, kept()), (1, before), r.stderr)
+        self.assertRegex(r.stderr, r"(?m)^auto-team: .*No such file or directory: 'tmux'$")
+        self.assertEqual(self.shown(e)["coder2"], "running")
 
     def test_rate_counts_the_agents_of_a_project_outside_the_home_directory(self):
         e = self.env("work/app")

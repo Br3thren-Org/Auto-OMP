@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from .board import drop, read, write
-from .system import as_shell, environment, held_back, limited, login_hint, output_until_told
+from .system import NO_WINDOW, as_shell, environment, held_back, limited, login_hint, output_until_told
 from .texts import CALL
 
 
@@ -141,6 +141,12 @@ def install_batch_guard():
             os.chmod(f, os.stat(f).st_mode | 0o111)
 
 
+def without_login(text):
+    """A text without the name and password or token that a URL in it may have: what we say ends up in logs, and agents read it. Not
+    that of ssh, whose git@ is no secret."""
+    return re.sub(r"\b((?:https?|ftps?)://)[^/\s]*@", r"\1", text, flags=re.I)
+
+
 def push_error(text):
     """The line of git's output that says why it failed: a push's "! [rejected]" line when there is one (what
     follows it only says that the push failed), else the first fatal or error line, else the last line."""
@@ -148,7 +154,7 @@ def push_error(text):
     refs = [l for l in lines if l.startswith(" ! ")]
     errors = [l for l in lines if l.startswith(("fatal:", "error:"))]
     why = refs[-1][3:] if refs else errors[0] if errors else lines[-1] if lines else ""
-    return " ".join(why.split()) + login_hint(why)
+    return without_login(" ".join(why.split())) + login_hint(why)
 
 
 def check_no_main_checkout():
@@ -223,8 +229,8 @@ def push_main(team_dir):
         drop(f)
         return
     # Not subprocess.run: if this program is told to end, the push goes on, and with its time limit.
-    p = subprocess.Popen(limited(2, ["git", "push", "-q", "origin", "main"]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    out, status = output_until_told(p).decode("utf-8", "surrogateescape").rstrip("\n"), as_shell(p.returncode)
+    p = subprocess.Popen(limited(2, ["git", "push", "-q", "origin", "main"]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment(**NO_WINDOW))
+    out, status = without_login(output_until_told(p).decode("utf-8", "surrogateescape").rstrip("\n")), as_shell(p.returncode)
     if out:
         print("\n".join(out.split("\n")[-3:]))
     # git's exit status decides: origin/main need not be a branch this repository tracks.
