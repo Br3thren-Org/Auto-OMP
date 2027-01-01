@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import winreg
@@ -33,7 +34,8 @@ RUNNER = [shutil.which("pwsh") or "pwsh", "-NoLogo", "-NoProfile", "-ExecutionPo
 PYTHON3 = "python"  # as the agents' commands name it
 UTF8 = {"PYTHONIOENCODING": "utf-8"}  # what a Python script needs in its environment to read and print UTF-8: else it takes the account's code page
 PAGE_CHECK = False  # whether team-render.py works here
-INSTALL_PYTHON = "winget install Python.Python.3.12"
+KILL = "Stop-Process -Force -Id"  # what ends a process that heeds nothing: PowerShell's, as Git's kill knows only its own numbers
+INSTALL_PYTHON = "install it, then open a new window: winget install Python.Python.3.12"
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 ntdll = ctypes.WinDLL("ntdll")
 for name, result, *takes in (
@@ -866,12 +868,30 @@ def become(argv):
 
 
 def agents_path():
-    """The PATH that the agents' tasks run with: the account's."""
+    """The PATH that the agents' tasks run with: the account's, and before it the folder of the Python that runs this, if the account's
+    has no `python`, or only the one that opens the Store (auto-omp.ps1 does the same)."""
     parts = []
     for root, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"), (winreg.HKEY_CURRENT_USER, "Environment")):
         with contextlib.suppress(OSError), winreg.OpenKey(root, key) as k:
             parts.append(os.path.expandvars(winreg.QueryValueEx(k, "Path")[0]).strip(";"))
-    return ";".join(p for p in parts if p)
+    path = ";".join(p for p in parts if p)
+    python = shutil.which(PYTHON3, path=path)
+    if not python or opens_store(python):
+        path = f"{os.path.dirname(PYTHON)};{path}".replace("/", "\\")
+    return path
+
+
+# ---- the checks, the planner, and what agents are told ----
+PLANNER = [*PROGRAM, "__plan"]  # how the planner is started
+PLAN_TYPED, PLAN_NAME = f"{TYPED} __plan", "autoteam __plan"  # what the operator types for it, and what it is called
+FILE_MODES = False  # whether a script must be marked as one that may be run: Git's bash runs each that is there
+OTHER_GATE = "@fast-gate python -m unittest"  # the line for a roster whose gate can't be started here: Windows has no make, the usual one
+NO_WINDOW = {"GCM_INTERACTIVE": "never"}  # what keeps git from asking for a password in a window: its credential manager heeds no GIT_TERMINAL_PROMPT
+
+
+def login_hint(said):
+    """What to do about a push that git says needs a login, if these are the words of Windows' credential manager when it may not ask (NO_WINDOW)."""
+    return " (no login is saved: run 'git push --dry-run origin main' once by hand in this repository, and sign in)" if "user interactivity has been disabled" in said else ""
 
 
 # The words of the agents' rule on the host (goals.py) that are this system's own.
@@ -882,6 +902,48 @@ registry, firewall, Defender or execution policy changes, no icacls/takeown outs
   C:/Windows or C:/Program Files"""
 IN_THE_WAY = "permissions, Defender, Docker Desktop, virtualisation"
 BE_ADMIN = "act as administrator"
+
+
+def opens_store(program):
+    """Whether it is the python.exe or python3.exe that Windows has where none is installed, which only names the Store."""
+    return bool(re.search(r"\\WindowsApps\\python3?\.exe$", program, re.I)) and subprocess.run(
+        [program, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW).returncode != 0
+
+
+def which(name):
+    """Where a program of that name is on this program's PATH, None if it isn't."""
+    found = shutil.which(name)
+    return None if found and opens_store(found) else found
+
+
+def removable(path):
+    """Take away what alone keeps a file from being removed, here that it is read-only. Whether to try again."""
+    os.chmod(path, 0o600)
+    return True
+
+
+def as_agents(*without):
+    """What runs a command as an agent's session would, whoever runs this: with the agents' PATH and the PYTHONUTF8 that auto-omp.ps1
+    gives them, and without the variables named. Not `PATH=... command` in Git's bash: that takes the ; and : of a Windows PATH for its own."""
+    return [sys.executable, "-S", LIMIT, "agents", agents_path(), ",".join(without)]
+
+
+def run_as_agents(path, without, *argv):
+    """What limit.py does for it."""
+    for name in without.split(","):
+        os.environ.pop(name, None)
+    os.environ.update(PATH=path, PYTHONUTF8="1")
+    return run_through(argv)
+
+
+def run_given(argv, text, **options):
+    """run_apart for a command that takes a long text, here as its input: a command line has at most 32,767 characters, and what a
+    planner is told grows with the project's roadmap. From a file: a pipe would have to be written while the command is waited for."""
+    with tempfile.TemporaryFile() as f:
+        f.write(text.encode("utf-8", "surrogateescape"))
+        f.seek(0)
+        with Apart(argv, stdin=f, **options) as command:
+            return command.wait()
 
 
 # ---- the autopilot ----

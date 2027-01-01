@@ -4,7 +4,9 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import ROSTER, Env  # noqa: E402
+from harness import ROSTER, WINDOWS, Env, fake_program, full  # noqa: E402
+
+PROMPT = "cat" if WINDOWS else 'printf "%s" "${@: -1}"'  # what the planner is told: too long for a command line of Windows'
 
 
 class Plan(unittest.TestCase):
@@ -14,12 +16,10 @@ class Plan(unittest.TestCase):
         os.makedirs(d)
         with open(d + "/roster", "w") as f:
             f.write(roster)
-        os.makedirs(e.tmp + "/bin")
-        e.write("bin/omp", f'#!/bin/bash\nprintf "%s" "${{@: -1}}" >"{e.tmp}/prompt"\nd=docs/goals/cycle-2; mkdir -p $d; echo g >$d/GOAL.md\n'
+        fake_program(e.tmp + "/bin/omp", f'#!/bin/bash\n{PROMPT} >"{e.tmp}/prompt"\nd=docs/goals/cycle-2; mkdir -p $d; echo g >$d/GOAL.md\n'
                            'for i in 1 2 3 4 5 6 7 8 9; do echo "- [ ] c2-00$i (core, S, P0): Item $i — it does what item $i says"; done >$d/BACKLOG.md\n'
                            'echo "- [ ] c2-010 (core, S, P0): Item 10 — it does what item 10 says" >>$d/BACKLOG.md\n')
-        os.chmod(e.tmp + "/bin/omp", 0o755)
-        e.sh(e.scripts + "/auto-plan.sh", e.repo, "omp", PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+        e.sh(*e.planner, e.repo, "omp", PATH=f"{e.tmp}/bin{os.pathsep}{e.env['PATH']}")
         return e.read(e.tmp, "prompt")
 
     def test_stack_rule_names_the_fast_gate(self):
@@ -40,11 +40,9 @@ class Plan(unittest.TestCase):
         os.makedirs(d)
         with open(d + "/roster", "w") as f:
             f.write(ROSTER)
-        os.makedirs(e.tmp + "/bin")
-        e.write("bin/omp", f'#!/bin/bash\nn=$(cat "{e.tmp}/n" 2>/dev/null || echo 0); n=$((n + 1)); echo $n >"{e.tmp}/n"\n'
-                           f'printf "%s" "${{@: -1}}" >"{e.tmp}/prompt-$n"\nd=docs/goals/cycle-2; mkdir -p $d; echo g >$d/GOAL.md\n{script}\n')
-        os.chmod(e.tmp + "/bin/omp", 0o755)
-        r = e.sh(e.scripts + "/auto-plan.sh", e.repo, "omp", PATH=f"{e.tmp}/bin:{e.env['PATH']}", check=False)
+        fake_program(e.tmp + "/bin/omp", f'#!/bin/bash\nn=$(cat "{e.tmp}/n" 2>/dev/null || echo 0); n=$((n + 1)); echo $n >"{e.tmp}/n"\n'
+                           f'{PROMPT} >"{e.tmp}/prompt-$n"\nd=docs/goals/cycle-2; mkdir -p $d; echo g >$d/GOAL.md\n{script}\n')
+        r = e.sh(*e.planner, e.repo, "omp", PATH=f"{e.tmp}/bin{os.pathsep}{e.env['PATH']}", check=False)
         n = int(e.read(e.tmp, "n") or 0)
         return r.returncode, r.stdout, [e.read(e.tmp, f"prompt-{i}") for i in range(1, n + 1)]
 
@@ -97,10 +95,10 @@ class Plan(unittest.TestCase):
         with Env() as e:
             e.git_repo(["c1-001 (core, S, P0): x"])
             goal = e.write("goal", "before\0after\n")
-            os.makedirs(e.tmp + "/bin")
-            os.chmod(e.write("bin/omp", f'#!/bin/bash\ntr "\\0" "\\n" </proc/$$/environ >"{e.tmp}/env"\nprintf "%s" "${{@: -1}}" >"{e.tmp}/prompt"\nexit 1\n'), 0o755)
-            e.sh(e.scripts + "/auto-plan.sh", e.repo, "omp", goal, cwd=e.home, check=False, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
-            self.assertIn(f"PWD={e.repo}", e.read(e.tmp, "env").splitlines())
+            env = 'echo "PWD=$(pwd -W)"' if WINDOWS else 'tr "\\0" "\\n" </proc/$$/environ'  # there a bash works out its own PWD
+            fake_program(e.tmp + "/bin/omp", f'#!/bin/bash\n{env} >"{e.tmp}/env"\n{PROMPT} >"{e.tmp}/prompt"\nexit 1\n')
+            e.sh(*e.planner, e.repo, "omp", goal, cwd=e.home, check=False, PATH=f"{e.tmp}/bin{os.pathsep}{e.env['PATH']}")
+            self.assertIn(f"PWD={full(e.repo)}", e.read(e.tmp, "env").splitlines())
             self.assertTrue(e.read(e.tmp, "prompt").endswith("\nbeforeafter"))
 
     def test_the_prompt_says_lanes_are_an_order(self):

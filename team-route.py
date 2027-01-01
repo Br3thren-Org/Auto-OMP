@@ -32,7 +32,7 @@ def load(path):
     """The roster's agents (the integrator first, with id "tester") and its routing lines."""
     r = {"agents": [], "model": {}, "fallback": {}, "route": [], "escalate": 1}
     errors = []
-    with open(path, encoding="utf-8", errors="replace") as f:
+    with open(path, encoding="utf-8-sig", errors="replace") as f:
         lines = [l.split("#")[0].strip() for l in f]
     for l in lines:
         if not l:

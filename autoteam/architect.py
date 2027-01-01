@@ -8,6 +8,7 @@ import time
 
 from .board import drop, read, write
 from .budget import fits, live_runs
+from .doctor import lacks_make
 from .gitrepo import Stop, git, newest_cycle
 from .goals import architect_goal
 from .life import LEFT, OMP, choose_roster, contents, create, habits_or_without, kept_settings, only_one, run_settings, runner
@@ -85,7 +86,7 @@ def begin(top, home, brief, spec, hold):
             os.environ["AUTO_OMP_CONFIG"] = os.path.realpath(overlay)
         os.chdir(top)
         roster = Roster(new)
-        wrong, size = roster.habits(top).why, len(roster.agents)
+        wrong, size = roster.habits(top).why or lacks_make(roster), len(roster.agents)
         if wrong:
             raise Stop(f"roster: {wrong}")
         # Nothing may be running on this repository: the architect works in the main checkout.

@@ -3,6 +3,7 @@ import contextlib
 import fcntl
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -17,6 +18,7 @@ RUNNER = [os.path.join(ROOT, "auto-omp.sh")]  # what starts and stops one agent
 PYTHON = PYTHON3 = "python3"  # what runs the team's scripts, and as the agents' commands name it
 UTF8 = {}  # what a Python script needs in its environment to read and print UTF-8: nothing here, the locale says it
 PAGE_CHECK = True  # whether team-render.py works here
+KILL = "kill -9"  # what ends a process that heeds nothing
 INSTALL_PYTHON = "install one there, or link one as ~/.local/bin/python3, where the agents look first"
 
 
@@ -542,6 +544,19 @@ def shell(command):
     return ["bash", "-c", command]
 
 
+# ---- the checks, the planner, and what agents are told ----
+PLANNER = [os.path.join(ROOT, "auto-plan.sh")]  # how the planner is started
+PLAN_TYPED, PLAN_NAME = PLANNER[0], "auto-plan.sh"  # what the operator types for it, and what it is called
+FILE_MODES = True  # whether a script must be marked as one that may be run
+OTHER_GATE = ""  # the line for a roster whose gate can't be started here: "", as only a landing or --gate finds that out
+NO_WINDOW = {}  # what keeps git from asking for a password in a window: nothing here needs it
+
+
+def login_hint(said):
+    """What to do about a push that git says needs a login: nothing here that its own words don't say."""
+    return ""
+
+
 # The words of the agents' rule on the host (goals.py) that are this system's own.
 AS_ADMIN = "sudo, su, pkexec or any other way to act as root"
 NO_CHANGES = """\
@@ -549,3 +564,23 @@ setenforce or SELinux changes, no chmod/chown outside the repo, no packages, no 
   files under /etc or /usr"""
 IN_THE_WAY = "podman, user namespaces, SELinux, permissions"
 BE_ADMIN = "use sudo"
+
+
+def which(name):
+    """Where a program of that name is on this program's PATH, None if it isn't."""
+    return shutil.which(name)
+
+
+def removable(path):
+    """Take away what alone keeps a file from being removed. Whether to try again: never here, where that is its directory's matter."""
+    return False
+
+
+def as_agents(*without):
+    """What runs a command as an agent's session would, whoever runs this: with the agents' PATH, and without the variables named."""
+    return ["env", *(word for name in without for word in ("-u", name)), f"PATH={agents_path()}"]
+
+
+def run_given(argv, text, **options):
+    """run_apart for a command that takes a long text, here as its last argument."""
+    return run_apart([*argv, text], **options)

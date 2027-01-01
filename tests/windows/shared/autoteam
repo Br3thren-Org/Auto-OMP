@@ -16,7 +16,7 @@ if theirs:  # before the other modules take it
     system.agents_path = system.windows.agents_path = lambda: path
 python = (shutil.which("python") or "").replace("\\", "/")
 if python.startswith(os.environ["FAKE_DIR"]):
-    system.PYTHON = system.PROGRAM[0] = python
+    system.PYTHON = system.PROGRAM[0] = system.PLANNER[0] = python
 from autoteam.cli import main  # noqa: E402
 
 main()

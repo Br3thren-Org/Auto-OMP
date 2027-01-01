@@ -14,9 +14,9 @@ from .doctor import lint_main
 from .gitrepo import Failed, Stop, git, here, install_batch_guard
 from .goals import repair_goal
 from .life import UNDER_WAY, runner, running
-from .planner import FORMAT, PLAN
+from .planner import FORMAT
 from .roster import TEAM_HOME, agent_dir, load_team, read_team, settings_of, team_file
-from .system import PROGRAM, lock_directory, output_of, stop_pilot
+from .system import PLANNER, PROGRAM, lock_directory, output_of, stop_pilot
 from .texts import SELF, duration
 
 RETRY = 1200  # seconds after a planning that failed
@@ -318,7 +318,7 @@ class Pilot:
                     runner("stop", d, stdout=log, stderr=log)
                 self.archive_board()
                 self.back_to_main(dirs, log)
-            status, out = output_of([PLAN, repo, "omp", f"{self.home}/goal.md"], stderr=log)
+            status, out = output_of([*PLANNER, repo, "omp", f"{self.home}/goal.md"], stderr=log)
         goal = out.decode("utf-8", "surrogateescape").rstrip("\n")
         if status not in (0, FORMAT):
             self.no_plan(n)

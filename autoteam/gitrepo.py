@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from .board import drop, read, write
-from .system import as_shell, environment, held_back, limited, output_until_told
+from .system import as_shell, environment, held_back, limited, login_hint, output_until_told
 from .texts import CALL
 
 
@@ -148,7 +148,7 @@ def push_error(text):
     refs = [l for l in lines if l.startswith(" ! ")]
     errors = [l for l in lines if l.startswith(("fatal:", "error:"))]
     why = refs[-1][3:] if refs else errors[0] if errors else lines[-1] if lines else ""
-    return " ".join(why.split())
+    return " ".join(why.split()) + login_hint(why)
 
 
 def check_no_main_checkout():

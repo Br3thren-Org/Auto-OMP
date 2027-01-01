@@ -53,7 +53,7 @@ def last_field(text):
 class Roster:
     def __init__(self, path):
         self.path, self.agents, self.values, self.numbers, self.advisors = path, [], {}, {}, {}
-        with open(path, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+        with open(path, encoding="utf-8-sig", errors="surrogateescape", newline="\n") as f:
             for line in f.read().split("\n"):
                 self._setting(line)
                 self._agent(line.split("#")[0])
@@ -135,7 +135,7 @@ def check_roster(path):
     if not os.path.isfile(path):
         raise Stop(f"no roster file: {path}")
     seen, leads = set(), 0
-    for line in read(path).split("\n"):
+    for line in read(path).removeprefix("\ufeff").split("\n"):  # the mark that some programs on Windows put before a text
         line = line.split("#")[0].strip(SPACE)
         if not line or line.startswith("@"):
             continue
@@ -276,9 +276,17 @@ def team_of(repo, moved=False):
     return load_team(top)
 
 
+GENERATED = "# generated:"
+
+
+def is_generated(path):
+    """Whether a roster is as gen_roster writes it, from a number of coders."""
+    return read(path).startswith(GENERATED)
+
+
 def gen_roster(coders, path):
     with open(path, "w", encoding="utf-8") as f:
-        f.write(f"# generated: an integrator plus {coders} coders\ntester | integrator | * | Tester and integrator\n")
+        f.write(f"{GENERATED} an integrator plus {coders} coders\ntester | integrator | * | Tester and integrator\n")
         f.writelines(f"coder{n} | builder | * | Coder\n" for n in range(1, coders + 1))
 
 

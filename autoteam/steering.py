@@ -11,7 +11,7 @@ from .board import Board, clear, read
 from .gates import forget_records, gate_and_check, landing_log, pictures, tail
 from .gitrepo import Stop, backlog_ref, check_no_main_checkout, commit_backlog, git, main_now, move_main, push_main, short, valid_item
 from .roster import RUNS_DIR, agent_dir, run_name, safe, team_of
-from .system import RUNNER, cleaning_up, held_back, in_a_run, lock, run_apart
+from .system import PLAN_NAME, RUNNER, cleaning_up, held_back, in_a_run, lock, run_apart
 from .texts import SELF
 
 backlog = importlib.import_module("team-backlog")  # no name an import statement takes
@@ -47,7 +47,7 @@ def add(repo, *new):
     with steer(repo) as team:
         ref = backlog_ref(git("rev-parse", "main", errors=None).stdout.rstrip("\n"))
         if not ref:
-            raise Stop("no docs/goals/cycle-*/BACKLOG.md on main to add to: commit one first (auto-plan.sh writes a cycle's)")
+            raise Stop(f"no docs/goals/cycle-*/BACKLOG.md on main to add to: commit one first ({PLAN_NAME} writes a cycle's)")
         path = ref.partition(":")[2]
         cycle = path.removeprefix("docs/goals/cycle-").partition("/")[0]
         text = git("show", ref, check=True).stdout
