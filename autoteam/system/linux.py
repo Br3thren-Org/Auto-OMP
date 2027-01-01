@@ -595,3 +595,17 @@ def as_agents(*without):
 def run_given(argv, text, **options):
     """run_apart for a command that takes a long text, here as its last argument."""
     return run_apart([*argv, text], **options)
+
+
+# ---- what is printed once ----
+NAMED = ["auto-team.sh"]  # what the team's problem line calls this program: its own name is enough
+shared = None  # open()'s opener for a file that others remove meanwhile: nothing here keeps them from it
+
+
+def clear_screen():
+    print("\033[H\033[2J", end="", flush=True)
+
+
+def help_text(text):
+    """help.txt as it holds here: it is written for this system."""
+    return text

@@ -26,8 +26,8 @@ import omp_session as omp  # noqa: E402
 import importlib  # noqa: E402
 
 from autoteam.roster import safe  # noqa: E402
-from autoteam.system import ANSWER, lock_held, server_alive as alive, terminal_alive  # noqa: E402
-from autoteam.texts import start_again, typed  # noqa: E402
+from autoteam.system import ANSWER, lock_held, server_alive as alive, shared, terminal_alive  # noqa: E402
+from autoteam.texts import NAME, start_again, typed  # noqa: E402
 
 route = importlib.import_module("team-route")
 backlog = route.backlog
@@ -115,7 +115,7 @@ class Session:
         if self.file_id == fid and self.offset == fst.st_size:
             return
         try:
-            with open(self.path, "rb") as f:
+            with open(self.path, "rb", opener=shared) as f:
                 size = f.seek(0, os.SEEK_END)
                 if size < self.offset:
                     self.reset()
@@ -370,7 +370,7 @@ class Team:
             if time.time() - (mtime(f) or 0) > 120:
                 continue
             try:
-                with open(f, "rb") as h:
+                with open(f, "rb", opener=shared) as h:
                     h.seek(max(0, h.seek(0, os.SEEK_END) - (1 << 20)))
                     last = h.read().rstrip().rsplit(b"\n", 1)[-1]
             except OSError:
@@ -431,7 +431,7 @@ class Team:
             what = f" for {render[3]}" if len(render) > 3 else ""
             alert = self.joined({"agent": "page check", "name": "page check", "at": int(render[0]) if render[0].isdigit() else None,
                                  "text": omp.clean(f"could not run{what}: " + (render[2] if len(render) > 2 else "see the landing's log"), 400),
-                                 "action": f"fix the @render command (auto-team.sh doctor {typed(self.repo)} --gate runs it); until it runs, "
+                                 "action": f"fix the @render command ({NAME} doctor {typed(self.repo)} --gate runs it); until it runs, "
                                            f"nothing that touches {paths['render-paths'] or 'the repository'} lands"}, alert)
         # A line of the roster that git does not take (autoteam/gates.py line_refused: since when, the paths,
         # git's reason). It is over once the roster has another line there.
@@ -441,14 +441,14 @@ class Team:
             if len(refused) > 1 and refused[1] == paths[setting] and (wanted or setting == "protect"):
                 alert = self.joined({"agent": "roster", "name": "roster", "at": int(refused[0]) if refused[0].isdigit() else None,
                                      "text": omp.clean(f"git does not take the @{setting} line ({refused[1]}): {' '.join(refused[2:])}", 400),
-                                     "action": f"correct that line in {self.roster_path} (auto-team.sh doctor {typed(self.repo)} says which path it is); until then {until}"}, alert)
+                                     "action": f"correct that line in {self.roster_path} ({NAME} doctor {typed(self.repo)} says which path it is); until then {until}"}, alert)
         plan = route.read(self.home, self.name, "plan-failed").splitlines()
         if plan:
             n = re.search(r"cycle-(\d+)", plan[0])
             why = plan[1].split(": ", 1)[-1] if len(plan) > 1 else "see the backlog"
             alert = {"agent": "autopilot", "name": "autopilot", "at": None,
                      "text": omp.clean(f"the plan for cycle {n.group(1) if n else '?'} is not in the team's format: {why}"),
-                     "action": f"fix {os.path.dirname(plan[0])}/BACKLOG.md on main; the team starts when it passes (auto-team.sh doctor shows every problem)"}
+                     "action": f"fix {os.path.dirname(plan[0])}/BACKLOG.md on main; the team starts when it passes ({NAME} doctor shows every problem)"}
         # A start of the team that ended before every agent was running: the pilot waits for one that
         # gets through. autoteam/life.py writes the command when a start begins and why when it ends early,
         # so the command alone is a start under way, which is no problem, or one that was killed
@@ -462,11 +462,11 @@ class Team:
         if arch == "held":
             n = route.read(self.home, self.name, "handoff-cycle").strip() or cycle or "N"
             alert = {"agent": "architect", "name": "architect", "at": None, "text": "the architect's work passes the checks and waits for you",
-                     "action": f"read it, then: auto-team.sh start {typed(self.repo)} {typed(f'@{self.repo}/docs/goals/cycle-{n}/GOAL.md')}"}
+                     "action": f"read it, then: {NAME} start {typed(self.repo)} {typed(f'@{self.repo}/docs/goals/cycle-{n}/GOAL.md')}"}
         elif arch.startswith("failed: "):
             alert = {"agent": "architect", "name": "architect", "at": None, "text": omp.clean("the handoff gave up: " + arch[8:]),
-                     "action": f"fix it ({self.home}/{self.name}/pilot.log has what the checks printed), then: auto-team.sh architect {typed(self.repo)} --resume"
-                               f" (auto-team.sh doctor {typed(self.repo)} --handoff runs the checks)"}
+                     "action": f"fix it ({self.home}/{self.name}/pilot.log has what the checks printed), then: {NAME} architect {typed(self.repo)} --resume"
+                               f" ({NAME} doctor {typed(self.repo)} --handoff runs the checks)"}
         # A roster line about the agents' tool habits that the team's start had to leave out (autoteam/life.py
         # habits_or_without). The team works without it, so it comes after whatever else is wrong.
         off = route.read(self.home, self.name, "habits-off").strip()
@@ -479,7 +479,7 @@ class Team:
             since, ahead, why = push
             n = f"is {ahead} commit{'s' * (ahead != 1)} ahead of origin" if ahead else "could not be pushed to origin"
             alert = self.joined({"agent": "push", "name": "push", "text": omp.clean(f"main {n}: {why}"), "at": since,
-                                 "action": "fix the remote or its credentials (auto-team.sh doctor checks them); the next landing pushes again"}, alert)
+                                 "action": f"fix the remote or its credentials ({NAME} doctor checks them); the next landing pushes again"}, alert)
         sess = [a["session"] for a in self.agents]
         costs = [s.cost for s in sess if s.cost is not None]
         started = route.read(self.home, self.name, "started")
@@ -938,8 +938,9 @@ def logs(team, agent, follow):
     if not ag:
         sys.exit(f"no agent '{agent}' (agents: {' '.join(a['name'] for a in team.agents)})")
     run = os.path.join(team.runs, ag["run"])
+    place = lambda path: path.replace(os.sep, "/")  # as every other place that is shown
     s = omp.sessions(ag["dir"])
-    print(f"{ag['name']}: runner log {run}.log\nsession: {s[0] if s else '(none yet)'}")
+    print(f"{ag['name']}: runner log {place(run)}.log\nsession: {place(s[0]) if s else '(none yet)'}")
     if follow:
         print("Ctrl-c closes this; Ctrl-a o goes back to the overview.")
     print("--- runner ---")
@@ -951,17 +952,17 @@ def logs(team, agent, follow):
         s = omp.sessions(ag["dir"])
         if s and s[0] != path:
             if path:
-                print(f"--- new session: {s[0]} ---")
+                print(f"--- new session: {place(s[0])} ---")
             first, path = path is None, s[0]
             offset = max(0, os.path.getsize(path) - (1 << 20)) if first else 0
-            with open(path, "rb") as f:
+            with open(path, "rb", opener=shared) as f:
                 f.seek(offset)
                 data = f.read()
             shown = [e for raw in data.split(b"\n") for e in entries(raw)]
             print("\n".join(shown[-60:]), flush=True)
             offset += data.rfind(b"\n") + 1
         elif path:
-            with open(path, "rb") as f:
+            with open(path, "rb", opener=shared) as f:
                 f.seek(offset)
                 data = f.read()
             data = data[:data.rfind(b"\n") + 1]
@@ -1009,7 +1010,7 @@ def report(team, hours):
         for f in omp.sessions(ag["dir"]):
             if (mtime(f) or 0) < since:
                 break
-            with open(f, "rb") as h:
+            with open(f, "rb", opener=shared) as h:
                 for raw in h:
                     if b'"stopReason"' not in raw:
                         continue
