@@ -606,6 +606,7 @@ OTHER_WINDOWS = {"next": "next-window", "prev": "previous-window"}  # the comman
 ASKS_RATES = "status-format["  # how an option begins that has @rate in it if the status bar shows the rates
 HINTS = 0  # panes of the grid that are no tile
 HEARD = True  # whether tmux shows what its keys' programs print
+OVERVIEW = "@overview"  # the option that keeps what starts the overview
 FIRST = 0  # the overview's place among the windows
 CURSES_RESIZES = True  # whether curses itself takes the terminal's new size
 SLICE = float("inf")  # seconds after which a wait for tmux has to look whether this program is told to end: a signal needs no look

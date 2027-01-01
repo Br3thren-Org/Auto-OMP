@@ -1127,6 +1127,7 @@ OTHER_WINDOWS = {}  # next-window and previous-window would go to a button
 ASKS_RATES = "@rate"  # how the option begins that is there if the status bar shows the rates: psmux does not tell of its status-format
 HINTS = 1  # the line below the grid's tiles. It is the selected pane while no tile is enlarged: a click on the one that is selected already would say nothing
 HEARD = False  # what a button's program prints is lost, and what a key's does comes in a box over the window
+OVERVIEW = "@overview_program"  # the option that keeps what starts the overview. Not @overview: psmux reads the word overview in a comparison as the option of that name
 FIRST = 1000  # the overview's place among the windows: behind the buttons, so that closing a window leads to one of the others
 CURSES_RESIZES = False  # PDCurses has to be told that the terminal has another size
 SLICE = 0.2  # seconds after which a wait for psmux has to look whether this program is told to end

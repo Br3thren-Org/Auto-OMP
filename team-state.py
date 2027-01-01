@@ -26,7 +26,7 @@ import omp_session as omp  # noqa: E402
 import importlib  # noqa: E402
 
 from autoteam.roster import safe  # noqa: E402
-from autoteam.system import (ANSWER, ASKS_RATES, AT, FIRST, HINTS, IGNORES_SIZE, SILENT, SLICE, WINDOWS_BY_CONTROL, control_client, escaped,  # noqa: E402
+from autoteam.system import (ANSWER, ASKS_RATES, AT, FIRST, HINTS, IGNORES_SIZE, OVERVIEW, SILENT, SLICE, WINDOWS_BY_CONTROL, control_client, escaped,  # noqa: E402
                              lock_held, mux, patiently, server_alive as alive, session_name, terminal_alive, tile_says)
 from autoteam.texts import start_again, typed  # noqa: E402
 
@@ -724,7 +724,7 @@ def keep_overview(control, lines):
     if panes.get("overview") == "1":
         control.cmd("respawn-pane", "-t", AT + "overview")
     elif "overview" not in panes:
-        ui = control.cmd("show", "-gqv", "@overview")
+        ui = control.cmd("show", "-gqv", OVERVIEW)
         if ui and ui[0].strip():
             new = "new-window", "-d", "-t", f"view:{FIRST}", "-n", "overview", *ui[0].split("\t")
             if not WINDOWS_BY_CONTROL:

@@ -174,7 +174,7 @@ class Four(ViewCase):
             started = time.time()
             t, _ = self.overview()
             print(f"\n[from view to a filled overview: {time.time() - started:.2f} s]")
-            self.assertRegex(t.screen(), r"app +.*Help")
+            self.assertRegex(t.screen(), r"^ app +\S* ?Grid .*Help")  # and no button for the window that is in front
             self.assertEqual(len(self.updaters()), 1)
             self.assertNotIn("system", t.screen())
             t.type("?")
@@ -382,9 +382,11 @@ class Twelve(ViewCase):
         t.type("C-a", "t")
         self.until(lambda: "Tiles per page" in t.screen(), "the question")
         t.type("5", "Enter")
-        self.until(lambda: self.tiles() == self.names[:5] and "1/3" in t.screen(), "five a page")
-        t.click("◀", 0)
-        self.until(lambda: "3/3" in t.screen() and self.tiles() == self.names[10:], "the last page, from the first one backwards")
+        self.until(lambda: self.tiles() == self.names[5:10] and "2/3" in t.screen(), "five a page, with coder9's in front")
+        t.click("▶")
+        self.until(lambda: "3/3" in t.screen() and self.tiles() == self.names[10:], "the last page")
+        t.click("▶")
+        self.until(lambda: "1/3" in t.screen() and self.tiles() == self.names[:5], "the first page after the last")
         self.assertEqual(len(self.updaters()), 1)
 
 

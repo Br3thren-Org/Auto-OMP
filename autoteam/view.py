@@ -13,7 +13,7 @@ from .gitrepo import Stop
 from .life import find_agent
 from .roster import TEAM_HOME, agent_dir, recorded, run_name, safe
 from .status import followed, known, state
-from .system import (AT, HEARD, HINTS, OTHER_WINDOWS, PROGRAM, PYTHON, ROOT, TERMINAL, TILE_TITLE, alone, area, arguments, asks, at_least, before_tiles,
+from .system import (AT, HEARD, HINTS, OTHER_WINDOWS, OVERVIEW, PROGRAM, PYTHON, ROOT, TERMINAL, TILE_TITLE, alone, area, arguments, asks, at_least, before_tiles,
                      cleaning_up, end_terminal, enter, finish_view, has, in_window, laid, lacks_curses, lock, mirror, outlive_readers, processes, ready_for_grid, remembered, start_behind,
                      tell_to_end, tiles_done, tiles_there, tmux)
 from .texts import SELF, typed
@@ -88,7 +88,7 @@ def build(repo, v, ids):
     # The overview is the way back from every other window, so it must outlive its program. The window stays when the program
     # ends, and the updater starts the program again, or builds the window again from @overview if it was closed. (Not
     # tmux's pane-died hook: tmux 3.4 can miss that its child has ended until another one does.)
-    tell(v, "set", "-g", "@overview", "\t".join(overview), ";", "set", "-w", "-t", AT + "overview", "remain-on-exit", "on")
+    tell(v, "set", "-g", OVERVIEW, "\t".join(overview), ";", "set", "-w", "-t", AT + "overview", "remain-on-exit", "on")
     us = [*PROGRAM, "__ui", repo, v]
 
     def ours(action):
