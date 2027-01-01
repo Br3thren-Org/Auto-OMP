@@ -604,6 +604,8 @@ TERMINAL = "#{client_tty}"  # a format: the terminal of a client, "" if it is th
 TILE_TITLE = " #[bold]#{pane_title}#[nobold] #[fg=#{?#{@col},#{@col},colour250}]#{@doing}#[default] "
 OTHER_WINDOWS = {"next": "next-window", "prev": "previous-window"}  # the commands that go to them, where every window is one to go to
 ASKS_RATES = "status-format["  # how an option begins that has @rate in it if the status bar shows the rates
+SHOW_HELP = f"select-window -t {AT}overview ; send-keys -t {AT}overview ?"
+AFTER_ERROR = ()  # a command that follows one that was refused
 HINTS = 0  # panes of the grid that are no tile
 HEARD = True  # whether tmux shows what its keys' programs print
 OVERVIEW = "@overview"  # the option that keeps what starts the overview

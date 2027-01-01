@@ -1125,6 +1125,8 @@ TERMINAL = "#{?#{m:*control-mode*,#{client_flags}},,#{client_tty}}"  # a format:
 TILE_TITLE = " #{pane_title} "  # psmux puts in nothing else, and no colours
 OTHER_WINDOWS = {}  # next-window and previous-window would go to a button
 ASKS_RATES = "@rate"  # how the option begins that is there if the status bar shows the rates: psmux does not tell of its status-format
+SHOW_HELP = f"send-keys -t {AT}overview ? ; select-window -t {AT}overview"  # in this order: the overview gets another size, and PDCurses then forgets keys
+AFTER_ERROR = "set", "-g", "@redrawn", "1"  # a command that follows one that was refused: psmux writes why over the buttons, until it draws them again
 HINTS = 1  # the line below the grid's tiles. It is the selected pane while no tile is enlarged: a click on the one that is selected already would say nothing
 HEARD = False  # what a button's program prints is lost, and what a key's does comes in a box over the window
 OVERVIEW = "@overview_program"  # the option that keeps what starts the overview. Not @overview: psmux reads the word overview in a comparison as the option of that name
@@ -1240,7 +1242,7 @@ def finish_view(server, us, tell):
     here = both(grid, "#{m:*|#{@act}|*,#{@page}}")
     click = " ; ".join((
         'set -gF @act "#{s/^do-//:window_name}"', "last-window",
-        case(button("overview"), overview), case(button("help"), f"{overview} ; send-keys -t {AT}overview ?"),
+        case(button("overview"), overview), case(button("help"), SHOW_HELP),
         case(button("close"), 'run-shell "#{@mux} detach-client -t #{client_tty}"'),
         case(button("grid"), case(both(grid, "#{window_zoomed_flag}"), f"resize-pane -Z -t {AT}grid", case(has("grid"), f"select-window -t {AT}grid", ours))),
         case(tile, case(here, 'set -gF @grid_anchor "#{s/^p//:@act}" ; run-shell "#{@mux} select-pane -t view:grid.#{e|-:#{@grid_anchor},#{@first}}"', ours)),

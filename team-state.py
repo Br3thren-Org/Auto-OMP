@@ -26,7 +26,7 @@ import omp_session as omp  # noqa: E402
 import importlib  # noqa: E402
 
 from autoteam.roster import safe  # noqa: E402
-from autoteam.system import (ANSWER, ASKS_RATES, AT, FIRST, HINTS, IGNORES_SIZE, OVERVIEW, SILENT, SLICE, WINDOWS_BY_CONTROL, control_client, escaped,  # noqa: E402
+from autoteam.system import (AFTER_ERROR, ANSWER, ASKS_RATES, AT, FIRST, HINTS, IGNORES_SIZE, OVERVIEW, SILENT, SLICE, WINDOWS_BY_CONTROL, control_client, escaped,  # noqa: E402
                              lock_held, mux, patiently, server_alive as alive, session_name, terminal_alive, tile_says)
 from autoteam.texts import start_again, typed  # noqa: E402
 
@@ -640,6 +640,8 @@ class Control:
                 # Hooks and key bindings run commands whose blocks arrive here too; tmux flags ours 1.
                 started, content = line.split()[-1] == "1", []
             elif line.startswith(("%end ", "%error ")):     # a failed command's block ends in %error
+                if started and line.startswith("%error ") and AFTER_ERROR and args != AFTER_ERROR:
+                    self.cmd(*AFTER_ERROR)
                 if started:
                     return None if line.startswith("%error ") else content
             elif line.startswith("%"):

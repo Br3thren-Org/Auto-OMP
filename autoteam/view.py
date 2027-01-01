@@ -13,7 +13,7 @@ from .gitrepo import Stop
 from .life import find_agent
 from .roster import TEAM_HOME, agent_dir, recorded, run_name, safe
 from .status import followed, known, state
-from .system import (AT, HEARD, HINTS, OTHER_WINDOWS, OVERVIEW, PROGRAM, PYTHON, ROOT, TERMINAL, TILE_TITLE, alone, area, arguments, asks, at_least, before_tiles,
+from .system import (AT, HEARD, HINTS, OTHER_WINDOWS, OVERVIEW, PROGRAM, PYTHON, ROOT, SHOW_HELP, TERMINAL, TILE_TITLE, alone, area, arguments, asks, at_least, before_tiles,
                      cleaning_up, end_terminal, enter, finish_view, has, in_window, laid, lacks_curses, lock, mirror, outlive_readers, processes, ready_for_grid, remembered, start_behind,
                      tell_to_end, tiles_done, tiles_there, tmux)
 from .texts import SELF, typed
@@ -120,7 +120,7 @@ def build(repo, v, ids):
     # Ctrl-a then: o overview, g grid, ? help, + - t tiles per page, n p pages. d detaches (tmux's own). Going to a window
     # that is open is tmux's own work: starting us for it would hold the key up. Only a grid that isn't built yet needs us.
     tell(v, "bind", "o", "if", "-F", has("overview"), f"select-window -t {AT}overview", ours("overview"))
-    tell(v, "bind", "?", "if", "-F", has("overview"), f"select-window -t {AT}overview ; send-keys -t {AT}overview ?", ours("help"))
+    tell(v, "bind", "?", "if", "-F", has("overview"), SHOW_HELP, ours("help"))
     tell(v, "bind", "g", "if", "-F", has("grid"), f"select-window -t {AT}grid", ours("grid"))
     for key, more in ("+", "more"), ("=", "more"), ("-", "less"):
         tell(v, "bind", key, *asks(us, f"size {more}"))
