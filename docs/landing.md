@@ -28,6 +28,9 @@ the integrator.
 A failed gate is rerun once, so a timing flake under load doesn't reject a good batch (`@gate-retries N`,
 default 1; a real fault fails every run). `T land --only <item>...` lands exactly the named items.
 
+A gate that runs something git ignores (`.venv/bin/pytest`, `node_modules/.bin/jest`) passes here, in a checkout
+that keeps what was once installed in it, and fails in `land-commit` and `doctor --gate`, which use a fresh one.
+
 A roster `gatekeeper` does this full time; without one, the integrator does it before each batch.
 
 ### When a group fails the gate

@@ -179,7 +179,9 @@ def terminal_alive(server, session):
         return not tmux(server, "has-session", "-t", session.lower(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=ANSWER).returncode
     except subprocess.TimeoutExpired:
         return True
-    except FileNotFoundError:
+    except FileNotFoundError:  # no psmux: who can't ask must not take a team at work for stopped. Windows' own error doesn't say what is missing
+        if server_alive(server):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), "psmux") from None
         return False
 
 

@@ -147,6 +147,21 @@ class Start(Case):
             self.ended(e, pid)
         self.assertEqual(self.up(e), ["lead", "coder1", "coder2"])
 
+    def test_without_psmux_no_start_takes_the_place_of_a_team_that_runs(self):
+        """Who can't ask whether an agent runs must not take it for stopped."""
+        e, start = self.env()
+        e.team(*start)
+        kept = lambda: [e.read(f"{e.home}/.omp/auto-team/app", f) for f in ("roster", "goal.md")]
+        before = kept()
+        none = dict(LOCALAPPDATA=f"{e.tmp}/none", PATH=os.pathsep.join(d for d in e.env["PATH"].split(os.pathsep) if not shutil.which("psmux", path=d)))
+        r = e.team("start", e.repo, "Another goal", "@" + e.write("other", LEAD + TEAM.replace("coder2", "coder3")), check=False, **none)
+        self.assertEqual((r.returncode, kept()), (1, before), r.stderr)
+        self.assertRegex(r.stderr, r"(?m)^auto-team: .*No such file or directory: 'psmux'$")
+        r = e.team("status", e.repo, "--json", check=False, **none)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual([a["state"] for a in json.loads(r.stdout)["agents"]], ["off"] * 3)
+        self.assertEqual(self.up(e), ["lead", "coder1", "coder2"])
+
     def test_a_stop_ends_a_start_that_is_under_way(self):
         e, start = self.env()
         home = f"{e.home}/.omp/auto-team/app"

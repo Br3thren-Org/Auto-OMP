@@ -832,6 +832,14 @@ for _ in range(1200):
         system.end_terminal(server)
         self.assertFalse(system.server_alive(server) or system.terminal_alive(server, "omp-x"))
 
+    def test_without_psmux_only_what_was_never_started_is_not_running(self):
+        os.mkdir(f"{self.dir}/mux")
+        with mock.patch.object(windows, "psmux", lambda: f"{self.dir}/none.exe"), mock.patch.dict(os.environ, PSMUX_DATA_DIR=f"{self.dir}/mux"):
+            self.assertFalse(system.terminal_alive("auto-x", "x"))
+            self.write("mux/auto-x__x.port", "1")
+            with self.assertRaisesRegex(FileNotFoundError, "psmux"):
+                system.terminal_alive("auto-x", "x")
+
     def test_a_terminal_that_hangs_holds_nobody_up(self):
         # What it has started has its output too, and goes on.
         mux = self.fake("psmux", f"import os, time\nopen({self.dir + '/hangs'!r}, 'w').write(str(os.getpid()))\ntime.sleep(25)")
