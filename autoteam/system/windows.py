@@ -1313,6 +1313,23 @@ def alone(path):
             f.close()
 
 
+def is_terminal(stream):
+    """Whether that is a console, or the pipe of Git's own window (mintty), which psmux can use too. Not isatty(), which says yes to NUL."""
+    h, name = w.HANDLE(msvcrt.get_osfhandle(stream.fileno())), ctypes.create_string_buffer(1024)
+    if kernel.GetConsoleMode(h, ctypes.byref(w.DWORD())):
+        return True
+    if kernel.GetFileType(h) != 3 or not kernel.GetFileInformationByHandleEx(h, 2, name, len(name)):  # a pipe; FILE_NAME_INFO: the length, then the name
+        return False
+    return bool(re.search(r"(msys|cygwin)-.*-pty", name.raw[4:4 + int.from_bytes(name.raw[:4], "little")].decode("utf-16-le", "replace")))
+
+
+def needs_terminal():
+    """Refuse to show a terminal where there is none: psmux would say its version and that all is well, or wait for ever."""
+    from ..gitrepo import Stop
+    if not (is_terminal(sys.stdin) and is_terminal(sys.stdout)):
+        raise Stop("this shows a terminal, so it needs one: type it in a window, and send its output nowhere else")
+
+
 def enter(server, session):
     """End as psmux, showing that session in this terminal. From inside another psmux too: these say which one this window belongs to. Not
     PSMUX_SESSION, by which psmux knows that its terminal is a psmux: else it asks that for its colours, and types what comes too late into the session."""
@@ -1326,6 +1343,7 @@ def show_run(directory, run, recorded):
     """End as what shows a run's terminal. Not as auto-omp.ps1 if it is up: a PowerShell from the Store is kept out of become()'s job, and would stay
     with its psmux if only this program is ended. Why a run can't be shown, auto-omp.ps1 says; recorded is the folder that it is for."""
     if os.path.normcase(recorded) == os.path.normcase(directory) and terminal_alive("auto-" + run, run):
+        needs_terminal()
         enter("auto-" + run, session_name(run))
     become([*RUNNER, "attach", directory])
 

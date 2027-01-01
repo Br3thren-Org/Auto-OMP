@@ -753,6 +753,10 @@ def alone(path):
     return contextlib.nullcontext(True)
 
 
+def needs_terminal():
+    """Refuse to show a terminal where there is none: tmux does that itself."""
+
+
 def enter(server, session):
     """End as tmux, showing that session in this terminal."""
     os.environ.pop("TMUX", None)

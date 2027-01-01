@@ -314,6 +314,16 @@ class Four(ViewCase):
         self.assertEqual(len(self.updaters()), 1)
         again[1].mux("kill-server")
 
+    def test_without_a_terminal_it_says_so_and_starts_nothing(self):
+        e = self.e
+        with open(os.devnull) as nothing:
+            for stdin in subprocess.PIPE, nothing:
+                for command in ["view", e.repo], ["attach", e.repo, "coder1"]:
+                    with self.subTest(command=command, stdin=stdin):
+                        r = subprocess.run([sys.executable, f"{e.scripts}/autoteam", *command], env=e.env, stdin=stdin, capture_output=True, text=True, timeout=30)
+                        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "auto-team: this shows a terminal, so it needs one: type it in a window, and send its output nowhere else\n"))
+        self.assertNotEqual(e.tmux(self.V, "has-session", "-t", "view", check=False).returncode, 0)
+
     def test_nothing_is_left(self):
         # Its terminal is closed: the view stays, as on Linux, and what showed it there does not.
         t = self.open("--grid")
