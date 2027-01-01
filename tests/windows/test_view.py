@@ -100,12 +100,14 @@ class Windows:
 
 @unittest.skipUnless(HAS_CURSES, "the view needs the package windows-curses")
 class ViewCase(unittest.TestCase):
-    ROSTER = FOUR
+    ROSTER, REPO, V = FOUR, "app", V
 
     @classmethod
     def setUpClass(cls):
         cls.e = e = Env()
         cls.addClassCleanup(e.__exit__)
+        e.repo = f"{e.home}/{cls.REPO}"
+        os.makedirs(e.repo, exist_ok=True)
         e.git_repo([item(n, "core") for n in range(1, 5)])
         e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + cls.ROSTER))
         cls.names = ["lead", *re.findall(r"(?m)^\w+", cls.ROSTER)]
@@ -114,13 +116,13 @@ class ViewCase(unittest.TestCase):
         e.until(lambda: all(map(up, cls.runs.values())), 30, "every agent's screen")
 
     def tearDown(self):
-        for server in V, "terminal":
+        for server in self.V, "terminal":
             self.e.tmux(server, "kill-server", check=False)
         self.gone()
 
     # what the view is
     def v(self, *argv):
-        return self.e.tmux(V, *argv, check=False).stdout.rstrip("\n")
+        return self.e.tmux(self.V, *argv, check=False).stdout.rstrip("\n")
 
     def at(self):
         """The window in front, whether a tile is enlarged, and which pane is selected."""
@@ -142,7 +144,7 @@ class ViewCase(unittest.TestCase):
     def processes(self, *words):
         """Those of this view's processes that have these words in their command lines."""
         every = {pid: windows.arguments(pid) for pid in windows.processes()}
-        return [Process(pid, windows.created(pid)) for pid, argv in every.items() if argv and any(self.e.tmp in a.replace("\\", "/") or a == label(V) for a in argv) and all(w in argv for w in words)]
+        return [Process(pid, windows.created(pid)) for pid, argv in every.items() if argv and any(self.e.tmp in a.replace("\\", "/") or a in (self.V, label(self.V)) for a in argv) and all(w in argv for w in words)]
 
     def updaters(self):
         return self.processes("__names")
@@ -223,6 +225,11 @@ class Four(ViewCase):
         self.until(lambda: self.at() == "overview 0 0" and self.windows() == ["overview"], "the overview after the log")
 
     def test_the_grid(self):
+        with Windows() as seen:
+            self.use_the_grid()
+        self.assertEqual(seen.new, {})
+
+    def use_the_grid(self):
         t = self.open("--grid")
         self.until(lambda: self.at() == "grid 0 4" and t.screen().count("fake omp at work") == 4, "four live tiles")
         t.click("? Help")
@@ -387,6 +394,24 @@ class Twelve(ViewCase):
         self.until(lambda: "3/3" in t.screen() and self.tiles() == self.names[10:], "the last page")
         t.click("▶")
         self.until(lambda: "1/3" in t.screen() and self.tiles() == self.names[:5], "the first page after the last")
+        self.assertEqual(len(self.updaters()), 1)
+
+
+class AnyName(ViewCase):
+    """A repository whose name has signs in it that a shell, psmux' formats or its command lines read in their own way."""
+    ROSTER, REPO, V = "coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n", "it's #{1} (x) & 100% $a;b", "auto-team-view-it_s___1___x____100___a_b"
+
+    def test_the_view(self):
+        t, _ = self.overview()
+        self.assertIn(f" {self.REPO} ", t.screen().split("\n")[0])
+        t.type("j", "l")
+        self.until(lambda: self.at() == "logs-coder1 0 0" and "--- session ---" in t.screen(), "coder1's log")
+        t.click("Overview")
+        self.until(lambda: self.at() == "overview 0 0", "the overview")
+        t.click("Grid")
+        self.until(lambda: self.at() == "grid 0 3" and t.screen().count("fake omp at work") == 3, "the grid")
+        t.click("−")
+        self.until(lambda: "1/2" in t.screen() and len(self.tiles()) == 2, "two tiles a page")
         self.assertEqual(len(self.updaters()), 1)
 
 
