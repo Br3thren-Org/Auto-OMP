@@ -977,9 +977,10 @@ class Watch(Case):
     def test_attach_leaves_nothing_if_only_the_program_is_ended(self):
         """Not its window, which ends all that is in it. A PowerShell from the Store would stay, and its psmux."""
         e = self.running()
-        e.tmux("window", "new-session", "-d", "-s", "window", "-x", "150", "-y", "40", "--", *system.PROGRAM, "attach", e.repo, "coder1")
-        e.until(lambda: "fake omp at work" in e.tmux("window", "capture-pane", "-p", "-t", "window", check=False).stdout, 30, "the agent's screen")
-        shows = lambda: {pid: argv for pid in system.processes() for argv in [system.arguments(pid)] if "attach" in argv and "new-session" not in argv and "server" not in argv}
+        types, screen = self.window(e)
+        types(f"{e.SELF} attach app coder1")
+        e.until(lambda: "fake omp at work" in screen(), 30, "the agent's screen")
+        shows = lambda: {pid: argv for pid in system.processes() for argv in [system.arguments(pid)] if "attach" in argv}
         ours = [pid for pid, argv in shows().items() if system.PROGRAM[-1] in argv]
         self.assertEqual(len(ours), 1, shows())
         os.kill(ours[0], signal.SIGTERM)  # ends it at once
