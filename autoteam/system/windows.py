@@ -1364,7 +1364,9 @@ class Control:
         """It ends with its streams."""
 
 
-control_client = Control
+def control_client(server):
+    """What takes commands for a psmux server and says what happens in it."""
+    return Control(server)
 
 
 def escaped(text):
