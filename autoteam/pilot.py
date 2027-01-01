@@ -395,9 +395,11 @@ class Pilot:
     def back_to_main(self, dirs):
         for d in dirs:
             if not git("-C", d, "status", "--porcelain", "--untracked-files=no", errors=None).stdout:
-                gone = paths(d, "diff", "--name-only", "--no-renames", "--diff-filter=D", "HEAD", "main", "--")
-                if self.git_complains(d, "switch", "-q", *([] if d == dirs[0] else ["--detach"]), "main"):
-                    self.replace_the_rest(d, set(gone))
+                named = paths(d, "diff", "--name-status", "--no-renames", "HEAD", "main", "--")
+                # Refused, as somebody has just saved a file that main changes too? Then all stays as it is. Its status doesn't tell: a hook's takes its place.
+                if (self.git_complains(d, "switch", "-q", *([] if d == dirs[0] else ["--detach"]), "main")
+                        and len(set(git("-C", d, "rev-parse", "HEAD", "main").stdout.split())) == 1):
+                    self.replace_the_rest(d, dict(zip(named[1::2], named[::2])))
             elif d == dirs[0]:
                 self.note("main checkout has uncommitted changes; the next integrator will pick them up")
             else:
@@ -410,13 +412,14 @@ class Pilot:
             git("-C", d, *args, errors=log, **options)
             return os.fstat(log.fileno()).st_size > before
 
-    def replace_the_rest(self, d, gone):
+    def replace_the_rest(self, d, switched):
         """After git has complained at the switch to main: what it could not replace or remove, as Windows lets it do neither with a file that somebody
         has open. An old file would look like a change of the next agent's, who may commit it. Only these files are touched, and each only until it
-        is done: somebody may be writing others. gone: those that main no longer has."""
+        is done: somebody may be writing others. switched: the files that the switch was to change, each with git's letter for how: D if main no longer has it."""
         def changed():
             return paths(d, "diff", "--name-only", "--no-renames", "--ignore-submodules", "HEAD", "--")
-        old = changed()
+        old = [f for f in changed() if f in switched]
+        gone = {f for f, how in switched.items() if how == "D"}
         # Not each that is there: main may have it in other capitals, or a directory of its name.
         left = [f for f in paths(d, "ls-files", "--others") if f in gone] if any(os.path.lexists(f"{d}/{f}") for f in gone) else []
         for _ in range(5):
@@ -432,7 +435,8 @@ class Pilot:
             else:
                 old = []
         if old or left:
-            todo = [f"'git -C {q(d)} --literal-pathspecs checkout HEAD -- {some(old)}'"] * bool(old) + [f"remove {some(left)}, which main no longer has"] * bool(left)
+            todo = ([f"'git -C {q(d)} --literal-pathspecs checkout HEAD -- {some(old)}'{more(old)}"] * bool(old)
+                    + [f"remove {some(left)}{more(left)}, which main no longer has"] * bool(left))
             self.note(f"git could not replace or remove files in {d} (its own words are above), so the next agent there finds old ones: end the program that has "
                       f"them open, or see whose their directory is, then {' and '.join(todo)}")
 
@@ -521,7 +525,12 @@ def paths(d, *args):
 
 def some(files):
     """The first of them, for a shell."""
-    return " ".join(map(q, files[:5])) + f" (and {len(files) - 5} more)" * (len(files) > 5)
+    return " ".join(map(q, files[:5]))
+
+
+def more(files):
+    """How many some() leaves out. Not in it: a shell can't read that."""
+    return f" (and {len(files) - 5} more)" * (len(files) > 5)
 
 
 def removed(file):

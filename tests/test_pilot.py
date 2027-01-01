@@ -53,16 +53,22 @@ class BackToMain(unittest.TestCase):
         pilot.home = e.tmp
         return pilot, d
 
-    def back(self, pilot, e, d, slept=lambda n: None):
-        """(how often it waited, what it has asked of git)."""
+    def back(self, pilot, e, d, slept=lambda n: None, looked=lambda: None, at="main"):
+        """(how often it waited, what it has asked of git). looked: what happens between the look at the checkout and its switch, which ends at <at>."""
         waits, asked, git = [], [], program.git
+
+        def ask(*args, **options):
+            asked.append(args)
+            if args[1:3] == (d, "switch"):
+                looked()
+            return git(*args, **options)
 
         def sleep(_):
             waits.append(1)
             slept(len(waits))
-        with mock.patch.object(program.time, "sleep", sleep), mock.patch.object(program, "git", lambda *a, **k: asked.append(a) or git(*a, **k)):
+        with mock.patch.object(program.time, "sleep", sleep), mock.patch.object(program, "git", ask):
             pilot.back_to_main([e.repo, d])
-        self.assertEqual(e.sh("git", "rev-parse", "HEAD", cwd=d).stdout, e.sh("git", "rev-parse", "main").stdout)
+        self.assertEqual(e.sh("git", "rev-parse", "HEAD", cwd=d).stdout, e.sh("git", "rev-parse", at).stdout)
         return len(waits), asked
 
     def test_a_checkout_that_only_looks_changed_is_left_alone(self):
@@ -103,6 +109,44 @@ class BackToMain(unittest.TestCase):
                     self.assertNotIn("could not", said)
                 else:
                     self.assertRegex(said.splitlines()[-1], rf"git could not replace or remove files in {re.escape(d)} \(.* above\).* -- {re.escape(q('s/[ab]'))} s/f' and remove s/gone, ")
+
+    def save(self, file):
+        with open(file, "w") as f:
+            f.write("mine\n")
+
+    def test_an_edit_saved_just_before_a_switch_that_git_then_refuses(self):
+        with Env() as e:
+            pilot, d = self.checkouts(e, "echo 1 >f; echo 1 >gone; git add .", "echo 2 >f; git rm -q gone; git add .")
+            waits, asked = self.back(pilot, e, d, looked=lambda: self.save(f"{d}/f"), at="team/x")
+            self.assertEqual((e.read(d, "f"), e.read(d, "gone")), ("mine\n", "1\n"))
+            self.assertEqual((waits, [a for a in asked if "checkout" in a]), (0, []))
+            said = e.read(e.tmp, "pilot.log")
+            self.assertIn("would be overwritten by checkout", said)  # git's own words
+            self.assertNotIn("could not", said)
+
+    def test_an_edit_saved_just_before_a_switch_that_leaves_another_file(self):
+        for hook in "", "exit 1":  # of the project's: its status becomes the switch's, which has gone through all the same
+            with self.subTest(hook), Env() as e:
+                pilot, d = self.checkouts(e, "mkdir s; echo 1 >s/f; echo 1 >other; git add .", "echo 2 >s/f; git add .")
+                if hook:
+                    file = f"{e.repo}/.git/hooks/post-checkout"
+                    os.makedirs(os.path.dirname(file), exist_ok=True)
+                    with open(file, "w", newline="\n") as f:
+                        f.write(f"#!/bin/sh\n{hook}\n")
+                    os.chmod(file, 0o755)
+                with stuck(f"{d}/s/f") as let_go:
+                    waits, _ = self.back(pilot, e, d, lambda n: let_go(), lambda: self.save(f"{d}/other"))
+                self.assertEqual((waits, e.read(d, "s/f"), e.read(d, "other")), (1, "2\n", "mine\n"))
+
+    def test_the_command_for_more_files_than_it_names_can_be_run(self):
+        with Env() as e:
+            pilot, d = self.checkouts(e, "mkdir s; for n in {1..8}; do echo 1 >s/$n; done; git add .", "for n in {1..8}; do echo 2 >s/$n; done; git add .")
+            with stuck(*(f"{d}/s/{n}" for n in range(1, 9))):
+                self.back(pilot, e, d)
+            command = re.search(r"then '(git .*)' \(and 3 more\)$", e.read(e.tmp, "pilot.log").rstrip("\n"))
+            self.assertTrue(command, e.read(e.tmp, "pilot.log"))
+            e.sh("bash", "-c", command[1])
+            self.assertEqual([e.read(d, f"s/{n}") for n in range(1, 9)], ["2\n"] * 5 + ["1\n"] * 3)
 
 
 class Pilot(test_handoff.Case):

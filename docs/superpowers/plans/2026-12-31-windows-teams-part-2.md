@@ -94,6 +94,11 @@ Each could have gone another way. The cost is what happens if it was wrong.
 | The planner's prompt | omp's last argument | omp's input |
 | The page check (`@render`) | there | refused, as in part 1 |
 
+Two things change on Linux as well:
+
+- A roster may begin with a BOM (decision 5).
+- Where git can't replace or remove a file of an agent's checkout, as in a directory of root's, a handover waits up to 5 s for that checkout and says so in `pilot.log`. Before, the old file stayed without a word of the autopilot's.
+
 ## Review Focus
 
 1. **Python or Auto-OMP is no longer where the autopilot's task says.** Windows starts nothing and says nothing. `status` has to say `activating`, and `resume` or `start` has to repair it. Task 4, `test_a_task_from_before_auto_omp_or_python_moved`.
