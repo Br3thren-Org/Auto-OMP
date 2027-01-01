@@ -641,6 +641,7 @@ class Control:
                 started, content = line.split()[-1] == "1", []
             elif line.startswith(("%end ", "%error ")):     # a failed command's block ends in %error
                 if started and line.startswith("%error ") and AFTER_ERROR and args != AFTER_ERROR:
+                    time.sleep(0.01)  # the message is to be over by then (display-time)
                     self.cmd(*AFTER_ERROR)
                 if started:
                     return None if line.startswith("%error ") else content
