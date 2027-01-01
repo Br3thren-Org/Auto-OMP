@@ -132,10 +132,13 @@ python3 -B tests/bench.py --scripts /tmp/base --trials 3 team
 OLD_TEAM=/tmp/base/auto-team.sh make test T="tests.test_landing tests.test_agents"
 ```
 
-`make test` (`tests/run.py`) runs up to 12 parts side by side, each in a service of its own of your systemd user manager: a module, or one test of a
+`make test` (`tests/run.py`) runs its parts side by side, each in a service of its own of your systemd user manager: a module, or one test of a
 module that takes long (the list is in `tests/run.py`). It prints the parts that failed, with all they said, and a last line with the number of tests. A part that dies,
 takes more than 10 minutes or has no test in it has failed too. The exit status is 0 only if nothing failed. Ctrl-C ends everything that it started.
-Several runs at once, from several worktrees, don't disturb each other. The tests get `PATH`, `OLD_TEAM` and `AUTO_TEAM_CHROME` of your environment and not the
+Several runs at once, from several worktrees, don't disturb each other. All runs of one user together have at most as many parts at work as three quarters of
+the cores (at least 4; `AO_TESTS_SLOTS=<n>` sets another number, and then belongs to every run), and take turns: a run that has to wait for others says so once. On 32 cores six runs at
+once take 9 minutes, and fourteen 22. A part's 10 minutes
+begin when it starts. The tests get `PATH`, `OLD_TEAM` and `AUTO_TEAM_CHROME` of your environment and not the
 rest. Without a systemd user manager, as in a container, it says so and runs the tests without services.
 
 **Below an agent, run the tests only with `make test`.** Some team commands (`fresh`, `claim`, `submit` ...) end the topmost omp above the shell that

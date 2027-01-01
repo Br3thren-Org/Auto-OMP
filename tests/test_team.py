@@ -196,6 +196,7 @@ class Team(unittest.TestCase):
         with Env(AUTO_OMP_WATCH_SECONDS="0.5") as e:
             self.start(e, items=["c1-001 (core, L, P0): Big — works"], FAKE_OMP_IDLE="1")
             for r in ("omp-app-coder1", "omp-app-coder2"):
+                e.until(lambda: os.path.exists(f"{e.runs}/{r}.started"), 60, "its first session")
                 p = f"{e.runs}/{r}.env"
                 env = "".join(l for l in e.read(p).splitlines(True) if not l.startswith("ROUTER="))
                 e.omp("stop", e.repo + r[7:])

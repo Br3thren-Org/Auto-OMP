@@ -6,6 +6,7 @@ import contextlib
 import ctypes
 import glob
 import os
+import pathlib
 import re
 import shutil
 import signal
@@ -18,12 +19,12 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from autoteam.life import session_pid  # noqa: E402
-from autoteam.system import heeded, ignore_ends, processes  # noqa: E402
+from autoteam.system import heeded, ignore_ends, processes, try_lock  # noqa: E402
 
-# What takes long, in the order in which it is started: each test of it is a part of its own, and the longest (200 s) is among the first.
-LONG = [f"tests.test_{m}" for m in ("team.Team", "handoff.PlannedCycle", "render", "handoff", "render_gate", "pilot", "life", "team", "landing", "agents", "doctor")]
+# What takes long, in the order in which it is started: each test of it is a part of its own, and the longest (200 s) is the first.
+LONG = [f"tests.test_{m}" for m in ("team.Team.test_full_run_with_a_rejection_headless", "handoff.PlannedCycle", "render", "handoff", "render_gate", "pilot", "life", "team", "landing", "agents", "doctor")]
 WHOLE = "tests.test_render"  # its tests share a home directory, and some count on what those before them have left there
-AT_ONCE = min(12, 2 * os.cpu_count())  # they mostly wait. With 16 the whole took no less, and two runs at once had tests fail that count on a quick machine
+SLOTS = os.environ.get("AO_TESTS_SLOTS") or str(max(4, os.cpu_count() * 3 // 4))  # how many parts of all runs together are at work at once
 LIMIT = 600  # seconds for a part
 # What a part gets of the caller's environment: a service has none of it, and the tests are to run alike with and without one.
 KEPT = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "OLD_TEAM", "AUTO_TEAM_CHROME")
@@ -51,6 +52,37 @@ def parts(name):
     return [name]
 
 
+class Slots:
+    """What all runs of this user take their parts' places from. A place is the lock on a file, and the part's own process holds it: so it is free when
+    that has ended, and not before, even if the run has been killed."""
+
+    def __init__(self):
+        home = next((d for d in (os.environ.get("XDG_RUNTIME_DIR"), f"/run/user/{os.getuid()}") if d and os.path.isdir(d)), None)
+        self.dir, self.ticket = f"{home}/ao-tests" if home else f"{tempfile.gettempdir()}/ao-tests-{os.getuid()}", ""
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+
+    def take(self):
+        """The open file that holds a place, or None. Whoever has waited longest is next, and has to queue again for another: so the runs take turns."""
+        self.ticket = self.ticket or f"{self.dir}/wait-{time.monotonic_ns():020}-{os.getpid()}"
+        pathlib.Path(self.ticket).touch()
+        for first in sorted(glob.glob(f"{self.dir}/wait-*")):
+            if first == self.ticket:
+                place = next(filter(None, (try_lock(f"{self.dir}/{n}") for n in range(int(SLOTS)))), None)
+                if place:
+                    self.leave()
+                return place
+            with contextlib.suppress(FileNotFoundError):
+                if time.time() - os.path.getmtime(first) < 5:
+                    return None
+                os.remove(first)  # its run was killed, or is suspended: one that waits touches it all the time
+        return None
+
+    def leave(self):
+        if self.ticket:
+            pathlib.Path(self.ticket).unlink(missing_ok=True)
+            self.ticket = ""
+
+
 class Run:
     def __init__(self, services):
         self.services, self.running = services, {}  # {its process: (its number, its name, when it began)}
@@ -58,7 +90,7 @@ class Run:
         self.units = f"ao-tests-{os.path.basename(self.tmp)}-"
         self.tests = self.skipped = self.failed = 0
 
-    def start(self, n, name):
+    def start(self, slot, n, name):
         os.mkdir(f"{self.tmp}/{n}")
         env = {**{k: os.environ[k] for k in KEPT if k in os.environ}, "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": f"{self.tmp}/{n}"}
         argv = [sys.executable, "-B", "-m", "unittest", name]
@@ -67,7 +99,9 @@ class Run:
             argv = ["systemd-run", "--user", "--quiet", "--collect", "--pipe", "--wait", "--same-dir", f"--unit={self.units}{n}", "--property=KillSignal=SIGKILL",
                     f"--property=RuntimeMaxSec={LIMIT}", *(f"--setenv={k}={v}" for k, v in env.items()), *argv]
         with open(f"{self.tmp}/{n}.log", "wb") as log:  # a session of its own: a Ctrl-C is for this program only, which then ends them all
-            p = subprocess.Popen(argv, cwd=ROOT, env=None if self.services else env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            p = subprocess.Popen(argv, cwd=ROOT, env=None if self.services else env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                 pass_fds=[slot.fileno()])
+        slot.close()  # from here on it is the part's alone
         self.running[p] = n, name, time.monotonic()
 
     def look(self):
@@ -129,7 +163,9 @@ class Run:
 
 
 def main(names):
-    began, told = time.monotonic(), []
+    began, told, waited = time.monotonic(), [], False
+    if not re.fullmatch("[1-9][0-9]*", SLOTS):
+        sys.exit(f"AO_TESTS_SLOTS is '{SLOTS}', but it takes a whole number from 1 on.")
     for sig in heeded():
         signal.signal(sig, lambda sig, _: told.append(sig))
     services = bool(shutil.which("systemd-run")) and not subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--wait", "true"],
@@ -142,15 +178,19 @@ def main(names):
     os.chdir(ROOT)
     names = names or sorted(f"tests.{os.path.basename(f)[:-3]}" for f in glob.glob("tests/test_*.py"))
     waiting = [*enumerate(sorted(dict.fromkeys(part for name in names for part in parts(name)), key=place))]
-    run, count = Run(services), len(waiting)
+    run, slots, count = Run(services), Slots(), len(waiting)
     try:
         while (waiting or run.running) and not told:
-            while waiting and len(run.running) < AT_ONCE and not told:
-                run.start(*waiting.pop(0))
+            while waiting and not told and (slot := slots.take()):
+                run.start(slot, *waiting.pop(0))
+            if slots.ticket and not waited and len(run.running) < int(SLOTS):
+                waited = True
+                print(f"Other runs of the tests are at work too: this one takes turns with them, as at most {SLOTS} parts run at once.", flush=True)
             run.look()
             time.sleep(0.05)
     finally:
         ignore_ends()
+        slots.leave()
         run.end()
     if told:
         sys.exit(128 + told[0])
