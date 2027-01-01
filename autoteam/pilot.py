@@ -13,11 +13,11 @@ from .board import clear, drop, names, now, read, write
 from .doctor import lint_main
 from .gitrepo import Failed, Stop, git, here, install_batch_guard
 from .goals import repair_goal
-from .life import UNDER_WAY, runner, running, start_command
+from .life import UNDER_WAY, runner, running
 from .planner import FORMAT
 from .roster import TEAM_HOME, agent_dir, load_team, read_team, settings_of, team_file
 from .system import PILOT_ERRORS, PLANNER, PROGRAM, environment, lock_directory, output_of, patiently, stop_pilot
-from .texts import SELF, duration, q, typed
+from .texts import SELF, duration, start_command, typed
 
 RETRY = 1200  # seconds after a planning that failed
 HELD_UP = "holds the autopilot up"
@@ -438,7 +438,7 @@ class Pilot:
             else:
                 old = []
         if old or left:
-            todo = ([f"'git -C {q(d)} --literal-pathspecs checkout HEAD -- {some(old)}'{more(old)}"] * bool(old)
+            todo = ([f"'git -C {typed(d)} --literal-pathspecs checkout HEAD -- {some(old)}'{more(old)}"] * bool(old)
                     + [f"remove {some(left)}{more(left)}, which main no longer has"] * bool(left))
             self.note(f"git could not replace or remove files in {d} (its own words are above), so the next agent there finds old ones: end the program that has "
                       f"them open, or see whose their directory is, then {' and '.join(todo)}")
@@ -528,7 +528,7 @@ def paths(d, *args):
 
 def some(files):
     """The first of them, for a shell."""
-    return " ".join(map(q, files[:5]))
+    return " ".join(map(typed, files[:5]))
 
 
 def more(files):

@@ -16,7 +16,7 @@ from .goals import goal, watchdog
 from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of, text_of, unquote
 from .system import (KILL, PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, environment, held_back,
                      lock_directory, mode_for_a_copy, patiently, runner_at_work, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
-from .texts import CALL, SELF, q, typed
+from .texts import CALL, SELF, q, start_again, start_command, typed
 
 OMP = RUNNER[-1]
 UNDER_WAY = "another start of this team is under way; try again when it has finished"
@@ -117,15 +117,33 @@ def asked(run):
     return unquote(router[1]) if router else ""
 
 
-def gone_program(team):
-    """Of the programs by which the team's agents were told to call this one (Python, autoteam), one that is not there any more, "" if all are."""
-    for d in checkouts(team):
+def gone_program(directories):
+    """Of the programs by which the agents there were told to call this one (Python, autoteam), one that is not there any more, "" if all are."""
+    for d in directories:
         call = asked(f"{RUNS_DIR}/{run_name(d)}").partition(" __route ")[0]
         for word in re.findall(r"(?:\$'(?:\\.|[^'\\])*'|\\.|[^\s\\])+", call):  # as q has written them
             program = unquote(word)
             if os.path.isabs(program) and not os.path.exists(program):
                 return program
     return ""
+
+
+def check_moved(team, directories):
+    """Stop before agents go on whose goals, and what asks for their models, name a program that has gone: Auto-OMP or Python has moved."""
+    gone = gone_program(directories)
+    if not gone:
+        return
+    install_batch_guard()  # git's hooks name it too, and refuse every commit in the repository
+    home, why = f"{TEAM_HOME}/{os.path.basename(team.repo)}", f"{gone} is no longer there, and"
+    if team.settings.get("PHASE") != "architect":
+        raise Stop(f"{why} this team was started with it, so its agents could run none of their commands. Nothing was started: "
+                   f"'{start_command(team.repo, f'{home}/goal.md')}' sets the team up anew (the agents' claims, branches and worktrees stay)")
+    # Once its goal is complete ("checking"), the autopilot does the rest with this program, and writes a repair's goal anew.
+    if read(f"{home}/architect").rstrip("\n") != "checking":
+        hold = " --hold" * (team.settings.get("HOLD") == "1")
+        raise Stop(f"{why} the architect was started with it, so it could run none of its commands. Nothing was started: "
+                   f"'{SELF} architect {typed(team.repo)} {typed(f'@{home}/brief.md')}{hold}' begins anew on the same brief. What the first one has committed stays; "
+                   "if a docs/goals/cycle-N is among it, the new one writes the cycle after that")
 
 
 def directory_of(run):
@@ -271,11 +289,6 @@ def start(repo, project, spec=""):
     os.makedirs(home, exist_ok=True)
     with only_one(home):
         start_locked(top, home, project, spec)
-
-
-def start_command(repo, goal):
-    """What somebody types to start the team on a goal's file. The autopilot knows its own start by it, in what start records."""
-    return f"{SELF} start {typed(repo)} {typed('@' + goal)}"
 
 
 def start_locked(top, home, project, spec):
@@ -514,10 +527,7 @@ def resume(repo):
     if why:
         print(f"Nothing to resume: {why}")
         return
-    gone = "" if architect else gone_program(team)
-    if gone:  # their goals, and what asks for their models, name it too
-        raise Stop(f"{gone} is no longer there, and this team was started with it, so its agents could run none of their commands. Nothing was resumed: "
-                   f"'{start_command(team.repo, f'{home}/goal.md')}' sets the team up anew (the agents' claims, branches and worktrees stay)")
+    check_moved(team, checkouts(team))
     with only_one(home), cleaning_up(lambda: None):  # told to end, it still finishes with the agent it is at (runner)
         resume_locked(team, name, home, architect)
 
@@ -567,7 +577,7 @@ def no_run_to_continue(team, home):
     # record is the run before (an architect's, the last cycle's), and resuming that would give the pilot a finished
     # team to plan over. The way on is the start, so the wait stays.
     elif os.path.exists(f"{home}/start-failed"):
-        command = read(f"{home}/start-failed").partition("\n")[0]
+        command = start_again(read(f"{home}/start-failed").partition("\n")[0], team.repo)
         return ("a start of this team is under way or ended before every agent was running, so there is no run of this cycle to continue. "
                 f"'{command}' starts the team ('{SELF} status {repo}' shows what stopped the last start).")
     return ""
@@ -609,6 +619,7 @@ def retry(repo, who):
         raise Stop(f"{a.name} has finished its goal")
     if not os.path.exists(f"{run}.dir"):
         raise Stop(f"{a.name} was never started: {SELF} start")
+    check_moved(team, [d])
     if runner("resume", d, stdout=subprocess.DEVNULL).returncode:
         raise Stop(f"could not start {a.name}")
     Board(team.dir).log(f"operator retried {a.name}")

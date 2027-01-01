@@ -11,10 +11,10 @@ from .budget import fits, live_runs
 from .doctor import lacks_make
 from .gitrepo import Stop, git, newest_cycle
 from .goals import architect_goal
-from .life import LEFT, OMP, choose_roster, contents, create, habits_or_without, kept_settings, only_one, run_settings, runner, start_command
+from .life import LEFT, OMP, choose_roster, contents, create, habits_or_without, kept_settings, only_one, run_settings, runner
 from .roster import TEAM_HOME, Roster, agent_dir, check_roster, read_team, repo_root, run_name, save_team, team_file, team_of
 from .system import cleaning_up, patiently, restart_pilot, stop_pilot
-from .texts import CALL, SELF, typed
+from .texts import CALL, SELF, start_command, typed
 
 USAGE = f"architect <repo> <brief | @brief-file> [coders | @roster-file] [--hold]   |   {SELF} architect <repo> --resume"
 

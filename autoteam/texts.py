@@ -1,6 +1,7 @@
 """Small pieces of what agents and the operator are told."""
 import contextlib
 import locale
+import os
 import re
 
 from .system import PROGRAM, TYPED
@@ -29,6 +30,24 @@ def typed(word):
 
 
 SELF = " ".join(map(typed, TYPED))  # what they are told to run
+
+
+def start_command(repo, goal):
+    """What somebody types to start the team on a goal's file. The autopilot knows its own start by it, in what start records."""
+    return f"{SELF} start {typed(repo)} {typed('@' + goal)}"
+
+
+def start_again(command, repo):
+    """A start_command that was recorded, to be typed now: if the program that it names has gone, as Auto-OMP has moved, with this one. The goal stays
+    the command's: a start that was refused early has recorded none. An older version put no quotes round a path."""
+    def read(word):
+        return re.sub(r'\\([$`"\\])', r"\1", word[1:-1]) if word[:1] == '"' else word
+    for place in typed(repo), repo:
+        program, found, goal = command.partition(f" start {place} ")
+        program = read(program.removeprefix("python "))
+        if found and os.path.isabs(program) and not os.path.exists(program):
+            return start_command(repo, read(goal).removeprefix("@"))
+    return command
 
 
 def quoted(s):

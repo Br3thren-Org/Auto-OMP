@@ -16,7 +16,7 @@ from harness import ROOT, WINDOWS, Pipe, alive, asks, free, full, held, in_bash,
 sys.path.insert(0, ROOT)
 from autoteam import pilot as program  # noqa: E402
 from autoteam.system import KILL  # noqa: E402
-from autoteam.texts import q  # noqa: E402
+from autoteam.texts import typed  # noqa: E402
 from test_handoff import GOOD, PLAN, ROSTER, WRITE, Env, end  # noqa: E402
 
 AGENTS = "", "-coder1", "-coder2", "-keeper"
@@ -112,7 +112,7 @@ class BackToMain(unittest.TestCase):
                 if free:
                     self.assertNotIn("could not", said)
                 else:
-                    self.assertRegex(said.splitlines()[-1], rf"git could not replace or remove files in {re.escape(d)} \(.* above\).* -- {re.escape(q('s/[ab]'))} s/f' and remove s/gone, ")
+                    self.assertRegex(said.splitlines()[-1], rf"git could not replace or remove files in {re.escape(d)} \(.* above\).* -- {re.escape(typed('s/[ab]'))} s/f' and remove s/gone, ")
 
     def save(self, file):
         with open(file, "w") as f:

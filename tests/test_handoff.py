@@ -1,6 +1,7 @@
 """The pilot's handovers: from a planner to the team, and from an architect to the team."""
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -348,6 +349,36 @@ class Architect(Case):
             self.assertIn("has not given up", r.stderr)
             self.assertEqual(e.team("stop", e.repo).stderr, "")  # no "no such directory" per agent that was never started
             self.assertNotEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)
+
+
+    def test_a_resume_of_an_architect_after_auto_omp_has_moved(self):
+        """Its goal names the old place. Only once it is complete the autopilot does the rest, with the program that runs now."""
+        for hold in (), ("--hold",):
+            with self.subTest(hold), Env(FAKE_OMP_IDLE="1") as e:
+                self.bare_repo(e)
+                self.architect(e, *hold)
+                e.team("stop", e.repo)
+                home, run, place = f"{e.home}/.omp/auto-team/app", f"{e.runs}/omp-app.env", "C:/gone" if WINDOWS else "/gone"
+                was = e.read(run)
+                with open(run, "w") as f:
+                    f.write(was.replace(e.scripts.replace("\\", "/") + "/auto", place + "/auto"))
+                self.assertNotEqual(e.read(run), was)
+                for state in "working", "repair 1 of 2", "checking":
+                    with open(f"{home}/architect", "w") as f:
+                        f.write(state + "\n")
+                    r = e.team("resume", e.repo, check=False)
+                    up = not e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode
+                    if state == "checking":
+                        self.assertEqual((r.returncode, r.stdout, up, e.pilot_on()), (0, "Resumed 'omp-app'\n", True, True))
+                        e.team("stop", e.repo)
+                        continue
+                    command = " ".join((e.SELF, "architect", e.repo, f"@{home}/brief.md", *hold))
+                    self.assertEqual((r.returncode, r.stdout, up, e.pilot_on(), self.state(e)), (1, "", False, False, state))
+                    self.assertRegex(r.stderr, rf"^auto-team: {place}/auto.* is no longer there.*'{re.escape(command)}' begins anew")
+                self.assertIn("Architect running on", e.sh("bash", "-c", command).stdout)
+                self.assertEqual((e.read(home, "brief.md"), e.read(run)), (BRIEF + "\n", was))
+                self.assertIn(f"HOLD={len(hold)}\n", e.read(home + ".team"))
+                e.team("stop", e.repo)
 
 
 class Handover(Case):

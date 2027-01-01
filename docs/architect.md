@@ -171,7 +171,9 @@ the cycle after the newest `docs/goals/cycle-N` on `main`.
 
 **`stop` and `resume`** act on the architect's run and the pilot; nothing else is running. `stop`
 stops both. `resume` continues both while the phase is `working`, `checking` or a repair: the
-architect carries on in its session, and checks that were cut off run again. In the other states
+architect carries on in its session, and checks that were cut off run again. If Auto-OMP or Python
+has moved since, it refuses in `working` and in a repair, because the architect's goal names the old place, and
+prints the `architect` command that begins anew on the same brief. In the other states
 there is no run to continue, so `resume` starts nothing and prints the command that is the way on:
 
 ```bash

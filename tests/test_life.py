@@ -241,12 +241,36 @@ class Life(TeamCase, unittest.TestCase):
         self.assertEqual((self.up(e), ["/one/" in r for r in routers()]), (agents, [True] * 3))
         e.team("stop", e.repo)
         os.rename(f"{there}/one", f"{there}/two")
+        hook = f"{e.repo}/.git/hooks/pre-commit"
+        ours = e.read(hook)
+        with open(hook, "w") as f:  # as a team has it that no other version has resumed
+            f.write(f"#!/bin/sh\n# auto-team batch guard\nexec {there}/one/gone __batch-guard\n")
         before = files()
         r = e.team("resume", e.repo, check=False)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         gone, command = f"{there}/one/{'autoteam' if WINDOWS else 'auto-team.sh'}", f"{e.SELF} start {full(e.repo)} @{home}/goal.md"
         self.assertRegex(r.stderr, rf"^auto-team: .*{re.escape(gone)} .*'{re.escape(command)}'")
         self.assertEqual((files(), self.up(e), e.pilot_on()), (before, [], False))
+        self.assertEqual(e.read(hook), ours)  # commits in the repository work again
+        r = e.team("retry", e.repo, "coder1", check=False)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertRegex(r.stderr, rf"^auto-team: .*{re.escape(gone)} .*'{re.escape(command)}'")
+        self.assertEqual((files(), self.up(e)), (before, []))
+        # Only what that agent itself was started with counts.
+        self.sed(e, "s#/one/#/two/#g", f"{e.runs}/omp-app-coder1.env")
+        self.assertEqual(e.team("retry", e.repo, "coder1").stdout, "started coder1 again\n")
+        # The command of a start that did not get through names the old program too. Its goal need not be the recorded one: a start may be refused before that.
+        old = gone if not WINDOWS else f"python {gone}"
+        for program, goal, shown in ((old, f"@{e.tmp}/goal.md", f"{e.SELF} start {full(e.repo)} @{e.tmp}/goal.md"),
+                                     (old, f"@{e.tmp}/my goal.md", f'{e.SELF} start {full(e.repo)} "@{e.tmp}/my goal.md"'),  # as an older version wrote it
+                                     (old, f'"@{e.tmp}/my goal.md"', f'{e.SELF} start {full(e.repo)} "@{e.tmp}/my goal.md"'),
+                                     (old.replace("/one/", "/two/"), f"@{e.tmp}/goal.md", None)):
+            with self.subTest(goal):
+                recorded = f"{program} start {full(e.repo)} {goal}"
+                with open(f"{home}/start-failed", "w") as f:
+                    f.write(f"{recorded}\nauto-team: no room\n")
+                self.assertIn(f"'{shown or recorded}' starts the team", e.team("resume", e.repo).stdout)
+                self.assertIn(f"fix that, then: {shown or recorded}\n", e.team("status", e.repo).stdout)
         r = e.sh("bash", "-c", command)
         self.assertIn("Team of 3 running", r.stdout)
         self.assertEqual((self.up(e), [there in r for r in routers()]), (agents, [False] * 3))

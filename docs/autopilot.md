@@ -108,9 +108,11 @@ status 3; with fewer than 10 open items it is no plan (status 1), whatever else 
   been logged since. Once a pass gets through it logs `the autopilot works again`. git's own error is in the
   service's log: `journalctl --user -u auto-team-pilot@<repo>`. On Windows Task Scheduler does this, and git's own error is in
   `~/.omp/auto-team/<repo>/pilot-errors.log`. If `status` says `autopilot: activating` there for more than two minutes, Windows
-  can't start it: most likely Auto-OMP or Python is no longer where it was. Then `start` the team from the new place, on its recorded goal:
+  can't start it: most likely Auto-OMP or Python is no longer where it was. `stop` the team from the new place first, which also
+  ends an open view: that keeps the old place as well. Then `start` it from there, on its recorded goal:
   `start <repo> @~/.omp/auto-team/<repo>/goal.md`, with that path written out. It sets the autopilot up anew, and the agents, whose goals name the old
-  place too; their claims, branches and worktrees stay. `resume` refuses such a team, on Linux as well, and prints the command.
+  place too; their claims, branches and worktrees stay. `resume` and `retry` refuse such a team, on Linux as well, and print the
+  command. They also put right the git hooks that keep the batch small: these name the old place, and until then every commit in the repository fails.
 - **auto-claude (opt in):** start with `AUTO_CLAUDE_AUTOPLAN=1`. When a goal is met and nothing is
   queued, it plans with `AUTO_PLAN_CLAUDE_MODEL`. It then queues a short goal pointing at the new plan,
   which keeps it under the `/goal` length limit. Cap it with `AUTO_CLAUDE_MAX_CYCLES=N`. It reads

@@ -27,7 +27,7 @@ import importlib  # noqa: E402
 
 from autoteam.roster import safe  # noqa: E402
 from autoteam.system import ANSWER, lock_held, server_alive as alive, terminal_alive  # noqa: E402
-from autoteam.texts import typed  # noqa: E402
+from autoteam.texts import start_again, typed  # noqa: E402
 
 route = importlib.import_module("team-route")
 backlog = route.backlog
@@ -458,7 +458,7 @@ class Team:
             said = failed[1:]
             at = max((i for i, l in enumerate(said) if re.match(r"\s*(auto-\w+|fatal|error):", l)), default=len(said) - 1)
             alert = {"agent": "autopilot", "name": "autopilot", "at": None, "text": omp.clean("the team did not start: " + " ".join(said[at:]), 400),
-                     "action": f"fix that, then: {omp.clean(failed[0], 500)}"}
+                     "action": f"fix that, then: {omp.clean(start_again(failed[0], self.repo), 500)}"}
         if arch == "held":
             n = route.read(self.home, self.name, "handoff-cycle").strip() or cycle or "N"
             alert = {"agent": "architect", "name": "architect", "at": None, "text": "the architect's work passes the checks and waits for you",
