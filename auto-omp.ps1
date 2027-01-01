@@ -239,7 +239,7 @@ $InstallPython = 'winget install Python.Python.3.12'
 # Stops with the install commands of what is missing. Returns omp's path. <recorded> is the omp of a run that exists.
 function Get-Programs($recorded) {
   $missing = [ordered]@{}
-  if (-not (Find-Program 'pwsh')) { $missing['PowerShell 7 (pwsh)'] = 'winget install Microsoft.PowerShell' }
+  if (-not (Find-Program 'pwsh.exe')) { $missing['PowerShell 7 (pwsh)'] = 'winget install Microsoft.PowerShell' }  # conhost starts no pwsh.cmd
   if (-not $Psmux) { $missing['psmux'] = $InstallPsmux }
   if (-not (Find-Program 'git')) { $missing['Git'] = 'winget install Git.Git' }
   if (-not (Get-Python)) { $missing['Python 3'] = $InstallPython }
@@ -347,14 +347,15 @@ function Get-Quoted($path) { '"' + ($path -replace '\\$', '\\') + '"' }
 function Get-CmdQuoted($path) { (Get-Quoted $path) -replace '(\\*)%', '$1$1"^%"' }
 
 # pwsh without a path: it is looked for at every logon, as an update of PowerShell can remove the path it has today. conhost gives it a
-# console that has no window; -WindowStyle Hidden alone shows one for a moment. But conhost puts a variable's value for %NAME%, also in a
-# path, and there is no way to write one that it leaves alone. So a path like that keeps cmd and the moment's window, which every task
-# of an older version has.
+# console that has no window; -WindowStyle Hidden alone shows one for a moment. Its --headless is undocumented: it was tried on Windows 11
+# (build 26200), and nobody has tried it on Windows 10, so an older Windows than 11 (build 22000) keeps cmd and the moment's window, which
+# every task of an older version has. So does a path with a %NAME% in it: conhost puts that variable's value there, and there is no way to
+# write one that it leaves alone.
 function Get-TaskXml($name) {
   $e = { param($t) [Security.SecurityElement]::Escape($t) }
   $me = & $e ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
   $line = { param($quote) "pwsh -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $(& $quote $PSCommandPath) __launch $name $(& $quote $StateDir)" }
-  $program, $arguments = "$PSCommandPath $StateDir" -match '%.+%' ? ('cmd.exe', "/d /s /c `"$(& $line Get-CmdQuoted)`"") : ('conhost.exe', "--headless $(& $line Get-Quoted)")
+  $program, $arguments = [Environment]::OSVersion.Version.Build -lt 22000 -or "$PSCommandPath $StateDir" -match '%.+%' ? ('cmd.exe', "/d /s /c `"$(& $line Get-CmdQuoted)`"") : ('conhost.exe', "--headless $(& $line Get-Quoted)")
   $command = & $e (Join-Path ([Environment]::SystemDirectory) $program); $arguments = & $e $arguments
   @"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -411,7 +412,7 @@ function Start-Run($name) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   while (-not ((Test-Live $name) -or (Test-Path -LiteralPath "$s.done") -or (Test-Path -LiteralPath "$s.failed"))) {
     if ($clock.Elapsed.TotalSeconds -gt 20) {
-      Stop-WithError "the run is set up but did not start: Windows starts it only while $env:USERNAME is logged in at this machine (a Remote Desktop session counts, SSH does not). It starts at the next logon. If you are logged in there, most likely pwsh is not on your account's PATH, as with a portable PowerShell: add its folder to that PATH, then resume this run"
+      Stop-WithError "the run is set up but did not start: Windows starts it only while $env:USERNAME is logged in at this machine (a Remote Desktop session counts, SSH does not). It starts at the next logon. If you are logged in there, most likely pwsh.exe is not on your account's PATH, as with a portable PowerShell: add its folder to that PATH, then resume this run. Or, if the task $task starts conhost.exe (Task Scheduler shows it), this Windows' conhost does not take --headless, which is undocumented"
     }
     Start-Sleep -Milliseconds 250
   }

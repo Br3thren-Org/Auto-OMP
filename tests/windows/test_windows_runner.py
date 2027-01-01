@@ -234,7 +234,7 @@ class Runner(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             self.assertIn("the run is set up but did not start: Windows starts it only while", r.stderr)
             self.assertIn("It starts at the next logon.", r.stderr)
-            self.assertIn("pwsh is not on your account's PATH", r.stderr)
+            self.assertRegex(r.stderr, r"pwsh\.exe is not on your account's PATH.*conhost")
             self.assertIn("<Enabled>true</Enabled>", e.task(RUN))
 
     def test_a_run_that_cannot_start_says_why(self):
@@ -855,6 +855,38 @@ class Runner(unittest.TestCase):
             e.env["AUTO_OMP_LOG_DIR"], e.runs = state, state
             self.started(e)
             self.assertIn("system32\\cmd.exe</command>", e.task(RUN).lower())
+
+    def test_a_windows_before_11_keeps_cmd(self):
+        """Nobody has tried `conhost --headless` there. Here a Windows that is too old is one that the script takes for it."""
+        with WinEnv() as e:
+            e.clone("as on 10")
+            with open(e.script, encoding="utf-8") as f:
+                text = f.read()
+            self.assertEqual(text.count("-lt 22000"), 1)
+            with open(e.script, "w", encoding="utf-8", newline="") as f:
+                f.write(text.replace("-lt 22000", "-lt 99999"))
+            self.started(e)
+            self.assertIn("system32\\cmd.exe</command>", e.task(RUN).lower())
+            self.assertRegex(e.omp("status", e.project).stdout, r"starts at logon: +yes\s+running now: +yes")
+
+    def test_a_folder_with_an_odd_name_goes_through_conhost(self):
+        with WinEnv() as e:
+            e.clone("it's a & b ^ (x) 100% ü")
+            self.started(e)
+            self.assertIn("system32\\conhost.exe</command>", e.task(RUN).lower())
+            self.assertRegex(e.omp("status", e.project).stdout, r"starts at logon: +yes\s+running now: +yes")
+            e.mux(RUN, "kill-server")
+            e.sh("schtasks", "/run", "/tn", f"\\Auto-OMP\\{RUN}")  # a logon
+            e.until(lambda: len(e.calls()) == 2, 20, "a second session")
+            self.one_session(e)
+
+    def test_a_pwsh_that_is_a_script_is_none(self):
+        """conhost starts no .cmd: the run would be set up and never come up."""
+        with WinEnv() as e:
+            e.write("npm/pwsh.cmd", "@echo off\r\n")
+            own = os.path.normcase(os.path.dirname(e.pwsh))
+            path = os.pathsep.join([os.path.join(e.tmp, "npm"), *(p for p in e.env["PATH"].split(os.pathsep) if os.path.normcase(p).rstrip("\\") != own and not shutil.which("pwsh", path=p))])
+            self.assertIn("winget install Microsoft.PowerShell", self.refused(e, e.project, "Build it", PATH=path))
 
     def test_a_launch_that_is_under_way_comes_first(self):
         """As at a logon. Task Scheduler starts no second instance of a task beside the first, and says that it did."""

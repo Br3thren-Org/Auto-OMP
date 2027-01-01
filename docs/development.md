@@ -58,7 +58,8 @@ git that it starts would open one), and ends it when `stop` says so by an event.
 
 An agent's task starts `conhost.exe --headless pwsh ... auto-omp.ps1 __launch ...`: a console without a window. A task of an older version starts `cmd /c pwsh ...`,
 which shows a window for a moment. It works as before, and gets the new form at the run's next `start` or `resume`. If the path of Auto-OMP or of the logs has
-two `%` in it, the old form stays, because conhost would read a variable there. Task Scheduler shows the result 0 for every start: conhost keeps the program's own.
+two `%` in it, the old form stays, because conhost would read a variable there. It also stays on a Windows before 11, where nobody has tried
+`--headless`, which is undocumented. Task Scheduler shows the result 0 for every start: conhost keeps the program's own.
 
 Three kinds of files are only there: `~/.omp/auto-team/<repo>/.lock`, which `start`, `architect`, `resume` and `stop` hold while they work on that team,
 and which stays, `~/.omp/auto-team/<repo>/pilot-errors.log`, which has what the autopilot's programs say of their own (git's errors, a traceback) and begins
