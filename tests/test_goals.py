@@ -21,7 +21,9 @@ class Tests(TeamCase, unittest.TestCase):
                            ("make test-isolation", "make test-isolation"), ("make tests && true", "bash -c 'make tests && true'"), ("cmake test", "cmake test"),
                            ("make -C web test", "make -C web test"), ("python -m unittest", "python -m unittest"), ("npm  test", "npm  test"),
                            ("CI=1 npm test", "bash -c 'CI=1 npm test'"), ("npm test | tail", "bash -c 'npm test | tail'"), ("pytest -k 'a b'", "bash -c 'pytest -k '\\''a b'\\'''"),
-                           ("ls *.py", "bash -c 'ls *.py'"), ("echo $HOME", "bash -c 'echo $HOME'")):
+                           ("ls *.py", "bash -c 'ls *.py'"), ("echo $HOME", "bash -c 'echo $HOME'"), ("make  test && true", "make test"),
+                           ("source ci.sh", "bash -c 'source ci.sh'"), (". ci.sh", "bash -c '. ci.sh'"), ("time npm test", "bash -c 'time npm test'"),
+                           ("./ci.sh", "./ci.sh"), ("timeout 60 npm test", "timeout 60 npm test")):
             with self.subTest(gate):
                 self.assertEqual(Team("", "", "", "", fast_gate=gate).tests, told)
 

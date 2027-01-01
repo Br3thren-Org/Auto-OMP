@@ -63,7 +63,8 @@ The role prompts assume a few conventions. Adapt your repo to them, or edit the 
 `autoteam/goals.py`:
 
 - **`make test`** runs the fast checks (lint, types, unit tests) without containers. If your `@fast-gate` has no
-  `make test` in it, the agents are told to run the whole gate on each item instead.
+  `make test` in it, the agents are told to run the whole gate on each item instead. Such a gate must need no
+  containers either, as only the integrator may start any.
 - **Slow or live checks** (image builds, a compose stack, integration, browser tests against the stack)
   are run only by the integrator. The others are told never to start containers. If some of your browser
   tests stub the backend, give them a command that needs no stack and add it to `@fast-gate`: those items
@@ -147,9 +148,10 @@ builders called `coder1`, `coder2`, ...
   at first. An agent with nothing to do runs `T wait`, which returns as soon as there is a message, an
   item to review, a claimable item or (for auditors) new commits on main, or after 5 minutes
   (`AUTO_TEAM_WAIT`). Agents finish their goal only when `T todo` reports the backlog finished.
-- **Shared CPU.** The others run `make test` as `T heavy make test`, which waits for one of a few
-  shared slots (`AUTO_TEAM_HEAVY_SLOTS`, default a quarter of the CPU cores, since pytest, mypy,
-  vitest and `tsc` each use several). Every heavy command runs at nice 10 in the systemd user slice
+- **Shared CPU.** The others run the team's tests (`make test`, or the whole fast gate if that has none)
+  through `T heavy`, such as `T heavy make test`, which waits for one of a few shared slots
+  (`AUTO_TEAM_HEAVY_SLOTS`, default a quarter of the CPU cores, since pytest, mypy, vitest and `tsc` each
+  use several). Every heavy command runs at nice 10 in the systemd user slice
   `auto-team-heavy.slice`, which caps them together at `AUTO_TEAM_HEAVY_CPU` percent of one core
   (default 70% of the machine) with a low CPU weight, so tests and builds can't starve the agents or
   the desktop. The agents themselves run at nice 5. The integrator's gates don't wait.
@@ -165,9 +167,9 @@ builders called `coder1`, `coder2`, ...
   with the run URL. The integrator doesn't debug CI; it notes failing runs on main in the progress
   file and keeps gating.
 - **Pre-review.** `T review` hands an agent the oldest queued item that isn't its own. The reviewer
-  rebases it onto main on a `review/<item>` branch, resolves conflicts, gets `make test` green, checks
-  the item against its acceptance criterion and fixes small problems. It then marks the item
-  `reviewed`, or rejects it back to its author.
+  rebases it onto main on a `review/<item>` branch, resolves conflicts, gets the team's tests green
+  (`make test`, or the whole fast gate if that has none), checks the item against its acceptance criterion
+  and fixes small problems. It then marks the item `reviewed`, or rejects it back to its author.
 
 ## Fresh sessions and context size
 

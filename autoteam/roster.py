@@ -192,12 +192,13 @@ class Team(NamedTuple):
         gate = self.fast_gate
         if has_make_test(gate):
             return "make test"
-        return gate if re.fullmatch(r"(?!\w+=)[\w@%+.,:/=-]+( +[\w@%+.,:/=-]+)*", gate) else f"bash -c {quoted(gate)}"
+        own = r"(time|source|exec|eval|command|\.) "  # the shell's own words: there is no such program, or not everywhere
+        return gate if re.fullmatch(rf"(?!\w+=|{own})[\w@%+.,:/=-]+( +[\w@%+.,:/=-]+)*", gate) else f"bash -c {quoted(gate)}"
 
 
 def has_make_test(gate):
     """Whether a gate has `make test` as a command of its own: not as a part of `make test-isolation`."""
-    return bool(re.search(r"(?<![\w./-])make test(?![\w./:-])", gate))
+    return bool(re.search(r"(?<![\w./-])make[ \t]+test(?![\w./:-])", gate))
 
 
 def team_file(repo):
