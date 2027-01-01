@@ -56,6 +56,9 @@ while you are logged in, and which has no second instance: so an autopilot that 
 too. The task runs `autoteam/system/keep.py` with `pythonw`, which has no window. That runs the autopilot itself in a console without a window (or each
 git that it starts would open one), and ends it when `stop` says so by an event. `stop` deletes the task.
 
+A team that was started before Windows had the autopilot has it off for good if that start was given `AUTO_TEAM_AUTOPLAN=0`, as was needed then: the setting
+is recorded with the team, and every `start` without one keeps it. One `start` with `AUTO_TEAM_AUTOPLAN=1` switches it on.
+
 An agent's task starts `conhost.exe --headless pwsh ... auto-omp.ps1 __launch ...`: a console without a window. A task of an older version starts `cmd /c pwsh ...`,
 which shows a window for a moment. It works as before, and gets the new form at the run's next `start` or `resume`. If the path of Auto-OMP or of the logs has
 two `%` in it, the old form stays, because conhost would read a variable there. It also stays on a Windows before 11, where nobody has tried
@@ -85,7 +88,7 @@ What the checks and the planner do differently there:
 
 | What | Linux | Windows |
 | --- | --- | --- |
-| A gate whose first program isn't there, or that has a `make test` and there is no `make` | seen by `--gate` or the first landing | `doctor` and `start` refuse it and name a line to write instead |
+| A gate whose first program isn't there, or that has a `make test` and there is no `make` | seen by `--gate` or the first landing | `doctor` and `start` refuse it and name a line to write instead. `architect` refuses only one that needs the missing `make`: another script is its own to write |
 | The agents' `PATH` and `python` | the fixed `PATH` of their units | the account's `PATH`, with the folder of Python before it if the account's has none, as `auto-omp.ps1` does it |
 | A script of the repository that isn't marked as executable | can't be a command | can: Git's bash runs it |
 | A push that needs a password | git can't ask | Git's credential manager is kept from opening its window (`GCM_INTERACTIVE=never`), and `doctor` says that the push fails and how to sign in |
@@ -145,20 +148,21 @@ The Windows tests need Windows, with PowerShell 7, Git, Python 3 and [psmux](htt
 on `PATH`. From the top of the repo:
 
 ```powershell
-python -B -m unittest discover -s tests/windows -t . -v    # about 40 minutes
+python -B -m unittest discover -s tests/windows -t . -v    # about an hour
 python -B -m unittest tests.windows.test_windows_runner.Runner.test_resume_continues
 python -B -m unittest tests.test_claims tests.test_lint tests.test_agents tests.test_steer    # about 24 minutes
 python -B -m unittest tests.test_landing tests.test_life tests.test_habits                 # about 35 minutes
-python -B -m unittest tests.test_pilot tests.test_handoff                                  # about 45 minutes
+python -B -m unittest tests.test_pilot                                                     # about 30 minutes
+python -B -m unittest tests.test_handoff                                                   # about 30 minutes
 python -B -m unittest tests.test_doctor tests.test_plan tests.test_goals                   # about 12 minutes
 python -B tests/windows/stress.py                          # four agents at once, about 8 minutes
 ```
 
 They use a fake omp and a fake Task Scheduler in a temporary home, with psmux data of their own. GitHub runs
-`tests/windows`, `tests.test_claims` and `tests.test_lint` on every pull request that touches the files of the Windows version
-(`.github/workflows/windows.yml`). The other shared tests take 5 to 20 minutes each: run them by hand on a Windows machine
+`tests/windows`, `tests.test_claims`, `tests.test_lint`, `tests.test_goals` and `tests.test_plan` on every pull request that touches the files of the Windows
+version (`.github/workflows/windows.yml`). The other shared tests take 5 to 30 minutes each: run them by hand on a Windows machine
 before you merge a change to `autoteam/`. They need its desktop session, as Task Scheduler and psmux behave
-differently over ssh. Several can run side by side.
+differently over ssh. Several can run side by side, but `tests.windows.test_pilot` has to run alone: it fails if anybody opens a terminal meanwhile.
 
 A test of something that only Linux has is marked `@linux("why")` in the shared tests, and `tests/windows/test_team.py` tests what
 that leaves open. A test puts a program of its own before the real one with `Env.wrap` on both systems, and `asks` gives the pattern for what the program asks of

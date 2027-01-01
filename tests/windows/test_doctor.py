@@ -96,6 +96,20 @@ class Gate(Case):
         r = e.team("start", e.repo, "Build it", "2", AUTO_OMP_MODEL="x", check=False)
         self.assertIn("AUTO_OMP_MODEL must be", r.stderr)  # as far as the first agent
 
+    def test_without_a_roster_the_usual_gate_is_looked_for(self):
+        """No team is recorded yet, and the start that comes next may be one with a number of coders."""
+        e = self.env()
+        for make in False, True:
+            if make:
+                fake_program(f"{e.tmp}/theirs/make", "#!/bin/bash\n")
+                e.env["FAKE_AGENTS_PATH"] += os.pathsep + f"{e.tmp}/theirs"
+            with self.subTest(make=make):
+                r = e.team("doctor", e.repo, check=False)
+                said = self.lines(r.stdout, "gate")
+                self.assertEqual((len(said), r.returncode), (0, 0) if make else (1, 1), r.stdout)
+                if not make:
+                    self.assertRegex(said[0], "^FAIL  gate: cannot start: there is no program make ")
+
     def test_a_roster_that_notepad_has_saved(self):
         """With a mark before the first line and Windows' line ends."""
         e = self.env()

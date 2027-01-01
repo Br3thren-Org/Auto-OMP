@@ -179,6 +179,7 @@ class Checks(Case):
     def test_without_a_roster_the_roster_checks_are_skipped(self):
         with self.env() as e:
             e.git_repo(ITEMS)
+            self.agents_have(e, "make", "")  # on Windows it is looked for without a roster too, and is not there
             rc, out = self.doctor(e, roster=None)
             self.has(out, "warn", "roster: ")
             self.hasnt(out, "(coverage|tools):")

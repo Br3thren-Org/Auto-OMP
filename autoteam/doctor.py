@@ -93,7 +93,9 @@ def checks(repo, roster, mode, report):
     check_push(report)
     if stack:
         check_docker(stack, report)
-    if roster:
+    if not roster:  # the team that comes may well be one from a number of coders
+        check_gate(r, report)
+    else:
         for tool in split(r.value("needs").split("#")[0]):
             if which(tool):
                 report.say("ok", f"tools: {tool} is on PATH")

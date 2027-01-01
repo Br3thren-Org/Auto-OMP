@@ -16,6 +16,8 @@ on:
       - tests/test_lint.py
       - tests/test_goals.py
       - tests/test_plan.py
+      - tests/test_handoff.py
+      - tests/test_pilot.py
       - 'tests/windows/**'
       - .github/workflows/windows.yml
       - .gitattributes
