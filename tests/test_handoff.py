@@ -3,15 +3,13 @@ import json
 import os
 import shlex
 import shutil
-import signal
-import subprocess
 import sys
 import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import harness  # noqa: E402
-from harness import ROSTER  # noqa: E402
+from harness import ROSTER, WINDOWS, held, linux  # noqa: E402
+from harness import PilotEnv as Env, kill as end  # noqa: E402
 
 GOOD = "".join(f"- [ ] c2-00{i} (core, S, P0): Item {i} — it does what item {i} says\n" for i in range(1, 10)) \
     + "- [ ] c2-010 (core, S, P0): Item 10 — it does what item 10 says\n"
@@ -26,32 +24,13 @@ WRONG = WRITE.replace('- [ ] c1-00$i (core', '  - [ ] c1-00$i (core')
 REPAIRABLE = f'if [[ -e $HOME/tries ]]; then git rm -rqf docs; {WRITE}; else touch $HOME/tries; {WRONG}; fi'
 
 
-def end(p):
-    """End a pilot and whatever it is running: it leads a process group of its own."""
-    if p.returncode is None:  # not waited for yet, so the group's number is still its own
-        os.killpg(p.pid, signal.SIGKILL)
-        p.wait()
-
-
-class Env(harness.Env):
-    """Ends the pilots started in it before its home goes: one left behind could still start a team."""
-
-    def __init__(self, **extra):
-        super().__init__(**extra)
-        self.pilots = []
-
-    def __exit__(self, *exc):
-        for p in self.pilots:
-            end(p)
-        super().__exit__(*exc)
+# What was asked about the autopilot when it was to start anew: enabled, and an older one ended.
+ANEW = ["/delete", "/create", "/run"] if WINDOWS else ["--user enable auto-team-pilot@app.service", "--user restart auto-team-pilot@app.service"]
 
 
 class Case(unittest.TestCase):
     def pilot(self, e, **env):
-        p = subprocess.Popen([e.scripts + "/auto-team.sh", "__pilot", "app"], env={**e.env, **env}, cwd=e.repo, start_new_session=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        e.pilots.append(p)
-        return p
+        return e.pilot(**env)
 
     def log(self, e):
         return e.read(e.home, ".omp/auto-team/app/pilot.log")
@@ -70,10 +49,6 @@ class Case(unittest.TestCase):
 
     def state(self, e):
         return e.read(e.home, ".omp/auto-team/app/architect").strip()
-
-    def systemd(self, e):
-        """What was asked of systemd, a line each, without the -q."""
-        return e.read(e.home, ".fake-systemd/calls").replace(" -q", "").splitlines()
 
 
 class PlannedCycle(Case):
@@ -133,7 +108,7 @@ class PlannedCycle(Case):
             self.assertFalse(os.path.exists(e.home + "/.omp/auto-team/app/start-failed"))
             # The rest of the roster still holds; only the card is left out, and the status says so.
             env = e.read(e.runs, "omp-app-coder1.env")
-            self.assertIn("REMIND_EVERY=''", env)
+            self.assertRegex(env, "(?m)^REMIND_EVERY=('')?$")
             self.assertIn("LOOKUPS=strict", env)
             self.assertNotIn("deploy skill", e.read(e.runs, "omp-app-coder1.goal.md"))
             self.assertRegex(self.status(e), r"problem: .*habits: the team runs without it: @remind: no such card.*card\.md")
@@ -158,17 +133,17 @@ class PlannedCycle(Case):
             failed = e.home + "/.omp/auto-team/app/start-failed"
             e.until(lambda: os.path.exists(failed), 120, "the start to fail")
             start = ("start", e.repo, "@" + e.repo + "/docs/goals/cycle-2/GOAL.md")
-            self.assertTrue(e.read(failed).splitlines()[0].endswith("/auto-team.sh " + " ".join(start)))
+            self.assertEqual(e.read(failed).splitlines()[0], f"{e.SELF} " + " ".join(start))
             s = self.status(e)
             self.assertIn("problem: autopilot: the team did not start: fatal: ", s)
-            self.assertIn("auto-team.sh " + " ".join(start), s)
+            self.assertIn(f"{e.SELF} " + " ".join(start), s)
             time.sleep(3)  # six passes of the pilot: before, the first of them planned again
             self.assertEqual(self.log(e).count("planning cycle"), 1)
             self.assertIn("CYCLE=1\n", e.read(e.home, ".omp/auto-team/app.team"))
             # 'resume' has no run of cycle 2 to continue: it names the command and leaves the pilot waiting.
             out = e.team("resume", e.repo).stdout
             self.assertIn("Nothing to resume", out)
-            self.assertIn("auto-team.sh " + " ".join(start) + "'", out)
+            self.assertIn(f"{e.SELF} " + " ".join(start) + "'", out)
             self.assertTrue(os.path.exists(failed))
             self.assertNotEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)
             time.sleep(3)
@@ -216,19 +191,17 @@ class PlannedCycle(Case):
                 self.finished_team(e, GOOD)
                 for a in agents:
                     e.until(lambda: e.omp("goal-state", e.repo + a).stdout == "complete\n", 60, "the team to finish")
-                start = [e.scripts + "/auto-team.sh", "start", e.repo, "By hand"]
+                start = [e.T, "start", e.repo, "By hand"]
                 if fails:  # a start that ends early: a worktree's place is taken
                     start.append("@" + e.write("roster", ROSTER + "new | builder | * | Coder\n"))
                     open(e.repo + "-new", "w").close()
                 # The start by hand is made while the pilot asks for the last agent's goal, so what the pilot knows is all
                 # of the old team. The first thing it asks git in its next pass says that it is through with this one.
-                os.mkdir(e.tmp + "/bin")
                 by_hand, passed = e.tmp + "/by-hand", e.tmp + "/passed"
-                for name, text in (("python3", f'case "$*" in *" goal-state {e.repo}-keeper") [ -e {by_hand} ] || {{\n'
-                                               f'  said=$(python3 "$@"); AUTO_TEAM_PREFLIGHT=0 {shlex.join(start)} >/dev/null 2>&1; echo $? >{by_hand}; echo "$said"; exit\n}} ;; esac\n'),
-                                   ("git", f'case "$*" in *"config core.hooksPath") [ ! -e {by_hand} ] || : >{passed} ;; esac\n')):
-                    os.chmod(e.write("bin/" + name, f'#!/bin/sh\nPATH={shlex.quote(e.env["PATH"])}\n{text}exec {name} "$@"\n'), 0o755)
-                self.pilot(e, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+                e.wrap("git", f'case "$*" in *"config core.hooksPath") [ ! -e {by_hand} ] || : >{passed} ;; esac')
+                path = e.wrap("python3", f'case "$*" in *" goal-state "*app-keeper) [ -e {by_hand} ] || {{\n'
+                              f'  said=$(python3 "$@"); AUTO_TEAM_PREFLIGHT=0 {shlex.join(start)} >/dev/null 2>&1; echo $? >{by_hand}; echo "$said"; exit\n}} ;; esac')
+                self.pilot(e, PATH=path)
                 e.until(lambda: os.path.exists(passed), 120, "the pilot's next pass")
                 self.assertEqual(e.read(by_hand) != "0\n", fails)
                 self.assertNotIn("planning cycle", self.log(e))
@@ -242,7 +215,7 @@ class PlannedCycle(Case):
             e.team("start", e.repo, "x", "@" + e.write("roster", ROSTER))
             e.team("stop", e.repo)
             failed = e.home + "/.omp/auto-team/app/start-failed"
-            command = "auto-team.sh start " + e.repo + " @goal.md"
+            command = f"{e.SELF} start {e.repo} @goal.md"
             with open(failed, "w") as f:
                 f.write(command + "\nagent budget: 50 of 50 agents already in use\nauto-team: not enough agent budget for a team of 4\n")
             self.assertIn("problem: autopilot: the team did not start: auto-team: not enough agent budget for a team of 4 — ", self.status(e))
@@ -254,11 +227,8 @@ class PlannedCycle(Case):
             # With the command alone, a start is under way: nothing to resume either, and no problem to show.
             with open(failed, "w") as f:
                 f.write(command + "\n")
-            with subprocess.Popen(["flock", "-F", os.path.dirname(failed), "sleep", "300"]) as under_way:  # as the start has it
-                try:
-                    e.until(lambda: "problem: " not in self.status(e), 10, "status to see that a start is under way")
-                finally:
-                    under_way.kill()
+            with held(os.path.dirname(failed)):  # as the start has it
+                self.assertNotIn("problem: ", self.status(e))
             self.assertIn("Nothing to resume", e.team("resume", e.repo).stdout)
             self.assertNotEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)
 
@@ -279,7 +249,7 @@ class Architect(Case):
             self.assertEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)
             self.assertNotEqual(e.tmux("auto-omp-app-coder1", "has-session", "-t", "omp-app-coder1", check=False).returncode, 0)
             # Enabled, and started anew: a pilot left running by an older script would not know the architect's part.
-            self.assertEqual(self.systemd(e)[-2:], ["--user enable auto-team-pilot@app.service", "--user restart auto-team-pilot@app.service"])
+            self.assertEqual(e.asked_of_pilot()[-len(ANEW):], ANEW)
             e.team("stop", e.repo)
 
     def test_hold_is_recorded(self):
@@ -438,6 +408,7 @@ class Handover(Case):
             self.assertRegex(self.log(e), r"(?m)^\[[^]]+\] the checks did not pass.*repair 1 of 2")
             e.team("stop", e.repo)
 
+    @linux("Windows has no page check")
     def test_the_page_check_is_part_of_the_work(self):
         """The architect is told of the roster's @render command, and is sent back with what it found."""
         # The first page has a finding; the repair takes it away.
@@ -483,6 +454,7 @@ class Handover(Case):
             self.assertEqual(e.read(e.home, ".omp/auto-team/app/handoff-repairs").strip(), "1")
             self.assertIn("architect " + e.repo + " --resume", e.team("resume", e.repo).stdout)  # 'resume' is not the way on
 
+    @linux("Windows has no page check")
     def test_the_status_says_why_the_page_check_failed_however_long_its_command_is(self):
         long = "@render : " + "x" * 250 + "; echo 'the site was never built'; exit 3\n"
         with Env(AUTO_TEAM_PILOT_POLL="0.5", FAKE_OMP_ARCHITECT=WRITE) as e:
@@ -497,13 +469,13 @@ class Handover(Case):
             e.until(lambda: self.state(e).startswith("failed: "), 60, "the handoff to give up")
             open(e.home + "/fixed", "w").close()  # whatever was wrong outside the repository is put right
             e.team("architect", e.repo, "--resume")
-            self.assertEqual(self.systemd(e)[-2:], ["--user enable auto-team-pilot@app.service", "--user restart auto-team-pilot@app.service"])
+            self.assertEqual(e.asked_of_pilot()[-len(ANEW):], ANEW)
             e.until(lambda: "Team of 4 running" in self.log(e), 90, "the team to start")
             self.assertIn("repair 1 of 1", e.read(e.home, ".omp/auto-team/app/repair.md"))
             e.team("stop", e.repo)
 
     def test_stop_and_resume_in_the_architect_phase(self):
-        with Env(AUTO_TEAM_PILOT_POLL="0.5", AUTO_OMP_WATCH_SECONDS="0.5", FAKE_OMP_ARCHITECT=f"sleep 4; {WRITE}") as e:
+        with Env(AUTO_TEAM_PILOT_POLL="0.5", AUTO_OMP_WATCH_SECONDS="1" if WINDOWS else "0.5", FAKE_OMP_ARCHITECT=f"sleep 4; {WRITE}") as e:
             p = self.run_architect(e)
             e.team("stop", e.repo); end(p)
             self.assertNotEqual(e.tmux("auto-omp-app", "has-session", "-t", "omp-app", check=False).returncode, 0)
@@ -547,12 +519,12 @@ class Handover(Case):
             self.assertIn("PHASE=team", e.read(e.home, ".omp/auto-team/app.team"))
             self.assertEqual(self.state(e), "")
             start = ("start", e.repo, "@" + e.repo + "/docs/goals/cycle-1/GOAL.md")
-            self.assertTrue(e.read(failed).splitlines()[0].endswith("/auto-team.sh " + " ".join(start)))
+            self.assertEqual(e.read(failed).splitlines()[0], f"{e.SELF} " + " ".join(start))
             s = self.status(e)
             self.assertNotIn("phase: architect", s)
             self.assertNotIn("handoff gave up", s)
             self.assertIn("problem: autopilot: the team did not start: fatal: ", s)
-            self.assertIn("auto-team.sh " + " ".join(start), s)
+            self.assertIn(f"{e.SELF} " + " ".join(start), s)
             self.assertIn(" ".join(start) + "'", self.log(e).splitlines()[-1])
             r = e.team("architect", e.repo, "--resume", check=False)  # nothing sends the operator here any more
             self.assertIn("no architect is recorded", r.stderr)
@@ -622,7 +594,7 @@ class Handover(Case):
             open(e.repo + "-coder1", "w").close()  # in the worktree's place: 'start' fails on it after recording the team
             self.assertNotEqual(e.team(*start, check=False).returncode, 0)
             failed = e.read(e.home, ".omp/auto-team/app/start-failed").splitlines()
-            self.assertEqual(failed[0], e.scripts + "/auto-team.sh " + " ".join(start))
+            self.assertEqual(failed[0], f"{e.SELF} " + " ".join(start))
             self.assertGreater(len(failed), 1)  # and why: that is what tells it from a start under way
             s = self.status(e)
             self.assertIn("problem: autopilot: the team did not start: ", s)
@@ -642,10 +614,10 @@ class Handover(Case):
             e.team("stop", e.repo)
             e.sh("bash", "-c", WRITE)
             e.team("start", e.repo, "@" + e.repo + "/docs/goals/cycle-1/GOAL.md")  # by hand, while the architect was still working
-            asked = len(self.systemd(e))
+            asked = len(e.asked_of_pilot())
             self.assertEqual(self.pilot(e).wait(30), 0)
             # Not only ended: systemd would start a unit that is still enabled again, every few minutes.
-            self.assertIn("--user disable --now auto-team-pilot@app.service", self.systemd(e)[asked:])
+            self.assertIn("/delete" if WINDOWS else "--user disable --now auto-team-pilot@app.service", e.asked_of_pilot()[asked:])
             e.team("stop", e.repo)
 
 

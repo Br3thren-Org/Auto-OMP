@@ -432,12 +432,6 @@ def linux(why):
     return unittest.skipIf(WINDOWS, f"Linux only: {why}")
 
 
-def later(why):
-    """For a test, or a subtest that calls it, of what does not work on Windows yet: the part of the plan that brings it takes this away."""
-    if WINDOWS:
-        raise unittest.SkipTest(f"not on Windows yet: {why}")
-
-
 class TeamCase:
     """For a TestCase that acts as a team's agents from their worktrees."""
 

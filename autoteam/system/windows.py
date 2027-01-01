@@ -7,6 +7,8 @@ import ctypes
 import errno
 import functools
 import glob
+import hashlib
+import html
 import msvcrt
 import os
 import posixpath
@@ -25,7 +27,8 @@ from ctypes import wintypes as w
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE)).replace("\\", "/")
 # Not a virtual environment's: Git hooks and runs keep this path, and a project removes its .venv when it likes. Outside of one it is sys.executable.
-PYTHON = sys._base_executable.replace("\\", "/")
+# Nor the pythonw that keep.py runs in: that has no console, and each program it starts would open a window.
+PYTHON = re.sub(r"pythonw(?=[^/]*$)", "python", sys._base_executable.replace("\\", "/"))
 PROGRAM = [PYTHON, "-X", "utf8", posixpath.join(ROOT, "autoteam")]  # how this program is started
 # What agents and the operator are told to run: with quotes that bash and PowerShell both take, if there is more than letters in it.
 TYPED = "python " + (f'"{PROGRAM[-1]}"' if re.search(r"[^\w:/.~-]", ROOT) else PROGRAM[-1])
@@ -40,7 +43,7 @@ kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 ntdll = ctypes.WinDLL("ntdll")
 for name, result, *takes in (
         ("CreateEventW", w.HANDLE, w.LPVOID, w.BOOL, w.BOOL, w.LPCWSTR), ("OpenEventW", w.HANDLE, w.DWORD, w.BOOL, w.LPCWSTR), ("SetEvent", w.BOOL, w.HANDLE),
-        ("WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD), ("CloseHandle", w.BOOL, w.HANDLE), ("OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD),
+        ("WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD), ("WaitForMultipleObjects", w.DWORD, w.DWORD, ctypes.POINTER(w.HANDLE), w.BOOL, w.DWORD), ("CloseHandle", w.BOOL, w.HANDLE), ("OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD),
         ("TerminateProcess", w.BOOL, w.HANDLE, w.UINT), ("CreateToolhelp32Snapshot", w.HANDLE, w.DWORD, w.DWORD),
         ("ReadProcessMemory", w.BOOL, w.HANDLE, w.LPCVOID, w.LPVOID, ctypes.c_size_t, w.LPVOID),
         ("CreateJobObjectW", w.HANDLE, w.LPVOID, w.LPCWSTR), ("SetInformationJobObject", w.BOOL, w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD),
@@ -72,6 +75,11 @@ def patiently(do, *args):
             if time.monotonic() > until:
                 raise
             time.sleep(0.01)
+
+
+def mode_for_a_copy(f):
+    """Not the file's own: a read-only one can be neither replaced nor removed here, and the next start does both with its copy."""
+    return 0o666
 
 
 def emptied(directory):
@@ -411,12 +419,18 @@ def tell_to_end(pid):
 def told_to_end(h):
     """tell_to_end for an opened process. Whether it could be told: then it ends the commands that it runs (Apart) itself, and then
     itself, also if it has nothing to clean up (end_open)."""
+    ours = told(h)
+    if not ours:
+        kernel.TerminateProcess(h, 143)
+    return ours
+
+
+def told(h):
+    """Tell an opened process to end, if it is a program of ours. Whether it is."""
     event = kernel.OpenEventW(2, False, ending(kernel.GetProcessId(h), began(h)))  # EVENT_MODIFY_STATE
     if event:
         kernel.SetEvent(event)
         kernel.CloseHandle(event)
-    else:
-        kernel.TerminateProcess(h, 143)
     return bool(event)
 
 
@@ -645,16 +659,20 @@ def program(argv):
     return [found, *argv[1:]]
 
 
+ENOUGH = 75  # seconds that a program of ours has to end by itself, once told: less than keep.py gives the autopilot
 OPEN = []  # the commands that run just now, each started while those before it ran
 
 
 def end_open(*_):
     """What being told to end does while a command runs, if it would else end this program on the spot: the commands end first, and then
-    the program on the spot all the same, with nothing else of it run. Not as cleaning_up does it: a landing would go on from its gate."""
+    the program on the spot all the same, with nothing else of it run. Not as cleaning_up does it: a landing would go on from its gate.
+    A program of ours is told as well: the autopilot's start of a team finishes with the agent it is at, and records that it was cut short."""
     ignore_ends()  # a second word has nothing to add
     try:
         for command in OPEN[::-1]:
             with contextlib.suppress(OSError):  # the others end all the same
+                if command.child and told(int(command.child._handle)):
+                    command.wait(ENOUGH)
                 command.__exit__()
     finally:
         os._exit(143)
@@ -951,20 +969,117 @@ def run_given(argv, text, **options):
 
 
 # ---- the autopilot ----
+PILOT_ERRORS = "pilot-errors.log, beside this log"  # where keep.py puts what the autopilot's programs say of their own
+WITHIN = "AUTO_TEAM_PILOT"  # in the environment of an autopilot and all it starts: whose it is
+
+
+def pilot_task(name):
+    return f"\\Auto-OMP\\auto-team-pilot {name}"
+
+
+def pilot_event(name):
+    """What is there while a team's autopilot runs, and set to end it. Each user has autopilots of his own, and Windows takes no
+    backslash in such a name, and no more than 260 letters."""
+    whose = f"{os.path.expanduser('~')}/{name}".replace("\\", "/").lower()
+    return "Global\\auto-team-pilot-" + hashlib.sha256(whose.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def schtasks(*args, quiet=False):
+    """Ask Task Scheduler. Returns its status. By its path: Windows looks in System32 before PATH, and a test would get the real one."""
+    r = subprocess.run([shutil.which("schtasks") or "schtasks", *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                       encoding="oem", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)  # keep.py has no console: it would open one
+    if r.returncode and not quiet:
+        print(r.stderr.strip(), file=sys.stderr)
+    return r.returncode
+
+
+def write_pilot_task(name):
+    """A task that Windows starts each minute, and that has no second instance: so an autopilot that has ended, however it did, or has been
+    ended with its keep.py, runs again within a minute, as systemd has it, and after a logon too. It runs while the user is logged in."""
+    x = html.escape
+    # pythonw has no window, and every Python for Windows has it beside python.exe: python.org's, the Store's, uv's, NuGet's.
+    command, *arguments = posixpath.join(posixpath.dirname(PYTHON), "pythonw.exe"), "-X", "utf8", posixpath.join(ROOT, "autoteam/system/keep.py"), name
+    xml = f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Auto-Team autopilot ({x(name)})</Description></RegistrationInfo>
+  <Triggers><TimeTrigger><Repetition><Interval>PT1M</Interval></Repetition><StartBoundary>2020-01-01T00:00:00</StartBoundary></TimeTrigger></Triggers>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions><Exec><Command>{x(command)}</Command><Arguments>{x(subprocess.list2cmdline(arguments))}</Arguments></Exec></Actions>
+</Task>
+"""
+    fd, path = tempfile.mkstemp(suffix=".xml")
+    try:
+        with open(fd, "w", encoding="utf-16") as f:
+            f.write(xml)
+        return schtasks("/create", "/tn", pilot_task(name), "/xml", path, "/f")
+    finally:
+        os.remove(path)
+
+
+def kept(name):
+    """What a team's keep.py is at: "active", "deactivating" once it has been told to end, "" if there is none."""
+    event = kernel.OpenEventW(0x100000, False, pilot_event(name))  # SYNCHRONIZE
+    if not event:
+        return ""
+    told = kernel.WaitForSingleObject(event, 0) == 0
+    kernel.CloseHandle(event)
+    return "deactivating" if told else "active"
+
+
+def until_kept(name, states, most):
+    """Whether kept() says one of these within so many seconds."""
+    until = time.monotonic() + most
+    while kept(name) not in states:
+        if time.monotonic() > until:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def start_pilot(name, program):
-    """Part 2 has it."""
-    sys.exit("auto-team: the autopilot does not run on Windows yet: start the team with $env:AUTO_TEAM_AUTOPLAN = 0")
+    """Have a team's autopilot run from now on, also after the next logon. One that is running already stays as it is. Returns a
+    status, 0 once it runs."""
+    status = write_pilot_task(name)
+    if status or kept(name) == "deactivating" and os.environ.get(WITHIN) == name:  # that one waits for this very start, which ends with it
+        return status
+    until_kept(name, ("active", ""), 90)
+    # Not one /run: beside an instance that is just ending it starts nothing, and its status is 0 all the same.
+    for _ in range(10):
+        if kept(name) == "active":
+            return 0
+        status = schtasks("/run", "/tn", pilot_task(name))
+        if status:
+            return status
+        until_kept(name, ("active",), 2)
+    print(f"auto-team: the autopilot is set up but did not start: Windows starts it only while {os.environ.get('USERNAME')} is logged in at this machine (a Remote "
+          f"Desktop session counts, SSH does not). It starts within a minute of the next logon. If you are logged in there, see the task {pilot_task(name)} in Task "
+          "Scheduler", file=sys.stderr)
+    return 1
 
 
 def restart_pilot(name, program):
-    """Part 2 has it."""
-    start_pilot(name, program)
+    """The same, but one that is running starts anew: an older one may not know what this program records for it."""
+    stop_pilot(name)
+    return start_pilot(name, program)
 
 
 def stop_pilot(name):
-    """None can be running."""
+    """End a team's autopilot, for good. It is waited for, as systemd does: a start of its own finishes with the agent it is at. An
+    autopilot that calls this for itself ends in here."""
+    if schtasks("/delete", "/tn", pilot_task(name), "/f", quiet=True) and not schtasks("/query", "/tn", pilot_task(name), quiet=True):
+        print(f"auto-team: Windows did not delete the task {pilot_task(name)}, which starts the autopilot again within a minute: delete it in Task Scheduler", file=sys.stderr)
+    event = kernel.OpenEventW(2, False, pilot_event(name))  # EVENT_MODIFY_STATE
+    if event:
+        kernel.SetEvent(event)
+        kernel.CloseHandle(event)
+        until_kept(name, ("",), 90)
 
 
 def pilot_state(name, quiet=False):
-    """Nobody has an answer."""
-    return ""
+    """The state of a team's autopilot in systemd's words: active, deactivating, inactive, or activating if Windows starts it within a minute."""
+    return kept(name) or ("inactive" if schtasks("/query", "/tn", pilot_task(name), quiet=True) else "activating")

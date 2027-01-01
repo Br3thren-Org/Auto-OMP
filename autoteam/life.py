@@ -14,8 +14,8 @@ from .budget import fits
 from .gitrepo import Stop, git, here, install_batch_guard
 from .goals import goal, watchdog
 from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of, text_of, unquote
-from .system import (PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, environment, held_back,
-                     lock_directory, patiently, runner_at_work, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
+from .system import (KILL, PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, environment, held_back,
+                     lock_directory, mode_for_a_copy, patiently, runner_at_work, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
 from .texts import CALL, SELF, q
 
 OMP = RUNNER[-1]
@@ -221,7 +221,7 @@ def no_start(top, home):
             if ours or late:
                 if not ours:
                     if told and is_start(told, name):
-                        print(f"process {told} is still there after {most} s and may go on launching agents when it wakes up: end it with 'kill -9 {told}', "
+                        print(f"process {told} is still there after {most} s and may go on launching agents when it wakes up: end it with '{KILL} {told}', "
                               f"then run '{SELF} stop {top}' again. Stopping the agents all the same.")
                     else:
                         print(f"Another command (start, resume, architect or stop) has been working on this team for {most} s. If it is a start, it may go on launching "
@@ -346,11 +346,7 @@ def start_locked(top, home, project, spec):
             with held_back():  # what ends the program in here would leave a team without its autopilot, and no reason
                 drop(failed)  # every agent is started: the pilot may read this team from now on
                 begun = False
-                try:
-                    refused = settings["AUTOPLAN"] == "1" and start_pilot(name, CALL)
-                except SystemExit as e:  # this system has no autopilot
-                    sys.exit(f"{e}\nThe agents have started all the same, and work without it. '{SELF} stop {top}' stops them. To go on, start the team "
-                             "again with AUTO_TEAM_AUTOPLAN=0, which gives every agent a new session; without that 'resume' is refused too.")
+                refused = settings["AUTOPLAN"] == "1" and start_pilot(name, CALL)
             if refused:
                 sys.exit(refused)
             print(f"Team of {up} running on {top}. '{SELF} status {top}' to check on it, '{SELF} view {top}' to watch it.")
@@ -367,7 +363,7 @@ def start_locked(top, home, project, spec):
 def contents(path):
     """What is in a file, or comes through a pipe, and the file's mode."""
     with open(path, "rb") as f:
-        return f.read(), os.fstat(f.fileno()).st_mode & 0o777
+        return f.read(), mode_for_a_copy(f)
 
 
 def create(path, text, mode):

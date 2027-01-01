@@ -36,6 +36,11 @@ def patiently(do, *args):
     return do(*args)
 
 
+def mode_for_a_copy(f):
+    """The mode that a copy of an open file is to have."""
+    return os.fstat(f.fileno()).st_mode & 0o777
+
+
 def emptied(directory):
     """Whether a directory that is still there has been removed: never here, where that takes it away whoever stands in it."""
     return False
@@ -430,6 +435,9 @@ def cap_heavy_commands():
     however many threads each one starts."""
     most = os.environ.get("AUTO_TEAM_HEAVY_CPU") or cpus() * 70
     write_unit(HEAVY_SLICE, f"[Unit]\nDescription=Auto-OMP team: tests and builds (T heavy)\n\n[Slice]\nCPUQuota={most}%\nCPUWeight=40\nIOWeight=40\n", quiet=True)
+
+
+PILOT_ERRORS = "the log of the autopilot's service"  # where systemd puts what the autopilot's programs say of their own
 
 
 def pilot_unit(name):

@@ -247,15 +247,14 @@ class Start(Case):
                 self.assertIn("there is no page check on this system" if checks == "0" else "FAIL  page check: there is none on this system", r.stderr)
         self.assertEqual([f for f in os.listdir(f"{e.home}/.omp/auto-team/app") if f != ".lock"], [])
 
-    def test_with_the_autopilot_all_agents_start_and_then_it_says_that_there_is_none(self):
-        e, start = self.env()
-        r = e.team(*start, check=False, AUTO_TEAM_AUTOPLAN="1")
-        self.assertEqual((r.returncode, self.up(e)), (1, ["lead", "coder1", "coder2"]))
-        self.assertIn("the autopilot does not run on Windows yet", r.stderr)
-        self.assertIn("The agents have started all the same", r.stderr)
-        self.assertIn("AUTO_TEAM_AUTOPLAN=0", r.stderr)
-        e.sh("bash", "-c", re.search(r"'(python .*? stop .*?)' stops them", r.stderr)[1])
-        self.assertEqual(self.up(e), [])
+    def test_a_goal_and_a_roster_that_are_read_only(self):
+        e, _ = self.env()
+        start = "start", e.repo, "@" + e.write("h/goal", "Build it\n"), "@" + e.write("h/roster", LEAD + TEAM)
+        for f in "h/goal", "h/roster":
+            os.chmod(f"{e.tmp}/{f}", 0o444)
+        for _ in range(2):  # the second replaces what the first has recorded
+            r = e.team(*start, check=False, AUTO_OMP_MODEL="x")
+            self.assertIn("AUTO_OMP_MODEL must be", r.stderr)  # as far as the first agent: all is recorded by then
 
     def test_the_checks_read_a_backlog_as_utf_8(self):
         """Python on Windows reads and prints in the account's code page. Whoever types the command has not told it otherwise."""

@@ -16,8 +16,8 @@ from .goals import repair_goal
 from .life import UNDER_WAY, runner, running
 from .planner import FORMAT
 from .roster import TEAM_HOME, agent_dir, load_team, read_team, settings_of, team_file
-from .system import PLANNER, PROGRAM, lock_directory, output_of, stop_pilot
-from .texts import SELF, duration
+from .system import PILOT_ERRORS, PLANNER, PROGRAM, environment, lock_directory, output_of, patiently, stop_pilot
+from .texts import SELF, duration, q
 
 RETRY = 1200  # seconds after a planning that failed
 HELD_UP = "holds the autopilot up"
@@ -44,7 +44,7 @@ def reason(error):
     if isinstance(error, (Stop, OSError)):
         return str(error)
     if isinstance(error, Failed):
-        return f"{error} (git's own error is in the log of the autopilot's service)"
+        return f"{error} (git's own error is in {PILOT_ERRORS})"
     return f"{type(error).__name__}: {error}"
 
 
@@ -123,6 +123,11 @@ class Pilot:
     def log(self, text):
         write(f"{self.home}/pilot.log", text + "\n", "a")
 
+    def for_a_program(self):
+        """The log, opened for a program that adds to it. For each one anew: on Windows a program writes from the end that the file had
+        when it was opened, over all that has been noted since."""
+        return open(f"{self.home}/pilot.log", "ab")
+
     def note(self, text):
         self.log(f"[{now()}] {text}")
 
@@ -138,7 +143,7 @@ class Pilot:
 
     def replace(self, path, text):
         write(f"{path}.new", text)
-        os.replace(f"{path}.new", path)
+        patiently(os.replace, f"{path}.new", path)
 
     def architects_part(self):
         """Whether this pass is about an architect's work, and not about a team."""
@@ -199,7 +204,7 @@ class Pilot:
         command = f"{SELF} start {repo} @{goal}"
         while True:
             status, out = output_of([*PROGRAM, "start", repo, f"@{goal}", f"@{self.team.roster.path}"], stderr=subprocess.STDOUT,
-                                    env={**os.environ, "AUTO_TEAM_PREFLIGHT": "0"})
+                                    env=environment(AUTO_TEAM_PREFLIGHT="0"))
             said = out.decode("utf-8", "surrogateescape").rstrip("\n")
             self.log(said)
             if not status:
@@ -307,17 +312,18 @@ class Pilot:
     def next_cycle(self, busy):
         repo, n = self.team.repo, self.cycle() + 1
         dirs = [agent_dir(repo, a.id) for a in self.team.agents]
-        with open(f"{self.home}/pilot.log", "ab") as log:
-            with self.if_alone() as ours:
-                if not ours or self.by_hand():  # the finished team was the one before
-                    return
-                self.idle = 0
-                self.name_active(busy)
-                self.note(f"team finished its goal; stopping it and planning cycle {n}")
-                for d in [*dirs, *(d for d in running(repo).values() if d not in dirs)]:
+        with self.if_alone() as ours:
+            if not ours or self.by_hand():  # the finished team was the one before
+                return
+            self.idle = 0
+            self.name_active(busy)
+            self.note(f"team finished its goal; stopping it and planning cycle {n}")
+            for d in [*dirs, *(d for d in running(repo).values() if d not in dirs)]:
+                with self.for_a_program() as log:
                     runner("stop", d, stdout=log, stderr=log)
-                self.archive_board()
-                self.back_to_main(dirs, log)
+            self.archive_board()
+            self.back_to_main(dirs)
+        with self.for_a_program() as log:
             status, out = output_of([*PLANNER, repo, "omp", f"{self.home}/goal.md"], stderr=log)
         goal = out.decode("utf-8", "surrogateescape").rstrip("\n")
         if status not in (0, FORMAT):
@@ -371,13 +377,13 @@ class Pilot:
             # What cannot go there is no reason to plan nothing.
             if os.path.exists(path):
                 try:
-                    os.rename(path, f"{old}/{os.path.basename(path)}")
+                    patiently(os.rename, path, f"{old}/{os.path.basename(path)}")
                 except OSError as e:
                     self.log(f"auto-team: {e}")
         # The page check's pictures are large: of the archives that have some, the three newest keep them. (A handover made
         # again after a failed planning archives none, and must not push out the last.)
-        for shots in sorted(glob.glob(f"{glob.escape(t)}/archive/*/shots/"))[:-3]:
-            shots = shots.rstrip("/")
+        for shots in sorted(filter(os.path.isdir, glob.glob(f"{glob.escape(t)}/archive/*/shots")))[:-3]:
+            shots = shots.replace(os.sep, "/")
             # What cannot be deleted (a command that ran as root made it) is no reason to plan nothing.
             left = clear(shots)
             if left:
@@ -386,10 +392,22 @@ class Pilot:
         for d in ("claims", "ready"):
             os.makedirs(f"{t}/{d}", exist_ok=True)
 
-    def back_to_main(self, dirs, log):
+    def back_to_main(self, dirs):
+        def changed(d, errors=None):
+            return git("-C", d, "status", "--porcelain", "--untracked-files=no", errors=errors).stdout
         for d in dirs:
-            if not git("-C", d, "status", "--porcelain", "--untracked-files=no", errors=None).stdout:
-                git("-C", d, "switch", "-q", *([] if d == dirs[0] else ["--detach"]), "main", errors=log)
+            if not changed(d):
+                with self.for_a_program() as log:
+                    git("-C", d, "switch", "-q", *([] if d == dirs[0] else ["--detach"]), "main", errors=log)
+                    # Windows replaces no file that somebody has open. Git says so and goes on, with status 0, and the old file would look
+                    # like a change of the next agent's, who may commit it.
+                    for _ in range(5):
+                        if not changed(d, errors=subprocess.DEVNULL):  # where there is no checkout git has said so
+                            break
+                        time.sleep(1)
+                        git("-C", d, "checkout", "-q", "-f", errors=log)
+                    else:
+                        self.note(f"a program that still runs has files in {d} open, so they are not main's (above): end it, then 'git -C {q(d)} checkout -f'")
             elif d == dirs[0]:
                 self.note("main checkout has uncommitted changes; the next integrator will pick them up")
             else:
@@ -411,7 +429,7 @@ class Pilot:
         # Nothing yet: 'architect' is still starting it. held, failed: the operator's move.
         if was in ("", "held") or was.startswith("failed:"):
             return
-        with open(f"{self.home}/pilot.log", "ab") as log:
+        with self.for_a_program() as log:
             if goal_state(repo, since or "0", stderr=log) != "complete":
                 return
         with self.if_alone() as ours:
@@ -431,7 +449,7 @@ class Pilot:
                 self.send_back(at, said)
                 return
             # Its session stays open after the goal, in the checkout the integrator starts in.
-            with open(f"{self.home}/pilot.log", "ab") as log:
+            with self.for_a_program() as log:
                 runner("stop", repo, stdout=subprocess.DEVNULL, stderr=log)
             goal = f"{repo}/docs/goals/cycle-{self.state('handoff-cycle')}/GOAL.md"
             if self.team.settings.get("HOLD") == "1":
@@ -473,7 +491,7 @@ class Pilot:
 
 
 def goal_state(directory, *since, stderr=None):
-    return runner("goal-state", directory, *since, stdout=subprocess.PIPE, stderr=stderr).stdout.decode().rstrip("\n")
+    return runner("goal-state", directory, *since, stdout=subprocess.PIPE, stderr=stderr).stdout.decode().rstrip()
 
 
 def board_busy(team_dir):
@@ -483,6 +501,6 @@ def board_busy(team_dir):
     fresh, board = time.time() - 120 * 60, glob.escape(team_dir)
     for f in glob.glob(f"{board}/reviewing/*/") + glob.glob(f"{board}/inbox-*.md"):
         with contextlib.suppress(FileNotFoundError):  # an agent has just taken it away
-            if os.path.getmtime(f) > fresh if f.endswith("/") else os.path.getsize(f):
+            if os.path.getmtime(f) > fresh if os.path.isdir(f) else os.path.getsize(f):
                 return True
     return False

@@ -10,7 +10,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import ROOT, ROSTER, TESTS, WINDOWS, Env, later  # noqa: E402
+from harness import ROOT, ROSTER, TESTS, WINDOWS, Env  # noqa: E402
 
 ITEMS = [f"c1-00{i} (core, S, P0): Item {i} — works" for i in range(1, 4)]
 EXT, STRICT = (os.path.join(ROOT, f).replace(os.sep, "/") for f in ("remind.ts", "strict-lookups.yml"))
@@ -169,7 +169,6 @@ class Team(Case):
             e.team("stop", e.repo)
 
     def test_the_architect_gets_them_too(self):
-        later("architect: part 2")
         with self.env() as e:
             e.git_repo(ITEMS)
             e.sh("git", "switch", "-q", "main")
@@ -222,7 +221,6 @@ class Team(Case):
                 self.assertEqual((s["card"], self.values(s, "--config")), (None, [e.home + "/.omp/auto-team/app/omp.yml"]))
             e.team("stop", e.repo)
             with self.subTest("status"):
-                later("status: part 3")
                 self.assertNotIn("habits: ", e.team("status", e.repo).stdout)  # nothing runs without it now
 
     def test_a_wrong_interval_keeps_the_card_at_the_usual_one(self):
@@ -232,7 +230,6 @@ class Team(Case):
             for s in self.starts(e, 4):
                 self.assertEqual((s["card"].strip(), s["every"]), (GENERAL, "15"))
             with self.subTest("status"):
-                later("status: part 3")
                 self.assertRegex(e.team("status", e.repo).stdout, r"problem: .*habits: .*@remind-every")
             e.team("stop", e.repo)
 

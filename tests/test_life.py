@@ -9,7 +9,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import LEAD, ROOT, WINDOWS, Env, TeamCase, free, full, held, item, later, linux, real, tell, until_there  # noqa: E402
+from harness import LEAD, ROOT, WINDOWS, Env, TeamCase, asks, free, full, held, item, linux, real, tell, until_there  # noqa: E402
 sys.path.insert(0, ROOT)
 from autoteam.roster import route  # noqa: E402
 
@@ -25,11 +25,8 @@ class Life(TeamCase, unittest.TestCase):
         """A team command that has got as far as a call of systemctl (a shell pattern), which waits: (its process, what
         lets it go on)."""
         reached, go = f"{e.tmp}/reached", f"{e.tmp}/go"
-        os.mkdir(f"{e.tmp}/bin")
-        os.chmod(e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in {call}) : >{reached}; {until_there(go)} ;; esac\n'
-                                          f'exec {shutil.which("systemctl", path=e.env["PATH"])} "$@"\n'), 0o755)
-        p = subprocess.Popen([f"{e.scripts}/auto-team.sh", *argv], env={**e.env, "PATH": f"{e.tmp}/bin:{e.env['PATH']}"},
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        path = e.wrap("systemctl", f'case "$*" in {call}) : >{reached}; {until_there(go)} ;; esac')
+        p = subprocess.Popen([e.T, *argv], env={**e.env, "PATH": path}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(p.communicate)
         self.addCleanup(e.write, "go", "")
         e.until(lambda: os.path.exists(reached) or p.poll() is not None, 60, "systemctl to be called")
@@ -81,7 +78,7 @@ class Life(TeamCase, unittest.TestCase):
         def recorded():
             return {f: e.read(home, f) for f in os.listdir(home)}, e.read(home + ".team"), e.read(e.runs, "omp-app-coder1.goal.md")
         before = recorded()
-        for why, argv, lock in (("not enough agent budget for a team of 10", (*start, "9"), None),
+        for why, argv, lock in (("not enough agent budget for a team of 10", (*start, "@" + e.write("ten", LEAD + "".join(f"c{n} | builder | * | Coder\n" for n in range(9)))), None),
                                 ("a landing is in progress; try again when it's finished\n", start, f"{e.repo}/.git/auto-team/.land.lock"),
                                 ("another start of this team is under way; try again when it has finished\n", start, home),
                                 ("another start of this team is under way; try again when it has finished\n", (e.T, "resume", e.repo), home)):
@@ -298,7 +295,6 @@ class Life(TeamCase, unittest.TestCase):
         command, *why = e.read(home, "start-failed").splitlines()
         self.assertEqual((command, why[0]), (f"{e.SELF} start {full(e.repo)} @{home}/goal.md", reason))
         with self.subTest("status"):
-            later("status: part 3")
             self.assertIn("problem: autopilot: the team did not start: " + reason, e.team("status", e.repo).stdout)
         self.assertIn("Team of 3 running", e.team("start", e.repo, f"@{home}/goal.md").stdout)
         self.assertEqual((self.up(e), os.path.exists(f"{home}/start-failed")), (["", "-coder1", "-coder2"], False))
@@ -494,49 +490,44 @@ class Life(TeamCase, unittest.TestCase):
                     e.team("stop", e.repo)
                     os.remove(copies[2])
 
-    @linux("it waits in systemctl, or reads what systemd was told")
     def test_what_tells_a_start_or_a_resume_to_end_waits_until_the_autopilot_runs(self):
         for command in "start", "resume":
             with self.subTest(command):
                 e = self.team(TEAM, [item(1, "core")])
                 self.sed(e, "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
                 e.env["AUTO_TEAM_AUTOPLAN"] = ""
-                p, go = self.held(e, "*enable*auto-team-pilot*", command, e.repo, *["Build it"] * (command == "start"))
-                p.send_signal(signal.SIGTERM)
+                p, go = self.held(e, asks("start", "pilot"), command, e.repo, *["Build it"] * (command == "start"))
+                tell(p)
                 with self.assertRaises(subprocess.TimeoutExpired):
                     p.wait(1)
                 go()
                 self.assertEqual(p.wait(60), 143)
-                self.assertTrue(os.path.exists(f"{e.home}/.fake-systemd/auto-team-pilot@app.service"))
+                self.assertTrue(e.pilot_on())
                 self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
                 e.team("stop", e.repo)
 
-    @linux("it waits in systemctl, or reads what systemd was told")
     def test_a_start_ends_when_systemd_refuses_the_autopilot(self):
         with Env(FAKE_OMP_IDLE="1", AUTO_TEAM_AUTOPLAN="1") as e:
             e.git_repo([item(1, "core")])
-            os.mkdir(f"{e.tmp}/bin")
-            real = shutil.which("systemctl", path=e.env["PATH"])
-            os.chmod(e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in *enable*auto-team-pilot*) echo "no $*" >&2; exit 5 ;; esac\nexec {real} "$@"\n'), 0o755)
-            r = e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM), check=False, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
-            self.assertEqual((r.returncode, r.stderr), (5, "no --user enable -q --now auto-team-pilot@app.service\n"))
+            path = e.wrap("systemctl", f'case "$*" in {asks("set up", "pilot")}) echo "no $1" >&2; exit 5 ;; esac')
+            r = e.team("start", e.repo, "Build it", "@" + e.write("roster", LEAD + TEAM), check=False, PATH=path)
+            self.assertEqual((r.returncode, r.stderr), (5, f"no {'/create' if WINDOWS else '--user'}\n"))
             self.assertNotIn("Team of", r.stdout)
             self.assertEqual(self.up(e), ["", "-coder1", "-coder2"])  # the team works, with nobody to plan the next cycle
             self.assertFalse(os.path.exists(f"{e.home}/.omp/auto-team/app/start-failed"))
             e.team("stop", e.repo)
 
-    @linux("it waits in systemctl, or reads what systemd was told")
     def test_a_resume_ends_when_systemd_refuses_the_autopilot(self):
         e = self.team(TEAM, [item(1, "core")])
         self.sed(e, "s/^AUTOPLAN=.*/AUTOPLAN=1/", f"{e.home}/.omp/auto-team/app.team")
-        os.remove(f"{e.home}/.config/systemd/user/auto-team-heavy.slice")
-        os.mkdir(f"{e.tmp}/bin")
-        real = shutil.which("systemctl", path=e.env["PATH"])
-        for refused, status, says in (("*daemon-reload", 4, "no --user daemon-reload\n"),
-                                      ("*enable*auto-team-pilot*", 5, "no --user enable -q --now auto-team-pilot@app.service\n")):
+        cases = [(asks("set up", "pilot"), 5, "no /create\n" if WINDOWS else "no --user enable -q --now auto-team-pilot@app.service\n")]
+        if not WINDOWS:
+            os.remove(f"{e.home}/.config/systemd/user/auto-team-heavy.slice")
+            cases.insert(0, ("*daemon-reload", 4, "no --user daemon-reload\n"))
+        for refused, status, says in cases:
             with self.subTest(refused):  # for the slice alone it does not matter, and nothing is said
-                os.chmod(e.write("bin/systemctl", f'#!/bin/sh\ncase "$*" in {refused}) echo "no $*" >&2; exit {status} ;; esac\nexec {real} "$@"\n'), 0o755)
-                r = e.team("resume", e.repo, check=False, PATH=f"{e.tmp}/bin:{e.env['PATH']}")
+                path = e.wrap("systemctl", f'case "$*" in {refused}) echo "no {"$1" if WINDOWS else "$*"}" >&2; exit {status} ;; esac')
+                r = e.team("resume", e.repo, check=False, PATH=path)
                 self.assertEqual((r.returncode, r.stdout, r.stderr), (status, "", says))
                 self.assertEqual(self.up(e), [])
 
