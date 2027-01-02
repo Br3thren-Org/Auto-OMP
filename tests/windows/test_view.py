@@ -293,12 +293,16 @@ class Four(ViewCase):
         t.type("C-a", "g")
         self.until(lambda: self.at() == "grid 0 4" and self.agent_size("coder1").startswith(self.tile_width("coder1") + "x"), "the tile's size again")
         self.assertCountEqual(self.windows(), ["overview", "coder1", "grid"])
-        # Neither these keys nor the end of a window lead to a button.
+        # Neither these keys nor the end of a window lead to a button. Somebody has opened one more, with a blank in its name.
+        own = self.v("new-window", "-dP", "-F", "#{window_id}", "-t", "view:", "-n", "my own")
+        self.until(lambda: "my own" in self.windows(), "the window with a blank in its name")
         t.type("C-a", "o")
         self.until(lambda: self.at() == "overview 0 0", "the overview")
-        for key, to in ("n", "coder1"), ("n", "grid"), ("p", "grid"):
+        for key, to in ("n", "coder1"), ("n", "grid"), ("n", "my own"), ("n", "overview"), ("p", "my own"), ("p", "grid"):
             t.type("C-a", key)
             self.until(lambda: self.at().startswith(to), f"{to} after {key}")
+        self.v("kill-window", "-t", own)
+        self.until(lambda: "my own" not in self.windows(), "its end")
         self.v("kill-window", "-t", "view:grid")
         self.until(lambda: self.at().split(" ")[0] in ("coder1", "overview"), "another window")
 

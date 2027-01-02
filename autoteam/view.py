@@ -329,10 +329,10 @@ class View:
 
     def neighbour(self, step):
         """Go to the window beside this one, where the buttons are windows too (system/windows.py) and not to be gone to."""
-        rows = [l.split(" ") for l in self.tell("list-windows", "-t", "view", "-F", "#{window_active} #{window_name} #{window_id}").split("\n")]
-        real = sorted((row for row in rows if not is_button(row[1])), key=lambda row: int(row[2][1:]))  # as they were opened
+        rows = [l.split(" ", 2) for l in self.tell("list-windows", "-t", "view", "-F", "#{window_active} #{window_id} #{window_name}").split("\n")]
+        real = sorted((row for row in rows if not is_button(row[2])), key=lambda row: int(row[1][1:]))  # as they were opened
         at = next((i for i, (active, *_) in enumerate(real) if active == "1"), 0)
-        self.went(real[(at + step) % len(real)][1])
+        tmux(self.server, "select-window", "-t", real[(at + step) % len(real)][1], stderr=QUIET)  # by its id, as psmux finds no name with a blank
 
     def latest_client(self):
         """The terminal that was used last. The updater attaches too, without a terminal."""
