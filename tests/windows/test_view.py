@@ -286,7 +286,7 @@ class Four(ViewCase):
         self.until(lambda: self.at() == "coder1 0 0" and self.agent_size("coder1").startswith("150x"), "the whole window again")
         t.type("C-a", "g")
         self.until(lambda: self.at() == "grid 0 4" and self.agent_size("coder1").startswith(self.tile_width("coder1") + "x"), "the tile's size again")
-        self.assertEqual(self.windows(), ["overview", "coder1", "grid"])
+        self.assertCountEqual(self.windows(), ["overview", "coder1", "grid"])
         # Neither these keys nor the end of a window lead to a button.
         t.type("C-a", "o")
         self.until(lambda: self.at() == "overview 0 0", "the overview")
@@ -422,48 +422,55 @@ class Four(ViewCase):
             if window == "grid":
                 self.assertIn(title, self.v("list-panes", "-t", "view:grid", "-F", "#{pane_title}"))
 
-    def test_a_window_that_ends_leads_to_a_grid_that_is_whole(self):
-        """Nobody goes there, so psmux says less of it than of a window that is gone to."""
+    def test_the_end_of_a_window_leads_to_the_overview(self):
+        """And what is typed at once to no agent, whichever windows there are. tmux goes back to the window before, which mostly is the overview."""
         t = self.grid()
-        dressed = lambda: [self.v("show", "-gv", name) for name in ("status", "pane-border-status")]
-        row = lambda: re.search(r"(?m)^ +lead +coder1 +coder2 +keeper *$", t.screen())
+        t.press(20, 10)
+        self.until(lambda: self.at() == "grid 1 0", "the lead's tile, enlarged")
+        overview = lambda: self.at() == "overview 0 0" and t.screen().split("\n")[1].startswith("app ")
 
-        def a_log():
-            t.type("l")
-            self.until(lambda: self.at().startswith("logs-"), "a log")
-            return lambda: t.type("C-c")
+        def go(window, *keys):
+            t.type("C-a", "o")
+            self.until(overview, "the overview")
+            t.type("k", "k", "k", *"j" * self.names.index(window.removeprefix("logs-")), *keys)
+            self.until(lambda: self.at().startswith(window + " ") and ("--- session ---" if window.startswith("logs-") else "fake omp at work") in t.screen(), window)
 
-        def an_agents_window():
-            t.type("k", "j", "Enter")  # it may be on coder1 already
-            self.until(lambda: self.at().startswith("coder1 "), "coder1's window")
-
-            def end():
-                for pid in self.mirror_of("coder1"):
-                    if self.v("list-panes", "-t", "view:coder1", "-F", "#{pane_pid}") == str(pid):
-                        self.e.sh("taskkill", "/F", "/PID", str(pid))
-            return end
-        for n, (there, enlarged) in enumerate(((a_log, False), (an_agents_window, False), (a_log, True), (an_agents_window, True))):
-            with self.subTest(there.__name__, enlarged=enlarged):
-                if enlarged and self.at() == "grid 0 4":
-                    t.press(20, 10)
-                front = "grid 1 0" if enlarged else "grid 0 4"
-                self.until(lambda: self.at() == front, "the grid")
-                t.type("C-a", "o")
-                self.until(lambda: self.at() == "overview 0 0" and t.screen().split("\n")[1].startswith("app "), "the overview")
-                there()()
-                self.until(lambda: self.at() == front and row() and dressed() == ["2", "top"], "the grid with its buttons and titles")
-                t.mux("send-keys", "-t", t.name, "-l", "\x1b[<65;120;10M")
-                time.sleep(0.5)
-                t.type(f"after the end {n}", "Enter")
-                time.sleep(1)
-                self.assertEqual((self.at(), self.who_got(f"after the end {n}")), (front, ["lead"] if enlarged else []))
-        # The grid is closed while the overview's turn to take clicks comes.
-        t.type("C-a", "&")
-        self.until(lambda: "kill-window" in t.screen(), "psmux' question")
-        t.type("y")
-        self.until(lambda: self.at() == "overview 0 0" and "> " in t.screen(), "the overview")
-        t.click(" keeper ")
-        self.until(lambda: "> keeper" in t.screen(), "the agent that was clicked")
+        def end(key):
+            t.mux("send-keys", "-t", t.name, key, "7", "7", "7", "7")
+            self.until(overview, "the overview")
+            time.sleep(1)
+            self.assertEqual((self.at(), self.who_got("7777")), ("overview 0 0", []))
+        go("keeper", "Enter")
+        go("logs-coder1", "l")
+        end("C-c")
+        # The older one of two logs, and an agent's own window, with others behind them.
+        go("logs-coder1", "l")
+        go("logs-coder2", "l")
+        go("logs-coder1", "l")
+        end("C-c")
+        go("coder1", "Enter")
+        for pid in self.mirror_of("coder1"):
+            if self.v("list-panes", "-t", "view:coder1", "-F", "#{pane_pid}") == str(pid):
+                self.e.sh("taskkill", "/F", "/PID", str(pid))
+        self.until(overview, "the overview")
+        # Left as an agent's session is left elsewhere, it is there again.
+        go("keeper", "Enter")
+        t.type("C-b", "d")
+        time.sleep(1)
+        self.until(lambda: self.at() == "keeper 0 0" and "fake omp at work" in t.screen(), "the keeper's session again")
+        for window in "keeper", "grid":
+            if window == "grid":
+                t.type("C-a", "g")
+                self.until(lambda: self.at() == "grid 1 0" and self.v("show", "-gv", "status") == "2", "the grid")
+                t.click("All agents")
+            self.until(lambda: self.at().startswith(window + " 0"), window)
+            t.type("C-a", "&")
+            self.until(lambda: "kill-window" in t.screen(), "psmux' question")
+            t.type("y")
+            self.until(overview, "the overview")
+            t.click(" coder2 ")
+            self.until(lambda: "> coder2" in t.screen(), "the agent that was clicked")
+        self.assertCountEqual(self.windows(), ["overview", "logs-coder2"])
 
     def test_the_wheel(self):
         t = self.grid()

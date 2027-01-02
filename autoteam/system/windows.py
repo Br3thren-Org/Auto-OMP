@@ -1128,7 +1128,9 @@ AFTER_ERROR = "set", "-g", "@redrawn", "1"  # a command that follows one that wa
 HINTS = 1  # the line below the grid's tiles. It is the selected pane while no tile is enlarged: a click on the one that is selected already would say nothing
 HEARD = False  # what a button's program prints is lost, and what a key's does comes in a box over the window
 OVERVIEW = "@overview_program"  # the option that keeps what starts the overview. Not @overview: psmux reads the word overview in a comparison as the option of that name
-FIRST = 1000  # the overview's place among the windows: behind the buttons, so that closing a window leads to one of the others
+# The overview's place among the windows. When one ends psmux shows the next one, and not as tmux the one before it: so the buttons come first, then the
+# agents' own windows, then their logs (spot), then the overview, and only then the grid. So the end of a log never leads to an agent's session.
+FIRST = 1000
 CURSES_RESIZES = False  # PDCurses has to be told that the terminal has another size
 SLICE = 0.2  # seconds after which a wait for psmux has to look whether this program is told to end
 SILENT = "pause-after=0"  # what a client that only asks tells psmux: nothing of what the panes show
@@ -1270,7 +1272,11 @@ def finish_view(server, us, tell):
     # A tile is gone: its mirror has ended, or somebody has closed it (Ctrl-a x). The others have moved up, so the page is built anew.
     again = 'run-shell "#{@us} size #{@grid_per}"'
     lost = both(grid, "#{!=:#{window_panes},#{@whole}}")
+    # A window is gone, if the one that was in front last is: then the overview comes, as on Linux, where most are opened from it.
+    gone = "#{?%s,,1}" % ("#{W:%s,%s}" % (("#{?#{==:#{window_id},#{@front}},1,}",) * 2))
+    front = 'set -gF @front "#{window_id}"'
     dress = " ; ".join((
+        front,
         'set -gF status "#{?%s,#{?@grid_rows,#{@grid_rows},on},on}"' % built, 'set -gF pane-border-status "#{?%s,top,off}"' % built,
         mouse, case(lost, again, case(loose, hint)),
         # A command for a tile selects it if the grid is not in front (to_tile): one that came too late.
@@ -1281,22 +1287,29 @@ def finish_view(server, us, tell):
     for key in "l", "w", "'", ".":  # psmux' own, that lead to any window or move one
         tell("unbind", key)
     tell("set-hook", "-g", "after-select-window", case("#{m:do-*,#{window_name}}", click, dress))
-    for hook in "client-resized", "client-attached", "window-closed":
+    for hook in "client-resized", "client-attached":
         tell("set-hook", "-g", hook, case("1", dress))
+    tell("set-hook", "-g", "after-new-window", case("1", front))
     # A tile that is clicked, or gone to with a key, is enlarged; once none is, the hint is selected.
     tell("set-hook", "-g", "after-select-pane", case(loose, "resize-pane -Z"))
     tell("set-hook", "-g", "after-resize-pane", " ; ".join((mouse, case(both(grid, "#{window_zoomed_flag}"), 'set -gF @enlarged "#{pane_index}"', case(loose, hint)))))
     # psmux selects another tile for one that is gone. What is typed until the page is there again must not go to that agent, so it takes nothing: after
-    # a key at once, and not only when psmux has found out whether it was a tile. A window whose last program ends leads to another one, which may be the
-    # grid, and no other hook hears of that.
-    tell("set-hook", "-g", "after-kill-pane", "select-pane -d ; " + case("1", case(lost, "select-pane -d", "select-pane -e") + " ; " + dress))
-    tell("set-hook", "-g", "pane-exited", case("1", case(lost, "select-pane -d") + " ; " + dress))
+    # a key at once, and not only when psmux has found out whether it was a tile.
+    leave = case(gone, case(has("overview"), overview, dress))
+    tell("set-hook", "-g", "after-kill-pane", "select-pane -d ; " + case(lost, again, "select-pane -e ; " + leave))
+    tell("set-hook", "-g", "pane-exited", case(lost, "select-pane -d ; " + again, leave))
+    tell("set-hook", "-g", "window-closed", leave)
     tell("set", "-gF", FINISHED, "#{@agents}")  # the last thing
 
 
 def buttons(names):
     """The words that make windows of buttons."""
     return [word for name in names for word in (";", "new-window", "-d", "-E", "-t", f"view:{place(name)}", "-n", f"do-{name}")][1:]
+
+
+def spot(window, agent):
+    """Where a new window for an agent goes: see FIRST."""
+    return f"view:{(600 if window.startswith('logs-') else 300) + agent}"
 
 
 def ready_for_grid(ask, tell, agents):
@@ -1314,7 +1327,7 @@ def tiles_done(window, tiles):
     """The words that follow the last tile of a grid: the hint, which is an empty pane first, as its program is done before psmux hears that it is to stay,
     and the client's size, which psmux takes only if told."""
     return ["split-window", "-E", "-t", window, ";", "select-pane", "-T", HINT, ";", "set", "-p", "remain-on-exit", "on", ";", "respawn-pane", "-k",
-            *in_window([PYTHON, "-I", "-S", MIRROR, HINT]), ";", "set", "-g", "@hint", str(tiles), ";", "set", "-w", "-t", window, "@whole", str(tiles + 1), ";",
+            *in_window([PYTHON, "-I", "-S", MIRROR, HINT]), ";", "set", "-g", "@hint", str(tiles), ";", "set", "-w", "-t", window, "@whole", str(tiles + 1), ";", "set", "-g", "@front", window, ";",
             "set", "-gF", "@page", "|" + "".join("p#{e|+:#{@first},%d}|" % i for i in range(tiles)), ";", "resize-window", "-A", "-t", window]
 
 

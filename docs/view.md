@@ -53,7 +53,7 @@ the runner gave up starting it. `retrying` is a temporary provider error; the ru
 - `cancel` stops the agent and the tests it started through `T heavy`. Its claim, branch and worktree are
   kept, and `retry` continues the same session. It is refused while a landing is in progress.
 - **The grid** (`view --grid` opens it directly): click a tile to enlarge it, then clicks and typing go to
-  that agent; "◀ All agents" shrinks it back. The agent buttons are coloured by state. The grid shows up to 32
+  that agent; "◀ All agents" shrinks it back. Ctrl-a g only goes to the grid, and leaves an enlarged tile as it is. The agent buttons are coloured by state. The grid shows up to 32
   agents at once in even tiles, laid out for the terminal's size; `view --grid 4` (or any number from 1 to
   32) shows that many per page, with ◀ ▶ to page through the rest. Mirroring every agent's live screen
   costs CPU (fewer tiles cost less), so close the window (Ctrl-a &) when you aren't using it.
@@ -121,6 +121,7 @@ What is different:
 - There is no system panel, and so no keys `s` and `m`.
 - The line below the grid's tiles takes what you type while no tile is enlarged. On Linux that goes to the selected tile's agent.
   The mouse wheel does nothing until a tile is enlarged.
+- When a window ends, the overview comes. On Linux it is the window that you were in before.
 - A tile's title is in one colour. The agent buttons have the colours of the states.
 - While the grid is open, an agent's screen has the size of the terminal that was used last, also if you have attached to the agent
   elsewhere.

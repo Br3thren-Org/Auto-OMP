@@ -729,6 +729,11 @@ def click(me):
 """
 
 
+def spot(window, agent):
+    """Where a new window for an agent goes: behind the others. When one ends, tmux goes back to the one before it, whatever its place."""
+    return "view:"
+
+
 def ready_for_grid(ask, tell, agents):
     """What the grid needs besides its window: nothing here."""
 

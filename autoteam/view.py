@@ -14,7 +14,7 @@ from .life import find_agent
 from .roster import TEAM_HOME, agent_dir, recorded, run_name, safe
 from .status import followed, known, state
 from .system import (AT, FINISHED, HEARD, HINTS, OTHER_WINDOWS, OVERVIEW, PROGRAM, PYTHON, ROOT, SHOW_HELP, TERMINAL, TILE_TITLE, alone, area, arguments, asks, at_least, building,
-                     cleaning_up, end_terminal, enter, finish_view, has, in_window, is_button, laid, lacks_curses, lock, mirror, needs_terminal, other_version, outlive_readers, processes, ready_for_grid, remembered, start_behind,
+                     cleaning_up, end_terminal, enter, finish_view, has, in_window, is_button, laid, lacks_curses, lock, mirror, needs_terminal, other_version, outlive_readers, processes, ready_for_grid, remembered, spot, start_behind,
                      tell_to_end, tiles_done, tiles_there, tmux)
 from .texts import SELF, typed
 
@@ -264,10 +264,10 @@ class View:
         if shape:
             tmux(self.server, "if", "-F", "-t", AT + "grid", "#{!=:#{window_zoomed_flag},1}", f"select-layout -t {AT}grid '{shape}'" + laid(wide, high))
 
-    def window(self, name, command):
-        """Go to that window, opening it if it isn't there."""
+    def window(self, name, agent, command):
+        """Go to that window of an agent's, opening it if it isn't there."""
         if not self.went(name):
-            self.tell("new-window", "-t", "view:", "-n", name, *command)
+            self.tell("new-window", "-t", spot(name, agent), "-n", name, *command)
 
     def do(self, act, arg, client):
         if act == "click":
@@ -286,10 +286,11 @@ class View:
             self.tell("send-keys", "-t", AT + "overview", "?")
         elif act == "open":
             a = find_agent(self.roster, arg)
-            self.window(a.name, self.mirror(self.agents.index(a), own=True))
+            i = self.agents.index(a)
+            self.window(a.name, i, self.mirror(i, own=True))
         elif act == "logs":
             a = find_agent(self.roster, arg)
-            self.window(f"logs-{a.name}", in_window([*PROGRAM, "logs", self.repo, a.id, "--follow"]))
+            self.window(f"logs-{a.name}", self.agents.index(a), in_window([*PROGRAM, "logs", self.repo, a.id, "--follow"]))
         elif act == "detach":
             client = client or self.latest_client()
             if client:
@@ -328,9 +329,9 @@ class View:
 
     def neighbour(self, step):
         """Go to the window beside this one, where the buttons are windows too (system/windows.py) and not to be gone to."""
-        rows = [l.split(" ") for l in self.tell("list-windows", "-t", "view", "-F", "#{window_active} #{window_name}").split("\n")]
-        real = [row for row in rows if not is_button(row[1])]
-        at = next((i for i, (active, _) in enumerate(real) if active == "1"), 0)
+        rows = [l.split(" ") for l in self.tell("list-windows", "-t", "view", "-F", "#{window_active} #{window_name} #{window_id}").split("\n")]
+        real = sorted((row for row in rows if not is_button(row[1])), key=lambda row: int(row[2][1:]))  # as they were opened
+        at = next((i for i, (active, *_) in enumerate(real) if active == "1"), 0)
         self.went(real[(at + step) % len(real)][1])
 
     def latest_client(self):
