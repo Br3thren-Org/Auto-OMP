@@ -845,6 +845,14 @@ for _ in range(1200):
         self.assertEqual(system.working_directory(p.pid), "C:/")
 
     # ---- terminals ----
+    def test_a_view_that_another_window_opens_for_ever_is_not_waited_for_for_ever(self):
+        from autoteam.gitrepo import Stop
+        with system.try_lock(f"{self.dir}/lock"), mock.patch.object(windows, "BUILDS", 0.3):
+            with self.assertRaisesRegex(Stop, "another window has been opening this view for a minute: close that one"), system.building(f"{self.dir}/lock"):
+                pass
+        with system.building(f"{self.dir}/lock") as by_another:
+            self.assertTrue(by_another)
+
     def test_a_terminal_is_up_until_it_is_ended(self):
         server, code = f"auto-omp-Sys__{os.getpid()}", f"import sys, time; sys.path.insert(0, {ROOT!r}); from autoteam import system; open(sys.argv[1], 'w').write(str(system.in_a_run())); time.sleep(60)"
         psmux = mock.patch.dict(os.environ, PSMUX_DATA_DIR=f"{self.dir}/mux")  # not among the user's own

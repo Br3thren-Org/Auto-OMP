@@ -738,11 +738,6 @@ def tiles_there():
     return "show", "-wqv", "-t", AT + "grid", "@tiles"
 
 
-def before_tiles(window):
-    """The words that give a window room for every split. Setting window-size back gives it the client's size again."""
-    return ["resize-window", "-t", window, "-x", "400", "-y", "120"]
-
-
 def tiles_done(window, tiles):
     """The words that follow the last tile of a grid."""
     return ["select-pane", "-t", window + ".0"]
@@ -751,6 +746,14 @@ def tiles_done(window, tiles):
 def laid(width, height):
     """What follows the command that lays the grid out for that size."""
     return ""
+
+
+FINISHED = "@agents"  # the option that says for which agents a view is there
+
+
+def building(path):
+    """Whether somebody else may have built the view just now. They would need the same few milliseconds."""
+    return contextlib.nullcontext(False)
 
 
 def alone(path):
@@ -794,6 +797,18 @@ def escaped(text):
 
 
 IGNORES_SIZE = True  # whether a client can be one that has no say in its session's size
+TILES_BEHIND = True  # whether a tile can be told something while another window is in front
+LOST = 0  # connections to the view that may fail in a row before its updater ends, here without limit: a socket is nobody else's
+
+
+def to_tile(*command):
+    """The same command, if it does nothing but what it says to a tile of the grid."""
+    return command
+
+
+def is_button(window):
+    """Whether a window of that name is a button: here none is."""
+    return False
 
 
 def tile_says(tile, name, text, colour):

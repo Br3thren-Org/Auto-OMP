@@ -13,8 +13,8 @@ from .gitrepo import Stop
 from .life import find_agent
 from .roster import TEAM_HOME, agent_dir, recorded, run_name, safe
 from .status import followed, known, state
-from .system import (AT, HEARD, HINTS, OTHER_WINDOWS, OVERVIEW, PROGRAM, PYTHON, ROOT, SHOW_HELP, TERMINAL, TILE_TITLE, alone, area, arguments, asks, at_least, before_tiles,
-                     cleaning_up, end_terminal, enter, finish_view, has, in_window, laid, lacks_curses, lock, mirror, needs_terminal, other_version, outlive_readers, processes, ready_for_grid, remembered, start_behind,
+from .system import (AT, FINISHED, HEARD, HINTS, OTHER_WINDOWS, OVERVIEW, PROGRAM, PYTHON, ROOT, SHOW_HELP, TERMINAL, TILE_TITLE, alone, area, arguments, asks, at_least, building,
+                     cleaning_up, end_terminal, enter, finish_view, has, in_window, is_button, laid, lacks_curses, lock, mirror, needs_terminal, other_version, outlive_readers, processes, ready_for_grid, remembered, start_behind,
                      tell_to_end, tiles_done, tiles_there, tmux)
 from .texts import SELF, typed
 
@@ -36,20 +36,24 @@ def view(repo, how="", per=""):
     repo, _, roster = known(repo)
     ids = " ".join(a.id for a in roster.agents)
     v = "auto-team-view-" + safe(os.path.basename(repo))
-    new = tmux(v, "show", "-gqv", "@agents", stderr=QUIET).stdout.rstrip("\n") != ids
+    there = lambda: tmux(v, "show", "-gqv", FINISHED, stderr=QUIET).stdout.rstrip("\n") == ids
+    new = not there()
     if new and (missing := lacks_curses()):
         raise Stop(missing)
     needs_terminal()
     if other := other_version():
         print(other, flush=True)
     if new:
-        end_terminal(v)
-        # An updater from before (it may be an older version) would take the new view for its own.
-        for pid in updaters(repo, v):
-            tell_to_end(pid)
-        build(repo, v, ids)
-        start_updater(repo, v)
-    elif not updaters(repo, v):
+        with building(f"{TEAM_HOME}/{os.path.basename(repo)}/view.lock") as by_another:
+            new = not (by_another and there())
+            if new:
+                end_terminal(v)
+                # An updater from before (it may be an older version) would take the new view for its own.
+                for pid in updaters(repo, v):
+                    tell_to_end(pid)
+                build(repo, v, ids)
+                start_updater(repo, v)
+    if not new and not updaters(repo, v):
         start_updater(repo, v)  # it keeps the overview alive as well as current, so a view without one is half a view
     if how == "--grid":
         ui(repo, v, *(["size", per] if per else ["grid"]))
@@ -221,7 +225,7 @@ class View:
         # to tmux: one call each cost a page of 20 about 0.4 s.
         new = self.tell("new-window", "-dP", "-F", "#{window_id}", "-t", "view:", "-n", "grid-next", *self.mirror(first))
         build = ["set", "-w", "-t", new, "pane-border-status", "top", ";", "set", "-w", "-t", new, "@tiles", f"{self.per}:{self.page}",
-                 ";", "set", "-w", "-t", new, "@first", str(first), ";", *before_tiles(new),
+                 ";", "set", "-w", "-t", new, "@first", str(first), ";", "resize-window", "-t", new, "-x", "400", "-y", "120",
                  ";", "select-pane", "-t", new + ".0", "-T", self.agents[first].name]
         for i in range(first + 1, last):
             build += [";", "split-window", "-t", new, *self.mirror(i), ";", "select-pane", "-T", self.agents[i].name, ";", "select-layout", "-t", new, "tiled"]
@@ -325,7 +329,7 @@ class View:
     def neighbour(self, step):
         """Go to the window beside this one, where the buttons are windows too (system/windows.py) and not to be gone to."""
         rows = [l.split(" ") for l in self.tell("list-windows", "-t", "view", "-F", "#{window_active} #{window_name}").split("\n")]
-        real = [row for row in rows if not row[1].startswith("do-")]
+        real = [row for row in rows if not is_button(row[1])]
         at = next((i for i, (active, _) in enumerate(real) if active == "1"), 0)
         self.went(real[(at + step) % len(real)][1])
 

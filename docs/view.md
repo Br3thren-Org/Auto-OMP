@@ -114,12 +114,13 @@ The view runs in psmux and is used as above. It needs one package, as Python for
 python -m pip install windows-curses
 ```
 
-It was tried with psmux 3.4.0, and says so in one line if another version is installed.
+It was tried on Windows 11 only, with psmux 3.4.0, and says so in one line if another version is installed.
 
 What is different:
 
 - There is no system panel, and so no keys `s` and `m`.
 - The line below the grid's tiles takes what you type while no tile is enlarged. On Linux that goes to the selected tile's agent.
+  The mouse wheel does nothing until a tile is enlarged.
 - A tile's title is in one colour. The agent buttons have the colours of the states.
 - While the grid is open, an agent's screen has the size of the terminal that was used last, also if you have attached to the agent
   elsewhere.

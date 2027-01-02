@@ -853,6 +853,17 @@ class StateFiles(unittest.TestCase):
             "content": [{"type": "toolCall", "name": "edit", "arguments": "odd"}]}})
         self.assertEqual(s.intent, "odd")
 
+    def test_a_window_whose_name_begins_as_a_button_s_on_windows_can_be_stayed_in(self):
+        import importlib
+        state, asked = importlib.import_module("team-state"), []
+
+        class Control(FakeWatchControl):
+            def cmd(self, *args):
+                asked.append(args)
+                return ["do-it"]
+        state.keep_overview(Control("view"), ["overview @0.0 0 0", "do-it @1.0 1 0"])
+        self.assertEqual(asked, [])
+
     def test_control_handles_a_missing_or_dying_tmux_server(self):
         import importlib
         state = importlib.import_module("team-state")

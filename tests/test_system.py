@@ -25,15 +25,15 @@ def offered(module):
 
 
 def taken():
-    """What the package's modules import from system."""
-    return {a.name for f in glob.glob(f"{ROOT}/autoteam/*.py") for node in ast.walk(tree(f))
-            if isinstance(node, ast.ImportFrom) and node.module == "system" for a in node.names}
+    """What the package's modules and the scripts beside it import from system."""
+    return {a.name for f in glob.glob(f"{ROOT}/autoteam/*.py") + glob.glob(f"{ROOT}/*.py") for node in ast.walk(tree(f))
+            if isinstance(node, ast.ImportFrom) and node.module in ("system", "autoteam.system") for a in node.names}
 
 
 class Names(unittest.TestCase):
     def test_both_systems_offer_what_the_package_takes(self):
         linux, windows, names = offered("linux"), offered("windows"), taken()
-        self.assertIn("run_apart", names)
+        self.assertLessEqual({"run_apart", "control_client"}, names)
         self.assertEqual((names - linux.keys(), names - windows.keys()), (set(), set()))
         shared = linux.keys() & windows.keys()
         self.assertEqual({n: windows[n] for n in shared}, {n: linux[n] for n in shared})

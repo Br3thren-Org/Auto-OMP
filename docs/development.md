@@ -74,6 +74,8 @@ The view is the same program on both, but psmux can do less than tmux, so `autot
 - The updater asks the view's psmux server over its port, with the files `<server>.port` and `.key` from psmux' data folder, and not through a control client.
   psmux documents none of this. So `TRIED` in `windows.py` names the version the view was tried with, and `view` says so if another one is installed.
   To go to another version, run `tests.windows.test_view` with it, and change `TRIED`, `.github/workflows/windows.yml`, `docs/windows.md` and `docs/view.md`.
+- psmux carries out a command for a tile by selecting it, and leaves it selected if another window is in front. So the updater speaks to the tiles only
+  while the grid is in front (`to_tile`), and tells them the rest when it comes there.
 - While the grid is open, an agent's screen has the size of the terminal that was used last, as psmux has no `ignore-size`.
 
 What is different on purpose:

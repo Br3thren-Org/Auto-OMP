@@ -1135,6 +1135,8 @@ SILENT = "pause-after=0"  # what a client that only asks tells psmux: nothing of
 WINDOWS_BY_CONTROL = False  # a control client's new-window takes no program with its arguments
 BUTTONS = {name: 10 + n for n, name in enumerate(("overview", "help", "grid", "more", "less", "prev", "next", "close"))}  # the places of their windows
 TRIED = "3.4.0"  # the psmux that the view was tried with. Control relies on more than psmux documents: its files, its port and what it says there
+FINISHED = "@finished"  # the option that says for which agents a view is there, whole: building it takes seconds, and may be cut off in them
+BUILDS = 60  # seconds that a view has to be built
 HINT = "Click a tile to enlarge it"
 MIRROR = posixpath.join(ROOT, "autoteam/system/mirror.py")
 
@@ -1243,6 +1245,9 @@ def finish_view(server, us, tell):
 
     def both(a, b):
         return "#{&&:%s,%s}" % (a, b)
+
+    def select(pane):
+        return f'run-shell "#{{@mux}} select-pane -t view:grid.{pane}"'
     grid, small, tile = "#{==:#{window_name},grid}", "#{!=:#{window_zoomed_flag},1}", "#{m:p*,#{@act}}"
     ours, overview = 'run-shell "#{@us} click #{@act} #{client_tty}"', f"select-window -t {AT}overview"
     # As on Linux, what needs nothing built is done without starting us: see click() in linux.py. An agent on the grid's page has its tile there.
@@ -1256,11 +1261,19 @@ def finish_view(server, us, tell):
         case("#{m/r:^(more|less|prev|next)$,#{@act}}", ours)))
     # The grid has its agent buttons, and titles over its tiles: both are the whole view's in psmux. Worked out when it is set, as the window may have
     # changed again by then. Its tiles are evened if the terminal has another size than when they last were.
-    loose, hint = both(grid, both(small, "#{!=:#{pane_index},#{@hint}}")), 'run-shell "#{@mux} select-pane -t view:grid.#{@hint}"'
+    loose, hint = both(grid, both(small, "#{!=:#{pane_index},#{@hint}}")), select("#{@hint}")
     built = "#{m/r:^grid(-next)?$,#{window_name}}"
+    # While no tile is enlarged the wheel would select the one under it, which no hook hears of: that one would take what is typed, and a click on it
+    # do nothing. With the mouse off psmux drops the wheel, and a click still selects a tile.
+    mouse = 'set -gF mouse "#{?%s,off,on}"' % both(built, small)
+    # A tile is gone: its mirror has ended, or somebody has closed it (Ctrl-a x). The others have moved up, so the page is built anew.
+    again = 'run-shell "#{@us} size #{@grid_per}"'
+    lost = both(grid, "#{!=:#{window_panes},#{@whole}}")
     dress = " ; ".join((
         'set -gF status "#{?%s,#{?@grid_rows,#{@grid_rows},on},on}"' % built, 'set -gF pane-border-status "#{?%s,top,off}"' % built,
-        case(loose, hint),  # what the updater asked of a tile while the grid was not in front has selected that
+        mouse, case(loose, hint), case(lost, again),
+        # A command for a tile selects it if the grid is not in front (to_tile): one that came too late.
+        case(both(grid, both("#{window_zoomed_flag}", "#{!=:#{pane_index},#{@enlarged}}")), select("#{@enlarged}")),
         case(both(grid, both(small, "#{!=:#{window_width}x#{window_height},#{@laid}}")), 'run-shell "#{@us} layout"')))
     tell("set", "-g", "base-index", str(FIRST), ";", "set", "-g", "display-time", "1")  # else what the updater asks of a tile that is just gone covers the buttons
     tell(*buttons(BUTTONS))
@@ -1271,7 +1284,12 @@ def finish_view(server, us, tell):
         tell("set-hook", "-g", hook, case("1", dress))
     # A tile that is clicked, or gone to with a key, is enlarged; once none is, the hint is selected.
     tell("set-hook", "-g", "after-select-pane", case(loose, "resize-pane -Z"))
-    tell("set-hook", "-g", "after-resize-pane", case(loose, hint))
+    tell("set-hook", "-g", "after-resize-pane", " ; ".join((mouse, case(both(grid, "#{window_zoomed_flag}"), 'set -gF @enlarged "#{pane_index}"', case(loose, hint)))))
+    # psmux selects another tile for one that is gone. What is typed until the page is there again must not go to that agent, so it takes nothing: after
+    # a key at once, and not only when psmux has found out whether it was a tile.
+    tell("set-hook", "-g", "after-kill-pane", "select-pane -d ; " + case(lost, again, "select-pane -e"))
+    tell("set-hook", "-g", "pane-exited", case(lost, "select-pane -d ; " + again))
+    tell("set", "-gF", FINISHED, "#{@agents}")  # the last thing
 
 
 def buttons(names):
@@ -1286,20 +1304,15 @@ def ready_for_grid(ask, tell, agents):
 
 
 def tiles_there():
-    """The words that ask which tiles the grid has now, if it is there."""
-    return "display", "-p", "-t", AT + "grid", "#{@tiles}"
-
-
-def before_tiles(window):
-    """The words that give a window room for every split."""
-    return ["resize-window", "-t", window, "-x", "400", "-y", "120"]
+    """The words that ask which tiles the grid has now, if it is there and none is gone."""
+    return "display", "-p", "-t", AT + "grid", "#{?#{==:#{window_panes},#{@whole}},#{@tiles},}"
 
 
 def tiles_done(window, tiles):
     """The words that follow the last tile of a grid: the hint, which is an empty pane first, as its program is done before psmux hears that it is to stay,
     and the client's size, which psmux takes only if told."""
     return ["split-window", "-E", "-t", window, ";", "select-pane", "-T", HINT, ";", "set", "-p", "remain-on-exit", "on", ";", "respawn-pane", "-k",
-            *in_window([PYTHON, "-I", "-S", MIRROR, HINT]), ";", "set", "-g", "@hint", str(tiles), ";",
+            *in_window([PYTHON, "-I", "-S", MIRROR, HINT]), ";", "set", "-g", "@hint", str(tiles), ";", "set", "-w", "-t", window, "@whole", str(tiles + 1), ";",
             "set", "-gF", "@page", "|" + "".join("p#{e|+:#{@first},%d}|" % i for i in range(tiles)), ";", "resize-window", "-A", "-t", window]
 
 
@@ -1309,9 +1322,24 @@ def laid(width, height):
 
 
 @contextlib.contextmanager
+def building(path):
+    """Whether somebody else may have built the view just now: always here, as two that open it at once wait for each other."""
+    with held_within(BUILDS, path) as ours:
+        if not ours:
+            from ..gitrepo import Stop
+            raise Stop("another window has been opening this view for a minute: close that one, and then try again")
+        yield True
+
+
 def alone(path):
     """Whether this is the view's only updater. One that has just been told to end gets the time to."""
-    until, f = time.monotonic() + 10, try_lock(path)
+    return held_within(10, path)
+
+
+@contextlib.contextmanager
+def held_within(seconds, path):
+    """Whether the lock on a file could be had in that time. It is held meanwhile."""
+    until, f = time.monotonic() + seconds, try_lock(path)
     while not f and time.monotonic() < until:
         time.sleep(0.1)
         f = try_lock(path)
@@ -1410,11 +1438,24 @@ def escaped(text):
 
 
 IGNORES_SIZE = False  # whether a client can be one that has no say in its session's size
+TILES_BEHIND = False  # whether a tile can be told something while another window is in front: see to_tile
+LOST = 5  # connections to the view that may fail in a row before its updater ends: another program may have the port of one that was killed
+
+
+def to_tile(*command):
+    """The command that does this to a tile of the grid if the grid is in front. psmux carries out a command for a pane by selecting it, and puts back
+    only what was selected in the window in front: in the grid behind another window the tile would stay selected, and take what is typed for the enlarged
+    one. psmux itself looks, just before it does it."""
+    return "run-command", f"if -F {nested('#{==:#{window_name},grid}')} {nested(' '.join(map(nested, command)))}"
+
+
+def is_button(window):
+    return window.startswith("do-")
 
 
 def tile_says(tile, name, text, colour):
     """The command that puts an agent's state into its tile's title."""
-    return ("select-pane", "-t", tile, "-T", f"{name}  {text}"),
+    return to_tile("select-pane", "-t", tile, "-T", f"{name}  {text}"),
 
 
 # ---- what is printed once ----

@@ -2,10 +2,12 @@
 screen is read from that terminal, and the rest from what the view's own server says."""
 import contextlib
 import ctypes
+import importlib
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -20,6 +22,7 @@ if os.name == "nt":
     from autoteam.system import HINT, label, windows
     from autoteam.roster import run_name
 
+state = importlib.import_module("team-state")
 FOUR = "coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n"
 TWELVE = "".join(f"coder{n} | builder | * | Coder\n" for n in range(1, 11)) + "keeper | gatekeeper | * | Lands\n"
 V = "auto-team-view-app"
@@ -151,10 +154,44 @@ class ViewCase(unittest.TestCase):
     def updaters(self):
         return self.processes("__names")
 
+    def started(self):
+        """What the view has started, by number. A mirror names neither the view nor this test in its command line."""
+        found = {}
+        for h in started_in(self.e.tmp):
+            pid, runs = windows.kernel.GetProcessId(h), windows.kernel.WaitForSingleObject(h, 0)
+            windows.kernel.CloseHandle(h)
+            argv = windows.arguments(pid) if runs else []
+            if any("mirror.py" in a or a in ("attach", "__names", "__ui") or "team-ui.py" in a for a in argv):
+                found[pid] = argv
+        return found
+
     def gone(self):
         """Nothing of a view is left."""
-        mirrors = lambda: [p for p in self.processes() if any("mirror.py" in a or a in ("attach", "__names", "__ui") or "team-ui.py" in a for a in windows.arguments(p))]
-        self.e.until(lambda: not mirrors(), 15, "the end of all that the view has started")
+        self.e.until(lambda: not self.started(), 15, "the end of all that the view has started")
+
+    def mirror_of(self, name):
+        return [pid for pid, argv in self.started().items() if any("mirror.py" in a for a in argv) and name in argv]
+
+    def agent(self, name, *argv):
+        """Ask an agent's own psmux. Without argv: what is on its screen."""
+        run = self.runs[name]
+        return self.e.tmux("auto-" + run, *(argv or ("capture-pane", "-p")), "-t", run.lower(), check=False).stdout
+
+    def who_got(self, text):
+        return [n for n in self.names if text in self.agent(n)]
+
+    def blocked(self, name):
+        """Let an agent's state change, and so its tile's title."""
+        flag = f"{self.e.runs}/{self.runs[name]}.blocked"
+        with open(flag, "w") as f:
+            f.write("config: a trial")
+        self.addCleanup(lambda: os.path.exists(flag) and os.remove(flag))
+        return flag
+
+    def grid(self, *how):
+        t = self.open("--grid", *how)
+        self.until(lambda: self.at() == "grid 0 4" and t.screen().count("fake omp at work") == 4, "four live tiles")
+        return t
 
     def until(self, cond, what, most=15):
         try:
@@ -204,7 +241,8 @@ class Four(ViewCase):
         self.until(lambda: self.at() == "grid 0 4" and self.tiles() == self.names, "the grid")
         self.until(lambda: self.agent_size("coder1").startswith(self.tile_width("coder1") + "x"), "the tile's size")
         t.type("C-a", "o")
-        self.until(lambda: self.at() == "overview 0 0", "the overview again")
+        # Once it is seen whole: PDCurses can lose a key in the moment in which the overview gets the row that the grid had for the agents' buttons.
+        self.until(lambda: self.at() == "overview 0 0" and t.screen().split("\n")[1].startswith("app "), "the overview again")
         t.type("Enter")  # it is open, and its mirror has been there all the time
         self.until(lambda: self.at() == "coder1 0 0" and self.agent_size("coder1").startswith("150x"), "the whole window again")
         t.type("C-a", "g")
@@ -225,6 +263,18 @@ class Four(ViewCase):
         self.until(lambda: self.at() == "logs-lead 0 0" and "--- session ---" in t.screen(), "the integrator's log")
         t.type("C-c")
         self.until(lambda: self.at() == "overview 0 0" and self.windows() == ["overview"], "the overview after the log")
+        # Somebody has split that window, and closes his half with psmux' own key, which for a tile of the grid is something else (finish_view).
+        t.type("l")
+        self.until(lambda: self.at() == "logs-lead 0 0", "the log again")
+        self.v("split-window", "-t", "view:logs-lead")
+        self.until(lambda: self.at() == "logs-lead 0 1", "the other half")
+        t.type("C-a", "x")
+        self.until(lambda: "kill-pane" in t.screen(), "psmux' question")
+        t.type("y")
+        self.until(lambda: self.at() == "logs-lead 0 0", "the log alone")
+        time.sleep(0.5)
+        t.type("C-c")
+        self.until(lambda: self.at() == "overview 0 0" and self.windows() == ["overview"], "the overview, as the log still took what was typed")
 
     def test_the_grid(self):
         with Windows() as seen:
@@ -274,6 +324,158 @@ class Four(ViewCase):
         t = self.open()
         self.until(lambda: "select" in t.screen(), "the overview")
         self.assertEqual((self.v("display", "-p", "#{pid}"), len(self.updaters()), self.windows()), (server, 1, ["overview", "grid"]))
+
+    def test_what_is_typed_goes_to_the_tile_that_is_enlarged(self):
+        """Also after a look at another window, in which the titles of the other tiles have changed."""
+        t = self.grid()
+        t.press(20, 10)
+        self.until(lambda: self.at() == "grid 1 0", "the lead's tile, enlarged")
+        flags = []
+        for n, (what, leave, back) in enumerate((
+                ("by its key", lambda: t.type("C-a", "o"), lambda: t.type("C-a", "g")),
+                ("by its button", lambda: t.click("Overview"), lambda: t.click("Grid")))):
+            with self.subTest(what):
+                leave()
+                self.until(lambda: self.at() == "overview 0 0", "the overview")
+                flags.append(self.blocked(("coder2", "keeper")[n]))
+                self.until(lambda: f"{n + 1} BLOCKED" in t.screen(), "the new state in the overview")
+                time.sleep(4)  # more than a round of the updater
+                back()
+                self.until(lambda: self.at().startswith("grid 1"), "the grid")
+                t.type(f"for the lead {n}", "Enter")
+                self.until(lambda: self.who_got(f"for the lead {n}"), "somebody who got it")
+                self.assertEqual((self.who_got(f"for the lead {n}"), self.at()), (["lead"], "grid 1 0"))
+        # What was not said to the tiles behind the overview is said now.
+        self.until(lambda: self.v("list-panes", "-t", "view:grid", "-F", "#{pane_title}").count("BLOCKED") == 2, "the new titles")
+        # A command that the updater sent just before the grid was left.
+        for n, (leave, back) in enumerate((("o", "g"), ("o", None))):
+            t.type("C-a", leave)
+            self.until(lambda: self.at() == "overview 0 0", "the overview")
+            self.v("select-pane", "-t", "view:grid.2", "-T", "coder2  late")
+            self.assertEqual(self.v("display", "-p", "-t", "view:grid", "#{pane_index}"), "2")
+            t.type("C-a", back) if back else t.click("Grid")
+            self.until(lambda: self.at() == "grid 1 0", "the lead's tile again")
+            t.type(f"too late {n}", "Enter")
+            self.until(lambda: self.who_got(f"too late {n}"), "somebody who got it")
+            self.assertEqual(self.who_got(f"too late {n}"), ["lead"])
+        for flag in flags:
+            os.remove(flag)
+
+    def test_a_command_for_a_tile_does_nothing_behind_another_window(self):
+        """psmux looks itself: the updater's own look can be too old."""
+        self.grid()
+        for pid in self.updaters():  # it says things too
+            windows.tell_to_end(pid)
+        self.until(lambda: not self.updaters(), "the updater's end")
+        data = unittest.mock.patch.dict(os.environ, PSMUX_DATA_DIR=f"{self.e.tmp}/t")
+        data.start()
+        self.addCleanup(data.stop)
+        view = state.Control(self.V)
+        self.addCleanup(view.close)
+        for window, title in ("grid", 'coder2  a "b" \\ c; d'), ("overview", "coder2  behind"):
+            self.v("select-window", "-t", f"view:{window}")
+            self.until(lambda: self.at().startswith(window), window)
+            for command in windows.tile_says("view:grid.2", "coder2", title[8:], ""):
+                self.assertIsNotNone(view.cmd(*command))
+            time.sleep(1)
+            self.assertEqual(self.v("display", "-p", "-t", "view:grid", "#{pane_index}"), "4")
+            self.assertEqual("behind" in self.v("list-panes", "-t", "view:grid", "-F", "#{pane_title}"), False)
+            if window == "grid":
+                self.assertIn(title, self.v("list-panes", "-t", "view:grid", "-F", "#{pane_title}"))
+
+    def test_the_wheel(self):
+        t = self.grid()
+        turn = lambda up: t.mux("send-keys", "-t", t.name, "-l", f"\x1b[<{64 if up else 65};120;10M")
+        for n, up in enumerate((True, False)):
+            turn(up)
+            time.sleep(0.5)
+            t.type(f"after the wheel {n}", "Enter")
+            time.sleep(1)
+            self.assertEqual((self.at(), self.who_got(f"after the wheel {n}")), ("grid 0 4", []))
+        turn(True)
+        t.press(120, 10)
+        self.until(lambda: self.at() == "grid 1 1", "coder1's tile, enlarged")
+        for _ in range(3):
+            turn(True)
+        time.sleep(1)
+        self.assertEqual(self.agent("coder1", "display", "-p", "#{pane_in_mode}").strip(), "0")
+        # As auto-omp.ps1's Send-Line does it.
+        self.agent("coder1", "send-keys", "-l", "the watchdog's line")
+        self.agent("coder1", "send-keys", "Enter")
+        self.until(lambda: "the watchdog's line" in self.e.read(self.e.tmp, "typed"), "the watchdog's line")
+        # The overview still takes clicks.
+        t.type("C-a", "o")
+        self.until(lambda: "> lead" in t.screen(), "the overview")
+        t.click(" keeper ")
+        self.until(lambda: "> keeper" in t.screen(), "the agent that was clicked")
+
+    def test_a_tile_that_is_gone_comes_back(self):
+        t = self.grid()
+        t.press(120, 10)
+        self.until(lambda: self.at() == "grid 1 1", "coder1's tile, enlarged")
+        t.type("C-a", "x")
+        self.until(lambda: "kill-pane" in t.screen(), "psmux' question")
+        t.type("y", "typed blindly", "Enter")
+        self.until(lambda: self.at() == "grid 0 4" and self.tiles() == self.names and t.screen().count("fake omp at work") == 4, "the whole page")
+        self.assertEqual(self.who_got("typed blindly"), [])
+        for pid in self.mirror_of("coder1"):  # its Python
+            self.e.sh("taskkill", "/F", "/PID", str(pid))
+        self.until(lambda: len(self.tiles()) == 3, "the tile's end", 5)
+        self.until(lambda: self.at() == "grid 0 4" and self.tiles() == self.names and t.screen().count("fake omp at work") == 4, "the whole page again")
+        t.click(" coder1 ")
+        self.until(lambda: self.at() == "grid 1 1", "coder1's tile")
+        t.type("for coder1", "Enter")
+        self.until(lambda: self.who_got("for coder1"), "somebody who got it")
+        self.assertEqual(self.who_got("for coder1"), ["coder1"])
+        # The line below the tiles can be closed as well.
+        t.click("All agents")
+        self.until(lambda: self.at() == "grid 0 4", "every tile")
+        t.type("C-a", "x")
+        self.until(lambda: "kill-pane" in t.screen(), "psmux' question")
+        t.type("y", "typed blindly", "Enter")
+        self.until(lambda: self.at() == "grid 0 4" and HINT in t.screen() and self.tiles() == self.names, "the whole page with its line")
+        self.assertEqual(self.who_got("typed blindly"), [])
+
+    def test_a_view_that_was_cut_off_while_it_was_built_is_built_anew(self):
+        t = self.open()
+        self.e.until(lambda: self.v("show", "-gqv", "@agents"), 20, "a part of the view", every=0.01)
+        t.mux("kill-server")
+        self.assertEqual(self.v("show", "-gqv", "@finished"), "")
+        t, _ = self.overview()
+        t.click("? Help")
+        self.until(lambda: "press any key" in t.screen(), "the help")
+        t.type("x")
+        t.click("Close view")
+        self.until(t.ended, "the end of the terminal's program")
+
+    def test_two_at_once_with_none_there_before(self):
+        both = [Terminal(self.e, 150, 40, self.e.T, "view", self.e.repo, name=name) for name in ("terminal", "second")]
+        self.addCleanup(both[1].mux, "kill-server")
+        self.t = both[0]
+        self.until(lambda: all("select" in t.screen() and "keeper" in t.screen() for t in both), "both terminals", 30)
+        time.sleep(2)
+        self.assertEqual(len(self.updaters()), 1)
+
+    def test_the_updater_ends_when_another_program_has_the_port_of_a_view_that_was_killed(self):
+        self.overview()
+        port, server = int(self.e.read(f"{self.e.tmp}/t/{label(V)}__view.port")), self.v("display", "-p", "#{pid}")
+        with socket.socket() as other:
+            self.e.sh("taskkill", "/F", "/PID", server)
+
+            def bound():
+                with contextlib.suppress(OSError):
+                    other.bind(("127.0.0.1", port))
+                    return True
+            self.e.until(bound, 10, "the port", every=0.01)
+            other.listen(50)
+
+            def answer():
+                with contextlib.suppress(OSError):
+                    while True:
+                        with other.accept()[0] as c:
+                            c.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            threading.Thread(target=answer, daemon=True).start()
+            self.e.until(lambda: not self.updaters(), 30, "the updater's end")
 
     def test_pages(self):
         t = self.open("--grid", "2")

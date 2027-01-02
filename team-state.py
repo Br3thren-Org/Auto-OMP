@@ -26,8 +26,8 @@ import omp_session as omp  # noqa: E402
 import importlib  # noqa: E402
 
 from autoteam.roster import safe  # noqa: E402
-from autoteam.system import (AFTER_ERROR, ANSWER, ASKS_RATES, AT, FIRST, HINTS, IGNORES_SIZE, OVERVIEW, SILENT, SLICE, WINDOWS_BY_CONTROL, control_client, escaped,  # noqa: E402
-                             lock_held, mux, patiently, server_alive as alive, session_name, shared, terminal_alive, tile_says)
+from autoteam.system import (AFTER_ERROR, ANSWER, ASKS_RATES, AT, FIRST, HINTS, IGNORES_SIZE, LOST, OVERVIEW, SILENT, SLICE, TILES_BEHIND, WINDOWS_BY_CONTROL, control_client,  # noqa: E402
+                             escaped, is_button, lock_held, mux, patiently, server_alive as alive, session_name, shared, terminal_alive, tile_says, to_tile)
 from autoteam.texts import NAME, start_again, typed  # noqa: E402
 
 route = importlib.import_module("team-route")
@@ -651,7 +651,7 @@ class Control:
                 content.append(line)
 
     def wait(self, timeout):
-        """Sleep, but no longer than until the operator goes to another window: tmux says so at once."""
+        """Sleep, but no longer than until the operator goes to another window: tmux says so at once. Returns whether that has happened."""
         if self.dead or self.proc is None:
             time.sleep(timeout)
             return
@@ -669,6 +669,7 @@ class Control:
                 return
             self.moved = line.startswith("%session-window-changed")
         self.moved = False
+        return True
 
     def close(self):
         p, self.proc = self.proc, None
@@ -735,13 +736,13 @@ def keep_overview(control, lines):
             elif control.cmd(*new) is None and not control.dead:
                 control.cmd("new-window", "-d", "-t", "view:", "-n", "overview", ui[0])  # window 0 is taken
             control.cmd("set", "-w", "-t", AT + "overview", "remain-on-exit", "on")
-    if any(l.startswith("do-") and l.split(" ")[-2] == "1" for l in lines):  # a button (system/windows.py): it was clicked just now, or the last window was closed
+    if any(is_button(l) and l.split(" ")[-2] == "1" for l in lines):  # it was clicked just now, or the last window was closed
         time.sleep(0.5)
-        if (control.cmd("display-message", "-p", "#{window_name}") or [""])[0].startswith("do-"):
+        if is_button((control.cmd("display-message", "-p", "#{window_name}") or [""])[0]):
             control.cmd("select-window", "-t", AT + "overview")
 
 
-def look(control, team, lines, looked):
+def look(control, team, lines, looked, front):
     """An agent's screen has one size, and its grid tile and its own window in the view each ask for
     theirs. Give it to the one in front: the mirror in an agent's own window attaches with no say in
     the size (autoteam/view.py, mirror), and has the say, the tile losing it, while that window is current.
@@ -759,7 +760,7 @@ def look(control, team, lines, looked):
             except ValueError:
                 first = 0
     if not IGNORES_SIZE:
-        return viewed, settle(control, team, viewed, first)
+        return viewed, settle(control, team, viewed, first, front)
     if viewed is None and looked is None:
         return None, True
     panes = control.cmd("list-panes", "-s", "-t", "view", "-F", "#{window_name} #{pane_index} #{pane_tty}")
@@ -779,26 +780,29 @@ def look(control, team, lines, looked):
     return viewed, taken
 
 
-def settle(control, team, viewed, first):
+def settle(control, team, viewed, first, front):
     """The same where every client has a say (psmux): the one that was used last has it, also if it has only been given another size, as a window in
     the background is too. So whenever a window or a size has changed, each agent's size is compared with the mirror in front, and that one is told that
     it has the focus, which counts as used. Not again and again after that: it would take the say from a terminal that somebody attached elsewhere.
+    The grid's tiles only while it is in front (to_tile in system/windows.py).
     Returns whether all are right, or have been told often enough."""
     panes = control.cmd("list-panes", "-s", "-t", "view", "-F", "#{window_name} #{pane_index} #{pane_id} #{pane_width}")
     if panes is None:
         return True
-    if (viewed, panes) != control.seen:
-        control.seen, control.tries = (viewed, panes), 20
+    if (viewed, front, panes) != control.seen:
+        control.seen, control.tries = (viewed, front, panes), 20
     if not control.tries:
         return True
     control.tries -= 1
     at, right = {tuple(p.split(" ")[:2]): p.split(" ")[2:] for p in panes}, True
     for i, ag in enumerate(team.agents):
-        pane, width = at.get((ag["name"], "0") if ag["name"] == viewed else ("grid", str(i - first)), ("", ""))
-        if pane and alive("auto-" + ag["run"]):
+        own = ag["name"] == viewed
+        pane, width = at.get((ag["name"], "0") if own else ("grid", str(i - first)), ("", ""))
+        if pane and (own or front) and alive("auto-" + ag["run"]):
             has = tmux("auto-" + ag["run"], "display-message", "-p", "-t", session_name(ag["run"]), "#{window_width}")
             if not has.returncode and has.stdout.strip() != width:
-                control.cmd("send-keys", "-t", pane, "-l", "\x1b[I")
+                focus = "send-keys", "-t", pane, "-l", "\x1b[I"
+                control.cmd(*(focus if own else to_tile(*focus)))
                 right = False
     if right:
         control.tries = 0
@@ -809,7 +813,7 @@ def watch(team, view, out):
     """Refresh the snapshot, the grid's tile titles and colours, the agents' window names, whose
     window sets each agent's screen size and (when the view's status bar asks for them) the one-line
     token rates."""
-    shown, titles, renamed, grid, before, wrote, on_page, looked, soon = {}, {}, {}, None, None, 0, (), False, 0
+    shown, told, titles, renamed, grid, before, wrote, on_page, looked, soon, lost = {}, {}, {}, {}, None, None, 0, (), False, 0, 0
     rate_cache, rate_at, rate_text, rates_on = {}, 0.0, None, None
     grid_ok, win, first = True, ".", 0
     last_error = [None, 0.0]
@@ -825,12 +829,16 @@ def watch(team, view, out):
                 control.close()
                 if not alive(view):
                     return
+                lost += 1
+                if lost == LOST:
+                    return
                 time.sleep(1)
                 control = Control(view)
                 grid, grid_ok, shown, titles, renamed, rate_text = None, True, {}, {}, {}, None
                 continue
-            was = looked
-            looked, taken = look(control, team, lines, looked)  # first: the operator is waiting for this one
+            was, lost = looked, 0
+            front = any(l.split(" ")[0] == "grid" and l.split(" ")[-2] == "1" for l in lines)
+            looked, taken = look(control, team, lines, looked, front)  # first: the operator is waiting for this one
             # Until the mirror in a window just opened has attached, look again soon (for 6 s at most).
             soon = 0 if taken else 20 if looked != was else soon - 1
             keep_overview(control, lines)
@@ -875,7 +883,7 @@ def watch(team, view, out):
                 if name and "." in wid:
                     wins[name] = wid
             if wins.get("grid") != grid:
-                grid, shown, on_page = wins.get("grid"), {}, ()
+                grid, shown, told, on_page = wins.get("grid"), {}, {}, ()
                 grid_ok = grid is None
             if not grid_ok:
                 # The grid may show one page of the agents: its tile 0 is agent `first`.
@@ -914,15 +922,15 @@ def watch(team, view, out):
                 before = content
             for a, ag in zip(snap["agents"], team.agents):
                 text, i = label(a), a["index"]
+                c = COLOUR.get(a["state"], "colour31")
                 if shown.get(i) != (a["state"], text):
                     shown[i] = (a["state"], text)
-                    c = COLOUR.get(a["state"], "colour31")
                     if control.cmd("set", "-g", f"@st{i}", c) is None and control.dead:
                         break
-                    if i in on_page:
-                        tile = f"{win}.{i - first}"
-                        if any(control.cmd(*says) is None and control.dead for says in tile_says(tile, a["name"], text, c)):
-                            break
+                if i in on_page and (front or TILES_BEHIND) and told.get(i) != (a["state"], text):
+                    told[i] = (a["state"], text)
+                    if any(control.cmd(*says) is None and control.dead for says in tile_says(f"{win}.{i - first}", a["name"], text, c)):
+                        break
                 if a["state"] not in ("off",):
                     title = f"{a['name']}: {text[:40]}" if text else a["name"]
                     if titles.get(ag["run"]) != title and now - renamed.get(ag["run"], 0) >= RENAME_EVERY:
@@ -932,7 +940,8 @@ def watch(team, view, out):
                                 titles[ag["run"]] = title
             if control.dead:
                 continue
-            control.wait(0.3 if soon > 0 else 3)
+            if control.wait(0.3 if soon > 0 else 3) and not TILES_BEHIND:
+                told = {}  # what was said just as the grid was left has done nothing
     finally:
         control.close()
 
