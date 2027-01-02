@@ -1,4 +1,7 @@
 """What status, list and rate say of a team when something is odd, and a resume that is told to end."""
+import contextlib
+import importlib
+import io
 import json
 import os
 import re
@@ -7,8 +10,10 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -224,6 +229,40 @@ class Status(unittest.TestCase):
                         self.assertEqual((r.returncode, r.stderr), (0, ""))
                         said[-1].append(r.stdout)
             self.assertEqual(said, said[:1] * len(said))
+
+    def test_report_counts_the_calls_of_the_time_asked_and_an_odd_line_costs_only_itself(self):
+        state, now = importlib.import_module("team-state"), time.time()
+        text = lambda ago: datetime.fromtimestamp(now - ago, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        call = lambda model, at, **more: {"type": "message", "message": {"role": "assistant", "provider": "p", "model": model, "stopReason": "stop", "completedAt": at,
+                                                                         "usage": {"input": 1000000, "output": 0, "cacheRead": 0}, **more}}
+        used = lambda model, ago: {"type": "model_usage", "provider": "p", "model": model, "stopReason": "stop", "timestamp": text(ago), "usage": {"input": 2000000}}
+        odd = [[], ["stopReason"], call("odd", now * 1000, usage=["stopReason"]), call("odd", now * 1000, providerRetries=3, duration="long", usage={"input": "many", "output": None}),
+               call("odd", "soon"), {"type": "message", "message": "stopReason"}]
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, PI_CODING_AGENT_DIR=f"{d}/agent"):
+            team = mock.Mock(dir=f"{d}/board", runs=f"{d}/runs", agents=[{"id": "coder1", "name": "coder1", "dir": f"{d}/app", "run": "omp-app"}])
+            team.name = "app"
+            sessions = state.omp.session_dir(f"{d}/app")
+            for path, lines in {f"{sessions}/s.jsonl": [*odd, call("m", (now - 60) * 1000), used("small", 60), used("small", 7200)],
+                                f"{sessions}/s/__advisor.eyes.jsonl": [call("advisor", (now - 60) * 1000), call("advisor", (now - 7200) * 1000)],
+                                f"{d}/runs/omp-app.events.jsonl": [None, [1], {"t": "x", "event": "start"}, {"t": now, "event": "start", "reason": None},
+                                                                    {"t": now, "event": "start", "reason": "escalated: x"}]}.items():
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as f:
+                    f.writelines(json.dumps(l) + "\n" for l in lines)
+            os.mkdir(f"{d}/board")
+            with open(f"{d}/board/log", "w") as f:
+                f.write(f"[xx] coder1 claimed c1-001\n[{text(1200)[:-1]}+00:00] coder1 claimed c1-002\n[{text(600)[:-1]}+00:00] coder1 submitted c1-002 (x)\n")
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                state.report(team, 1)
+                state.logs(team, "coder1", False)
+        said = said.getvalue()
+        self.assertRegex(said, r"(?m)^build \(claim to submit\) +1 +10\.0 +10\.0$")
+        self.assertRegex(said, r"(?m)^p/m +1 +0 +0 +0\.0 +1\.0 ")
+        self.assertRegex(said, r"(?m)^p/small +1 +0 +0 +0\.0 +2\.0 ")
+        self.assertRegex(said, r"(?m)^p/advisor +1 +0 +0 +0\.0 +1\.0 ")
+        self.assertRegex(said, r"(?m)^p/odd +2 +0 +0 +0\.0 +0\.0 ")
+        self.assertIn("\nsessions: 2 start, 1 escalated\n", said)
 
     def test_a_record_without_its_repository_says_what_is_missing(self):
         e = self.env()

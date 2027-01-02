@@ -32,7 +32,7 @@ On Windows the command is `auto-team.ps1`, and files are given in quotes: `'@tea
 ./auto-team.sh wontfix ~/code/my-app c8-031 "why"   # close an open item without doing it
 ./auto-team.sh land-commit ~/code/my-app hotfix/login   # land your own branch or commit on main
 ./auto-team.sh route  ~/code/my-app            # which model each agent's next session gets, and why
-./auto-team.sh report ~/code/my-app 24         # the last 24 h: time per stage, calls, retries, tokens
+./auto-team.sh report ~/code/my-app 24         # the last 24 h: time per stage, calls, retries, tokens, the advisors' too
 ./auto-team.sh attach ~/code/my-app backend_a  # one agent (default: the integrator)
 ./auto-team.sh stop   ~/code/my-app            # stops the agents and the autopilot, and a start or resume that is under way
 ./auto-team.sh resume ~/code/my-app

@@ -943,15 +943,10 @@ def entries(raw):
         r = json.loads(raw)
     except ValueError:
         return
-    m = r.get("message")
-    if r.get("type") != "message" or not isinstance(m, dict):
+    m = r.get("message") if isinstance(r, dict) else None
+    if not isinstance(m, dict) or r.get("type") != "message":
         return
-    at = omp.stamp(m)
-    if not at:
-        try:
-            at = datetime.datetime.fromisoformat(str(r.get("timestamp")).replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            pass
+    at = rate.when(m, r)
     t = time.strftime("%H:%M:%S", time.localtime(at)) if at else "--:--:--"
     blocks = m.get("content") if isinstance(m.get("content"), list) else [{"type": "text", "text": m.get("content")}]
     if m.get("stopReason") == "error":
@@ -960,7 +955,7 @@ def entries(raw):
         if not isinstance(b, dict):
             continue
         if b.get("type") == "toolCall":
-            g = b.get("arguments") or {}
+            g = b.get("arguments") if isinstance(b.get("arguments"), dict) else {}
             yield f"{t} {omp.clean(b.get('name'), 7):7} {omp.clean(g.get('i'), 80)}  {omp.clean(g.get('command') or g.get('path'), 160)}".rstrip()
         elif b.get("type") == "text" and b.get("text"):
             who = {"assistant": "says", "toolResult": "  ->", "user": "told"}.get(m.get("role"), "")
@@ -1021,7 +1016,10 @@ def report(team, hours):
         m = re.match(r"\[(\S+)\] \S+ (claimed|submitted|reviewing|reviewed|landed|accepted|rejected) (\S+)", l)
         if not m:
             continue
-        t, ev, item = datetime.datetime.fromisoformat(m[1]).timestamp(), m[2], m[3]
+        try:
+            t, ev, item = datetime.datetime.fromisoformat(m[1]).timestamp(), m[2], m[3]
+        except ValueError:
+            continue
         seen = last.setdefault(item, {})
         if t >= since:
             rejected += ev == "rejected"
@@ -1043,9 +1041,9 @@ def report(team, hours):
     print(f"rejections: {rejected}\n")
     by, events = collections.defaultdict(collections.Counter), collections.Counter()
     for ag in team.agents:
-        for f in omp.sessions(ag["dir"]):
+        for f in (f for own in omp.sessions(ag["dir"]) for f in (own, *rate.advisors(own))):
             if (mtime(f) or 0) < since:
-                break
+                continue
             with open(f, "rb", opener=shared) as h:
                 for raw in h:
                     if b'"stopReason"' not in raw:
@@ -1054,24 +1052,27 @@ def report(team, hours):
                         r = json.loads(raw)
                     except ValueError:
                         continue
-                    m = r.get("message") if r.get("type") == "message" else r
-                    if not isinstance(m, dict) or (omp.stamp(m) or since) < since:
+                    if not isinstance(r, dict):
                         continue
-                    c, u = by[f"{m.get('provider')}/{m.get('model')}"], m.get("usage") or {}
+                    m = r.get("message") if r.get("type") == "message" else r
+                    if not isinstance(m, dict) or (rate.when(m, r) or 0) < since:
+                        continue
+                    c = by[f"{m.get('provider')}/{m.get('model')}"]
+                    u, retries = (v if isinstance(v, kind) else kind() for v, kind in ((m.get("usage"), dict), (m.get("providerRetries"), list)))
                     c["calls"] += 1
                     c["errors"] += m.get("stopReason") == "error"
-                    c["retries"] += len(m.get("providerRetries") or [])
-                    c["s"] += (m.get("duration") or 0) / 1000
+                    c["retries"] += len(retries)
+                    c["s"] += number(m.get("duration")) / 1000
                     for k in ("input", "cacheRead", "output"):
-                        c[k] += u.get(k) or 0
+                        c[k] += number(u.get(k))
         for l in route.read(team.runs, ag["run"] + ".events.jsonl").splitlines():
             try:
                 e = json.loads(l)
             except ValueError:
                 continue
-            if e.get("t", 0) >= since:
-                events[e.get("event")] += 1
-                if e.get("event") == "start" and e.get("reason", "").startswith("escalated"):
+            if isinstance(e, dict) and number(e.get("t")) >= since:
+                events[str(e.get("event"))] += 1
+                if e.get("event") == "start" and str(e.get("reason")).startswith("escalated"):
                     events["escalated"] += 1
     print(f"{'model':44} {'calls':>7} {'errors':>7} {'retries':>7} {'provider h':>10} {'input M':>8} {'cached M':>9} {'output M':>9}")
     for name, c in sorted(by.items(), key=lambda x: -x[1]["calls"]):

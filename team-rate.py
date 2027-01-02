@@ -44,14 +44,16 @@ def safe(text, limit=40):
 
 
 def when(msg, line):
+    """When a call was, in seconds: omp writes some times as numbers and some as text. None if it does not say."""
     for v in (msg.get("completedAt"), msg.get("timestamp"), line.get("timestamp")):
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) < 1e18:
-            return v / 1000 if v > 1e11 else v
         if isinstance(v, str):
             try:
-                return datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
-            except ValueError:
-                pass
+                v = datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+            except (ValueError, OverflowError, OSError):
+                continue
+        v = num(v) / 1000 if num(v) > 1e11 else num(v)
+        if 0 < v < 1e11:
+            return v
     return None
 
 
@@ -318,6 +320,11 @@ def newest(d):
     return max(files, key=_mtime) if files else None
 
 
+def advisors(main_file):
+    """The sessions of an agent's advisors, which are in the folder of its own."""
+    return sorted(glob.glob(os.path.join(glob.escape(main_file[:-6]), "__advisor.*.jsonl")))
+
+
 def blank():
     return {"out": 0, "in": 0, "cread": 0, "cwrite": 0, "providers": {}}
 
@@ -355,7 +362,7 @@ def gather(pairs, get, now, window):
         for rec in recs:
             counts[rec[5]] = counts.get(rec[5], 0) + 1
         if main_file:
-            for p in sorted(glob.glob(os.path.join(glob.escape(main_file[:-6]), "__advisor.*.jsonl"))):
+            for p in advisors(main_file):
                 active.append(p)
                 side += get(p, since)
     mine = max(counts, key=counts.get) if counts else None
