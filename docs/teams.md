@@ -205,7 +205,7 @@ normal on a 1M-token model, every turn re-reads them, and old history causes dri
   | `todo` | everyone | list the items you can claim now, in the order of your lanes, urgent ones first |
   | `claim <item>` / `release <item>` / `claims` | everyone | take, give back or list items |
   | `submit <item> "<note>"` | everyone but the integrator | queue a branch for the integrator (must be `team/<item>`, ahead of main) |
-  | `mine` | everyone | your claims, and which are still in progress |
+  | `mine` | everyone | your claims, and which are still in progress; says so if there are unread messages. If one of them (a rejection) calls for another model, this session ends, as with `inbox` |
   | `queue` / `next` | integrator, gatekeeper | list the review queue with each item's lane / show the oldest entry |
   | `land [--only] [<item>...]` | gatekeeper (or integrator) | land every reviewed fast-lane item (up to `@land-max`) under one fast gate, narrowing down failures itself: merge, gate, move main, mark DONE, push |
   | `land-batch [<item>...]` | integrator | move main to the gated `team/batch` and mark its items DONE |

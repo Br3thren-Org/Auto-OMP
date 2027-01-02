@@ -24,8 +24,8 @@ keeper | gatekeeper | * | Fast lane
 """
 WINDOWS = os.name == "nt"
 LEAD = "lead | integrator | * | Owns main\n" + "@fast-gate true\n" * WINDOWS  # without a gate it is `make test`, and there is no make there
+sys.path.insert(0, ROOT)
 if WINDOWS:
-    sys.path.insert(0, ROOT)
     from autoteam.system import PYTHON, bash  # noqa: E402
     from tests.windows.harness import delete, end, launcher, only_fakes  # noqa: E402
     _open = builtins.open
@@ -49,10 +49,13 @@ if WINDOWS:
     os.environ["PATH"] += os.pathsep + os.path.dirname(bash())  # many tests write their commands in it
 else:
     import fcntl
+    from autoteam.life import session_pid  # noqa: E402
 
 
 class Env:
     def __init__(self, scripts=ROOT, **extra):
+        if not WINDOWS and session_pid():  # the one that fresh, claim, submit ... would end
+            sys.exit("Not below omp, as the team commands that are run here would end its session: run the tests with `make test`.")
         self.tmp = tempfile.mkdtemp(prefix="ao")
         self.home, self.scripts = os.path.join(self.tmp, "h"), os.path.abspath(scripts)
         self.repo, self.calls_file = os.path.join(self.home, "app"), os.path.join(self.tmp, "calls")

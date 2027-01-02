@@ -276,6 +276,56 @@ class Agents(TeamCase, unittest.TestCase):
         # The next session finds the message, and is not ended for the same model again.
         self.assertRegex(self.run_as(e, "coder1", "inbox").stdout, r"\A## from tester \(.*\)\nhello\n\n\Z")
 
+    def rejected(self, e):
+        """coder1's c1-001, handed in, and a command that rejects it."""
+        d = f"{e.repo}-coder1"
+        self.run_as(e, "coder1", "claim", "c1-001")
+        e.sh("bash", "-c", "git switch -q -c team/c1-001 main && git commit -q --allow-empty -m 1", cwd=d)
+        self.assertIn("submitted c1-001", self.run_as(e, "coder1", "submit", "c1-001", "done").stdout)
+        return [e.T, "reject", "c1-001", "it does not work"]
+
+    @linux("it names its process through /proc")
+    def test_a_rejection_between_inbox_and_mine_ends_the_session_too(self):
+        e = self.team("coder1 | builder | * | Coder\n@model fast fake/fast\n@model strong fake/strong\n@route builder fast\n", [item(1, "core")])
+        reject, run, out = self.rejected(e), f"{e.runs}/omp-app-coder1", f"{e.tmp}/out"
+        for end, text in (("route", "fake/fast\tfast\t@route builder\tfake/fast\n"), ("started", "")):
+            with open(f"{run}.{end}", "w") as f:
+                f.write(text)
+        session = e.write("session.py", "import signal, subprocess, sys, time\nopen('/proc/self/comm', 'w').write('omp')\ncame = []\n"
+                                        "signal.signal(signal.SIGTERM, lambda *_: came.append(1))\nT, repo, out = sys.argv[1:4]\n"
+                                        "say = lambda *a, **k: subprocess.run(a, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **k).stdout\n"
+                                        "said = say(T, 'inbox'), say(*sys.argv[4:], cwd=repo), say(T, 'mine')\nopen(out, 'w').write('= '.join(said))\n"
+                                        "while not came:\n    time.sleep(0.1)\n")
+        p = subprocess.Popen([sys.executable, session, e.T, e.repo, out, *reject], cwd=f"{e.repo}-coder1", env=e.env)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        e.until(lambda: e.read(out), 40, "the session's commands")
+        self.assertRegex(e.read(out), r"\A\(no messages\)\n= c1-001 rejected\n= This work is routed to fake/strong \(escalated: c1-001 was rejected 1x\); "
+                                      r"this session runs on fake/fast\.\nThis session ends in 5 s; .*\n\Z")
+        self.assertEqual(p.wait(timeout=40), 0)
+        # The next session finds the reason.
+        self.assertEqual(self.run_as(e, "coder1", "inbox").stdout, "## c1-001 rejected\nit does not work\n\n")
+
+    def test_mine_looks_at_the_inbox_after_the_claims(self):
+        """The other way round, a rejection that comes between the two would show its item as in progress and not its message."""
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        reject = self.rejected(e)
+        code = ("import subprocess, sys\nsys.path.insert(0, sys.argv[1])\nfrom autoteam import agents\nclaims = agents.Board.claims\n"
+                "def first(board):\n    subprocess.run(sys.argv[3:], cwd=sys.argv[2], check=True, stdout=subprocess.DEVNULL)\n    return claims(board)\n"
+                "agents.Board.claims = first\nagents.mine()\n")
+        said = e.sh(sys.executable, "-B", "-X", "utf8", "-c", code, e.scripts, e.repo, *reject, cwd=f"{e.repo}-coder1").stdout
+        self.assertEqual(said, "c1-001       IN PROGRESS: finish it on branch team/c1-001\nyou have unread messages: T inbox first\n")
+
+    def test_mine_names_unread_messages_and_leaves_them(self):
+        e = self.team("coder1 | builder | * | Coder\n", [item(1, "core")])
+        reject, mine = self.rejected(e), "c1-001       IN PROGRESS: finish it on branch team/c1-001\n"
+        e.sh(*reject)
+        for _ in range(2):
+            self.assertEqual(self.run_as(e, "coder1", "mine").stdout, mine + "you have unread messages: T inbox first\n")
+        self.assertEqual(self.run_as(e, "coder1", "inbox").stdout, "## c1-001 rejected\nit does not work\n\n")
+        self.assertEqual(self.run_as(e, "coder1", "mine").stdout, mine)
+        self.assertEqual(self.run_as(e, "lead", "mine").stdout, "(no claims: T todo)\n")
+
     @linux("it names its process through /proc; tests/windows has its own")
     def test_the_number_of_a_session_that_has_ended_means_nothing_to_the_next(self):
         e = self.team("coder1 | builder | * | Coder\nkeeper | gatekeeper | * | Lands\n", [item(1, "core")])

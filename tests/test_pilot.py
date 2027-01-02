@@ -70,7 +70,8 @@ class BackToMain(unittest.TestCase):
         def sleep(_):
             waits.append(1)
             slept(len(waits))
-        with mock.patch.object(program.time, "sleep", sleep), mock.patch.object(program, "git", ask):
+        # Only the program's own sleep: subprocess waits with the same one for a child that is slow to end.
+        with mock.patch.object(program, "time", mock.Mock(wraps=time, sleep=sleep)), mock.patch.object(program, "git", ask):
             pilot.back_to_main([e.repo, d])
         self.assertEqual(e.sh("git", "rev-parse", "HEAD", cwd=d).stdout, e.sh("git", "rev-parse", at).stdout)
         return len(waits), asked
@@ -938,8 +939,9 @@ class Pilot(test_handoff.Case):
                         f.write(left)
                     self.assertEqual("problem: autopilot: the team did not start: " in self.status(e), bool(left))
                     p = self.pilot(e)
-                    e.until(lambda: "problem: autopilot: the team did not start: " in self.status(e), 30, "the problem")
-                    self.assertIn("then: " + command, self.status(e))
+                    said = []  # the same answer has both: while the autopilot looks at it, it has the lock of a start under way, which is no problem
+                    e.until(lambda: said.append(self.status(e)) or "problem: autopilot: the team did not start: " in said[-1], 30, "the problem")
+                    self.assertIn("then: " + command, said[-1])
                     time.sleep(1)
                     self.assertEqual((p.poll(), self.log(e), self.up(e)), (None, "", list(AGENTS)))
                     end(p)

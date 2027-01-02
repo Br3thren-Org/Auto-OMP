@@ -28,6 +28,7 @@
 | `strict-lookups.yml` | The omp config overlay behind strict lookups |
 | `omp_session.py` | Helper: reads omp's session files (goal state, failing calls) |
 | `guard/` | Stand-ins for `sudo`, `su` and the like that refuse, first on every agent's `PATH` |
+| `tests/run.py` | Runs the tests side by side, each part in a service of its own: what `make test` calls. Its own tests are in `tests/test_run.py` |
 | `tests/compare.py` | Runs the same team commands with two checkouts and shows where they behave differently |
 
 ## The Windows version
@@ -123,26 +124,38 @@ Known limits on Windows:
 ## Tests and benchmark
 
 ```bash
-python3 -B -m unittest discover tests          # about 21 minutes; needs git and tmux
+make test                                      # all, about 3.5 minutes; needs git and tmux
+make test T="tests.test_life tests.test_pilot" # only these modules, classes or tests
 python3 -B tests/bench.py                      # this checkout
 git worktree add /tmp/base 22a2a01             # the commit to compare with
 python3 -B tests/bench.py --scripts /tmp/base --trials 3 team
-OLD_TEAM=/tmp/base/auto-team.sh python3 -B -m unittest tests.test_landing tests.test_agents
+OLD_TEAM=/tmp/base/auto-team.sh make test T="tests.test_landing tests.test_agents"
 ```
+
+`make test` (`tests/run.py`) runs its parts side by side, each in a service of its own of your systemd user manager: a module, or one test of a
+module that takes long (the list is in `tests/run.py`). It prints the parts that failed, with all they said, and a last line with the number of tests. A part that dies,
+takes more than 10 minutes or has no test in it has failed too. The exit status is 0 only if nothing failed. Ctrl-C ends everything that it started.
+Several runs at once, from several worktrees, don't disturb each other. All runs of one user together have at most as many parts at work as three quarters of
+the cores (at least 4; `AO_TESTS_SLOTS=<n>` sets another number, and then belongs to every run), and take turns: a run that has to wait for others says so once. On 32 cores six runs at
+once take 9 minutes, and fourteen 22, so a command of an agent's has to be allowed that long. If the run is killed all the same, its parts end, and only its directory `/tmp/ao...`
+stays. Below `T heavy` the parts have its cap and its low priority. A part's 10 minutes begin when it starts. The tests get `PATH`, `OLD_TEAM` and `AUTO_TEAM_CHROME` of your environment and not the
+rest. Without a systemd user manager, as in a container, it says so and runs the tests without services.
+
+**Below an agent, run the tests only with `make test`.** Some team commands (`fresh`, `claim`, `submit` ...) end the topmost omp above the shell that
+calls them, and the tests call them: with `python3 -m unittest` an agent would end its own session. What runs in a service has no omp above it. So the tests'
+environment (`Env` in `tests/harness.py`) refuses to start below omp, and that goes for the benchmark and `tests/compare.py` too: run those two from a
+terminal of your own. `make test` itself refuses only where there is an omp above it and no systemd user manager. In a terminal without omp,
+`python3 -B -m unittest tests.test_life` works as well, one test after the other.
 
 With `OLD_TEAM`, the tests that run two team commands at once run one of them from that older checkout: both
 have to work on one team while a new version goes live.
 
-Both use a fake omp (`tests/fakes/omp`) and a fake `systemctl` in a temporary HOME, with their own tmux
+The tests and the benchmark use a fake omp (`tests/fakes/omp`), `systemctl` and `docker` in a temporary HOME, with their own tmux
 sockets: no network, no charges, and nothing outside that directory is touched. The benchmark's numbers
 measure the orchestration only; they say nothing about how fast or good a real model is. The tests that
 draw pages need Chromium or Chrome and are skipped without one. `ui` also reports
 the view updater's steady-state process starts when `strace` is available (traced separately with
 `--seccomp-bpf`, so it doesn't distort the CPU figure), alongside the whole-machine count.
-
-Don't run the team tests, the benchmark or `tests/compare.py` from inside an omp session: some team
-commands end the topmost omp above the shell that calls them, so the tests would end the very session
-that runs them.
 
 The Windows tests need Windows, with PowerShell 7, Git, Python 3 and [psmux](https://github.com/psmux/psmux)
 on `PATH`. From the top of the repo:
