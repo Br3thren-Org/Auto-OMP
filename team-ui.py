@@ -1039,6 +1039,9 @@ def main(argv):
     if len(argv) != 4:
         print("usage: team-ui.py <state.json> <auto-team.sh> <repo> <view-server-name>", file=sys.stderr)
         return 2
+    if curses is None:
+        print("team-ui.py: this Python has no curses module, which the overview is drawn with", file=sys.stderr)
+        return 1
     os.environ.setdefault("ESCDELAY", "25")
     ui = UI(*argv)
     try:
