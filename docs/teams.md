@@ -8,6 +8,10 @@ On this page: [the commands](#the-commands),
 [claiming work](#claiming-work), [fresh sessions](#fresh-sessions-and-context-size) and
 [how it runs](#how-it-runs). How a finished item reaches `main` is in [How work lands](landing.md).
 
+On Windows the command is `auto-team.ps1`, and files are given in quotes: `'@team.roster'`. Begin with
+[the guide for Windows](windows.md#a-team-of-agents); this page holds there too, except for
+[what is different](windows.md#what-is-different-from-linux).
+
 `T` in these guides is the team tool, `auto-team.sh`, as the agents call it: `T submit` is
 `auto-team.sh submit`, run by an agent in its own worktree.
 
@@ -28,7 +32,7 @@ On this page: [the commands](#the-commands),
 ./auto-team.sh wontfix ~/code/my-app c8-031 "why"   # close an open item without doing it
 ./auto-team.sh land-commit ~/code/my-app hotfix/login   # land your own branch or commit on main
 ./auto-team.sh route  ~/code/my-app            # which model each agent's next session gets, and why
-./auto-team.sh report ~/code/my-app 24         # the last 24 h: time per stage, calls, retries, tokens
+./auto-team.sh report ~/code/my-app 24         # the last 24 h: time per stage, calls, retries, tokens, the advisors' too
 ./auto-team.sh attach ~/code/my-app backend_a  # one agent (default: the integrator)
 ./auto-team.sh stop   ~/code/my-app            # stops the agents and the autopilot, and a start or resume that is under way
 ./auto-team.sh resume ~/code/my-app

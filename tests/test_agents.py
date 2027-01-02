@@ -58,7 +58,7 @@ class Agents(TeamCase, unittest.TestCase):
         os.mkdir(os.path.join(e.repo, ".git/auto-team/ready/1-x"))  # not an entry: reading it fails
         r = self.run_as(e, "lead", "queue")
         self.assertEqual((r.returncode, r.stdout), (1, "team/batch: 1 items, open 0m\n"))
-        self.assertRegex(r.stderr, r"\Aauto-team: .*(Is a directory|Permission denied).*\n\Z")
+        self.assertRegex(r.stderr, r"\Aauto-team: .*(Is a directory|Access is denied).*\n\Z")
         cannot, why = ("1</dev/null", "Bad file descriptor") if WINDOWS else (">/dev/full", "No space left")  # there only Git's own programs know /dev/full
         r = e.sh("bash", "-c", f'"$0" claims {cannot}', e.T, check=False)
         self.assertEqual(r.returncode, 1)

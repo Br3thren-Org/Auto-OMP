@@ -143,7 +143,10 @@ def stamp(msg):
 
 def records(path, want, size=1 << 20):
     """Parsed records whose line contains one of `want`, from the last `size` bytes (0: all)."""
-    with open(path, "rb") as f:
+    opener = None
+    if os.name == "nt":  # omp may put a new file in this one's place, which Windows refuses it while a plain open() has it
+        from autoteam.system import shared as opener
+    with open(path, "rb", opener=opener) as f:
         end = f.seek(0, os.SEEK_END)
         start = max(0, end - size) if size else 0
         partial = False

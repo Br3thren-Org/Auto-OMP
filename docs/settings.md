@@ -66,7 +66,7 @@ it: `AUTO_OMP_MODEL=openscale/deepseek/deepseek-v4.1-flash ./auto-omp.sh start .
 
 | `auto-omp.sh start` | Does | Default |
 | --- | --- | --- |
-| `AUTO_OMP_MODEL` | the model, as `provider/model` | omp's |
+| `AUTO_OMP_MODEL` | the model, as `provider/model`. A team takes its models from the [roster](#in-the-roster) instead | omp's |
 | `AUTO_OMP_AGENTS` | how many agents the run counts as in the [agent budget](models.md#agent-budget) | 4 |
 | `AUTO_OMP_CONFIG` | an extra omp config overlay | none |
 | `AUTO_OMP_REMIND`, `AUTO_OMP_REMIND_EVERY` | the [reminder card](tool-habits.md) and how often it comes back | off, 15 |
@@ -131,7 +131,7 @@ as well, and would otherwise look in another place, or count and limit different
 
 ## On Windows
 
-[`auto-omp.ps1`](windows.md) takes every variable in the table of `auto-omp.sh start`, with the same
+**One agent.** [`auto-omp.ps1`](windows.md) takes every variable in the table of `auto-omp.sh start`, with the same
 defaults, and `AUTO_AGENT_BUDGET` and `AUTO_OMP_LOG_DIR`. Set them in the window before the command:
 
 ```powershell
@@ -143,5 +143,26 @@ $env:AUTO_OMP_MODEL = 'provider/model'
   you use, or put the budget in the file `~\.config\auto-omp\budget`. Two runs need
   different names even with different `AUTO_OMP_LOG_DIR` folders, because the task is named after the run.
 - An API key set with `$env:` does not reach the run ([what does](windows.md#settings)).
-- There are no teams, no planner and no Claude Code runs, so Windows has no roster and none of the variables
-  that begin with `AUTO_TEAM_`, `AUTO_PLAN_` or `AUTO_CLAUDE_`.
+- There are no Claude Code runs, so none of the variables that begin with `AUTO_CLAUDE_`, nor `AUTO_PLAN_CLAUDE_MODEL`.
+
+**Teams** ([guide](windows.md#a-team-of-agents)) take the same roster lines, except:
+
+| Setting | On Windows |
+| --- | --- |
+| `@fast-gate` | has to be there, as Windows has no `make`: for example `@fast-gate python -m unittest`. Git's bash runs it |
+| `@render`, `@render-paths`, `AUTO_TEAM_CHROME` | no page check: `doctor` and `start` refuse a roster with an `@render` line |
+| `@gate-timeout` | ends the gate at once, without 30 seconds to clean up |
+| `AUTO_TEAM_HEAVY_CPU` | does nothing: heavy commands run at low priority, without a common limit |
+
+Set what belongs to `auto-team.ps1 start` and `architect` in the window before the command. The autopilot's two are kept with the team:
+
+```powershell
+$env:AUTO_TEAM_MAX_CYCLES = '2'
+```
+
+What is listed under "For the services" is read by the agents and the autopilot, which Task Scheduler starts. They get nothing
+from your window. Set it for your account, then `stop` and `resume` the team. Windows that you open from then on have it too:
+
+```powershell
+[Environment]::SetEnvironmentVariable('AUTO_TEAM_HEAVY_SLOTS', '4', 'User')
+```

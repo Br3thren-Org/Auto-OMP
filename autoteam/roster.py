@@ -207,7 +207,7 @@ def has_make_test(gate):
 
 
 def team_file(repo):
-    return os.path.join(TEAM_HOME, os.path.basename(repo) + ".team")
+    return os.path.join(TEAM_HOME, os.path.basename(repo) + ".team").replace(os.sep, "/")
 
 
 def save_team(repo, roster, settings):

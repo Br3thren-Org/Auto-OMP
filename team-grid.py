@@ -49,10 +49,27 @@ def checksum(s):
     return c
 
 
-def layout(w, h, n):
-    counts = shape(w, h, n)
+def shares(sizes):
+    """Sizes as psmux keeps them, in whole percents: as many as give each its size again when they are rounded down, and the last one the rest."""
+    out = []
+    for size in sizes[:-1]:
+        out.append(min(-(-100 * size // sum(sizes)), 100 - sum(out)))
+    return [*out, 100 - sum(out)]
+
+
+def layout(w, h, n, hints=0):
+    """hints: lines below the tiles, for psmux (system/windows.py), which takes percents, and whose titles are part of every tile alike."""
+    counts = shape(w, h - 2 * hints, n)
     if not counts:
         return None
+    if hints:
+        rows, pane = [], 0
+        for high, c in zip(shares(split(h - len(counts) - hints, len(counts)) + [hints]), [*counts, 1]):
+            cells = [f"{wide}x{high},0,0,{pane + i}" for i, wide in enumerate(shares(split(w - (c - 1), c)))]
+            rows.append(cells[0] if c == 1 else f"100x{high},0,0{{{','.join(cells)}}}")
+            pane += c
+        body = f"100x100,0,0[{','.join(rows)}]"
+        return f"{checksum(body):04x},{body}"
     widths, heights = sizes(w, h, counts)
     pane, y, rows = 0, 0, []
     for ws, rh in zip(widths, heights):

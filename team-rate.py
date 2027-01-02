@@ -17,6 +17,8 @@ import sys
 import time
 from datetime import datetime
 
+from autoteam.system import clear_screen, shared
+
 TAIL = 4 << 20  # read at most the last 4 MiB of a session file
 KEEP = 24 * 3600  # most usage records an on-disk cache entry keeps (for one-shot calls)
 MEM_KEEP = 3600  # minimum seconds an in-memory updater retains (never less than its window * 2)
@@ -42,14 +44,16 @@ def safe(text, limit=40):
 
 
 def when(msg, line):
+    """When a call was, in seconds: omp writes some times as numbers and some as text. None if it does not say."""
     for v in (msg.get("completedAt"), msg.get("timestamp"), line.get("timestamp")):
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) < 1e18:
-            return v / 1000 if v > 1e11 else v
         if isinstance(v, str):
             try:
-                return datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
-            except ValueError:
-                pass
+                v = datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+            except (ValueError, OverflowError, OSError):
+                continue
+        v = num(v) / 1000 if num(v) > 1e11 else num(v)
+        if 0 < v < 1e11:
+            return v
     return None
 
 
@@ -86,7 +90,7 @@ def _midline(f, start):
 def usage(path, since):
     """Yield (time, output, uncached input, cache read, cache write, provider) for messages after `since`."""
     try:
-        with open(path, "rb") as f:
+        with open(path, "rb", opener=shared) as f:
             size = f.seek(0, os.SEEK_END)
             if os.path.getmtime(path) < since:
                 return
@@ -186,7 +190,7 @@ def _advance(c, path, fst, now, keep=KEEP, max_rows=0, since=None):
     rows, offset, rest, sig = ([], 0, b"", "") if fresh else (st["rows"], st["offset"], st["rest"], st["sig"])
     read = b""
     try:
-        with open(path, "rb") as f:
+        with open(path, "rb", opener=shared) as f:
             if not fresh and _sig(f, offset) != sig:
                 fresh = True
                 rows, offset, rest, sig = [], 0, b"", ""
@@ -316,6 +320,11 @@ def newest(d):
     return max(files, key=_mtime) if files else None
 
 
+def advisors(main_file):
+    """The sessions of an agent's advisors, which are in the folder of its own."""
+    return sorted(glob.glob(os.path.join(glob.escape(main_file[:-6]), "__advisor.*.jsonl")))
+
+
 def blank():
     return {"out": 0, "in": 0, "cread": 0, "cwrite": 0, "providers": {}}
 
@@ -353,7 +362,7 @@ def gather(pairs, get, now, window):
         for rec in recs:
             counts[rec[5]] = counts.get(rec[5], 0) + 1
         if main_file:
-            for p in sorted(glob.glob(os.path.join(glob.escape(main_file[:-6]), "__advisor.*.jsonl"))):
+            for p in advisors(main_file):
                 active.append(p)
                 side += get(p, since)
     mine = max(counts, key=counts.get) if counts else None
@@ -468,7 +477,7 @@ def main(args):
         cache = {}
         while True:
             if sys.stdout.isatty():
-                print("\033[H\033[2J", end="", flush=True)
+                clear_screen()
             now = time.time()
             keep = mem_keep(window)
             w, adv, agents, active = gather(

@@ -746,11 +746,10 @@ try { switch ($command) {
     Assert-Mux
     $name, $project = Get-RecordedRun $rest[0]
     if (-not (Test-Live $name)) { Stop-WithError "'$name' is not running. Start it again with  $(Get-Hint resume $project)" }
-    # From inside another psmux session too: these say which one this window belongs to.
-    $outer = @{}
-    foreach ($x in 'TMUX', 'TMUX_PANE', 'PSMUX_SESSION', 'PSMUX_TARGET_SESSION') {
-      $outer[$x] = [Environment]::GetEnvironmentVariable($x); [Environment]::SetEnvironmentVariable($x, $null)
-    }
+    # From inside another psmux session too: these say which one this window belongs to. PSMUX_SESSION stays, as psmux knows by it that its
+    # terminal is a psmux: else it asks that for its colours, and types the answers that come too late into the run.
+    $outer = @{}; $inner = @{ TMUX = $null; TMUX_PANE = $null; PSMUX_TARGET_SESSION = $null; PSMUX_ALLOW_NESTING = '1' }
+    foreach ($x in $inner.Keys) { $outer[$x] = [Environment]::GetEnvironmentVariable($x); [Environment]::SetEnvironmentVariable($x, $inner[$x]) }
     try { Invoke-Mux $name attach -t (Get-SessionName $name) } finally { foreach ($x in $outer.Keys) { [Environment]::SetEnvironmentVariable($x, $outer[$x]) } }
     exit $LASTEXITCODE
   }
@@ -834,6 +833,9 @@ try { switch ($command) {
       $project = (Read-Text "$s.dir").TrimEnd("`r", "`n")
       Invoke-Mux $name new-session -d -s (Get-SessionName $name) -c $project '--' (Find-Program pwsh) -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath __loop $name $StateDir
       if ($LASTEXITCODE -ne 0) { throw "psmux could not open a session (exit code $LASTEXITCODE)" }
+      # As tmux has it. With the mouse on, a turn of the wheel over the run's screen leaves psmux in its copy mode, also once nobody looks at it
+      # any more, and that takes what the watchdog types (Send-Line) for its own keys.
+      Invoke-Mux $name set -g mouse off *> $null
       # Stopped in the meantime: that `stop` may have looked before there was a session to end.
       if ((Get-Task $name).Enabled -eq $false) { Stop-Session $name }
     } catch { Set-RunFailed $name (Get-Reason $_); exit 1 }

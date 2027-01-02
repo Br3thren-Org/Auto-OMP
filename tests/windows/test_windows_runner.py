@@ -699,6 +699,29 @@ class Runner(unittest.TestCase):
             self.assertTrue(e.alive(e.pids()[0][0]))
             self.assertEqual((len(e.calls()), e.typed()), (1, ["steer it"]))
 
+    def test_attach_from_inside_psmux_types_nothing_into_the_run(self):
+        """psmux asks its terminal for the colours, and what another psmux answers too late arrives as if it were typed: with so many at once some do."""
+        with WinEnv() as e:
+            self.started(e)
+            # Not with -Command: psmux' new-window starts nothing, and says so to nobody, if the program's path has a blank and an argument an &.
+            argv = ["--", e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", e.script, "attach", e.project]
+            e.mux("window", "new-session", "-d", "-s", "window", "-x", "150", "-y", "40", *argv)
+            for _ in range(11):
+                r = e.mux("window", "new-window", "-d", "-t", "window", *argv)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+            opened = e.mux("window", "list-windows", "-t", "window", "-F", "#{window_index} #{pane_dead} #{pane_start_command}").stdout
+            self.assertEqual(opened.count("\n"), 12, opened)
+            came, last = 0, time.time()
+            while came < 12 and time.time() - last < 60:  # for the next one each: a slow machine takes minutes for twelve. Fewer than eight never showed the fault
+                now = e.mux(RUN, "list-clients").stdout.count("\n")
+                came, last = (now, time.time()) if now > came else (came, last)
+                time.sleep(0.2)
+            self.assertEqual(came, 12, "so many windows show the run, and no other came in a minute")
+            time.sleep(3)
+            e.mux(RUN, "send-keys", "-t", RUN.lower(), "Enter")
+            e.until(e.typed, 20, "the line")
+            self.assertEqual(e.typed(), [""])
+
     def test_stopping_a_run_leaves_the_one_with_a_similar_name(self):
         with WinEnv() as e:
             app, second = e.folder("app"), e.folder("app (2)")  # psmux ends every session whose stored name begins alike

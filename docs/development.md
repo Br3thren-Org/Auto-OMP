@@ -48,9 +48,7 @@ same change in the other:
 Both use the same `omp_session.py`, `remind.ts`, `remind-card.md`, `strict-lookups.yml` and `autoteam/`. The other
 scripts have no Windows version.
 
-Teams on Windows are not finished. The agents' commands with `heavy` and landing, `add`, `wontfix`, `land-commit`, `start`,
-`stop`, `resume`, `cancel`, `retry`, `route`, `advisors` and `budget` work. So do `doctor`, with `--gate` and `--handoff`, the planner
-(`autoteam __plan`, as there is no `auto-plan.sh`), the autopilot, the architect and `status`. `list`, `logs`, `report`, `rate`, `attach` and the view have not been tried or don't work yet.
+Teams work on Windows as on Linux, except for what the two tables below name. There is no page check and no system panel in the view.
 
 What systemd does for the autopilot, Task Scheduler does there. `start` makes the task `\Auto-OMP\auto-team-pilot <repo>`, which Windows starts each minute
 while you are logged in, and which has no second instance: so an autopilot that has ended, crashed or been killed runs again within a minute, and after a logon
@@ -68,6 +66,17 @@ two `%` in it, the old form stays, because conhost would read a variable there. 
 Three kinds of files are only there: `~/.omp/auto-team/<repo>/.lock`, which `start`, `architect`, `resume` and `stop` hold while they work on that team,
 and which stays, `~/.omp/auto-team/<repo>/pilot-errors.log`, which has what the autopilot's programs say of their own (git's errors, a traceback) and begins
 anew at its next start once it is longer than 100 kB, and `~/.omp/auto-omp/<run>.lock`, which is there while `auto-omp.ps1` starts, resumes or stops that run, and has the number of its process in it.
+
+The view is the same program on both, but psmux can do less than tmux, so `autoteam/system/windows.py` does these things in another way:
+
+- psmux has no mouse bindings. Each button is an empty window called `do-<button>`: a click goes there, and a hook goes back and does what the button says.
+- A tile runs `autoteam/system/mirror.py`, which attaches to the agent again and again. On Linux that is a line of shell.
+- The updater asks the view's psmux server over its port, with the files `<server>.port` and `.key` from psmux' data folder, and not through a control client.
+  psmux documents none of this. So `TRIED` in `windows.py` names the version the view was tried with, and `view` says so if another one is installed.
+  To go to another version, run `tests.windows.test_view` with it, and change `TRIED`, `.github/workflows/windows.yml`, `docs/windows.md` and `docs/view.md`.
+- psmux carries out a command for a tile by selecting it, and leaves it selected if another window is in front. So the updater speaks to the tiles only
+  while the grid is in front (`to_tile`), and tells them the rest when it comes there.
+- While the grid is open, an agent's screen has the size of the terminal that was used last, as psmux has no `ignore-size`.
 
 What is different on purpose:
 
@@ -158,7 +167,7 @@ the view updater's steady-state process starts when `strace` is available (trace
 `--seccomp-bpf`, so it doesn't distort the CPU figure), alongside the whole-machine count.
 
 The Windows tests need Windows, with PowerShell 7, Git, Python 3 and [psmux](https://github.com/psmux/psmux)
-on `PATH`. From the top of the repo:
+on `PATH`. The view's also need `python -m pip install windows-curses`, and are skipped without it. From the top of the repo:
 
 ```powershell
 python -B -m unittest discover -s tests/windows -t . -v    # about an hour
@@ -168,11 +177,12 @@ python -B -m unittest tests.test_landing tests.test_life tests.test_habits      
 python -B -m unittest tests.test_pilot                                                     # about 30 minutes
 python -B -m unittest tests.test_handoff                                                   # about 30 minutes
 python -B -m unittest tests.test_doctor tests.test_plan tests.test_goals                   # about 12 minutes
+python -B -m unittest tests.test_status tests.test_ui                                      # a few minutes
 python -B tests/windows/stress.py                          # four agents at once, about 8 minutes
 ```
 
 They use a fake omp and a fake Task Scheduler in a temporary home, with psmux data of their own. GitHub runs
-`tests/windows`, `tests.test_claims`, `tests.test_lint`, `tests.test_goals` and `tests.test_plan` on every pull request that touches the files of the Windows
+`tests/windows`, `tests.test_claims`, `tests.test_lint`, `tests.test_goals`, `tests.test_plan`, `tests.test_status` and `tests.test_ui` on every pull request that touches the files of the Windows
 version (`.github/workflows/windows.yml`). The other shared tests take 5 to 30 minutes each: run them by hand on a Windows machine
 before you merge a change to `autoteam/`. They need its desktop session, as Task Scheduler and psmux behave
 differently over ssh. Several can run side by side, but `tests.windows.test_pilot` has to run alone: it fails if anybody opens a terminal meanwhile.
@@ -193,4 +203,4 @@ A running team pilot keeps its old code until `systemctl --user restart auto-tea
 while it is planning, because that kills the planner. `architect` and `architect --resume` restart it themselves.
 An open view keeps its old updater, while its keys and buttons run the new code. Closing the view and opening it again
 doesn't change that: "Close view" only detaches, and the view and its updater go on. End it, then open it again:
-`tmux -L auto-team-view-<name> kill-server`, then `auto-team.sh view <repo>`. That ends only the view, not the agents.
+`tmux -L auto-team-view-<name> kill-server`, then `auto-team.sh view <repo>` (on Windows `psmux -L auto-team-view-<name> kill-server`, with the name in small letters). That ends only the view, not the agents.

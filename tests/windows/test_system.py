@@ -118,6 +118,31 @@ class System(unittest.TestCase):
         system.patiently(os.replace, f"{self.dir}/new", f"{self.dir}/old")
         self.assertEqual(self.read(f"{self.dir}/old"), "new")
 
+    def test_what_several_add_to_a_file_at_once_all_arrives(self):
+        path = f"{self.dir}/log"
+        adds = [python("from autoteam import board\nfor n in range(300):\n    board.write(sys.argv[1], f'{sys.argv[2]} {n}\\n', 'a')", path, str(k)) for k in range(4)]
+        self.assertEqual([p.communicate(timeout=60)[0] for p in adds], [""] * 4)
+        self.assertEqual(sorted(self.read(path).split("\n")[:-1]), sorted(f"{k} {n}" for k in range(4) for n in range(300)))
+
+    def test_who_reads_a_file_keeps_nobody_from_removing_it(self):
+        """As auto-omp.ps1 removes a run's and omp renames a session's. Read until somebody is in the way, which a plain open() soon is."""
+        for code in "board.read(sys.argv[1])", "list(omp_session.records(sys.argv[1], (b'x',)))":
+            with self.subTest(code):
+                path = f"{self.dir}/file"
+                reads = python(f"import omp_session\nfrom autoteam import board\nprint('up', flush=True)\nwhile os.path.exists(sys.argv[1] + '-reads'):\n    try:\n        {code}\n"
+                               "    except OSError:\n        pass", path)
+                for name in path, path + "-reads":
+                    with open(name, "w"):
+                        pass
+                self.addCleanup(reads.communicate)
+                self.assertEqual(reads.stdout.readline(), "up\n")
+                try:
+                    for _ in range(2000):
+                        system.patiently(open, path, "w").close()
+                        os.remove(path)
+                finally:
+                    os.remove(path + "-reads")
+
     def test_who_waits_for_a_lock_can_be_told_to_end(self):
         path = f"{self.dir}/lock"
         with system.lock(path):
@@ -845,6 +870,14 @@ for _ in range(1200):
         self.assertEqual(system.working_directory(p.pid), "C:/")
 
     # ---- terminals ----
+    def test_a_view_that_another_window_opens_for_ever_is_not_waited_for_for_ever(self):
+        from autoteam.gitrepo import Stop
+        with system.try_lock(f"{self.dir}/lock"), mock.patch.object(windows, "BUILDS", 0.3):
+            with self.assertRaisesRegex(Stop, "another window has been opening this view for a minute: close that one"), system.building(f"{self.dir}/lock"):
+                pass
+        with system.building(f"{self.dir}/lock") as by_another:
+            self.assertTrue(by_another)
+
     def test_a_terminal_is_up_until_it_is_ended(self):
         server, code = f"auto-omp-Sys__{os.getpid()}", f"import sys, time; sys.path.insert(0, {ROOT!r}); from autoteam import system; open(sys.argv[1], 'w').write(str(system.in_a_run())); time.sleep(60)"
         psmux = mock.patch.dict(os.environ, PSMUX_DATA_DIR=f"{self.dir}/mux")  # not among the user's own
@@ -894,6 +927,13 @@ for _ in range(1200):
         code = "e = system.environment(added_here='1', MIXED_here='2')\nprint(sorted((k, v) for k, v in e.items() if 'here' in k.lower()))"
         p = python(code, env={**os.environ, "Some_here": "a", "Mixed_here": "b"})
         self.assertEqual(p.communicate(timeout=20)[0], "[('MIXED_here', '2'), ('Some_here', 'a'), ('added_here', '1')]\n")
+
+    def test_a_python_that_is_not_on_path_is_named_by_its_own(self):
+        name = lambda **env: subprocess.run([sys.executable, "-X", "utf8", "-c", f"import sys; sys.path.insert(0, {ROOT!r}); from autoteam import texts; print(texts.NAME)"],
+                                            env={**os.environ, **env}, stdout=subprocess.PIPE, encoding="utf-8", check=True).stdout.strip()
+        from autoteam.texts import typed
+        self.assertEqual(name(), " ".join(map(typed, system.TYPED)))
+        self.assertEqual(name(PATH=os.environ["SystemRoot"] + "\\System32"), " ".join(map(typed, (system.PYTHON, system.PROGRAM[-1]))))
 
     def test_a_name_with_a_blank_an_umlaut_and_what_a_shell_reads(self):
         ask = "import sys; sys.path.insert(0, sys.argv[1]); from autoteam import system, texts\n"

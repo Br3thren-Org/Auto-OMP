@@ -1,6 +1,8 @@
 """Tests for team-ui.py (render, sanitizing, --once, and a real pty run)."""
-import fcntl
+import contextlib
+import importlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -10,9 +12,15 @@ import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 import unittest
+from unittest import mock
+
+from tests.harness import WINDOWS, linux
+
+if not WINDOWS:
+    import fcntl
+    import termios
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -20,6 +28,8 @@ UI_PATH = os.path.join(ROOT, "team-ui.py")
 spec = importlib.util.spec_from_file_location("team_ui", UI_PATH)
 ui = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ui)
+write_json = importlib.import_module("team-state").write_json  # as the updater writes the snapshot
+curses = unittest.skipUnless(ui.curses, "the keys need the package windows-curses")
 
 NOW = 1_000_000.0
 EVIL = "\x1b[2J\u202e\n\t漢字漢字漢字😀😀 zero\u200bwidth " * 6
@@ -340,6 +350,7 @@ class SystemPanelTests(unittest.TestCase):
                             for bad in ("\x1b", "\u202e", "\n", "\t", "\u200b", "\x7f"):
                                 self.assertNotIn(bad, line)
 
+    @linux("Windows has no system panel; tests/windows/test_view.py sees that nothing offers it")
     def test_help_and_footer_name_the_keys(self):
         out = text(ui.render(snap(), 80, 30, "a0", NOW, "", "help"))
         self.assertIn("system panel on/off", out)
@@ -356,6 +367,7 @@ class FakeSampler:
         return sysinfo(n=self.calls)
 
 
+@curses
 class SystemKeyTests(unittest.TestCase):
     def ui(self):
         u = ui.UI("/nowhere", "/no/auto-team", "/no/repo", "srv")
@@ -460,24 +472,37 @@ class TimeSigTests(unittest.TestCase):
     def test_refresh_keeps_the_generation_when_only_the_stamp_changed(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "s.json")
-            with open(p, "w") as f:
-                json.dump(snap(written=NOW), f)
+            write_json(p, snap(written=NOW))
             u = ui.UI(p, "/no/auto-team", "/no/repo", "srv")
             u.refresh()
             gen = u.gen
             self.assertEqual(gen, 1)
-            with open(p, "w") as f:
-                json.dump(snap(written=NOW + 5), f)
+            write_json(p, snap(written=NOW + 5))
             u.refresh()
             self.assertEqual(u.gen, gen)
             self.assertEqual(u.state["written"], NOW + 5)
             changed = snap(written=NOW + 9)
             changed["agents"][0]["state"] = "review"
-            with open(p, "w") as f:
-                json.dump(changed, f)
+            write_json(p, changed)
             u.refresh()
             self.assertEqual(u.gen, gen + 1)
 
+    def test_a_snapshot_that_was_replaced_is_told_apart(self):
+        """Also by one of the same length within the same tick of the clock."""
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "s.json")
+            before = None
+            for n in range(500):
+                write_json(p, {"n": 1000 + n})
+                self.assertNotEqual(ui.stamp(p), before, n)
+                before = ui.stamp(p)
+
+    def test_a_python_without_curses_says_so(self):
+        with mock.patch.object(ui, "curses", None), contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual(ui.main(["state.json", "auto-team.sh", "repo", "view"]), 1)
+        self.assertEqual(said.getvalue(), "team-ui.py: this Python has no curses module, which the overview is drawn with\n")
+
+    @curses
     def test_terminal_loss_stops_the_view_but_a_resize_does_not(self):
         u = ui.UI("/nowhere", "/no/auto-team", "/no/repo", "srv")
 
@@ -505,22 +530,23 @@ class OnceTests(unittest.TestCase):
             p = os.path.join(d, "s.json")
             with open(p, "w") as f:
                 json.dump(snap(5, written=time.time()), f)
-            r = subprocess.run([sys.executable, UI_PATH, "--once", "--width", "60", "--height", "20", p],
+            r = subprocess.run([sys.executable, "-X", "utf8", UI_PATH, "--once", "--width", "60", "--height", "20", p],
                                capture_output=True, text=True, timeout=20)
             self.assertEqual(r.returncode, 0, r.stderr)
             lines = r.stdout.splitlines()
             self.assertLessEqual(len(lines), 20)
             self.assertTrue(all(width_of(x) <= 60 for x in lines))
             self.assertIn("BLOCKED", r.stdout)
-            r = subprocess.run([sys.executable, UI_PATH, "--once", os.path.join(d, "none.json")],
+            r = subprocess.run([sys.executable, "-X", "utf8", UI_PATH, "--once", os.path.join(d, "none.json")],
                                capture_output=True, text=True, timeout=20)
             self.assertIn("waiting for the first update", r.stdout)
             with open(p, "w") as f:
                 f.write("{corrupt")
-            r = subprocess.run([sys.executable, UI_PATH, "--once", p], capture_output=True, text=True, timeout=20)
+            r = subprocess.run([sys.executable, "-X", "utf8", UI_PATH, "--once", p], capture_output=True, text=True, timeout=20)
             self.assertIn("waiting for the first update", r.stdout)
 
 
+@linux("a terminal made with pty; tests/windows/test_view.py has the program in one of psmux'")
 class PtyTests(unittest.TestCase):
     def pump(self, fd, secs):
         end = time.time() + secs

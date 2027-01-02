@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import string
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from tests.harness import LEAD, ROOT, Env, TeamCase, delete, fake_program, free, full, item, real, until_there
 from tests.windows.harness import Process, Stays, WinEnv, store_powershell
@@ -21,6 +23,7 @@ from tests.windows.harness import Process, Stays, WinEnv, store_powershell
 if os.name == "nt":
     from autoteam import system
     from autoteam.roster import run_name
+    from autoteam.texts import typed
 
 TEAM = "coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n"
 KEEPER = "keeper | gatekeeper | * | Lands\n"
@@ -862,6 +865,209 @@ class Places(Case):
         self.assertEqual(self.up(e), ["lead", "coder1", "coder2"])
         e.team("stop", other)
         self.assertEqual(self.up(e), [])
+
+
+SAYS = "Grüße — 日本 ✓ 😀"
+# In a console of its own: runs a command line there, and then notes what that window shows.
+SCREEN = """import ctypes, subprocess, sys
+k, n = ctypes.WinDLL('kernel32'), ctypes.c_ulong()
+k.CreateFileW.restype = ctypes.c_void_p
+screen = ctypes.c_void_p(k.CreateFileW('CONOUT$', 0xC0000000, 3, None, 3, 0, None))
+k.SetConsoleScreenBufferSize(screen, ctypes.c_ulong(200 | 500 << 16))
+status, rows = subprocess.call(sys.argv[2:], stdin=subprocess.DEVNULL), []
+for y in range(200):
+    row = ctypes.create_unicode_buffer(401)
+    k.ReadConsoleOutputCharacterW(screen, row, 200, ctypes.c_ulong(y << 16), ctypes.byref(n))
+    rows.append(row[:n.value].rstrip())
+with open(sys.argv[1], 'w', encoding='utf-8', errors='replace') as f:
+    f.write('\\n'.join(rows))
+sys.exit(status)
+"""
+
+
+class Watch(Case):
+    """What a person asks for and reads: logs, report, rate, list and attach."""
+
+    def running(self, **env):
+        e, start = self.env(TEAM + KEEPER, **env)
+        e.team(*start)
+        self.all_started(e, 4)
+        return e
+
+    def session(self, e, who):
+        """The file of an agent's newest session."""
+        import omp_session
+        with mock.patch.dict(os.environ, USERPROFILE=e.env["USERPROFILE"]):
+            return omp_session.sessions(self.checkout(e, who))[0]
+
+    def says(self, e, who, text=SAYS):
+        """Another answer in that session, as omp writes it."""
+        now = int(time.time() * 1000)
+        with open(self.session(e, who), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "message", "message": {
+                "role": "assistant", "provider": "fäke", "model": "m", "stopReason": "toolUse", "timestamp": now, "completedAt": now, "duration": 2000,
+                "usage": {"input": 1200, "output": 600, "cacheRead": 2400}, "content": [{"type": "text", "text": text}]}}, ensure_ascii=False) + "\n")
+
+    def ps1(self, e):
+        return f"& '{e.scripts}\\auto-team.ps1'"
+
+    def window(self, e):
+        """A PowerShell window: (type a line or press a key, what it shows)."""
+        mux = lambda *argv: e.tmux("window", *argv, check=False)
+        mux("new-session", "-d", "-s", "window", "-x", "180", "-y", "50", "-c", e.home, "--", shutil.which("pwsh"), "-NoProfile", "-ExecutionPolicy", "Bypass")
+        screen = lambda: mux("capture-pane", "-p", "-t", "window").stdout
+        e.until(lambda: "PS " in screen(), 20, "the window")
+
+        def types(line, key="Enter"):
+            if line:
+                mux("send-keys", "-t", "window", "-l", line)
+            mux("send-keys", "-t", "window", key)
+        return types, screen
+
+    def test_logs_list_report_and_rate(self):
+        e = self.running()
+        self.says(e, "coder1")
+        out = e.team("logs", e.repo, "coder1").stdout
+        self.assertRegex(out, rf"(?s)\Acoder1: runner log {re.escape(e.runs)}/omp-app-coder1\.log\nsession: [^\n\\]+\.jsonl\n--- runner ---\n.* starting omp .*\n--- session ---\n")
+        self.assertIn(f" says    {SAYS}\n", out)
+        r = e.team("logs", e.repo, "nobody", check=False)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "no agent 'nobody' (agents: lead coder1 coder2 keeper)\n"))
+        self.assertRegex(e.team("list").stdout, rf"\Aapp +4/4 +running +cycle:1 +autopilot:off +{re.escape(full(e.repo))}\n\Z")
+        self.assertRegex(e.team("rate", e.repo).stdout, r"(?m)^  coder1 +10\.0 +█{10}$")
+        self.assertRegex(e.team("rate", e.repo, "--short").stdout, r"\A⚡ fäke out 2/s · in 4/s · cached 8/s · hit 67% · 1/4 busy\n\Z")
+        self.assertRegex(e.team("rate", e.repo, "--short-advisors").stdout, r"\A👁 advisors out 0/s .*\n\Z")
+        ago = lambda minutes: time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - minutes * 60))
+        with open(f"{e.repo}/.git/auto-team/log", "a", encoding="utf-8") as f:
+            f.write(f"[{ago(90)}] coder1 claimed c1-001\n[{ago(60)}] coder1 submitted c1-001 (x)\n")
+        out = e.team("report", e.repo, "2").stdout
+        self.assertRegex(out, r"(?m)^build \(claim to submit\) +1 +30\.0 +30\.0$")
+        self.assertRegex(out, r"(?m)^fäke/m +1 +0 +0 ")
+        e.team("stop", e.repo)
+        self.assertRegex(e.team("list").stdout, r"\Aapp +0/4 +stopped ")
+
+    def test_ctrl_c_ends_what_goes_on_and_gives_the_window_back(self):
+        e = self.running()
+        types, screen = self.window(e)
+        for line, shows in ((f"{self.ps1(e)} logs app coder1 --follow", "--- session ---"), (f"{self.ps1(e)} rate app --watch", "(every 10 s; Ctrl-C to quit)"),
+                            (f"{e.SELF} logs app coder1 --follow", "--- session ---"), (f"{e.SELF} rate app --watch", "(every 10 s; Ctrl-C to quit)")):
+            with self.subTest(line):
+                types("cls; $before = [Console]::OutputEncoding.CodePage; " + line)
+                e.until(lambda: shows in screen(), 30, shows)
+                if "logs" in line:  # what comes in meanwhile is shown, whole
+                    self.says(e, "coder1", f"{SAYS} {len(line)}")
+                    e.until(lambda: f"{SAYS} {len(line)}" in screen(), 20, "the new line")
+                types("", "C-c")
+                e.until(lambda: re.search(r"PS [^\n]*>\s*\Z", screen()), 15, "the prompt")
+                self.assertNotRegex(screen(), "Traceback|KeyboardInterrupt")
+                types("'same: ' + ($before -eq [Console]::OutputEncoding.CodePage)")
+                e.until(lambda: "same: True" in screen(), 10, "the window's code page as it was")
+        self.assertEqual([system.arguments(pid) for pid, (_, name) in system.processes().items() if name == "python" and "--follow" in system.arguments(pid)], [])
+
+    def test_attach_shows_an_agent_and_leaves_it_running(self):
+        e = self.running()
+        types, screen = self.window(e)
+        for who in "", "coder1":
+            with self.subTest(who):
+                types(f"cls; {self.ps1(e)} attach app {who}")
+                e.until(lambda: "fake omp at work" in screen(), 30, "the agent's screen")
+                types("", "C-b")
+                types("", "d")
+                e.until(lambda: re.search(r"PS [^\n]*>\s*\Z", screen()), 15, "the prompt")
+        self.assertEqual(self.up(e, ("lead", "coder1")), ["lead", "coder1"])
+
+    def test_attach_leaves_nothing_if_only_the_program_is_ended(self):
+        """Not its window, which ends all that is in it. A PowerShell from the Store would stay, and its psmux."""
+        e = self.running()
+        types, screen = self.window(e)
+        types(f"{e.SELF} attach app coder1")
+        e.until(lambda: "fake omp at work" in screen(), 30, "the agent's screen")
+        shows = lambda: {pid: argv for pid in system.processes() for argv in [system.arguments(pid)] if "attach" in argv}
+        ours = [pid for pid, argv in shows().items() if system.PROGRAM[-1] in argv]
+        self.assertEqual(len(ours), 1, shows())
+        os.kill(ours[0], signal.SIGTERM)  # ends it at once
+        e.until(lambda: not shows(), 10, "the end of what it had started")
+        self.assertEqual(self.up(e, ("lead", "coder1")), ["lead", "coder1"])
+
+    def test_attach_says_why_it_shows_nothing(self):
+        e = self.running()
+        e.team("cancel", e.repo, "coder1")
+        r = e.team("attach", e.repo, "coder1", check=False)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        said = re.fullmatch(r"auto-team: 'omp-app-coder1' is not running\. Start it again with  (.*)\n", r.stderr)
+        self.assertTrue(said, r.stderr)
+        self.assertEqual(said[1], f"{e.SELF} retry {typed(full(e.repo))} coder1")
+        # Another folder's run of that name is not the team's.
+        with open(f"{e.runs}/omp-app-coder2.dir", encoding="utf-8") as f:
+            was = f.read()
+        with open(f"{e.runs}/omp-app-coder2.dir", "w", encoding="utf-8") as f:
+            f.write(was.replace("app-coder2", "other\\app-coder2"))
+        r = e.team("attach", e.repo, "coder2", check=False)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("auto-omp: the run 'omp-app-coder2' belongs to another project: ", r.stderr)
+        with open(f"{e.runs}/omp-app-coder2.dir", "w", encoding="utf-8") as f:
+            f.write(was)
+
+    def test_other_letters_arrive_in_a_window_and_in_a_pipeline(self):
+        """Nobody who types a command has PYTHONUTF8, and the window has the code page of old."""
+        e = self.running()
+        self.says(e, "coder1", "Grüße — ✓")
+        self.assertNotIn("PYTHONUTF8", e.env)
+        pwsh = [shutil.which("pwsh"), "-NoProfile", "-ExecutionPolicy", "Bypass"]
+        for argv in ([*pwsh, "-File", f"{e.scripts}/auto-team.ps1", "logs", e.repo, "coder1"], [sys.executable, f"{e.scripts}/autoteam", "logs", e.repo, "coder1"]):
+            with self.subTest(argv[0]):
+                subprocess.run([sys.executable, "-c", SCREEN, f"{e.tmp}/screen", *argv], env=e.env, creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=60)
+                self.assertRegex(e.read(e.tmp, "screen"), "(?m) says    Grüße — ✓$")
+        line = (f"[Console]::OutputEncoding = [Text.Encoding]::GetEncoding(850); $x = {self.ps1(e)} logs '{e.repo}' coder1; "
+                f"[IO.File]::WriteAllText('{e.tmp}/piped', ($x -match ' says ')); exit [Console]::OutputEncoding.CodePage - 850")
+        subprocess.run([*pwsh, "-Command", line], env=e.env, creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=60)
+        self.assertRegex(e.read(e.tmp, "piped"), "says    Grüße — ✓$")
+
+    def test_rate_clears_the_window_that_cmd_has_opened(self):
+        """Such a window shows the sequence for it as text, until a program says that it means one."""
+        e = self.running()
+        for_5_s = "import contextlib, subprocess, sys\nwith contextlib.suppress(subprocess.TimeoutExpired): subprocess.run(sys.argv[1:], timeout=5)"
+        subprocess.run([sys.executable, "-c", SCREEN, f"{e.tmp}/screen", sys.executable, "-c", for_5_s, *system.PROGRAM, "rate", e.repo, "--watch"],
+                       env=e.env, creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=60)
+        self.assertRegex(e.read(e.tmp, "screen"), r"\AOutput tokens/s [^\x1b\[]*\(every 10 s")
+
+    def test_who_reads_a_file_keeps_nobody_from_writing_to_it_or_removing_it(self):
+        """auto-omp.ps1 removes a run's files at each start, and the view reads them all the time."""
+        e = Env()
+        self.addCleanup(e.__exit__)
+        path = e.write("run.route", "äone\n")
+        with open(path, encoding="utf-8", opener=system.shared) as reader:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("two\n")
+            os.remove(path)
+            self.assertEqual((reader.read(), os.path.exists(path)), ("äone\ntwo\n", False))
+        with self.assertRaises(FileNotFoundError) as gone:
+            open(path, opener=system.shared)
+        self.assertEqual(gone.exception.errno, 2)
+
+    def test_what_is_to_be_typed_names_what_works_here(self):
+        e = self.running()
+        home, problem = f"{e.home}/.omp/auto-team/app", lambda: re.search("(?m)^  problem: .*", e.team("status", e.repo).stdout)[0]
+        e.write("h/.omp/auto-team/app/plan-failed", "docs/goals/cycle-2/GOAL.md\nFAIL backlog: line 3: bad\n")
+        self.assertIn(f"({e.SELF} doctor shows every problem)", problem())
+        os.remove(f"{home}/plan-failed")
+        for state, command in (("held", f"{e.SELF} start {full(e.repo)} @{full(e.repo)}/docs/goals/cycle-1/GOAL.md"),
+                               ("failed: the gate", f"{e.SELF} architect {full(e.repo)} --resume ({e.SELF} doctor {full(e.repo)} --handoff runs the checks)")):
+            with self.subTest(state):
+                e.write("h/.omp/auto-team/app/architect", state + "\n")
+                self.assertTrue(problem().endswith("then: " + command), problem())
+        self.assertIn(f"set by hand ({e.SELF} route)", e.team("route", e.repo, "coder1", "fake/fast").stdout)
+        said = e.team("status", e.repo).stdout + e.team("route", e.repo).stdout + e.team("help").stdout
+        self.assertNotRegex(said, r"auto-(team|omp|plan)\.sh|agent-budget\.sh")
+        # The command in a problem can be typed as it is.
+        r = e.sh("pwsh", "-NoProfile", "-Command", f"{e.SELF} doctor {full(e.repo)}", check=False)
+        self.assertIn("backlog", r.stdout)
+
+    def test_help_is_for_windows(self):
+        with Env() as e:
+            said = e.team("help").stdout
+            self.assertIn("  auto-team.ps1 start  <repo> <goal-text | '@goal-file'> [coders | '@roster-file']", said)
+            self.assertIn(f"\n  In Git's bash, and for the agents, this program is: {e.SELF}\n", said)
+            self.assertNotRegex(said, "systemd|tmux|(?<!')@(goal|roster|brief)-file")
 
 
 class Command(Case):
