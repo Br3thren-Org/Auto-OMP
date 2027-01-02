@@ -23,6 +23,7 @@ from tests.windows.harness import Process, Stays, WinEnv, store_powershell
 if os.name == "nt":
     from autoteam import system
     from autoteam.roster import run_name
+    from autoteam.texts import typed
 
 TEAM = "coder1 | builder | * | Coder\ncoder2 | builder | * | Coder\n"
 KEEPER = "keeper | gatekeeper | * | Lands\n"
@@ -992,7 +993,9 @@ class Watch(Case):
         e.team("cancel", e.repo, "coder1")
         r = e.team("attach", e.repo, "coder1", check=False)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
-        self.assertRegex(r.stderr, r"\Aauto-omp: 'omp-app-coder1' is not running\. Start it again with  & '[^']+auto-omp\.ps1' resume '[^']+app-coder1'\n\Z")
+        said = re.fullmatch(r"auto-team: 'omp-app-coder1' is not running\. Start it again with  (.*)\n", r.stderr)
+        self.assertTrue(said, r.stderr)
+        self.assertEqual(said[1], f"{e.SELF} retry {typed(full(e.repo))} coder1")
         # Another folder's run of that name is not the team's.
         with open(f"{e.runs}/omp-app-coder2.dir", encoding="utf-8") as f:
             was = f.read()

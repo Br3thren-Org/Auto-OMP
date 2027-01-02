@@ -1376,10 +1376,14 @@ def enter(server, session):
     become([*mux(server), "attach", "-t", session])
 
 
-def show_run(directory, run, recorded):
+def show_run(directory, run, recorded, again):
     """End as what shows a run's terminal. Not as auto-omp.ps1 if it is up: a PowerShell from the Store is kept out of become()'s job, and would stay
-    with its psmux if only this program is ended. Why a run can't be shown, auto-omp.ps1 says; recorded is the folder that it is for."""
-    if os.path.normcase(recorded) == os.path.normcase(directory) and terminal_alive("auto-" + run, run):
+    with its psmux if only this program is ended. recorded is the folder that the run is for: of another one's auto-omp.ps1 says so. again is the command
+    that starts it, which works in every shell; auto-omp.ps1 would name one for PowerShell 7."""
+    if os.path.normcase(recorded) == os.path.normcase(directory):
+        if not terminal_alive("auto-" + run, run):
+            from ..gitrepo import Stop
+            raise Stop(f"'{run}' is not running. Start it again with  {again}")
         needs_terminal()
         enter("auto-" + run, session_name(run))
     become([*RUNNER, "attach", directory])
@@ -1459,13 +1463,20 @@ def tile_says(tile, name, text, colour):
 
 
 # ---- what is printed once ----
-NAMED = TYPED  # there is no short name that works in PowerShell and in Git's bash
+NAMED = TYPED if which("python") else [PYTHON, PROGRAM[-1]]  # there is no short name that works in PowerShell and in Git's bash
 
 
 def shared(path, flags):
     """open()'s opener for reading a file that others remove meanwhile, as auto-omp.ps1 does a run's at each start: while Python's own
     has it open, Windows refuses them that. Replacing it is refused all the same (patiently)."""
     h = kernel.CreateFileW(path, 0x80000000, 7, None, 3, 0, None)  # GENERIC_READ, shared for all, OPEN_EXISTING
+    return msvcrt.open_osfhandle(must(h != ctypes.c_void_p(-1).value and h, path), flags)
+
+
+def appending(path, flags):
+    """open()'s opener for adding to a file that others add to as well. Python's own looks where the end is and then writes there, and of two that do so
+    at once one line is lost. This one may only append, and then Windows finds the end as it writes."""
+    h = kernel.CreateFileW(path, 0x100084, 7, None, 4, 0x80, None)  # FILE_APPEND_DATA, FILE_READ_ATTRIBUTES and SYNCHRONIZE; shared for all; OPEN_ALWAYS
     return msvcrt.open_osfhandle(must(h != ctypes.c_void_p(-1).value and h, path), flags)
 
 

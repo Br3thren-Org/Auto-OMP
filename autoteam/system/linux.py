@@ -771,7 +771,7 @@ def enter(server, session):
     become(["tmux", "-L", server, "attach", "-t", session])
 
 
-def show_run(directory, run, recorded):
+def show_run(directory, run, recorded, again):
     """End as what shows a run's terminal, which says so if it is not up."""
     become([*RUNNER, "attach", directory])
 
@@ -823,6 +823,11 @@ NAMED = ["auto-team.sh"]  # what the team's problem line calls this program: its
 def shared(path, flags):
     """open()'s opener for reading a file that others remove meanwhile: nothing here keeps them from it."""
     return os.open(path, flags)
+
+
+def appending(path, flags):
+    """open()'s opener for adding to a file that others add to as well: what its own does, as Linux finds the end as it writes."""
+    return os.open(path, flags, 0o666)
 
 
 def clear_screen():

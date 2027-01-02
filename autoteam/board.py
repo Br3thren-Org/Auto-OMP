@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 from typing import NamedTuple
 
-from .system import lock, patiently, removable
+from .system import appending, lock, patiently, removable, shared
 
 
 class Entry(NamedTuple):
@@ -24,7 +24,7 @@ class Entry(NamedTuple):
 def read(path):
     """A file's text, or "" if there is none: another agent may just have removed it."""
     def text():
-        with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+        with open(path, encoding="utf-8", errors="surrogateescape", newline="", opener=shared) as f:
             return f.read()
     try:
         return patiently(text)
@@ -33,7 +33,7 @@ def read(path):
 
 
 def write(path, text, mode="w"):
-    with open(path, mode, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+    with open(path, mode, encoding="utf-8", errors="surrogateescape", newline="\n", opener=appending if mode == "a" else None) as f:
         f.write(text)
 
 

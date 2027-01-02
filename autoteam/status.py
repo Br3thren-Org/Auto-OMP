@@ -140,9 +140,10 @@ def report(repo, hours="24"):
 
 def attach(repo, who="tester"):
     top, _, roster = known(repo)
-    directory = agent_dir(top, find_agent(roster, who or "tester").id)
+    agent = find_agent(roster, who or "tester")
+    directory = agent_dir(top, agent.id)
     run = run_name(directory)
-    show_run(directory, run, directory_of(f"{RUNS_DIR}/{run}"))
+    show_run(directory, run, directory_of(f"{RUNS_DIR}/{run}"), f"{SELF} retry {typed(top)} {agent.name}")
 
 
 def rate(repo, *args):
