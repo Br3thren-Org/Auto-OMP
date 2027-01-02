@@ -833,6 +833,9 @@ try { switch ($command) {
       $project = (Read-Text "$s.dir").TrimEnd("`r", "`n")
       Invoke-Mux $name new-session -d -s (Get-SessionName $name) -c $project '--' (Find-Program pwsh) -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath __loop $name $StateDir
       if ($LASTEXITCODE -ne 0) { throw "psmux could not open a session (exit code $LASTEXITCODE)" }
+      # As tmux has it. With the mouse on, a turn of the wheel over the run's screen leaves psmux in its copy mode, also once nobody looks at it
+      # any more, and that takes what the watchdog types (Send-Line) for its own keys.
+      Invoke-Mux $name set -g mouse off *> $null
       # Stopped in the meantime: that `stop` may have looked before there was a session to end.
       if ((Get-Task $name).Enabled -eq $false) { Stop-Session $name }
     } catch { Set-RunFailed $name (Get-Reason $_); exit 1 }
