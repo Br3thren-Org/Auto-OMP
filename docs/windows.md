@@ -1,6 +1,7 @@
-# One omp agent on Windows: `auto-omp.ps1`
+# omp agents on Windows: `auto-omp.ps1` and `auto-team.ps1`
 
-Auto-OMP gives omp, a coding agent, one goal in one project and keeps it working until the goal is reached.
+Auto-OMP gives omp, a coding agent, one goal in one project and keeps it working until the goal is reached. Or it puts a
+team of agents on a project. Begin with one agent: a team needs the same installation.
 You can close the window: the agent carries on, also after a crash, and after a restart as soon as you log in.
 
 **Before you start:** the agent approves all its own commands, shell commands included, and they run with your
@@ -10,6 +11,9 @@ rights. It can change or delete whatever you can. Only use projects that live in
 - [Your first run](#your-first-run)
 - [The commands](#the-commands), [removing a run](#removing-a-run), [moving Auto-OMP](#moving-auto-omp) and
   [settings](#settings)
+- [A team of agents](#a-team-of-agents): [an example](#the-example-project), [start](#check-and-start), [watch](#watch-the-team),
+  [stop](#stop-and-resume), [the autopilot](#the-autopilot), [your own project](#your-own-project),
+  [remove](#removing-a-team), [when it fails](#when-a-team-does-not-start-or-does-not-go-on)
 - [What is different from Linux](#what-is-different-from-linux)
 - [An unattended PC](#an-unattended-pc)
 - [When a run does not start](#when-a-run-does-not-start)
@@ -203,6 +207,297 @@ mkdir ~\.config\auto-omp -Force
 Set-Content ~\.config\auto-omp\budget 8
 ```
 
+## A team of agents
+
+A team works through a list of tasks, the backlog. Each agent has its own copy of your project. One builds a
+task, another one checks it, and only then does it reach the branch `main`.
+
+**Every agent runs commands without asking you,** with your rights, as the single agent does. Four agents use your
+model four times as fast, and that costs money or uses up your plan. Only use projects that live in git.
+
+This chapter makes a small example project and puts a team of four on it. Enter the commands in this order, all
+in PowerShell 7. For your own project, read [Your own project](#your-own-project) after that.
+
+### What a team needs
+
+Do all of [Install](#install), and step 2 of [Your first run](#your-first-run): omp has to be signed in and have a
+default model. A team needs nothing else. Python has to be 3.10 or later:
+
+```powershell
+python --version
+```
+
+Only the live view needs one more package. Everything else works without it:
+
+```powershell
+python -m pip install windows-curses
+```
+
+### The example project
+
+1. **Make the project:**
+
+   ```powershell
+   git init -b main $HOME\code\notes-app
+   cd $HOME\code\notes-app
+   mkdir docs\goals\cycle-1
+   ```
+
+2. **Give it some code and a test.** Copy each block whole, from `Set-Content` to the last `'@`:
+
+   ```powershell
+   Set-Content notes.py @'
+   def add(notes, text):
+       """Return the notes with one more at the end."""
+       return [*notes, text]
+   '@
+   Set-Content test_notes.py @'
+   import unittest
+
+   import notes
+
+
+   class Notes(unittest.TestCase):
+       def test_a_new_note_comes_last(self):
+           self.assertEqual(notes.add(["milk"], "bread"), ["milk", "bread"])
+
+
+   if __name__ == "__main__":
+       unittest.main()
+   '@
+   Set-Content .gitignore '__pycache__/'
+   ```
+
+3. **Run the test.** It has to end with `OK`. This is the command that will check each task, so it has to work on
+   Windows. Windows has no `make`, which teams on Linux use.
+
+   ```powershell
+   python -m unittest
+   ```
+
+4. **Write the goal and the backlog.** Each task is one line of this form: number, area, size (`S`, `M` or `L`),
+   priority (`P0` comes first), title, a long dash, and how to see that it is done.
+
+   ```powershell
+   Set-Content docs\goals\cycle-1\GOAL.md @'
+   Build a small program that keeps notes. Python only, no packages.
+   It is done when every item of the backlog is on main and the tests pass.
+   '@
+   Set-Content docs\goals\cycle-1\BACKLOG.md @'
+   # Backlog
+
+   - [ ] c1-001 (core, S, P0): Count the notes — count(notes) returns how many there are, with a test
+   - [ ] c1-002 (core, S, P1): Find notes — find(notes, word) returns the notes with that word in capitals or not, with tests
+   - [ ] c1-003 (cli, S, P0): Add from the command line — python cli.py add milk writes the note into notes.txt, with a test
+   - [ ] c1-004 (cli, S, P1): List from the command line — needs: c1-003. python cli.py list prints each note on a line, with a test
+   '@
+   ```
+
+5. **Write the roster:** who is in the team.
+
+   ```powershell
+   Set-Content team.roster @'
+   lead      | integrator | *      | Keeps the backlog and the main branch in order
+   builder_a | builder    | core,* | Builds the functions
+   builder_b | builder    | cli,*  | Builds the command line
+   keeper    | gatekeeper | *      | Reviews finished work and lands it
+   @fast-gate python -m unittest
+   @needs python
+   '@
+   ```
+
+   A line is name, kind, areas in the order the agent takes them (`*` is any), and a sentence for the agent. Every
+   team has one `integrator`. The `gatekeeper` checks what the builders hand in and puts it on `main`.
+   `@fast-gate` is the command from step 3. [All kinds](teams.md#the-roster) and
+   [all settings](settings.md#in-the-roster).
+
+6. **Commit it.** A team only sees what is on `main`. Git may warn that `LF will be replaced by CRLF`. That is harmless.
+
+   ```powershell
+   git add .
+   git commit -m "A small project for a team"
+   ```
+
+### Check and start
+
+1. **Let the doctor look first.** It costs nothing. `--gate` also runs your test command once:
+
+   ```powershell
+   ~\Auto-OMP\auto-team.ps1 doctor . '@team.roster' --gate
+   ```
+
+   Each line begins with `ok`, `warn` or `FAIL`, and says what to do. Here one `warn` is right: the project has no
+   `origin`, so nothing is pushed. With a `FAIL` the team would not start.
+
+2. **Start the team.** The first line keeps it from planning more work by itself when the backlog is done. More on that
+   in [The autopilot](#the-autopilot).
+
+   ```powershell
+   $env:AUTO_TEAM_AUTOPLAN = '0'
+   ~\Auto-OMP\auto-team.ps1 start . '@docs\goals\cycle-1\GOAL.md' '@team.roster'
+   ```
+
+   Keep the quotes around the files. It takes up to a minute, and then says `Team of 4 running`. You can close the window.
+
+The team makes a folder beside the project for each agent but the integrator: `notes-app-builder_a` and so on. Leave
+them alone, and leave the files in `notes-app` alone too while the team runs: the integrator works there.
+
+### Watch the team
+
+```powershell
+~\Auto-OMP\auto-team.ps1 status .                       # every agent, what is claimed, what waits, and any problem
+~\Auto-OMP\auto-team.ps1 list                           # every team on this PC
+~\Auto-OMP\auto-team.ps1 logs . builder_a               # what one agent has done lately
+~\Auto-OMP\auto-team.ps1 logs . builder_a --follow      # the same, and it goes on (leave: Ctrl-c)
+~\Auto-OMP\auto-team.ps1 report . 24                    # the last 24 hours: time per step, calls and tokens
+~\Auto-OMP\auto-team.ps1 rate . --watch                 # tokens per second (leave: Ctrl-c)
+~\Auto-OMP\auto-team.ps1 attach . builder_a             # the agent's own omp session (leave: Ctrl-b, then d)
+git log --oneline main                                  # what has landed
+```
+
+A line that begins with `problem:` in `status` says what is wrong and what to enter. Leaving any of these does not stop an agent.
+
+**The live view** shows the whole team in one window:
+
+```powershell
+~\Auto-OMP\auto-team.ps1 view .
+```
+
+| Key | Does |
+| --- | --- |
+| ↑ ↓ | choose an agent |
+| Enter | open that agent's session |
+| l | follow its log (Ctrl-c closes it) |
+| c, r | stop it, start it again; asks first |
+| g | all agents' screens at once |
+| ? | all keys |
+| q | leave; the team goes on |
+| Ctrl-a, then o | back to the overview from any window |
+
+[Watching the team](view.md) has the rest. The system panel described there is not on Windows.
+
+The view was tried with psmux 3.4.0. With another version it says so in one line and starts all the same. If something is wrong with it then, install
+that one with `winget install marlocarlo.psmux --version 3.4.0`.
+
+### How work gets to main
+
+1. A builder claims a task, builds it on a branch of its own and hands it in.
+2. Another agent, mostly the gatekeeper, reviews it. Poor work goes back to the builder with the reason.
+3. The gatekeeper merges what was reviewed and runs your `@fast-gate`. If that passes, the work is on `main`, the task is
+   marked done, and `main` is pushed if there is an `origin`.
+4. When no task is left, the agents finish. `status` then shows `finished`.
+
+[How work lands](landing.md) has the details.
+
+### Tell the team something
+
+Enter these in the project's folder:
+
+```powershell
+~\Auto-OMP\auto-team.ps1 tell builder_a "Keep the functions in notes.py."
+~\Auto-OMP\auto-team.ps1 add . "core, S, P1: Sort the notes — in_order(notes) returns them by the alphabet, with a test"
+~\Auto-OMP\auto-team.ps1 wontfix . c1-002 "not needed"
+```
+
+`tell` leaves a message that the agent reads before its next task. To the agent it comes from `tester`, which is the integrator. `add` puts a new task at the end of the backlog and
+prints its number. `wontfix` closes a task that nobody has started. The last two change `main` for you. They refuse
+while a folder has `main` checked out: wait a minute after a start, until the integrator has gone to its own branch.
+To change code yourself while the team runs, see [`land-commit`](steering.md).
+
+One agent can be stopped and started again. Its work is kept:
+
+```powershell
+~\Auto-OMP\auto-team.ps1 cancel . builder_b
+~\Auto-OMP\auto-team.ps1 retry . builder_b
+```
+
+### Stop and resume
+
+```powershell
+~\Auto-OMP\auto-team.ps1 stop .
+~\Auto-OMP\auto-team.ps1 resume .
+```
+
+`stop` ends all agents and the autopilot, and they stay stopped after you log in again. Nothing is lost. `resume` lets them carry on.
+If you log out or restart the PC without `stop`, the team carries on when you log in.
+
+### The autopilot
+
+With the autopilot on, a team does not end with its backlog. An agent plans the next round of work, 30 to 60 tasks,
+and the team starts on it, again and again. That is why the example turned it off. The choice is kept with the team.
+This turns it on, for one more round at most:
+
+```powershell
+$env:AUTO_TEAM_AUTOPLAN = '1'
+$env:AUTO_TEAM_MAX_CYCLES = '1'
+~\Auto-OMP\auto-team.ps1 start . '@docs\goals\cycle-1\GOAL.md' '@team.roster'
+```
+
+`start` on a running team stops its agents and starts them anew. Their work is kept. Without `AUTO_TEAM_MAX_CYCLES`
+there is no end. Write what you want next into `docs/goals/ROADMAP.md` on `main`, or the planner chooses.
+[Autopilot](autopilot.md) has the rest.
+
+### Your own project
+
+- The project needs a commit on the branch `main`, and a backlog in `docs/goals/cycle-1/BACKLOG.md`.
+- **No backlog yet?** Write what you want into a file `brief.md`, commit it with the roster, and let one agent prepare the
+  rest. The team starts when its work passes the checks. See [Starting from a brief](architect.md).
+
+  ```powershell
+  ~\Auto-OMP\auto-team.ps1 architect . '@brief.md' '@team.roster'
+  ```
+
+- `@fast-gate` has to be a command that runs on Windows and ends with an error if something is wrong, for example `npm test`
+  or `python -m pytest`. Git's bash runs it, so write `/` in paths and not `\`.
+- The agents' folders are fresh copies. What git does not keep, such as `node_modules`, is not in them. Only a `.env` is copied.
+- If you have an `origin`, sign in once by hand, so that the team can push: `git push --dry-run origin main`.
+- More agents than four need a larger budget: `~\Auto-OMP\auto-team.ps1 budget 8`. Nobody has tried more than four on Windows.
+
+### Removing a team
+
+This removes the team of the example with its history. Your project stays, and so does everything on `main`. Work that
+has not landed stays on its branch, but what an agent has not committed is lost.
+
+```powershell
+cd $HOME\code\notes-app
+~\Auto-OMP\auto-team.ps1 stop .
+foreach ($agent in 'builder_a', 'builder_b', 'keeper') {
+  git worktree remove --force ..\notes-app-$agent
+  schtasks /delete /tn \Auto-OMP\omp-notes-app-$agent /f
+  Remove-Item ~\.omp\auto-omp\omp-notes-app-$agent.*
+}
+schtasks /delete /tn \Auto-OMP\omp-notes-app /f
+Remove-Item ~\.omp\auto-omp\omp-notes-app.*
+Remove-Item -Recurse -Force ~\.omp\auto-team\notes-app, ~\.omp\auto-team\notes-app.team, .git\auto-team
+Select-String -List 'auto-team batch guard' .git\hooks\* | Remove-Item
+git switch main
+```
+
+The names between the quotes are the agents of the roster without the integrator. The last but one line takes away two git hooks
+that call Auto-OMP. Without Auto-OMP they would refuse every commit. If `git switch main` refuses, the integrator has left
+changes: commit them or throw them away, then enter it again.
+
+### When a team does not start or does not go on
+
+`status` first: its `problem:` line has the reason. Then `logs . <agent>`. Most of
+[the single agent's table](#when-a-run-does-not-start) counts here too.
+
+| It says | What to do |
+| --- | --- |
+| `The splatting operator '@' cannot be used` | Put the file in quotes: `'@team.roster'`. |
+| `FAIL  backlog` | There is no open task in the newest `docs/goals/cycle-N/BACKLOG.md` on `main`. Did you commit it? |
+| `FAIL  gate: cannot start` | The roster's `@fast-gate` is missing or names a program that Windows does not have. Write your test command there. |
+| `a team from a number of coders has the gate 'make test'` | On Windows give a roster file, not a number. The message has one to copy. |
+| `FAIL  page check` | Take the `@render` lines out of the roster. Windows has no page check. |
+| `not enough agent budget` | Another run is going. Stop it, or allow more: `~\Auto-OMP\auto-team.ps1 budget 8`. |
+| `another start of this team is under way` | Wait until it has finished, or `stop` the team. |
+| `'... start ...' starts the team` after `resume` | The last start did not get through. Enter the command it shows. |
+| `BLOCKED` beside an agent | The model's provider refuses: a wrong key, a bill. Put it right, then `retry` that agent. |
+| `FAILED` beside an agent | omp did not start. `logs` says why. Put it right, then `retry` that agent. |
+| `autopilot: activating` for more than two minutes | Auto-OMP or Python has been moved. `stop` the team from the new place and `start` it again. |
+| `is no longer there, and this team was started with it` | The same. Enter the `start` command it shows. |
+| Letters like `├╝` where `ü` should be | You sent the output of `python ...\autoteam` on to another command. Use `auto-team.ps1` for that. |
+
 ## What is different from Linux
 
 - **It starts when you log in, not when the PC starts.** `boot:enabled` in `list` means at logon. A run ends
@@ -210,7 +505,11 @@ Set-Content ~\.config\auto-omp\budget 8
 - **Why not at boot:** Windows can do that, but on an administrator's account, which is what most people
   have on their own PC, the agent would get administrator rights. It also couldn't read your saved Git
   passwords, so `git push` over HTTPS would fail.
-- **No teams yet.** `auto-team.sh` and `auto-claude.sh` need Linux.
+- **No Claude Code runs.** `auto-claude.sh` needs Linux.
+- **Teams:** there is no `make`, so a roster needs a `@fast-gate` line, and a number in place of a roster is refused. There is no page check
+  (`@render`) and no system panel in the view. Tests and builds of the agents run at low priority, but without Linux' common limit of
+  70% of the machine. What a test leaves running ends with it. A project's folder can't be moved while its team runs.
+  [All differences](development.md#the-windows-version).
 - **The agent is kept from acting as administrator, but not locked in.** `sudo`, `gsudo` and `runas` refuse
   and tell it to note the problem and carry on. This is a guard and not a sandbox: `runas.exe` and `sudo.exe`,
   typed like that or with their full path, and `Start-Process -Verb RunAs` get round it.

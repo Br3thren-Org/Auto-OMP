@@ -8,6 +8,10 @@ On this page: [the commands](#the-commands),
 [claiming work](#claiming-work), [fresh sessions](#fresh-sessions-and-context-size) and
 [how it runs](#how-it-runs). How a finished item reaches `main` is in [How work lands](landing.md).
 
+On Windows the command is `auto-team.ps1`, and files are given in quotes: `'@team.roster'`. Begin with
+[the guide for Windows](windows.md#a-team-of-agents); this page holds there too, except for
+[what is different](windows.md#what-is-different-from-linux).
+
 `T` in these guides is the team tool, `auto-team.sh`, as the agents call it: `T submit` is
 `auto-team.sh submit`, run by an agent in its own worktree.
 

@@ -18,6 +18,8 @@ on:
       - tests/test_plan.py
       - tests/test_handoff.py
       - tests/test_pilot.py
+      - tests/test_status.py
+      - tests/test_ui.py
       - 'tests/windows/**'
       - .github/workflows/windows.yml
       - .gitattributes
@@ -32,7 +34,8 @@ jobs:
       fail-fast: false
       matrix:  # side by side: one after the other they take most of an hour
         tests: [tests.windows.test_windows_runner tests.windows.test_system, tests.windows.test_team, tests.windows.test_doctor tests.windows.test_pilot,
-                tests.test_claims tests.test_lint tests.test_goals tests.test_plan]
+                tests.test_claims tests.test_lint tests.test_goals tests.test_plan tests.test_status,
+                tests.windows.test_view tests.test_ui]
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -47,5 +50,8 @@ jobs:
           if ($hash -ne 'a66b6be7c13c6fa0dc3660a267b9e34eaa91a4eb7f07fbd55a0468018bd0f721') { throw "psmux.zip is not the file we know: SHA-256 $hash" }
           Expand-Archive $zip $folder
           $folder >> $env:GITHUB_PATH
+      - name: Get windows-curses  # only for the view: everything else has to work without
+        if: contains(matrix.tests, 'test_view')
+        run: python -m pip install windows-curses==2.4.2
       - name: Run the tests
         run: python -B -m unittest -v ${{ matrix.tests }}

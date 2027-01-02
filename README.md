@@ -1,18 +1,19 @@
 # Auto-OMP
 
 Run coding agents unattended, 24/7, on one goal per project: one agent, or a team that builds, reviews
-and lands work on `main`. systemd supervises them, so they survive crashes, logouts and reboots. One omp agent
-also runs on Windows, where it carries on when you log in again.
+and lands work on `main`. systemd supervises them, so they survive crashes, logouts and reboots. omp agents
+and teams also run on Windows, where they carry on when you log in again.
 
 | You want | Use | Guide |
 | --- | --- | --- |
 | One omp (oh-my-pi) agent on a goal | `auto-omp.sh` | [One omp agent](docs/solo-omp.md) |
-| One omp agent on a goal, on Windows | `auto-omp.ps1` | [One omp agent on Windows](docs/windows.md) |
+| One omp agent on a goal, on Windows | `auto-omp.ps1` | [omp agents on Windows](docs/windows.md) |
 | One Claude Code agent on a goal | `auto-claude.sh` | [One Claude Code agent](docs/solo-claude.md) |
 | A team of omp agents on one repo, from 2 agents to a 24-agent roster | `auto-team.sh` | [Teams](docs/teams.md) |
+| A team of omp agents on Windows, tried with 4 | `auto-team.ps1` | [A team on Windows](docs/windows.md#a-team-of-agents) |
 
 The runners for one agent are bash scripts, and one PowerShell script for Windows. The team commands are a Python
-program (standard library only), which `auto-team.sh` starts.
+program (standard library only), which `auto-team.sh` starts, and `auto-team.ps1` on Windows.
 There is no install step: clone the repo and run them from its directory.
 
 **Before you point it at a project:** every tool call is approved, shell commands included. Read the
@@ -20,7 +21,8 @@ There is no install step: clone the repo and run them from its directory.
 
 ## Requirements
 
-On Windows: Windows 10 or 11 (tried on 11), PowerShell 7, Git, Python 3, psmux and omp.
+On Windows: Windows 10 or 11 (tried on 11), PowerShell 7, Git, Python 3 (3.10 or later for teams), psmux and omp.
+Only the live view of a team also needs the Python package `windows-curses`.
 [The Windows guide](docs/windows.md#install) installs them step by step. On Linux:
 
 - Linux with systemd user services. To keep runs alive after you log out, enable lingering once:
@@ -52,6 +54,8 @@ The run ends by itself when the goal is complete, so say in the goal what "done"
 than a sentence, put the goal in a file and pass `@goal.md`.
 
 ## Quick start: a team
+
+This is for Linux. On Windows, follow [its guide](docs/windows.md#a-team-of-agents).
 
 A team works through a backlog. If your repo has none, let one agent write it from a short brief: it
 prepares the repo, its work is checked, and then the team starts by itself.
@@ -127,11 +131,11 @@ environment variables.
 | [Checking the drawn pages](docs/page-check.md) | `@render`, approved pictures, `@protect` |
 | [Keeping tool habits](docs/tool-habits.md) | the reminder card and strict lookups |
 | [One omp agent](docs/solo-omp.md), [one Claude Code agent](docs/solo-claude.md) | the solo runners |
-| [One omp agent on Windows](docs/windows.md) | what to install, the first run, what differs from Linux |
+| [omp agents on Windows](docs/windows.md) | what to install, the first run, a team of four, what differs from Linux |
 | [All settings](docs/settings.md) | every roster line and environment variable |
 | [Working on Auto-OMP](docs/development.md) | the files, the tests, changing scripts while runs are live |
 
-`auto-team.sh`, `auto-omp.sh`, `auto-omp.ps1` and `auto-claude.sh` print their commands when you run them
+`auto-team.sh`, `auto-team.ps1`, `auto-omp.sh`, `auto-omp.ps1` and `auto-claude.sh` print their commands when you run them
 without arguments.
 
 ## Cautions
