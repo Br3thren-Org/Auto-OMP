@@ -17,7 +17,7 @@ proven. What is given up: a second writer sometimes notices what a reader does n
 
 ## Global constraints
 
-- On Linux nothing changes: `tests/compare.py` against `3ffb072` shows no step that differs, and the view sends the same tmux commands.
+- On Linux nothing changes: `tests/compare.py` against `a093a36` (main after #42) shows no step that differs, and the view sends the same tmux commands.
 - Only `autoteam/system/` knows which system it runs on; both modules offer the same names.
 - Python's standard library only. One exception: `view` needs `windows-curses`, which the user installs. Everything else works without it.
 - psmux 3.4.0 is what the view was tried with. It says so if another version is installed.
