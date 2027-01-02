@@ -3,6 +3,7 @@ screen is read from that terminal, and the rest from what the view's own server 
 import contextlib
 import ctypes
 import importlib
+import itertools
 import json
 import os
 import re
@@ -32,10 +33,14 @@ HAS_CURSES = os.name == "nt" and not windows.lacks_curses()
 
 
 class Terminal:
-    """A terminal with a program in it."""
-    def __init__(self, e, cols, rows, *argv, name="terminal"):
-        self.e, self.name = e, name
-        self.mux("-f", os.devnull, "new-session", "-d", "-s", name, "-x", str(cols), "-y", str(rows), "--", *argv)
+    """A terminal with a program in it. Each has a name of its own: a psmux server whose program has ended keeps its name for some 60 ms after has-session
+    has said that it is gone, and a new one of that name ends in them, without a word."""
+    numbers, open = itertools.count(1), []
+
+    def __init__(self, e, cols, rows, *argv):
+        self.e, self.name = e, f"terminal{next(self.numbers)}"
+        self.open.append(self)
+        self.mux("-f", os.devnull, "new-session", "-d", "-s", self.name, "-x", str(cols), "-y", str(rows), "--", *argv)
         self.mux("set", "-g", "status", "off")
 
     def mux(self, *argv, check=False):
@@ -123,8 +128,9 @@ class ViewCase(unittest.TestCase):
         e.until(lambda: all(map(up, cls.runs.values())), 30, "every agent's screen")
 
     def tearDown(self):
-        for server in self.V, "terminal":
-            self.e.tmux(server, "kill-server", check=False)
+        self.v("kill-server")
+        while Terminal.open:
+            Terminal.open.pop().mux("kill-server")
         self.gone()
 
     # what the view is
@@ -538,8 +544,7 @@ class Four(ViewCase):
         self.until(t.ended, "the end of the terminal's program")
 
     def test_two_at_once_with_none_there_before(self):
-        both = [Terminal(self.e, 150, 40, self.e.T, "view", self.e.repo, name=name) for name in ("terminal", "second")]
-        self.addCleanup(both[1].mux, "kill-server")
+        both = [Terminal(self.e, 150, 40, self.e.T, "view", self.e.repo) for _ in range(2)]
         self.t = both[0]
         self.until(lambda: all("select" in t.screen() and "keeper" in t.screen() for t in both), "both terminals", 30)
         time.sleep(2)
@@ -600,12 +605,11 @@ class Four(ViewCase):
         self.until(lambda: not self.updaters(), "the updater's end", 5)
         t.type("q")
         self.until(t.ended, "the detach")
-        again = [Terminal(self.e, 150, 40, self.e.T, "view", self.e.repo, name=name) for name in ("terminal", "second")]  # both find that there is none
+        again = [Terminal(self.e, 150, 40, self.e.T, "view", self.e.repo) for _ in range(2)]  # both find that there is none
         self.t = again[0]
         self.until(lambda: all("select" in t.screen() for t in again), "both terminals")
         time.sleep(12)
         self.assertEqual(len(self.updaters()), 1)
-        again[1].mux("kill-server")
 
     def test_without_a_terminal_it_says_so_and_starts_nothing(self):
         e = self.e
@@ -640,8 +644,8 @@ class Four(ViewCase):
                 t.type("q")
                 self.until(lambda: re.search(r"PS [^\n]*>\s*\Z", t.screen()), "the prompt")
                 self.assertEqual(t.screen().count(line), says, t.screen())
-                for server in self.V, "terminal":
-                    e.tmux(server, "kill-server", check=False)
+                self.v("kill-server")
+                t.mux("kill-server")
 
     def test_nothing_is_left(self):
         # Its terminal is closed: the view stays, as on Linux, and what showed it there does not.

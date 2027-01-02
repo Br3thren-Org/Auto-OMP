@@ -14,7 +14,7 @@ from .budget import fits
 from .gitrepo import Stop, git, here, install_batch_guard
 from .goals import goal, watchdog
 from .roster import RUNS_DIR, TEAM_HOME, Roster, agent_dir, check_roster, gen_roster, read_team, repo_root, route, run_name, safe, save_team, team_file, team_of, text_of, unquote
-from .system import (KILL, PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, environment, held_back,
+from .system import (KILL, PAGE_CHECK, RUNNER, ancestors, arguments, as_shell, building, cap_heavy_commands, cleaning_up, emptied, end_later, end_terminal, environment, held_back,
                      lock_directory, mode_for_a_copy, patiently, runner_at_work, say_anyway, start_pilot, stop_pilot, tell_to_end, terminal_alive, try_lock, working_directory)
 from .texts import CALL, SELF, q, start_again, start_command, typed
 
@@ -516,7 +516,10 @@ def stop(repo):
         for d in running(team.repo).values():
             if d not in dirs:
                 runner("stop", d)
-    end_terminal("auto-team-view-" + safe(name))
+    home = f"{TEAM_HOME}/{name}"
+    # A view that is opened meanwhile waits: its server would end with this one, whose name it has.
+    with building(f"{home}/view.lock") if os.path.isdir(home) else contextlib.nullcontext():
+        end_terminal("auto-team-view-" + safe(name))
 
 
 def resume(repo):
