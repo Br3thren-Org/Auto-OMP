@@ -511,7 +511,7 @@ git switch main
 
 The names between the quotes are the agents of the roster without the integrator. The last but one line takes away two git hooks
 that call Auto-OMP. Without Auto-OMP they would refuse every commit. If `git switch main` refuses, the integrator has left
-changes: commit them or throw them away, then enter it again. The folder `.omp` and the branches `team/...` stay. `git branch`
+changes: commit them or throw them away, then enter it again. The folder `.omp` and the branches `team/...` and `review/...` stay. `git branch`
 lists them, and `git branch -D` with a name removes one.
 
 ### When a team does not start or does not go on
