@@ -298,7 +298,7 @@ class Four(ViewCase):
         self.until(lambda: "my own" in self.windows(), "the window with a blank in its name")
         t.type("C-a", "o")
         self.until(lambda: self.at() == "overview 0 0", "the overview")
-        for key, to in ("n", "coder1"), ("n", "grid"), ("n", "my own"), ("n", "overview"), ("p", "my own"), ("p", "grid"):
+        for key, to in ("p", "my own"), ("n", "overview"), ("n", "coder1"), ("n", "grid"), ("p", "grid"):  # on the grid they turn its pages, and here is one
             t.type("C-a", key)
             self.until(lambda: self.at().startswith(to), f"{to} after {key}")
         self.v("kill-window", "-t", own)
