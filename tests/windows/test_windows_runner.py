@@ -699,6 +699,20 @@ class Runner(unittest.TestCase):
             self.assertTrue(e.alive(e.pids()[0][0]))
             self.assertEqual((len(e.calls()), e.typed()), (1, ["steer it"]))
 
+    def test_attach_from_inside_psmux_types_nothing_into_the_run(self):
+        """psmux asks its terminal for the colours, and what another psmux answers too late arrives as if it were typed: with so many at once some do."""
+        with WinEnv() as e:
+            self.started(e)
+            argv = ["--", e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", f"& '{e.script}' attach '{e.project}'"]
+            e.mux("window", "new-session", "-d", "-s", "window", "-x", "150", "-y", "40", *argv)
+            for _ in range(11):
+                e.mux("window", "new-window", "-d", "-t", "window", *argv)
+            e.until(lambda: e.mux(RUN, "list-clients").stdout.count("\n") == 12, 60, "twelve that show the run")
+            time.sleep(3)
+            e.mux(RUN, "send-keys", "-t", RUN.lower(), "Enter")
+            e.until(e.typed, 20, "the line")
+            self.assertEqual(e.typed(), [""])
+
     def test_stopping_a_run_leaves_the_one_with_a_similar_name(self):
         with WinEnv() as e:
             app, second = e.folder("app"), e.folder("app (2)")  # psmux ends every session whose stored name begins alike

@@ -11,7 +11,6 @@ panes or calls tmux. Every string in the snapshot is untrusted and is sanitized 
 The system panel under the agents is the one thing it measures itself: the host's CPU, memory,
 GPUs, disk, network and busiest processes, read through team-sys.py while the panel is on.
 """
-import curses
 import functools
 import importlib.util
 import json
@@ -23,6 +22,15 @@ import tempfile
 import time
 import unicodedata
 
+try:
+    import curses
+except ImportError:  # Python for Windows has none of its own. --once works without
+    curses = None
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from autoteam.system import AT, CURSES_RESIZES, PROGRAM, tmux  # noqa: E402
+
+PANEL = os.path.exists("/proc/stat")  # whether there are statistics of the host to show
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 STALE_S = 15
 SYS_S = 2.0     # seconds between readings of the host's statistics
@@ -572,7 +580,7 @@ def footer_row(a, width, mode):
         items.append(("c cancel", 1))
     if "retry" in can:
         items.append(("r retry", 1))
-    items += [("g grid", 5), ("s system", 6), ("? help", 0), ("q detach", 0)]
+    items += [("g grid", 5), *[("s system", 6)] * PANEL, ("? help", 0), ("q detach", 0)]
     while len(items) > 1 and dw("  ".join(t for t, _ in items)) > width:
         worst = max(range(len(items)), key=lambda i: (items[i][1], -i))
         del items[worst]
@@ -584,7 +592,7 @@ HELP = [
     ("↑↓ j k  select    Home End  first/last    PgUp PgDn  page", ""),
     ("Enter   open the agent's window      l  its logs      g  grid", ""),
     ("c       cancel the agent (asks y/n)  r  retry it (asks y/n)", ""),
-    ("s       system panel on/off          m  its processes by memory or CPU", ""),
+    *[("s       system panel on/off          m  its processes by memory or CPU", "")] * PANEL,
     ("Ctrl-L  redraw    ? or h  this help    q  detach", ""),
     ("tmux", "title"),
     ("Ctrl-a o  back to this overview", ""),
@@ -688,7 +696,7 @@ def stamp(path):
 
 def make_sampler(repo):
     """(the host statistics reader, None), or (None, why) where there are none to read."""
-    if not os.path.exists("/proc/stat"):
+    if not PANEL:
         return None, "no system statistics on this host (it has no /proc)"
     try:
         spec = importlib.util.spec_from_file_location(
@@ -804,9 +812,8 @@ class UI:
         """Go to a window of the view that is already open, without starting auto-team.sh (which reads
         the whole roster first). False if there is no such window yet: building it is the script's work."""
         try:
-            return subprocess.run(["tmux", "-L", self.view, "select-window", "-t", "view:=" + window],
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                  timeout=2).returncode == 0
+            return tmux(self.view, "select-window", "-t", AT + window, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=2).returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             return False
 
@@ -814,7 +821,7 @@ class UI:
         a = self.current()
         if not a and what != "detach":
             return
-        argv = [self.auto_team, "__ui", self.repo, self.view, what]
+        argv = [*PROGRAM[:-1], self.auto_team, "__ui", self.repo, self.view, what]
         if a:
             if not ID_RE.match(a["id"]):
                 self.message = "refusing action: bad agent id"
@@ -849,7 +856,7 @@ class UI:
         if a is None or a["id"] != aid or what not in can_of(a):
             self.message = "state changed: %s no longer possible for %s, not run" % (what, aid)
             return
-        self.start([self.auto_team, what, self.repo, aid], what)
+        self.start([*PROGRAM[:-1], self.auto_team, what, self.repo, aid], what)
 
     def key(self, k, h):
         if self.mode.startswith("confirm"):
@@ -925,7 +932,7 @@ class UI:
             curses.mousemask(curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED)
         except curses.error:
             pass
-        sig, rows, force = None, [], False
+        sig, rows, force, typed = None, [], False, []
         while True:
             # See an action end soon after it does, and take the panel's second reading on time.
             scr.timeout(50 if self.proc is not None else 100 if self.sys_on and self.sampler and not self.sys_shown else 500)
@@ -964,11 +971,16 @@ class UI:
                     break
                 except curses.error:
                     pass
-            k = self.read_key(scr)
+            k = typed.pop(0) if typed else self.read_key(scr)
             if k is None:
                 break
             if k == -1:
                 continue
+            if k == curses.KEY_RESIZE and not CURSES_RESIZES:
+                scr.timeout(20)     # PDCurses forgets what was typed meanwhile: a click on Help changes the size too
+                while (more := self.read_key(scr)) not in (-1, None):
+                    typed += [more] * (more != curses.KEY_RESIZE)
+                curses.resize_term(0, 0)
             if k == 12:
                 scr.clearok(True)
                 force = True

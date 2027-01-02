@@ -20,6 +20,9 @@ import importlib.util
 import os
 import re
 
+from autoteam.system import shared
+from autoteam.texts import NAME
+
 TIERS = ("fast", "balanced", "strong")
 KINDS = ("integrator", "builder", "reviewer", "auditor", "gatekeeper")
 MODEL = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._:/@+-]+$")
@@ -32,7 +35,7 @@ def load(path):
     """The roster's agents (the integrator first, with id "tester") and its routing lines."""
     r = {"agents": [], "model": {}, "fallback": {}, "route": [], "escalate": 1}
     errors = []
-    with open(path, encoding="utf-8-sig", errors="replace") as f:
+    with open(path, encoding="utf-8-sig", errors="replace", opener=shared) as f:
         lines = [l.split("#")[0].strip() for l in f]
     for l in lines:
         if not l:
@@ -73,7 +76,7 @@ def load(path):
 
 def read(*parts):
     try:
-        with open(os.path.join(*parts), encoding="utf-8-sig", errors="replace") as f:
+        with open(os.path.join(*parts), encoding="utf-8-sig", errors="replace", opener=shared) as f:
             return f.read().strip()
     except OSError:
         return ""
@@ -108,7 +111,7 @@ def resolve(r, overrides, team_dir, agent_id):
     for l in read(overrides).splitlines():
         who, _, to = l.partition("\t")
         if who == agent_id and (to in r["model"] or MODEL.match(to)):
-            return out(to, "set by hand (auto-team.sh route)")
+            return out(to, f"set by hand ({NAME} route)")
     rules = dict(r["route"])
     # A roster may call one of its own agents "architect": that one is routed like any other agent.
     if agent_id == "planner" or (agent_id == "architect" and all(a["id"] != "architect" for a in r["agents"])):
