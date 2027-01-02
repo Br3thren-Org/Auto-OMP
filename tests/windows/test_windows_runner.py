@@ -703,10 +703,14 @@ class Runner(unittest.TestCase):
         """psmux asks its terminal for the colours, and what another psmux answers too late arrives as if it were typed: with so many at once some do."""
         with WinEnv() as e:
             self.started(e)
-            argv = ["--", e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", f"& '{e.script}' attach '{e.project}'"]
+            # Not with -Command: psmux' new-window starts nothing, and says so to nobody, if the program's path has a blank and an argument an &.
+            argv = ["--", e.pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", e.script, "attach", e.project]
             e.mux("window", "new-session", "-d", "-s", "window", "-x", "150", "-y", "40", *argv)
             for _ in range(11):
-                e.mux("window", "new-window", "-d", "-t", "window", *argv)
+                r = e.mux("window", "new-window", "-d", "-t", "window", *argv)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+            opened = e.mux("window", "list-windows", "-t", "window", "-F", "#{window_index} #{pane_dead} #{pane_start_command}").stdout
+            self.assertEqual(opened.count("\n"), 12, opened)
             came, last = 0, time.time()
             while came < 12 and time.time() - last < 60:  # for the next one each: a slow machine takes minutes for twelve. Fewer than eight never showed the fault
                 now = e.mux(RUN, "list-clients").stdout.count("\n")
