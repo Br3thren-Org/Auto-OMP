@@ -743,6 +743,11 @@ def tiles_there():
     return "show", "-wqv", "-t", AT + "grid", "@tiles"
 
 
+def one_more_tile(window, tile, name, program):
+    """The words that put a tile behind the others of a grid that is being built."""
+    return ["split-window", "-t", window, *program, ";", "select-pane", "-T", name]
+
+
 def tiles_done(window, tiles):
     """The words that follow the last tile of a grid."""
     return ["select-pane", "-t", window + ".0"]

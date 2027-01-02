@@ -478,6 +478,7 @@ class Four(ViewCase):
             self.until(lambda: "kill-window" in t.screen(), "psmux' question")
             t.type("y")
             self.until(overview, "the overview")
+            time.sleep(1)  # as in test_the_wheel
             t.click(" coder2 ")
             self.until(lambda: "> coder2" in t.screen(), "the agent that was clicked")
         self.assertCountEqual(self.windows(), ["overview", "logs-coder2"])
@@ -505,6 +506,7 @@ class Four(ViewCase):
         # The overview still takes clicks.
         t.type("C-a", "o")
         self.until(lambda: "> lead" in t.screen(), "the overview")
+        time.sleep(1)  # PDCurses can lose a click in the moment in which the overview gets its new size
         t.click(" keeper ")
         self.until(lambda: "> keeper" in t.screen(), "the agent that was clicked")
 
@@ -514,7 +516,7 @@ class Four(ViewCase):
         self.until(lambda: self.at() == "grid 1 1", "coder1's tile, enlarged")
         t.type("C-a", "x")
         self.until(lambda: "kill-pane" in t.screen(), "psmux' question")
-        t.type("y", "typed blindly", "Enter")
+        t.type("y", *["typed blindly "] * 12, "Enter")  # for as long as the page is built
         self.until(lambda: self.at() == "grid 0 4" and self.tiles() == self.names and t.screen().count("fake omp at work") == 4, "the whole page")
         self.assertEqual(self.who_got("typed blindly"), [])
         for pid in self.mirror_of("coder1"):  # its Python
@@ -531,7 +533,7 @@ class Four(ViewCase):
         self.until(lambda: self.at() == "grid 0 4", "every tile")
         t.type("C-a", "x")
         self.until(lambda: "kill-pane" in t.screen(), "psmux' question")
-        t.type("y", "typed blindly", "Enter")
+        t.type("y", *["typed blindly "] * 12, "Enter")
         self.until(lambda: self.at() == "grid 0 4" and HINT in t.screen() and self.tiles() == self.names, "the whole page with its line")
         self.assertEqual(self.who_got("typed blindly"), [])
 

@@ -1323,10 +1323,16 @@ def tiles_there():
     return "display", "-p", "-t", AT + "grid", "#{?#{==:#{window_panes},#{@whole}},#{@tiles},}"
 
 
+def one_more_tile(window, tile, name, program):
+    """The words that put a tile behind the others of a grid that is being built. With -d: else psmux shows that window at once, and what is typed until the
+    hint is there goes to the agent of the newest tile."""
+    return ["split-window", "-d", "-t", f"{window}.{tile - 1}", "-T", name, *program]
+
+
 def tiles_done(window, tiles):
     """The words that follow the last tile of a grid: the hint, which is an empty pane first, as its program is done before psmux hears that it is to stay,
     and the client's size, which psmux takes only if told."""
-    return ["split-window", "-E", "-t", window, ";", "select-pane", "-T", HINT, ";", "set", "-p", "remain-on-exit", "on", ";", "respawn-pane", "-k",
+    return ["split-window", "-E", "-t", f"{window}.{tiles - 1}", ";", "select-pane", "-T", HINT, ";", "set", "-p", "remain-on-exit", "on", ";", "respawn-pane", "-k",
             *in_window([PYTHON, "-I", "-S", MIRROR, HINT]), ";", "set", "-g", "@hint", str(tiles), ";", "set", "-w", "-t", window, "@whole", str(tiles + 1), ";", "set", "-g", "@front", window, ";",
             "set", "-gF", "@page", "|" + "".join("p#{e|+:#{@first},%d}|" % i for i in range(tiles)), ";", "resize-window", "-A", "-t", window]
 

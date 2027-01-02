@@ -14,7 +14,7 @@ from .life import find_agent
 from .roster import TEAM_HOME, agent_dir, recorded, run_name, safe
 from .status import followed, known, state
 from .system import (AT, FINISHED, HEARD, HINTS, OTHER_WINDOWS, OVERVIEW, PROGRAM, PYTHON, ROOT, SHOW_HELP, TERMINAL, TILE_TITLE, alone, area, arguments, asks, at_least, building,
-                     cleaning_up, end_terminal, enter, finish_view, has, in_window, is_button, laid, lacks_curses, lock, mirror, needs_terminal, other_version, outlive_readers, processes, ready_for_grid, remembered, spot, start_behind,
+                     cleaning_up, end_terminal, enter, finish_view, has, in_window, is_button, laid, lacks_curses, lock, mirror, needs_terminal, one_more_tile, other_version, outlive_readers, processes, ready_for_grid, remembered, spot, start_behind,
                      tell_to_end, tiles_done, tiles_there, tmux)
 from .texts import SELF, typed
 
@@ -228,7 +228,7 @@ class View:
                  ";", "set", "-w", "-t", new, "@first", str(first), ";", "resize-window", "-t", new, "-x", "400", "-y", "120",
                  ";", "select-pane", "-t", new + ".0", "-T", self.agents[first].name]
         for i in range(first + 1, last):
-            build += [";", "split-window", "-t", new, *self.mirror(i), ";", "select-pane", "-T", self.agents[i].name, ";", "select-layout", "-t", new, "tiled"]
+            build += [";", *one_more_tile(new, i - first, self.agents[i].name, self.mirror(i)), ";", "select-layout", "-t", new, "tiled"]
         self.tell(*build, ";", *tiles_done(new, last - first), ";", "set", "-wu", "-t", new, "window-size", ";", "select-window", "-t", new)
         if tmux(self.server, "kill-window", "-t", AT + "grid", ";", "rename-window", "-t", new, "grid", stderr=QUIET).returncode:  # there was none
             self.tell("rename-window", "-t", new, "grid")
