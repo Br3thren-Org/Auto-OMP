@@ -12,7 +12,7 @@ rights. It can change or delete whatever you can. Only use projects that live in
 - [The commands](#the-commands), [removing a run](#removing-a-run), [moving Auto-OMP](#moving-auto-omp) and
   [settings](#settings)
 - [A team of agents](#a-team-of-agents): [an example](#the-example-project), [start](#check-and-start), [watch](#watch-the-team),
-  [stop](#stop-and-resume), [the autopilot](#the-autopilot), [your own project](#your-own-project),
+  [stop](#stop-and-resume), [when it has finished, and the autopilot](#when-the-team-has-finished), [your own project](#your-own-project),
   [remove](#removing-a-team), [when it fails](#when-a-team-does-not-start-or-does-not-go-on)
 - [What is different from Linux](#what-is-different-from-linux)
 - [An unattended PC](#an-unattended-pc)
@@ -27,7 +27,7 @@ The programs are installed with `winget`, which comes with Windows. If it asks w
 answer `Y`. If Windows does not find `winget`, install or update "App Installer" from the Microsoft Store, then
 open a new window.
 
-1. **PowerShell 7.** Open the Start menu, type `powershell`, press Enter and enter this:
+1. **PowerShell 7.** Press the Windows key and R together, type `powershell` and press Enter. Then enter this:
 
    ```powershell
    winget install Microsoft.PowerShell
@@ -35,7 +35,7 @@ open a new window.
 
    Close that window. It is Windows' own, older PowerShell, and nothing below works in it.
 
-2. **Open PowerShell 7:** press the Windows key and R together, type `pwsh` and press Enter. All commands
+2. **Open PowerShell 7** the same way, with `pwsh` instead of `powershell`. All commands
    from here on go into this kind of window. This has to show a 7 at the front:
 
    ```powershell
@@ -52,7 +52,8 @@ open a new window.
    ```
 
 4. **Close the window and open a new one** as in step 2. Only new windows find what you have just installed.
-   Each of these has to print a version:
+   Each of these has to print a version. You can copy a block whole. If Windows warns that it has several lines,
+   choose "Paste anyway", and press Enter at the end:
 
    ```powershell
    git --version
@@ -189,9 +190,11 @@ $env:AUTO_OMP_MODEL = 'provider/model'
 ~\Auto-OMP\auto-omp.ps1 start . '@goal.md'
 ```
 
-They stay set until you close the window. **An API key is different:** one that you set with `$env:` in the
-window does not reach the run, because Windows starts the run with the variables of your account. Sign in with
-omp's `/login`, or set the key for your account and `resume` or `start` the run:
+They stay set until you close the window. A [team](#what-a-team-needs) takes no notice of `AUTO_OMP_MODEL`.
+
+**An API key is different:** one that you set with `$env:` in the window does not reach the run,
+because Windows starts the run with the variables of your account. Sign in with omp's `/login`, or set the key for your
+account and `resume` or `start` the run:
 
 ```powershell
 [Environment]::SetEnvironmentVariable('ANTHROPIC_API_KEY', 'your key', 'User')
@@ -221,7 +224,16 @@ in PowerShell 7. For your own project, read [Your own project](#your-own-project
 ### What a team needs
 
 Do all of [Install](#install), and step 2 of [Your first run](#your-first-run): omp has to be signed in and have a
-default model. A team needs nothing else. Python has to be 3.10 or later:
+default model. The whole team uses that model, unless its roster [names others](settings.md#in-the-roster).
+
+A single agent counts as 4 agents, and four are all that may run at a time. If yours from "Your first run" is still
+going, stop it first:
+
+```powershell
+~\Auto-OMP\auto-omp.ps1 stop ~\code\my-app
+```
+
+Python has to be 3.10 or later:
 
 ```powershell
 python --version
@@ -243,9 +255,10 @@ python -m pip install windows-curses
    mkdir docs\goals\cycle-1
    ```
 
-2. **Give it some code and a test.** Copy each block whole, from `Set-Content` to the last `'@`:
+2. **Give it some code and a test:**
 
    ```powershell
+   Set-Content .gitignore '__pycache__/'
    Set-Content notes.py @'
    def add(notes, text):
        """Return the notes with one more at the end."""
@@ -265,7 +278,6 @@ python -m pip install windows-curses
    if __name__ == "__main__":
        unittest.main()
    '@
-   Set-Content .gitignore '__pycache__/'
    ```
 
 3. **Run the test.** It has to end with `OK`. This is the command that will check each task, so it has to work on
@@ -330,7 +342,7 @@ python -m pip install windows-curses
    `origin`, so nothing is pushed. With a `FAIL` the team would not start.
 
 2. **Start the team.** The first line keeps it from planning more work by itself when the backlog is done. More on that
-   in [The autopilot](#the-autopilot).
+   in [When the team has finished](#when-the-team-has-finished).
 
    ```powershell
    $env:AUTO_TEAM_AUTOPLAN = '0'
@@ -369,7 +381,7 @@ A line that begins with `problem:` in `status` says what is wrong and what to en
 | Enter | open that agent's session |
 | l | follow its log (Ctrl-c closes it) |
 | c, r | stop it, start it again; asks first |
-| g | all agents' screens at once |
+| g | all agents' screens at once. Click one to enlarge it and type to it; the button "All agents" brings them all back |
 | ? | all keys |
 | q | leave; the team goes on |
 | Ctrl-a, then o | back to the overview from any window |
@@ -385,7 +397,8 @@ that one with `winget install marlocarlo.psmux --version 3.4.0`.
 2. Another agent, mostly the gatekeeper, reviews it. Poor work goes back to the builder with the reason.
 3. The gatekeeper merges what was reviewed and runs your `@fast-gate`. If that passes, the work is on `main`, the task is
    marked done, and `main` is pushed if there is an `origin`.
-4. When no task is left, the agents finish. `status` then shows `finished`.
+4. When no task is left, the agents finish. `status` then shows `finished`, and
+   [you can look at the work](#when-the-team-has-finished).
 
 [How work lands](landing.md) has the details.
 
@@ -419,27 +432,50 @@ One agent can be stopped and started again. Its work is kept:
 ```
 
 `stop` ends all agents and the autopilot, and they stay stopped after you log in again. Nothing is lost. `resume` lets them carry on.
+`stop` also names a `resume` for each agent. You need only the one above.
 If you log out or restart the PC without `stop`, the team carries on when you log in.
 
-### The autopilot
+### When the team has finished
 
-With the autopilot on, a team does not end with its backlog. An agent plans the next round of work, 30 to 60 tasks,
-and the team starts on it, again and again. That is why the example turned it off. The choice is kept with the team.
-This turns it on, for one more round at most:
+**See the work.** The folder still shows the integrator's branch. Stop the team and go to `main`:
+
+```powershell
+~\Auto-OMP\auto-team.ps1 stop .
+git switch main
+```
+
+**Give it more work.** It starts again only with an open task. So `add` one first, which needs the integrator's branch
+in the folder:
+
+```powershell
+git switch team/batch
+~\Auto-OMP\auto-team.ps1 add . "cli, S, P1: Help on the command line — python cli.py help prints what it can do, with a test"
+```
+
+`add` warns that the task will most likely not be built. That is so until the team starts anew. This starts it:
+
+```powershell
+~\Auto-OMP\auto-team.ps1 start . '@docs\goals\cycle-1\GOAL.md' '@team.roster'
+```
+
+It does the new task and finishes again, as the example turned the autopilot off.
+
+**The autopilot.** With it on, an agent plans the next round of work, 30 to 60 tasks, and the team goes on with it,
+again and again. Enter these before that `start` to turn it on, for one more round at most:
 
 ```powershell
 $env:AUTO_TEAM_AUTOPLAN = '1'
 $env:AUTO_TEAM_MAX_CYCLES = '1'
-~\Auto-OMP\auto-team.ps1 start . '@docs\goals\cycle-1\GOAL.md' '@team.roster'
 ```
 
-`start` on a running team stops its agents and starts them anew. Their work is kept. Without `AUTO_TEAM_MAX_CYCLES`
-there is no end. Write what you want next into `docs/goals/ROADMAP.md` on `main`, or the planner chooses.
+The choice is kept with the team. `start` on a running team stops its agents and starts them anew. Their work is kept.
+Without `AUTO_TEAM_MAX_CYCLES` there is no end. Write what you want next into `docs/goals/ROADMAP.md` on `main`, or the planner chooses.
 [Autopilot](autopilot.md) has the rest.
 
 ### Your own project
 
-- The project needs a commit on the branch `main`, and a backlog in `docs/goals/cycle-1/BACKLOG.md`.
+- The project needs a commit on the branch `main`, and a backlog in `docs/goals/cycle-1/BACKLOG.md`. If `git branch` shows
+  `master`, rename it: `git branch -M main`.
 - **No backlog yet?** Write what you want into a file `brief.md`, commit it with the roster, and let one agent prepare the
   rest. The team starts when its work passes the checks. See [Starting from a brief](architect.md).
 
@@ -475,7 +511,8 @@ git switch main
 
 The names between the quotes are the agents of the roster without the integrator. The last but one line takes away two git hooks
 that call Auto-OMP. Without Auto-OMP they would refuse every commit. If `git switch main` refuses, the integrator has left
-changes: commit them or throw them away, then enter it again.
+changes: commit them or throw them away, then enter it again. The folder `.omp` and the branches `team/...` stay. `git branch`
+lists them, and `git branch -D` with a name removes one.
 
 ### When a team does not start or does not go on
 
@@ -485,14 +522,15 @@ changes: commit them or throw them away, then enter it again.
 | It says | What to do |
 | --- | --- |
 | `The splatting operator '@' cannot be used` | Put the file in quotes: `'@team.roster'`. |
-| `FAIL  backlog` | There is no open task in the newest `docs/goals/cycle-N/BACKLOG.md` on `main`. Did you commit it? |
+| `FAIL  backlog` | There is no open task in the newest `docs/goals/cycle-N/BACKLOG.md` on `main`. Did you commit it? If the team has finished, [`add` one](#when-the-team-has-finished). |
 | `FAIL  gate: cannot start` | The roster's `@fast-gate` is missing or names a program that Windows does not have. Write your test command there. |
+| `FAIL  gate: '...' failed on main` | Your test command ends with an error. Run it yourself in the project and put it right. |
 | `a team from a number of coders has the gate 'make test'` | On Windows give a roster file, not a number. The message has one to copy. |
 | `FAIL  page check` | Take the `@render` lines out of the roster. Windows has no page check. |
 | `not enough agent budget` | Another run is going. Stop it, or allow more: `~\Auto-OMP\auto-team.ps1 budget 8`. |
 | `another start of this team is under way` | Wait until it has finished, or `stop` the team. |
 | `'... start ...' starts the team` after `resume` | The last start did not get through. Enter the command it shows. |
-| `BLOCKED` beside an agent | The model's provider refuses: a wrong key, a bill. Put it right, then `retry` that agent. |
+| `BLOCKED` beside an agent, or `retrying` with a refused key | The model's provider refuses: a wrong key, a bill. `BLOCKED` comes only after about ten minutes. Put it right, then `retry` each agent that is `BLOCKED`. |
 | `FAILED` beside an agent | omp did not start. `logs` says why. Put it right, then `retry` that agent. |
 | `autopilot: activating` for more than two minutes | Auto-OMP or Python has been moved. `stop` the team from the new place and `start` it again. |
 | `is no longer there, and this team was started with it` | The same. Enter the `start` command it shows. |

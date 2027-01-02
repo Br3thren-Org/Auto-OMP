@@ -66,7 +66,7 @@ it: `AUTO_OMP_MODEL=openscale/deepseek/deepseek-v4.1-flash ./auto-omp.sh start .
 
 | `auto-omp.sh start` | Does | Default |
 | --- | --- | --- |
-| `AUTO_OMP_MODEL` | the model, as `provider/model` | omp's |
+| `AUTO_OMP_MODEL` | the model, as `provider/model`. A team takes its models from the [roster](#in-the-roster) instead | omp's |
 | `AUTO_OMP_AGENTS` | how many agents the run counts as in the [agent budget](models.md#agent-budget) | 4 |
 | `AUTO_OMP_CONFIG` | an extra omp config overlay | none |
 | `AUTO_OMP_REMIND`, `AUTO_OMP_REMIND_EVERY` | the [reminder card](tool-habits.md) and how often it comes back | off, 15 |
