@@ -397,8 +397,8 @@ that one with `winget install marlocarlo.psmux --version 3.4.0`.
 2. Another agent, mostly the gatekeeper, reviews it. Poor work goes back to the builder with the reason.
 3. The gatekeeper merges what was reviewed and runs your `@fast-gate`. If that passes, the work is on `main`, the task is
    marked done, and `main` is pushed if there is an `origin`.
-4. When no task is left, the agents finish. `status` then shows `finished`, and
-   [you can look at the work](#when-the-team-has-finished).
+4. When no task is left, the agents finish. `status` then shows `running  complete` beside each agent: its omp is still
+   open, and its work is done. Now [you can look at the work](#when-the-team-has-finished).
 
 [How work lands](landing.md) has the details.
 
