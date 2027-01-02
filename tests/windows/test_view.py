@@ -14,6 +14,8 @@ import threading
 import time
 import unittest
 import unittest.mock
+with contextlib.suppress(ImportError):
+    import _winapi
 
 from tests.harness import LEAD, Env, item
 from tests.windows.harness import Process, launcher, started_in
@@ -203,6 +205,40 @@ class ViewCase(unittest.TestCase):
         self.t = Terminal(self.e, *size, self.e.T, "view", self.e.repo, *how)
         return self.t
 
+    def with_a_python_whose_path_has_a_blank(self):
+        """As C:/Program Files/Python312, where it is for all users. Everything that the view starts in a window."""
+        folder = f"{self.e.tmp}/my py"
+        _winapi.CreateJunction(os.path.dirname(sys._base_executable), folder)
+        self.addCleanup(os.rmdir, folder)
+        self.t = t = Terminal(self.e, 150, 40, f"{folder}/python.exe", f"{self.e.scripts}/autoteam", "view", self.e.repo)
+        overview = lambda: self.at() == "overview 0 0" and "> lead" in t.screen()
+        self.until(overview, "the overview", 30)
+        t.type("j", "Enter")
+        self.until(lambda: self.at() == "coder1 0 0" and "fake omp at work" in t.screen(), "coder1's window")
+        t.type("C-a", "o")
+        self.until(lambda: self.at() == "overview 0 0", "the overview again")
+        t.type("l")
+        self.until(lambda: self.at() == "logs-coder1 0 0" and "--- session ---" in t.screen(), "coder1's log")
+        n = len(self.names)
+        t.click("Overview")
+        t.click("Grid")
+        self.until(lambda: self.at() == f"grid 0 {n}" and t.screen().count("fake omp at work") == n and HINT in t.screen(), "the grid and the line below it")
+        t.click("−")
+        self.until(lambda: "1/2" in t.screen() and self.tiles() == self.names[:n - 1], "one tile less")
+        t.click("▶")
+        self.until(lambda: self.tiles() == self.names[n - 1:] and t.screen().count("fake omp at work") == 1, "the last one")
+        t.click("Overview")
+        # Its program is started again in the first window, and in the one that was built for that.
+        for how in "program", "window", "program":
+            pid = self.v("list-panes", "-t", "view:overview", "-F", "#{pane_pid}")
+            self.v("kill-window", "-t", "view:overview") if how == "window" else self.e.sh("taskkill", "/F", "/PID", pid)
+            self.until(lambda: self.v("list-panes", "-t", "view:overview", "-F", "#{pane_dead} #{pane_pid}") not in ("", f"1 {pid}", f"0 {pid}"), f"another overview after the end of its {how}")
+            t.type("C-a", "o")
+            self.until(lambda: self.at() == "overview 0 0" and "lead" in t.screen() and "select" in t.screen(), "the overview")
+        ours = [argv[0].replace("\\", "/") for argv in self.started().values() if argv[0].endswith("python.exe")]
+        self.assertEqual([python for python in ours if "/my py/" not in python], [])
+        self.assertGreaterEqual(len(ours), 4)  # the overview, the updater, and the mirrors of a page and of a window
+
     def overview(self, *how, **options):
         t = self.open(*how, **options)
         took = self.until(lambda: "select" in t.screen() and "keeper" in t.screen(), "the overview")
@@ -229,6 +265,9 @@ class Four(ViewCase):
             time.sleep(3)
         self.assertEqual(seen.new, {})
 
+
+    def test_a_python_whose_path_has_a_blank(self):
+        self.with_a_python_whose_path_has_a_blank()
 
     def test_an_agents_own_window(self):
         t, _ = self.overview()
@@ -382,6 +421,49 @@ class Four(ViewCase):
             self.assertEqual("behind" in self.v("list-panes", "-t", "view:grid", "-F", "#{pane_title}"), False)
             if window == "grid":
                 self.assertIn(title, self.v("list-panes", "-t", "view:grid", "-F", "#{pane_title}"))
+
+    def test_a_window_that_ends_leads_to_a_grid_that_is_whole(self):
+        """Nobody goes there, so psmux says less of it than of a window that is gone to."""
+        t = self.grid()
+        dressed = lambda: [self.v("show", "-gv", name) for name in ("status", "pane-border-status")]
+        row = lambda: re.search(r"(?m)^ +lead +coder1 +coder2 +keeper *$", t.screen())
+
+        def a_log():
+            t.type("l")
+            self.until(lambda: self.at().startswith("logs-"), "a log")
+            return lambda: t.type("C-c")
+
+        def an_agents_window():
+            t.type("k", "j", "Enter")  # it may be on coder1 already
+            self.until(lambda: self.at().startswith("coder1 "), "coder1's window")
+
+            def end():
+                for pid in self.mirror_of("coder1"):
+                    if self.v("list-panes", "-t", "view:coder1", "-F", "#{pane_pid}") == str(pid):
+                        self.e.sh("taskkill", "/F", "/PID", str(pid))
+            return end
+        for n, (there, enlarged) in enumerate(((a_log, False), (an_agents_window, False), (a_log, True), (an_agents_window, True))):
+            with self.subTest(there.__name__, enlarged=enlarged):
+                if enlarged and self.at() == "grid 0 4":
+                    t.press(20, 10)
+                front = "grid 1 0" if enlarged else "grid 0 4"
+                self.until(lambda: self.at() == front, "the grid")
+                t.type("C-a", "o")
+                self.until(lambda: self.at() == "overview 0 0" and t.screen().split("\n")[1].startswith("app "), "the overview")
+                there()()
+                self.until(lambda: self.at() == front and row() and dressed() == ["2", "top"], "the grid with its buttons and titles")
+                t.mux("send-keys", "-t", t.name, "-l", "\x1b[<65;120;10M")
+                time.sleep(0.5)
+                t.type(f"after the end {n}", "Enter")
+                time.sleep(1)
+                self.assertEqual((self.at(), self.who_got(f"after the end {n}")), (front, ["lead"] if enlarged else []))
+        # The grid is closed while the overview's turn to take clicks comes.
+        t.type("C-a", "&")
+        self.until(lambda: "kill-window" in t.screen(), "psmux' question")
+        t.type("y")
+        self.until(lambda: self.at() == "overview 0 0" and "> " in t.screen(), "the overview")
+        t.click(" keeper ")
+        self.until(lambda: "> keeper" in t.screen(), "the agent that was clicked")
 
     def test_the_wheel(self):
         t = self.grid()
@@ -653,6 +735,9 @@ class AnyName(ViewCase):
         t.click("−")
         self.until(lambda: "1/2" in t.screen() and len(self.tiles()) == 2, "two tiles a page")
         self.assertEqual(len(self.updaters()), 1)
+
+    def test_with_a_python_whose_path_has_a_blank(self):
+        self.with_a_python_whose_path_has_a_blank()
 
 
 @unittest.skipUnless(os.name == "nt", "Windows only")

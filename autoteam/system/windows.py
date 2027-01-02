@@ -1179,7 +1179,8 @@ def area(name):
 
 def in_window(argv):
     """The words with which psmux starts a program in a window. It starts one itself, unless there is a sign in them that a shell could mean: then all
-    of it goes to PowerShell, and has to be a line of its language."""
+    of it goes to PowerShell, and has to be a line of its language. Given as single words, a program whose path has a blank would then not be started at all
+    by new-window, without a word."""
     if re.search("[&|<>;`$()%]", " ".join(argv)):
         return ["& " + " ".join("'" + a.replace("'", "''") + "'" for a in argv)]
     return ["--", *argv]
@@ -1271,7 +1272,7 @@ def finish_view(server, us, tell):
     lost = both(grid, "#{!=:#{window_panes},#{@whole}}")
     dress = " ; ".join((
         'set -gF status "#{?%s,#{?@grid_rows,#{@grid_rows},on},on}"' % built, 'set -gF pane-border-status "#{?%s,top,off}"' % built,
-        mouse, case(loose, hint), case(lost, again),
+        mouse, case(lost, again, case(loose, hint)),
         # A command for a tile selects it if the grid is not in front (to_tile): one that came too late.
         case(both(grid, both("#{window_zoomed_flag}", "#{!=:#{pane_index},#{@enlarged}}")), select("#{@enlarged}")),
         case(both(grid, both(small, "#{!=:#{window_width}x#{window_height},#{@laid}}")), 'run-shell "#{@us} layout"')))
@@ -1280,15 +1281,16 @@ def finish_view(server, us, tell):
     for key in "l", "w", "'", ".":  # psmux' own, that lead to any window or move one
         tell("unbind", key)
     tell("set-hook", "-g", "after-select-window", case("#{m:do-*,#{window_name}}", click, dress))
-    for hook in "client-resized", "client-attached":
+    for hook in "client-resized", "client-attached", "window-closed":
         tell("set-hook", "-g", hook, case("1", dress))
     # A tile that is clicked, or gone to with a key, is enlarged; once none is, the hint is selected.
     tell("set-hook", "-g", "after-select-pane", case(loose, "resize-pane -Z"))
     tell("set-hook", "-g", "after-resize-pane", " ; ".join((mouse, case(both(grid, "#{window_zoomed_flag}"), 'set -gF @enlarged "#{pane_index}"', case(loose, hint)))))
     # psmux selects another tile for one that is gone. What is typed until the page is there again must not go to that agent, so it takes nothing: after
-    # a key at once, and not only when psmux has found out whether it was a tile.
-    tell("set-hook", "-g", "after-kill-pane", "select-pane -d ; " + case(lost, again, "select-pane -e"))
-    tell("set-hook", "-g", "pane-exited", case(lost, "select-pane -d ; " + again))
+    # a key at once, and not only when psmux has found out whether it was a tile. A window whose last program ends leads to another one, which may be the
+    # grid, and no other hook hears of that.
+    tell("set-hook", "-g", "after-kill-pane", "select-pane -d ; " + case("1", case(lost, "select-pane -d", "select-pane -e") + " ; " + dress))
+    tell("set-hook", "-g", "pane-exited", case("1", case(lost, "select-pane -d") + " ; " + dress))
     tell("set", "-gF", FINISHED, "#{@agents}")  # the last thing
 
 
