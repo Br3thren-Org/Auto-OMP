@@ -1,0 +1,38 @@
+# Auto-OMP works on Auto-OMP: steps A and B of the sessions design, and the server of step C.
+# name | kind | lanes, in the order the agent takes them | role
+@model fast   openscale/deepseek/deepseek-v4.1-flash:high
+@model strong openscale/deepseek/deepseek-v4.1-flash:max
+@route *             fast
+@route integrator    strong
+@route auditor       strong
+@route planner       strong
+@route size:L        strong
+@route area:session  strong
+@route area:viewall  strong
+@route area:web      strong
+@escalate-after 1
+@area-cap 4
+@land-max 4
+@context-cap 150000
+@needs git tmux make python3 systemd-run
+@fast-gate make test
+@gate-timeout 45
+# Only the operator changes these (auto-team.sh land-commit): how tests are kept from ending a session, the Windows runner, the designs.
+@protect Makefile tests/run.py auto-omp.ps1 auto-team.ps1 .github/ docs/superpowers/ docs/goals/team.roster
+
+lead      | integrator | *                        | Owns main: batches, backlog, progress and blockers files, tags and pushes
+sess_a    | builder    | session,collect,*        | autoteam/sessions.py: finding runs, copies, merging back
+sess_b    | builder    | session,runner,*         | autoteam/sessions.py and the session folders in omp_session.py
+run_a     | builder    | runner,docs,*            | auto-omp.sh
+run_b     | builder    | runner,qa,*              | auto-omp.sh: crashes, restarts, the budget
+col_a     | builder    | collect,screen,*         | autoteam/everything.py: what is running, in one document
+col_b     | builder    | collect,qa,*             | autoteam/everything.py: teams, the watcher, its cost
+view_a    | builder    | viewall,screen,*         | The tmux side of the view: shared parts, windows, grid
+view_b    | builder    | viewall,docs,*           | The tmux side of the view: keys, opening rows
+scr_a     | builder    | screen,viewall,docs,*    | team-all.py: what the overview draws
+web_a     | builder    | web,collect,*            | autoteam/web.py: the server, what it refuses, events
+web_b     | builder    | web,screen,docs,*        | autoteam/web.py: a team's and a session's page data, the guide
+rev_a     | reviewer   | *                        | Reviews queued work first, against the design's tables of refusals
+rev_b     | reviewer   | qa,docs,*                | Reviews queued work first; looks for what a run from before would lose
+gate      | gatekeeper | *                        | Lands reviewed items on main after make test
+critic    | auditor    | *                        | Audits what landed: lost work in finish and drop, runs mixed up, untrusted text on a terminal, tests that prove nothing
