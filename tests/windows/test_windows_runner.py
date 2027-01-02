@@ -707,7 +707,12 @@ class Runner(unittest.TestCase):
             e.mux("window", "new-session", "-d", "-s", "window", "-x", "150", "-y", "40", *argv)
             for _ in range(11):
                 e.mux("window", "new-window", "-d", "-t", "window", *argv)
-            e.until(lambda: e.mux(RUN, "list-clients").stdout.count("\n") == 12, 60, "twelve that show the run")
+            came, last = 0, time.time()
+            while came < 12 and time.time() - last < 60:  # for the next one each: a slow machine takes minutes for twelve. Fewer than eight never showed the fault
+                now = e.mux(RUN, "list-clients").stdout.count("\n")
+                came, last = (now, time.time()) if now > came else (came, last)
+                time.sleep(0.2)
+            self.assertEqual(came, 12, "so many windows show the run, and no other came in a minute")
             time.sleep(3)
             e.mux(RUN, "send-keys", "-t", RUN.lower(), "Enter")
             e.until(e.typed, 20, "the line")
